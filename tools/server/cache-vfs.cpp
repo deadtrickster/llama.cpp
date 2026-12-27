@@ -115,15 +115,34 @@ std::string cache_vfs_base(const std::string & path) {
 static std::mutex                     g_down_mtx;
 static std::map<std::string, int64_t> g_down_until;
 
+// [hol] bumped when a peer goes down or its down window ends: waits priced against its records ask again
+static std::atomic<uint64_t> g_peer_epoch{0};
+
+uint64_t cache_vfs_peer_epoch() {
+    return g_peer_epoch.load(std::memory_order_relaxed);
+}
+
 static bool vfs_is_down(const std::string & base) {
     std::lock_guard<std::mutex> lk(g_down_mtx);
     const auto it = g_down_until.find(base);
-    return it != g_down_until.end() && vfs_now_us() < it->second;
+    if (it == g_down_until.end()) {
+        return false;
+    }
+    if (vfs_now_us() < it->second) {
+        return true;
+    }
+    g_down_until.erase(it);
+    g_peer_epoch++;
+    return false;
 }
 
 static void vfs_mark_down(const std::string & base) {
     std::lock_guard<std::mutex> lk(g_down_mtx);
+    const bool was_up = g_down_until.find(base) == g_down_until.end();
     g_down_until[base] = vfs_now_us() + 5 * 1000 * 1000;
+    if (was_up) {
+        g_peer_epoch++;
+    }
 }
 
 //

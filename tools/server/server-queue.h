@@ -140,6 +140,13 @@ public:
     // Returns how many. A launch still short is deferred again with its bound unchanged
     size_t pop_restore_waits();
 
+    // [hol] a launch waiting for pool cells is the head of the line: is there one that arrived before `t` and that
+    // `t` does not outrank (class, then state, as pop_deferred_task orders them)? Then `t` waits behind it
+    bool cell_waiter_ahead(const server_task & t, const std::function<int(const server_task &)> & rank_fn);
+
+    // [hol] every deferred task goes back in line to ask again: a head of the line left
+    size_t pop_all_deferred();
+
     bool has_restore_waits() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return restore_wait_earliest_ms != 0;

@@ -66,6 +66,9 @@ struct cache_vfs_counters {
 
 cache_vfs_counters & cache_vfs_stats();
 
+// [hol] changes whenever a peer goes down or comes back
+uint64_t cache_vfs_peer_epoch();
+
 // [wire] byte-shuffle + zstd-1 on fetches, negotiated per request: a reader that has it on asks, a server that has
 // it on answers compressed. Disk formats do not change. False when the build has no zstd
 bool cache_vfs_set_compress(bool on);

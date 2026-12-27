@@ -2809,6 +2809,8 @@ private:
     uint64_t n_pool_drop_gen     = 0;   // dropped for a recompute
     uint64_t n_pool_no_id        = 0;   // a launch found no sequence id
     uint64_t no_id_release_seen  = 0;
+    uint64_t n_hol_waits         = 0;   // [hol] launches held behind a launch waiting for pool cells
+    uint64_t hol_release_seen    = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -7810,6 +7812,7 @@ private:
 
     // [restore-wait] free cells when the loop last looked, so a growth retries the launches waiting for cells
     size_t restore_wait_free_seen = 0;
+    uint64_t restore_wait_peer_seen = 0;   // [hol] cache_vfs_peer_epoch() when the loop last looked
 
     // [restore-wait] what an admitted restore keeps free past its record and tail: a decode margin, at most an
     // eighth of the pool, so a small pool is not asked for more than it has
@@ -10450,6 +10453,27 @@ private:
                         break;
                     }
 
+                    // [hol] a launch waiting for pool cells is the head of the line: a later arrival that does not
+                    // outrank it waits behind it instead of taking the cells it waits for
+                    if (!resuming && params_base.kv_unified &&
+                            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                            queue_tasks.cell_waiter_ahead(task, [this](const server_task & t) { return admission_rank(t); })) {
+                        if (n_hol_waits++ == 0 || n_slot_release != hol_release_seen) {
+                            hol_release_seen = n_slot_release;
+                            SRV_INF("[hol] task %d waits behind a launch waiting for pool cells (%llu so far)\n",
+                                    task.id, (unsigned long long) n_hol_waits);
+                        }
+                        SRV_DBG("%s", "__TEST_TAG_HOL_WAIT__\n");
+                        // its own wait for cells ran out behind the head: it prefills when its turn comes, and an
+                        // expired bound left armed would pop it on every pass
+                        if (task.restore_wait_deadline_ms != 0 && ggml_time_ms() >= task.restore_wait_deadline_ms) {
+                            task.restore_wait_deadline_ms = 0;
+                        }
+                        defer_task(std::move(task));
+                        break;
+                    }
+                    const bool was_cell_waiter = task.restore_wait_deadline_ms != 0;
+
                     server_slot * slot = install_slot != nullptr ? install_slot : get_available_slot(task, &cache_io);
 
                     //
@@ -10533,6 +10557,11 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
+                    }
+
+                    // [hol] the head of the line launched: the launches waiting behind it ask again
+                    if (was_cell_waiter) {
+                        queue_tasks.pop_all_deferred();
                     }
 
                     if (donor.id_slot != -1) {
@@ -12719,6 +12748,16 @@ private:
                 queue_tasks.pop_restore_waits();
             }
             restore_wait_free_seen = n_free;
+
+            // [hol] a peer went down or came back: a wait priced against its records asks again, and falls back to
+            // another source or a prefill when the record is gone
+            const uint64_t peer_epoch = cache_vfs_peer_epoch();
+            if (peer_epoch != restore_wait_peer_seen) {
+                restore_wait_peer_seen = peer_epoch;
+                if (queue_tasks.has_restore_waits()) {
+                    queue_tasks.pop_restore_waits();
+                }
+            }
         }
         spec_round_lap(__LINE__);
 
@@ -12950,10 +12989,12 @@ private:
                 SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu\n",
                         (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned);
                 SRV_INF("[mem] full pool: moves refused %llu, retries waiting for a change %llu, victims kept their seat "
-                        "%llu, dropped for a re-prefill %llu prefills + %llu generations, launches without an id %llu\n",
+                        "%llu, dropped for a re-prefill %llu prefills + %llu generations, launches without an id %llu, "
+                        "launches held behind a waiting head %llu\n",
                         (unsigned long long) n_pool_move_refused, (unsigned long long) n_pool_move_waited,
                         (unsigned long long) n_pool_kept, (unsigned long long) n_pool_drop_prefill,
-                        (unsigned long long) n_pool_drop_gen, (unsigned long long) n_pool_no_id);
+                        (unsigned long long) n_pool_drop_gen, (unsigned long long) n_pool_no_id,
+                        (unsigned long long) n_hol_waits);
                 {
                     size_t n_fr = 0, b_fr = 0;
                     common_state_buf_fresh_stats(n_fr, b_fr);

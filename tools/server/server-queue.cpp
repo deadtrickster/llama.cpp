@@ -240,6 +240,51 @@ size_t server_queue::pop_restore_waits() {
     return n;
 }
 
+bool server_queue::cell_waiter_ahead(const server_task & t, const std::function<int(const server_task &)> & rank_fn) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    const int64_t now = ggml_time_ms();
+
+    // the order pop_deferred_task uses: aged tasks rank as resident and in arrival order
+    const auto key = [&](const server_task & x) {
+        const bool aged = x.t_deferred_ms > 0 && now - x.t_deferred_ms >= deferred_aging_ms;
+        const int  rank = rank_fn ? rank_fn(x) : -1;
+        return std::make_pair(aged ? -1 : std::max(0, x.lane), aged ? 0 : (rank < 0 ? 3 : rank));
+    };
+
+    std::pair<int, int> mine;
+    bool priced = false;
+    for (const auto * q : { &queue_tasks_deferred, &queue_tasks }) {
+        for (const auto & w : *q) {
+            if (w.restore_wait_deadline_ms == 0 || w.id >= t.id) {
+                continue;
+            }
+            if (!priced) {
+                mine   = key(t);
+                priced = true;
+            }
+            if (!(mine < key(w))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+size_t server_queue::pop_all_deferred() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    const size_t n = queue_tasks_deferred.size();
+    for (auto & t : queue_tasks_deferred) {
+        queue_tasks.push_back(std::move(t));
+    }
+    queue_tasks_deferred.clear();
+    if (n > 0) {
+        recompute_restore_wait_locked();
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+    return n;
+}
+
 void server_queue::begin_shutdown() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     shutting_down = true;
@@ -550,16 +595,29 @@ void server_queue::cleanup_pending_task(int id_target) {
             cancelled_next = (cancelled_next + 1) % n_cancelled_keys;
         }
     }
+    // [hol] a cancelled head of the line: the launches waiting behind it ask again
+    bool head_gone = false;
+    for (const auto * q : { &queue_tasks, &queue_tasks_deferred }) {
+        for (const auto & t : *q) {
+            head_gone |= t.id == id_target && t.restore_wait_deadline_ms != 0;
+        }
+    }
     queue_tasks.erase(
         std::remove_if(queue_tasks.begin(),           queue_tasks.end(),           rm_func),
         queue_tasks.end());
-    queue_tasks_deferred.erase(
-        std::remove_if(queue_tasks_deferred.begin(),  queue_tasks_deferred.end(),  rm_func),
-        queue_tasks_deferred.end());
     // a task declined while yielding is not in queue_tasks yet, but it can still be cancelled
     queue_tasks_unhandled.erase(
         std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
         queue_tasks_unhandled.end());
+    queue_tasks_deferred.erase(
+        std::remove_if(queue_tasks_deferred.begin(),  queue_tasks_deferred.end(),  rm_func),
+        queue_tasks_deferred.end());
+    if (head_gone) {
+        for (auto & t : queue_tasks_deferred) {
+            queue_tasks.push_back(std::move(t));
+        }
+        queue_tasks_deferred.clear();
+    }
     // [pool-restore-wait] a cancelled launch must not keep the loop waking for its bound
     recompute_restore_wait_locked();
 }

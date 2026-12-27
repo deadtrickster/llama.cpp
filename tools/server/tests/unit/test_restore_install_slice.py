@@ -815,3 +815,82 @@ def test_a_restore_waiting_for_cells_runs_when_a_seat_frees_them(tmp_path):
     assert released is not None and landed is not None, "precondition: no release or landing line in the log"
     assert (landed - released) * 1000.0 <= WAIT_LAND_MS, (
         f"the restore landed {1000.0 * (landed - released):.0f} ms after the seat holding the cells was released")
+
+
+# --- later arrivals do not overtake a restore waiting for pool cells ----
+#
+# lu3 12-27 18:21: a restore deferred for cells waited 1905 s while ten later requests took the seats and the cells
+# it was waiting for, every time a generation released them. A launch waiting for cells is the head of the line: a
+# later arrival of no better class or state waits behind it, and the head launches as soon as the cells are there.
+
+HOL_GEN_N = 600           # the generation holding the pool runs long enough for the later arrivals to come and go
+HOL_LATE = 3              # later arrivals, each small enough to fit beside the generation on its own
+HOL_LATE_UNIT = "A short note about the harbour and the gulls that wait on the pier for the boats. "
+
+
+def test_later_arrivals_do_not_overtake_a_restore_waiting_for_cells(tmp_path):
+    cache = cache_dir_of(tmp_path, "hol")
+
+    server = make_reserve_server(cache, str(tmp_path / "write.log"), slice_ms=0)
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        rec = head + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    log_r = str(tmp_path / "read.log")
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off")
+    server.n_predict = HOL_GEN_N + 64
+    server.start()
+    try:
+        n_gen = RESERVE_CTX - len(rec) - 64 - WAIT_GEN_N
+        gen = tok(server, GEN_UNIT * 120)[:n_gen]
+        assert len(gen) == n_gen, f"precondition: the generator prompt is {len(gen)} tokens, wanted {n_gen}"
+        late = [tok(server, f"Note {i}. " + HOL_LATE_UNIT * 3) for i in range(HOL_LATE)]
+        recs = {k: {"stamps": [], "text": "", "timings": {}, "done": False}
+                for k in ["gen", "head"] + [f"late{i}" for i in range(HOL_LATE)]}
+        threads = []
+
+        def run(key, prompt, n, slot=None):
+            def go():
+                stream(server, prompt, n, id_slot=slot, rec=recs[key])
+            t = threading.Thread(target=go, daemon=True)
+            t.start()
+            threads.append(t)
+
+        run("gen", gen, HOL_GEN_N, slot=0)
+        deadline = time.time() + 60
+        while not recs["gen"]["stamps"] and time.time() < deadline:
+            time.sleep(0.002)
+        assert recs["gen"]["stamps"], "the generating seat never produced a token"
+
+        run("head", probe, 8, slot=1)
+        deadline = time.time() + 30
+        while "__TEST_TAG_POOL_RESTORE_WAIT__" not in read(log_r) and time.time() < deadline:
+            time.sleep(0.01)
+        assert "__TEST_TAG_POOL_RESTORE_WAIT__" in read(log_r), (
+            "precondition: the restore was admitted at once, so it never waited for cells:\n" + l2_lines(read(log_r)))
+        assert not recs["gen"]["done"], "precondition: the generation ended before the restore waited"
+
+        for i in range(HOL_LATE):
+            run(f"late{i}", late[i], 8)
+            time.sleep(0.05)
+
+        for t in threads:
+            t.join(timeout=180)
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+    assert "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in text
+    head_first = recs["head"]["stamps"][0]
+    overtook = [k for k in recs if k.startswith("late") and recs[k]["stamps"][0] < head_first]
+    assert not overtook, (
+        f"{len(overtook)} of {HOL_LATE} later arrivals were served while the restore waited for cells: {overtook}\n"
+        + l2_lines(text))
