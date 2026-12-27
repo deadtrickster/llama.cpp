@@ -1848,12 +1848,15 @@ static void test_ring_bytes(const std::string & dir) {
         CHECK(reserve.stats().n_not_now == 0, "reading one group at a time, the reserve said not-now %llu times",
               (unsigned long long) reserve.stats().n_not_now);
 
-        // and a group larger than its buffer is refused at that group, nothing allocated for it
-        drain_into(store, ids, expect, 8, &reserve, true, reserve.max_idle_bytes(), n_out, why);
+        // and a record with a group larger than its buffer is refused before any read, nothing asked of the pool
+        {
+            cache_pack_store::stream s;
 
-        CHECK(n_out == N / 2, "the reserve stopped after %zu groups, expected %zu", n_out, N / 2);
-        CHECK(why.find("reserve has no buffer") != std::string::npos, "the refusal did not name the reserve: %s",
-              why.c_str());
+            CHECK(!s.begin(store, ids, 8, &reserve, true, reserve.max_idle_bytes()) && s.too_big(),
+                  "the reserve started a stream with a group larger than its buffer");
+        }
+        CHECK(reserve.stats().n_not_now == 0, "refusing the oversized record asked the reserve %llu times",
+              (unsigned long long) reserve.stats().n_not_now);
         CHECK(reserve.stats().n_alloc == 1 && reserve.stats().bytes_out == 0,
               "the reserve allocated %llu or kept %zu bytes out", (unsigned long long) reserve.stats().n_alloc,
               reserve.stats().bytes_out);
