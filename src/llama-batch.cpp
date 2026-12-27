@@ -1198,9 +1198,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool mixed     = mixed_batch && n_embd_rows > 0 && n_embd_rows < n_tokens;
     const bool use_token = batch.token && !(mixed_batch && n_embd_rows == n_tokens);
     const bool use_embd  = batch.embd  && !(mixed_batch && n_embd_rows == 0);
-    if (embd_tensor && (!mixed_batch || n_embd_rows > 0)) {
-        udata->embd_tensor = embd_tensor;
-    }
+    // udata is reused: a stale tensor would make a token ubatch read embeddings from a freed batch
+    udata->embd_tensor = embd_tensor && (!mixed_batch || n_embd_rows > 0) ? embd_tensor : nullptr;
     const bool has_state = !state_vec.empty();
     const bool has_row   = !embd_row_vec.empty();
     const bool has_srow  = !state_row_vec.empty();
