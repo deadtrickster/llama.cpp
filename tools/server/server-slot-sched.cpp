@@ -7453,6 +7453,14 @@ void server_prompt_cache::install_slices(int64_t budget_us,
 
             // seat_ok passed, so the seat is still this job's: empty it and hand it back. Left marked as installing,
             // no picker chooses it again and the deferred queue waits for a seat that never frees
+            static const bool test_leak_seat = std::getenv("LLAMA_SERVER_TEST_LEAK_DROPPED_SEAT") != nullptr;
+            if (test_leak_seat) {
+                // test only: the seat stays marked, the stall /health has to report
+                install_end(job, true);
+                install_live.erase(install_live.begin() + i);
+                continue;
+            }
+
             forget(job.seq_id);
 
             install_end(job, /*rollback*/ false);
