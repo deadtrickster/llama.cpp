@@ -3,9 +3,10 @@
 #include "reduce_rows.cuh"
 #include "sumrows.cuh"
 
-void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, cudaStream_t stream) {
+void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, cudaStream_t stream, bool invariant) {
     const int  id  = ggml_cuda_get_device();
-    const int  nsm = ggml_cuda_info().devices[id].nsm;
+    // batch invariant: the block size from ncols alone, as for many rows
+    const int  nsm = invariant ? 0 : ggml_cuda_info().devices[id].nsm;
     if (ncols <= CUDA_REDUCE_ROWS_SHORT_NCOLS) {
         const dim3 block_dims(256, 1, 1);
         const dim3 block_nums((nrows + 255) / 256, 1, 1);
@@ -14,7 +15,7 @@ void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int 
         return;
     }
     const dim3 block_nums(nrows, 1, 1);
-    if ((nrows / nsm) < 2) {
+    if (nsm > 0 && (nrows / nsm) < 2) {
         const dim3 block_dims(512, 1, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
         ggml_cuda_kernel_launch(reduce_rows_f32</*norm=*/false>, launch_params, x, dst, ncols);
@@ -38,8 +39,10 @@ void ggml_cuda_op_sum_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t ncols = src0->ne[0];
     const int64_t nrows = ggml_nrows(src0);
 
+    const bool invariant = ggml_cuda_batch_invariant() || (dst->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT);
+
     if (ggml_is_contiguous(src0)) {
-        sum_rows_f32_cuda(src0_d, dst_d, ncols, nrows, stream);
+        sum_rows_f32_cuda(src0_d, dst_d, ncols, nrows, stream, invariant);
         return;
     }
 
@@ -48,7 +51,7 @@ void ggml_cuda_op_sum_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int id  = ggml_cuda_get_device();
     const int nsm = ggml_cuda_info().devices[id].nsm;
     dim3 block_dims;
-    if ((nrows / nsm) < 2) {
+    if (!invariant && (nrows / nsm) < 2) {
         // Increase num threads to 512 for small nrows to better hide the latency
         block_dims = dim3(512, 1, 1);
     } else {

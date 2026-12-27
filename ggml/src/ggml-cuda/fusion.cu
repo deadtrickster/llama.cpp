@@ -3919,7 +3919,8 @@ static bool ggml_cuda_can_move_before(const ggml_cgraph * cgraph, int first, int
 
 // whether node is a MUL_MAT on src1 that ggml_cuda_mul_mat runs with MMVQ, in the form the group takes (the caller checks that src1 is contiguous and 2D)
 static bool ggml_cuda_mul_mat_vec_q_groupable(const ggml_tensor * node, const ggml_tensor * src1, const int cc) {
-    if (node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node) ||
+    if (node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (node->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT) ||
+            ggml_is_empty(node) ||
             !ggml_cuda_mul_mat_vec_q_group_candidate(node)) {
         return false;
     }
@@ -3976,6 +3977,10 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // a batch-invariant node runs alone, on its own invariant kernel (the generic fusion checks decline it too)
+    if (cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT) {
+        return 0;
+    }
     // GGML_HIP_MOE_SUM_IN_POST: the deferred sum is read only by the fused HC post + norm; any other reader gets it
     // materialized first
     if (const ggml_cuda_moe_sum_pending * pd = ggml_cuda_moe_sum_pending_get(cuda_ctx->device)) {

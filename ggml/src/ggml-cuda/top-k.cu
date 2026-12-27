@@ -521,6 +521,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int device = ggml_cuda_get_device();
 
+    // Batch invariant: one algorithm whatever nrows, ties to the lowest column
+    if (ggml_cuda_batch_invariant() || (dst->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT)) {
+        top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        return;
+    }
+
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;

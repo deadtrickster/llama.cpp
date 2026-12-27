@@ -886,7 +886,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
     }
-    if (ggml_cuda_batch_invariant()) {
+    if (args.batch_invariant) {
         // One block per tile: no K split, whose points follow the tile count and so the number of columns.
         nblocks_stream_k = ntiles_dst;
     }

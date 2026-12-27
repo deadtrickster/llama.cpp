@@ -523,6 +523,38 @@ static bool ggml_cuda_f32_skinny_mmvf(ggml_backend_cuda_context & ctx, const ggm
     return true;
 }
 
+// Batch invariant F32/F16/BF16 weights: MMVF in passes of at most MMVF_MAX_BATCH_SIZE columns. A column's dot
+// product runs over K with a block size from K alone, so its order does not depend on how many columns share a pass.
+static bool ggml_cuda_mul_mat_vec_f_invariant(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                              ggml_tensor * dst) {
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const size_t ts = ggml_type_size(src0->type);
+    const bool bf16_io = src1->type == GGML_TYPE_BF16 || dst->type == GGML_TYPE_BF16;
+    if (src0->ne[0] % 2 != 0 || src0->nb[0] != ts || !ggml_cuda_is_aligned(src0, 2*ts) ||
+            (bf16_io && src0->type != GGML_TYPE_BF16) || ggml_get_src_scale(dst, 0) != nullptr ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            !ggml_is_contiguous_rows(src1) || src1->nb[1] % (2*ggml_type_size(src1->type)) != 0 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t n = src1->ne[1];
+    for (int64_t j = 0; j < n; j += MMVF_MAX_BATCH_SIZE) {
+        const int64_t c = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, n - j);
+        ggml_tensor s1 = *src1;
+        ggml_tensor d  = *dst;
+        s1.ne[1] = c;
+        s1.data  = (char *) src1->data + j * src1->nb[1];
+        s1.nb[2] = s1.nb[3] = s1.nb[1] * c;
+        s1.extra = nullptr;
+        d.ne[1]  = c;
+        d.data   = (char *) dst->data + j * dst->nb[1];
+        d.nb[2]  = d.nb[3] = d.nb[1] * c;
+        ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
+    }
+    return true;
+}
+
 static bool ggml_cuda_skinny_split(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                    ggml_tensor * dst, int cc, int warp_size) {
     static const size_t max_bytes = [] {
@@ -620,11 +652,23 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
-    // Batch invariant: every quantized weight runs on MMQ whatever ne11; the vector and few-row kernels reduce
-    // in another order. MMQ then tiles without stream-k, see launch_mul_mat_q_impl.
-    if (ggml_cuda_batch_invariant() && ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne11, 0)) {
-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
-        return scale_fold;
+    // Batch invariant (GGML_BATCH_INVARIANT=1 or a flagged node): every quantized weight runs on MMQ whatever ne11;
+    // the vector and few-row kernels reduce in another order. MMQ then tiles without stream-k, see
+    // launch_mul_mat_q_impl. Float weights run as MMVF passes.
+    if (ggml_cuda_batch_invariant() || (dst->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT)) {
+        if (ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne11, 0)) {
+            ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+            return scale_fold;
+        }
+        if (ggml_cuda_mul_mat_vec_f_invariant(ctx, src0, src1, dst)) {
+            return false;
+        }
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            GGML_LOG_WARN("%s: batch invariant: no invariant kernel for %s (%s), it runs on the default path\n", __func__,
+                    dst->name, ggml_type_name(src0->type));
+        }
     }
 
     // GGML_HIP_SKINNY_SPLIT=<MiB>: a 9-32 column MUL_MAT over a weight of at most MiB runs as column chunks of <= 8 on
@@ -812,7 +856,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
         // Batch invariant: MMQ whatever the tokens per expert, see ggml_cuda_mul_mat.
-        if (ggml_cuda_batch_invariant() && ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne12, ne02)) {
+        if ((ggml_cuda_batch_invariant() || (dst->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT)) && ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne12, ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
         }
