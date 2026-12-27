@@ -699,6 +699,7 @@ struct common_params {
     bool no_kv_offload     = false; // disable KV offloading
     bool warmup            = true;  // warmup run
     bool warmup_ubatch     = false; // [prefault] the warmup decodes a full ubatch so pools and buffers are touched before the first prompt
+    int32_t warmup_ubatches = 1;    // ubatches of the --warmup-ubatch decode, one call: >1 also runs the graph of a ubatch that is not the last
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)

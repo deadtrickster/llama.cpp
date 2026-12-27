@@ -3566,6 +3566,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_WARMUP_UBATCH").set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--warmup-ubatches"}, "N",
+        "[prefault] the --warmup-ubatch decode holds N ubatches in one call (capped by the batch size), so the graphs of a "
+        "prefill ubatch that is not the last of its call are built and their kernels loaded too; implies --warmup-ubatch (default: 1)",
+        [](common_params & params, int value) {
+            params.warmup_ubatch   = true;
+            params.warmup_ubatches = std::max(1, value);
+        }
+    ).set_env("LLAMA_ARG_WARMUP_UBATCHES").set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--spm-infill"},
         string_format(
             "use Suffix/Prefix/Middle pattern for infill (instead of Prefix/Suffix/Middle) as some models prefer this. (default: %s)",

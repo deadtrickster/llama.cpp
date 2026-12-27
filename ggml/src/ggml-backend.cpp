@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1406,12 +1408,131 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // GGML_SCHED_INPUT_EVENTS: an event per device that took async host input uploads, see ggml_backend_sched_host_inputs_wait
+    std::vector<struct ggml_sched_input_event> * input_events;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
 #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
 #define tensor_copy(tensor, backend_id, copy_id) tensor_id_copy(hash_id(tensor), backend_id, copy_id)
+
+// GGML_SCHED_INPUT_EVENTS=1: the async host input uploads of a split are not waited for on the host. An event per
+// device marks them, and the host waits for the events only before it writes host memory that an upload may still
+// read: set_inputs (ggml_backend_sched_host_inputs_wait), a split on a host backend, a prefetch into host memory.
+// The uploads of a split are queued before its device-to-device copies, so they do not wait for other devices' work.
+// =2 also treats backends with async uploads and events as fast host input backends (RPC, which copies the data)
+static int ggml_sched_input_events_mode(void) {
+    static const int mode = [] {
+        const char * v = getenv("GGML_SCHED_INPUT_EVENTS");
+        return v != nullptr ? atoi(v) : 0;
+    }();
+    return mode;
+}
+
+struct ggml_sched_input_event {
+    ggml_backend_t       backend;
+    ggml_backend_event_t event;
+    bool                 pending;
+};
+
+// the host input memory of all schedulers: buffer pools can be shared between schedulers and contexts
+static std::mutex & ggml_sched_input_events_mutex(void) {
+    static std::mutex m;
+    return m;
+}
+static std::vector<ggml_backend_sched_t> & ggml_sched_input_events_scheds(void) {
+    static std::vector<ggml_backend_sched_t> v;
+    return v;
+}
+static std::atomic<int> g_sched_input_events_pending{0};
+
+// false if a device has no events: the caller then synchronizes
+static bool ggml_backend_sched_input_events_record(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    const bool meta = ggml_backend_is_meta(backend);
+    const size_t n = meta ? ggml_backend_meta_n_backends(backend) : 1;
+    std::lock_guard<std::mutex> lock(ggml_sched_input_events_mutex());
+    if (sched->input_events == NULL) {
+        sched->input_events = new std::vector<ggml_sched_input_event>();
+    }
+    auto & evs = *sched->input_events;
+    size_t idx[GGML_SCHED_MAX_BACKENDS];
+    GGML_ASSERT(n <= GGML_SCHED_MAX_BACKENDS);
+    for (size_t j = 0; j < n; j++) {
+        ggml_backend_t simple = meta ? ggml_backend_meta_simple_backend(backend, j) : backend;
+        size_t k = 0;
+        while (k < evs.size() && evs[k].backend != simple) {
+            k++;
+        }
+        if (k == evs.size()) {
+            ggml_backend_event_t ev = ggml_backend_event_new(ggml_backend_get_device(simple));
+            if (ev == NULL) {
+                return false;
+            }
+            evs.push_back({ simple, ev, false });
+        }
+        idx[j] = k;
+    }
+    auto & scheds = ggml_sched_input_events_scheds();
+    if (std::find(scheds.begin(), scheds.end(), sched) == scheds.end()) {
+        scheds.push_back(sched);
+    }
+    for (size_t j = 0; j < n; j++) {
+        ggml_sched_input_event & e = evs[idx[j]];
+        ggml_backend_event_record(e.event, e.backend);
+        if (!e.pending) {
+            e.pending = true;
+            g_sched_input_events_pending.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return true;
+}
+
+void ggml_backend_sched_host_inputs_wait(void) {
+    if (g_sched_input_events_pending.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ggml_sched_input_events_mutex());
+    for (ggml_backend_sched_t s : ggml_sched_input_events_scheds()) {
+        for (ggml_sched_input_event & e : *s->input_events) {
+            if (e.pending) {
+                ggml_backend_event_synchronize(e.event);
+                e.pending = false;
+                g_sched_input_events_pending.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+// after the backends of sched were synchronized, or before it is freed
+static void ggml_backend_sched_input_events_release(ggml_backend_sched_t sched, bool free_events) {
+    if (sched->input_events == NULL) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ggml_sched_input_events_mutex());
+    for (ggml_sched_input_event & e : *sched->input_events) {
+        if (e.pending) {
+            ggml_backend_event_synchronize(e.event);
+            e.pending = false;
+            g_sched_input_events_pending.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (free_events) {
+            ggml_backend_event_free(e.event);
+        }
+    }
+    if (free_events) {
+        auto & scheds = ggml_sched_input_events_scheds();
+        scheds.erase(std::remove(scheds.begin(), scheds.end(), sched), scheds.end());
+        delete sched->input_events;
+        sched->input_events = NULL;
+    }
+}
+
+static bool ggml_backend_sched_backend_is_host(ggml_backend_t backend) {
+    const enum ggml_backend_dev_type t = ggml_backend_dev_type(ggml_backend_get_device(backend));
+    return t == GGML_BACKEND_DEVICE_TYPE_CPU || t == GGML_BACKEND_DEVICE_TYPE_ACCEL;
+}
 
 // a context with room for one more tensor: the current chunk, else the next one, made on first use
 static struct ggml_context * ggml_backend_sched_ctx(ggml_backend_sched_t sched) {
@@ -2418,6 +2539,21 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// an input uploaded from host memory with set_tensor_async
+// without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
+static bool ggml_backend_sched_input_is_fast(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+    const int split_backend_id = split->backend_id;
+    ggml_backend_t split_backend = sched->backends[split_backend_id];
+    struct ggml_tensor * input = split->inputs[input_id].tensor;
+    ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+    struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
+    ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+    return sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0 &&
+            (!ggml_backend_is_meta(split_backend) || ggml_is_contiguous(input_cpy));
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
     const int split_backend_id = split->backend_id;
@@ -2436,12 +2572,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
 
-    // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
-    ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
-    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
-            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0 &&
-            (!ggml_backend_is_meta(split_backend) || ggml_is_contiguous(input_cpy))) {
+    if (ggml_backend_sched_input_is_fast(sched, split, input_id)) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
         return true;
     }
@@ -2506,6 +2637,10 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     ggml_backend_t backend = sched->backends[backend_id];
     if (backend->iface.get_tensor_async == NULL) {
         return;
+    }
+    // the copies below write host memory that a pending upload may still read
+    if (ggml_sched_input_events_mode() > 0) {
+        ggml_backend_sched_host_inputs_wait();
     }
 
     for (int i = 0; i < next->n_inputs && sched->n_prefetched < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
@@ -2652,15 +2787,35 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        const bool input_events = ggml_sched_input_events_mode() > 0;
+        bool has_host_weights = false;
+        if (input_events) {
+            // a host backend writes host memory that a pending upload may still read
+            if (ggml_backend_sched_backend_is_host(split_backend)) {
+                ggml_backend_sched_host_inputs_wait();
+            }
+            for (int input_id = 0; input_id < split->n_inputs && !has_host_weights; input_id++) {
+                has_host_weights = ggml_backend_sched_is_host_weight(split->inputs[input_id].tensor) &&
+                    ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]);
+            }
+        }
         bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+        // with input events, the uploads from host memory first (pass 0), then the other copies (pass 1)
+        for (int pass = input_events ? 0 : 1; pass < 2; pass++) {
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id].tensor;
+                if (ggml_backend_sched_is_host_weight(input) || !ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                    continue;
+                }
+                if (input_events && (pass == 0) != ggml_backend_sched_input_is_fast(sched, split, input_id)) {
+                    continue;
+                }
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
-        if (host_read_pending) {
+        // the copy callback of the host weights may read the inputs of the split, so a split with host weights synchronizes
+        if (host_read_pending && (!input_events || has_host_weights || !ggml_backend_sched_input_events_record(sched, split_backend))) {
             ggml_backend_synchronize(split_backend);
         }
         // after the copies above, which may read host memory reused by the copies of the next split
@@ -2858,7 +3013,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
-        sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        // GGML_SCHED_INPUT_EVENTS=2: also a backend with async uploads and events (RPC copies the data it sends)
+        const auto fast_caps = [](const struct ggml_backend_dev_props & p) {
+            return p.caps.fast_async_host_input || (ggml_sched_input_events_mode() == 2 && p.caps.async && p.caps.events);
+        };
+        sched->fast_async_host_input[b] = fast_caps(props) && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
         // GGML_SCHED_META_ASYNC_INPUT=1: a meta backend whose devices all take async host input uploads to them
         // concurrently, one synchronize per split, instead of one blocking copy per input and device
         static const bool meta_async_input = [] {
@@ -2870,7 +3029,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
             for (size_t j = 0; j < ggml_backend_meta_n_backends(backends[b]); j++) {
                 struct ggml_backend_dev_props sp;
                 ggml_backend_dev_get_props(ggml_backend_get_device(ggml_backend_meta_simple_backend(backends[b], j)), &sp);
-                all = all && sp.caps.fast_async_host_input;
+                all = all && fast_caps(sp);
             }
             sched->fast_async_host_input[b] = all;
         }
@@ -2894,6 +3053,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    ggml_backend_sched_input_events_release(sched, true);
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -3040,6 +3200,7 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
+    ggml_backend_sched_input_events_release(sched, false);
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,

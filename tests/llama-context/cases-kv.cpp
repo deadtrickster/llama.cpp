@@ -918,6 +918,62 @@ struct case_skipped_rows : ctx_test {
     }
 };
 
+// --warmup-ubatches decodes several ubatches of a dummy token at boot and clears the memory: the first prompt after it
+// must decode the same bytes as in a fresh context
+struct case_warmup_clear : ctx_test {
+    const char * name() const override { return "warmup_clear"; }
+
+    const char * description() const override {
+        return "a multi-ubatch warmup decode and a memory clear leave DeepSeek V4.1 logits bytewise unchanged";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        llama_tokens tokens;
+        for (llama_pos pos = 0; pos < 64 + 40; ++pos) {
+            tokens.push_back(gen_token(n_vocab, 0, pos));
+        }
+
+        std::vector<float> logits_ref;
+        std::vector<float> logits;
+        for (const bool warm : { false, true }) {
+            ctx_opts opts;
+            opts.n_ctx     = 256;
+            opts.n_batch   = 192;
+            opts.n_ubatch  = 64;
+            opts.n_seq_max = 1;
+
+            auto ctx = mr.ctx(opts);
+            CTX_REQUIRE(ctx, "failed to create the context");
+            if (warm) {
+                // as common_init_from_params: three ubatches in one call, then the short warmup, each followed by a clear
+                const llama_tokens dummy(192, gen_token(n_vocab, 0, 7));
+                CTX_REQUIRE(decode_tokens(ctx.get(), dummy), "warmup decode failed");
+                llama_synchronize(ctx.get());
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                const llama_tokens two = { gen_token(n_vocab, 0, 1), gen_token(n_vocab, 0, 2) };
+                CTX_REQUIRE(decode_tokens(ctx.get(), two), "short warmup decode failed");
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                llama_synchronize(ctx.get());
+            }
+            CTX_REQUIRE(decode_tokens(ctx.get(), tokens), "decode failed");
+            CTX_REQUIRE(get_current_logits(ctx.get(), warm ? logits : logits_ref), "missing logits");
+        }
+
+        CTX_REQUIRE(logits.size() == logits_ref.size() && memcmp(logits.data(), logits_ref.data(), logits.size()*sizeof(float)) == 0,
+                "the warmup changed the logits: nmse " + std::to_string(compare_logits(logits_ref.data(), logits.data(), logits.size()).nmse()));
+
+        return case_result::pass();
+    }
+};
+
 // a state read into a fresh sequence refills the per-device mirrors of the shared compressed KV with the rows it
 // wrote, not whole tensors: the first decode of a restored conversation pays for its own depth, never the context's.
 // Sets LLAMA_DSV4_MIRROR_ALL, so run it on its own.
@@ -1722,6 +1778,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_mirror_refill>());
     cases.push_back(std::make_unique<case_keep_per_seq>());
     cases.push_back(std::make_unique<case_engram_ahead>());
+    cases.push_back(std::make_unique<case_warmup_clear>());
 
     return cases;
 }

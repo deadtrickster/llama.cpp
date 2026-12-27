@@ -2072,7 +2072,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             if (params.warmup_ubatch) {
                 // one ubatch at the prefill width: pools and buffers grow here, not under the first user's prompt
                 const uint32_t n_seq_ctx = std::max<uint32_t>(1, llama_n_ctx(lctx) / std::max<uint32_t>(1, llama_n_seq_max(lctx)));
-                const size_t n = std::min<size_t>({ (size_t) llama_n_ubatch(lctx), (size_t) n_seq_ctx, (size_t) params.n_batch });
+                const size_t n_ub = (size_t) llama_n_ubatch(lctx) * (size_t) std::max(1, params.warmup_ubatches);
+                const size_t n = std::min<size_t>({ n_ub, (size_t) n_seq_ctx, (size_t) params.n_batch, (size_t) llama_n_batch(lctx) });
                 const int64_t t0 = ggml_time_us();
                 std::vector<llama_token> full(std::max<size_t>(n, 1), tmp.back());
                 common_batch batch = common_batch_get_one(lctx, full);

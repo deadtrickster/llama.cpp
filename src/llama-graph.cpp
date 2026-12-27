@@ -1819,6 +1819,8 @@ static bool llm_graph_input_timing_on() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    // an async upload of the previous graph may still read the host inputs (GGML_SCHED_INPUT_EVENTS)
+    ggml_backend_sched_host_inputs_wait();
     static const bool pp_timing = getenv("LLAMA_PREFILL_HOST_TIMING") != nullptr;
     if (pp_timing && ubatch->n_tokens >= 256) {
         std::string line;
@@ -1858,6 +1860,7 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch, std::string & prof) {
+    ggml_backend_sched_host_inputs_wait();
     std::vector<std::pair<int64_t, const char *>> us;
     for (auto & input : inputs) {
         const int64_t t0 = ggml_time_us();

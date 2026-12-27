@@ -1844,6 +1844,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         test_executed = true;
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, hybrid);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
+                        // LLAMA_ARCHS_DUMP=<prefix>: the device logits to <prefix>-<arch>-<config>-<device>.bin, to compare runs bytewise
+                        if (const char * dump = getenv("LLAMA_ARCHS_DUMP")) {
+                            std::string path = std::string(dump) + "-" + llm_arch_name(arch) + "-" + config_name + "-" + dc.label + ".bin";
+                            for (char & c : path) {
+                                c = (c == ' ' || c == ':' || c == '(' || c == ')') ? '_' : c;
+                            }
+                            if (FILE * f = fopen(path.c_str(), "wb")) {
+                                fwrite(logits_dev.data(), sizeof(float), logits_dev.size(), f);
+                                fclose(f);
+                            }
+                        }
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";
