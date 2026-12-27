@@ -2105,6 +2105,70 @@ size_t common_chat_session::message_start_chars(size_t k) const {
     return chars;
 }
 
+static int32_t chat_head_min() {
+    // LLAMA_CHAT_HEAD_MIN overrides the floor (tests run models whose whole context is smaller than it)
+    static const int32_t n = [] {
+        const char * env = getenv("LLAMA_CHAT_HEAD_MIN");
+        return env != nullptr ? std::max(1, atoi(env)) : 512;
+    }();
+    return n;
+}
+
+void common_chat_session::count_spans(const std::function<int32_t(size_t chars)> & count_raw) const {
+    const common_chat_span_chars & sc = span_chars;
+    // the same offset is often asked twice (the preamble end is the first user turn): counted once
+    size_t  last_chars = std::string::npos;
+    int32_t last_count = 0;
+    const auto count = [&](size_t chars) -> int32_t {
+        if (chars == 0) {
+            return 0;
+        }
+        if (chars != last_chars) {
+            last_chars = chars;
+            last_count = count_raw(chars);
+        }
+        return last_count;
+    };
+    spans = common_chat_msg_spans();
+    if (sc.has_system) {
+        if (sc.has_head) {
+            const int32_t head = count(sc.head);
+            if (head >= chat_head_min() && sc.head < sc.full_size) {
+                spans.lead_ends.push_back(head);
+            }
+        }
+        for (const size_t c : sc.system_ends) {
+            const int32_t at = count(c);
+            if (spans.lead_ends.size() < 2 && (spans.lead_ends.empty() || spans.lead_ends.back() < at)) {
+                spans.lead_ends.push_back(at);
+            }
+        }
+        spans.preamble_end = count(sc.preamble);
+    }
+    if (sc.has_first) {
+        spans.add(COMMON_CHAT_ROLE_USER, count(sc.first_user), 0);
+    }
+    if (sc.has_last) {
+        spans.add(COMMON_CHAT_ROLE_USER, count(sc.last_user), 0);
+    }
+    spans_filled  = !spans.spans.empty();
+    spans_pending = false;
+}
+
+void common_chat_session::finish_spans_default() const {
+    const std::string full = prompt_parts.str();
+    const llama_vocab * vocab = span_vocab;
+    count_spans([&](size_t chars) {
+        return (int32_t) common_tokenize(vocab, full.substr(0, chars), /*add_special*/ false, /*parse_special*/ true).size();
+    });
+}
+
+void common_chat_session::finish_message_spans(const std::function<int32_t(size_t chars)> & count) {
+    if (spans_pending) {
+        count_spans(count);
+    }
+}
+
 common_chat_session::common_chat_session(const common_chat_templates *        tmpls,
                                          const llama_vocab *                  vocab,
                                          const common_chat_templates_inputs & inputs,
@@ -2123,15 +2187,21 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     if (vocab != nullptr && params.message_spans) {
         const std::string full = prompt_parts.str();
         const auto & msgs = inputs.messages;
+        common_chat_span_chars & sc = span_chars;
+        sc.full_size = full.size();
 
         // where message k begins in the prompt: the template's render of everything BEFORE it is a prefix of the
         // full render (both go through the same template in the same state), so its length is the boundary. A
         // render of message k itself is not usable: a template that treats its last message specially - the
         // newest turn carries fields the history turns had stripped - renders history differently, and matching
-        // it put the first user turn at 180k in a 180k conversation
-        const auto turn_at = [&](size_t k) -> int32_t {
+        // it put the first user turn at 180k in a 180k conversation. Each k is rendered once
+        std::vector<size_t> start_chars(msgs.size() + 1, std::string::npos);
+        const auto turn_at = [&](size_t k) -> size_t {
             if (k == 0 || full.empty()) {
                 return 0;
+            }
+            if (start_chars[k] != std::string::npos) {
+                return start_chars[k];
             }
             common_chat_templates_inputs in = inputs;
             in.messages.assign(msgs.begin(), msgs.begin() + k);
@@ -2141,23 +2211,19 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
             while (chars < past.size() && chars < full.size() && past[chars] == full[chars]) {
                 chars++;
             }
-            return (int32_t) common_tokenize(vocab, full.substr(0, chars),
-                                             /*add_special*/ false, /*parse_special*/ true).size();
+            start_chars[k] = chars;
+            return chars;
         };
 
         // the end of the leading system/tools block: the preamble, and the depth that must not move. A resumed
         // tool conversation starts with system, then assistant/tool messages, and only then a user turn - pinning
         // "the first user turn" there puts the state 171k into the conversation and a new one every turn
         if (!msgs.empty() && msgs[0].role == "system") {
+            sc.has_system = true;
             // [head] what the template renders before the first message's text - a reasoning-effort line, the
             // tools block - is shared by every conversation with the same tools, whatever its system prompt says.
             // Its end is where the first message's text starts: the common prefix with a render that changes only
             // that text. A short head prefills faster than its state is copied out and back
-            // LLAMA_CHAT_HEAD_MIN overrides the floor (tests run models whose whole context is smaller than it)
-            static const int32_t n_head_min = [] {
-                const char * env = getenv("LLAMA_CHAT_HEAD_MIN");
-                return env != nullptr ? std::max(1, atoi(env)) : 512;
-            }();
             try {
                 common_chat_templates_inputs in = inputs;
                 in.messages[0].content = in.messages[0].content == "\x01" ? "\x02" : "\x01";
@@ -2167,11 +2233,8 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
                 while (chars < other.size() && chars < full.size() && other[chars] == full[chars]) {
                     chars++;
                 }
-                const int32_t head = (int32_t) common_tokenize(vocab, full.substr(0, chars),
-                                                               /*add_special*/ false, /*parse_special*/ true).size();
-                if (head >= n_head_min && chars < full.size()) {
-                    spans.lead_ends.push_back(head);
-                }
+                sc.has_head = true;
+                sc.head     = chars;
             } catch (const std::exception &) {
                 // a template that rejects the probe has no head boundary to offer
             }
@@ -2180,28 +2243,31 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
             // only the system messages are preamble: a leading assistant turn is history, not the head a client
             // re-sends unchanged, and pinning its end put a second, meaningless pin in every conversation
             while (k < msgs.size() && msgs[k].role == "system") {
-                const int32_t at = turn_at(k + 1);
-                if (spans.lead_ends.size() < 2 && (spans.lead_ends.empty() || spans.lead_ends.back() < at)) {
-                    spans.lead_ends.push_back(at);
-                }
+                sc.system_ends.push_back(turn_at(k + 1));
                 k++;
             }
-            spans.preamble_end = turn_at(k);
+            sc.preamble = turn_at(k);
         }
 
         for (size_t k = 0; k < msgs.size(); k++) {
             if (msgs[k].role == "user") {
-                spans.add(COMMON_CHAT_ROLE_USER, turn_at(k), 0);
+                sc.has_first  = true;
+                sc.first_user = turn_at(k);
                 break;
             }
         }
         for (size_t k = msgs.size(); k-- > 0; ) {
             if (msgs[k].role == "user") {
-                spans.add(COMMON_CHAT_ROLE_USER, turn_at(k), 0);
+                sc.has_last  = true;
+                sc.last_user = turn_at(k);
                 break;
             }
         }
-        spans_filled = !spans.spans.empty();
+        span_vocab    = vocab;
+        spans_pending = true;
+        if (!params.message_spans_deferred) {
+            finish_spans_default();
+        }
     }
     result.role  = "assistant";
 

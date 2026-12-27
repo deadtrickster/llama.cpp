@@ -104,7 +104,9 @@ json ingest_chat_run(const ingest_chat_ctx & c, ingest_slot & slot, std::vector<
                 msgs_all.push_back(m);
             }
         }
-        body_parsed = oaicompat_chat_params_parse(c.vocab, body, *c.chat_params, files, session);
+        // the turns' offsets are found by the render; their token counts come from the prompt's tokens below
+        body_parsed = oaicompat_chat_params_parse(c.vocab, body, *c.chat_params, files, session,
+                                                  /* allow_media_marker_parts */ false, /* message_spans */ 2);
         ingest_count(&ingest_stats::full);
     }
 
@@ -215,6 +217,37 @@ json ingest_chat_run(const ingest_chat_ctx & c, ingest_slot & slot, std::vector<
         ingest_count(&ingest_stats::hits);
         ingest_count(&ingest_stats::bytes_matched, ir.snap);
     } else if (have_tokens) {
+        if (session.message_spans_pending()) {
+            // whole-prompt tokens are cut at special tokens: a span is the segments before it and the rest of its
+            // segment, not a tokenization of the prompt up to it. Per-part tokens count the old way
+            std::string full;
+            size_t tokenized = 0, direct = 0;
+            const auto old_count = [&](size_t chars) {
+                if (full.empty()) {
+                    full = session.prompt().str();
+                }
+                return (int32_t) common_tokenize(c.vocab, full.substr(0, chars), false, true).size();
+            };
+            session.finish_message_spans([&](size_t chars) -> int32_t {
+                int32_t n = whole ? ingest_prefix_tokens(c.vocab, slot.tok, chars, &tokenized) : -1;
+                if (n < 0) {
+                    direct++;
+                    tokenized += chars;
+                    n = old_count(chars);
+                } else if (cfg.verify) {
+                    const int32_t v = old_count(chars);
+                    if (v != n) {
+                        SRV_WRN("ingest: conversation %s: span at byte %zu counts %d tokens, the prefix tokenizes to %d\n",
+                                ir.key.c_str(), chars, n, v);
+                        ingest_count(&ingest_stats::verify_fail);
+                        n = v;
+                    }
+                }
+                return n;
+            });
+            ingest_count(&ingest_stats::span_tokenized, tokenized);
+            ingest_count(&ingest_stats::span_direct, direct);
+        }
         spans = session.message_spans();
     }
     ingest_count(&ingest_stats::bytes_scanned, ir.size - ir.snap);
@@ -303,6 +336,7 @@ json ingest_chat_run(const ingest_chat_ctx & c, ingest_slot & slot, std::vector<
     const int64_t t1 = ggml_time_us();
     tm.commit = t1;
     tm.a_commit = alloc_calls();
+    ingest_set_last(hit, (uint64_t) (t1 - t0), tm.a_commit - a0);
     SRV_INF("ingest: %s %s, %zu msgs, %zu bytes matched, %zu scanned, %zu tokens reused, %zu bytes tokenized, "
             "%.2f ms, %llu allocs\n",
             ir.key.empty() ? "-" : ir.key.c_str(), hit ? "hit" : "full", n_msgs, (size_t) ir.snap,
