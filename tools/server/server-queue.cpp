@@ -223,14 +223,20 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
 size_t server_queue::pop_restore_waits() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     size_t n = 0;
+    // [backfill] the heads go first, in arrival order: a later arrival popped by the same event must not take the
+    // cells a head is about to ask for
+    std::deque<server_task> heads;
     for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
         if (it->restore_wait_deadline_ms == 0) {
             ++it;
             continue;
         }
-        queue_tasks.push_back(std::move(*it));
+        heads.push_back(std::move(*it));
         it = queue_tasks_deferred.erase(it);
         n++;
+    }
+    for (auto it = heads.rbegin(); it != heads.rend(); ++it) {
+        queue_tasks.push_front(std::move(*it));
     }
     if (n > 0) {
         recompute_restore_wait_locked();
@@ -240,34 +246,25 @@ size_t server_queue::pop_restore_waits() {
     return n;
 }
 
-bool server_queue::cell_waiter_ahead(const server_task & t, const std::function<int(const server_task &)> & rank_fn) {
+server_queue::cell_head_info server_queue::cell_head() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    const int64_t now = ggml_time_ms();
-
-    // the order pop_deferred_task uses: aged tasks rank as resident and in arrival order
-    const auto key = [&](const server_task & x) {
-        const bool aged = x.t_deferred_ms > 0 && now - x.t_deferred_ms >= deferred_aging_ms;
-        const int  rank = rank_fn ? rank_fn(x) : -1;
-        return std::make_pair(aged ? -1 : std::max(0, x.lane), aged ? 0 : (rank < 0 ? 3 : rank));
-    };
-
-    std::pair<int, int> mine;
-    bool priced = false;
+    cell_head_info h;
     for (const auto * q : { &queue_tasks_deferred, &queue_tasks }) {
         for (const auto & w : *q) {
-            if (w.restore_wait_deadline_ms == 0 || w.id >= t.id) {
+            if (w.restore_wait_deadline_ms == 0) {
                 continue;
             }
-            if (!priced) {
-                mine   = key(t);
-                priced = true;
-            }
-            if (!(mine < key(w))) {
-                return true;
+            const int lane = std::max(0, w.lane);
+            if (!h.set || lane < h.lane || (lane == h.lane && w.id < h.id)) {
+                h.set        = true;
+                h.id         = w.id;
+                h.lane       = lane;
+                h.need       = w.restore_wait_need;
+                h.started_ms = w.restore_wait_started_ms;
             }
         }
     }
-    return false;
+    return h;
 }
 
 size_t server_queue::pop_all_deferred() {

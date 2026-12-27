@@ -284,6 +284,9 @@ struct server_task {
     // lives on the conversation's cache entry - see restore_wait_spent
     int64_t restore_wait_started_ms = 0;
 
+    // [backfill] the cells the waiting restore needs free to launch: its reservation
+    size_t restore_wait_need = 0;
+
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
     // harness that opted in (docs/HARNESS-HINTS.md); an absent hint, or one this server does not know,
