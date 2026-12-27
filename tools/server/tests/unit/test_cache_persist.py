@@ -80,8 +80,10 @@ def test_prompt_cache_hit_after_restart(tmp_path):
     assert t_a2["prompt_n"] == 1
 
 
-def test_prompt_cache_not_shared_between_model_configs(tmp_path):
+def test_prompt_cache_not_shared_between_model_configs(tmp_path, monkeypatch):
     cache_dir = str(tmp_path)
+    # the path key names the context size; the portable default does not
+    monkeypatch.setenv("LLAMA_ARG_CACHE_TIER_MODEL_KEY", "path")
 
     server = make_server(cache_dir)
     server.start()

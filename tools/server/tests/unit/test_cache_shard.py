@@ -183,8 +183,10 @@ def test_reader_forwards_its_records_to_the_owner(tmp_path):
     assert again["timings"]["cache_n"] > n_before, f"the forwarded record did not restore: {again['timings']}"
 
 
-def test_content_key_reads_a_copy_and_the_path_key(tmp_path):
+def test_content_key_reads_a_copy_and_the_path_key(tmp_path, monkeypatch):
     d = str(tmp_path / "cache")
+    # every server without the flag runs the path key
+    monkeypatch.setenv("LLAMA_ARG_CACHE_TIER_MODEL_KEY", "path")
     write_record(d, str(tmp_path / "w.log"))
     path_records = records(d)
 

@@ -2821,8 +2821,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cache-tier-model-key"}, "{path,content,portable}",
         "[shard] what the cache key names the model by: its path and mtime, or its content (GGUF headers and "
         "sampled tensor bytes, or a <model>.cache-id sidecar). portable is content plus the --shard files, without "
-        "the context size and slot count, so boxes of different memory sizes share records. Records written under "
-        "the path key stay readable (default: path)",
+        "the context size and slot count, so boxes of different memory sizes share records. Records and slot files "
+        "written under the path key stay readable (default: portable)",
         [](common_params & params, const std::string & value) {
             if (value != "path" && value != "content" && value != "portable") {
                 throw std::invalid_argument("cache-model-key must be path, content or portable");

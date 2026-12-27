@@ -903,7 +903,7 @@ struct common_params {
     // tensor bytes (or a <model>.cache-id sidecar), so a copy at another path or mtime reads the same records.
     // Records under the path key stay readable. "portable": content plus the --shard files, without n_ctx and the
     // slot count
-    std::string cache_model_key = "path";
+    std::string cache_model_key = "portable";
     // [shard] read-only record endpoints for peers, one listener per HOST:PORT (a Thunderbolt address)
     std::vector<std::string> cache_serve;
     // [shard] the endpoints also take records forwarded by a reader that restored a conversation from here

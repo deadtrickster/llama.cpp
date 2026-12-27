@@ -750,7 +750,7 @@ def test_the_keep_floor_does_not_skip_the_entry_that_can_serve_the_request(tmp_p
         f"wrong depth looks exactly like a working one:\n  resumed: {answer!r}\n  empty:   {answer_empty!r}"
 
 
-def test_a_replaced_model_file_starts_a_new_cache_namespace(tmp_path):
+def test_a_replaced_model_file_starts_a_new_cache_namespace(tmp_path, monkeypatch):
     """The disk cache is keyed by what the model file *is*, not only by where it is and what shape it has.
 
     Two GGUFs of the same architecture, geometry and quantization - a rebuild, a re-download, a different
@@ -765,6 +765,8 @@ def test_a_replaced_model_file_starts_a_new_cache_namespace(tmp_path):
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
+    # the path key stamps the file; the content keys name its bytes, which a re-copy keeps
+    monkeypatch.setenv("LLAMA_ARG_CACHE_TIER_MODEL_KEY", "path")
 
     model_copy = str(tmp_path / "model.gguf")
     shutil.copyfile(MODEL, model_copy)

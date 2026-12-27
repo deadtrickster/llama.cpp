@@ -29,8 +29,10 @@ alignment, `WT_AUTO_RATIO = 2` and `WT_AUTO_START = 4096`. Test hooks: `LLAMA_SE
 
 `l2p-<alias>-<model fingerprint>-<n_tokens>-<token hash>.spill`. The name is a hash of the tokens, so a
 snapshot of a prefix and a later save of that prefix are the same file. The fingerprint
-(`build_prompt_cache_model_key`) covers the state's shape, `n_ctx`, `kv_unified` and
-`|file=<size>:<mtime_ns>` of the model file and, when one is attached, of the draft. A reader accepts
+(`build_prompt_cache_model_key`) covers the state's shape, `kv_unified`, the draft window and the model's content
+(GGUF headers and sampled tensor bytes, or a `.cache-id` sidecar) plus the `--shard` files and the draft's. The
+default `--cache-tier-model-key portable` leaves out the path, `n_ctx` and the slot count. `path` adds them, with
+`|file=<size>:<mtime_ns>`; records and slot files under the path key stay readable in the other modes. A reader accepts
 versions 2..7 (`l2_read_header`).
 
 | v | shape |

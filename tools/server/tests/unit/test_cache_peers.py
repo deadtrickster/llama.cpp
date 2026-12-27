@@ -177,12 +177,14 @@ def test_a_group_the_peer_punched_mid_read_falls_back_to_prefill(tmp_path):
         f"the turn answered something else than a cold prefill: {body!r} != {cold['content']!r}"
 
 
-def test_a_peer_of_another_model_key_is_never_restored_from(tmp_path):
+def test_a_peer_of_another_model_key_is_never_restored_from(tmp_path, monkeypatch):
     """Another build or another configuration writes a different key. Its rows are not this model's state, and a
     restore from them would answer wrongly rather than miss. The key covers the context geometry and the cache
     types, so a peer that ran with --kv-unified (a different kind of pool) is a peer of another key."""
     peer = str(tmp_path / "peer")
     mine = str(tmp_path / "mine")
+    # the path key: under the content keys a copy of the same bytes is the same model
+    monkeypatch.setenv("LLAMA_ARG_CACHE_TIER_MODEL_KEY", "path")
 
     # a copy of the same weights under another name: the key covers the model file's own identity, so this is
     # the "another build, another file" case without changing how the model runs

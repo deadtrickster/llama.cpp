@@ -4026,6 +4026,16 @@ void llama_kv_cache::state_write_spans(llama_io_write_i * const * ios, uint32_t 
     }
 }
 
+// LLAMA_STATE_STREAM_REMAP: a sequence's state names one non-empty stream, and its cells land in this cache's
+// stream for seq_id whatever the writer's stream count was (another --parallel or kv-unified setting)
+static bool state_stream_remap() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_STATE_STREAM_REMAP");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
@@ -4048,27 +4058,20 @@ const slot_info_vec_t *   sinfos_in) {
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
 
-    if (sinfos_out) {
-        sinfos_out->assign(n_stream, slot_info{});
-    }
-
-    if (sinfos_in && sinfos_in->size() != n_stream) {
-        throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
-    }
-
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
 
-    // LLAMA_STATE_STREAM_REMAP: a sequence's state names one non-empty stream, and its cells land in this cache's
-    // stream for seq_id whatever the writer's stream count was (another --parallel or kv-unified setting)
-    static const bool remap = [] {
-        const char * e = getenv("LLAMA_STATE_STREAM_REMAP");
-        return e != nullptr && atoi(e) != 0;
-    }();
-    const bool remap_now = remap && seq_id >= 0 && sinfos_in == nullptr && sinfos_out == nullptr;
-
-    if (n_stream_cur != n_stream && !remap_now) {
+    if (n_stream_cur != n_stream && !(state_stream_remap() && seq_id >= 0 && n_stream_cur <= LLAMA_MAX_SEQ)) {
         throw std::runtime_error("n_stream mismatch");
+    }
+
+    // a mirrored layout is indexed by the record's streams: both caches were written by the same server
+    if (sinfos_out) {
+        sinfos_out->assign(n_stream_cur, slot_info{});
+    }
+
+    if (sinfos_in && sinfos_in->size() != n_stream_cur) {
+        throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
     }
 
     // a whole-context restore replaces every stream, so the cache is emptied once here
@@ -4129,21 +4132,21 @@ const slot_info_vec_t *   sinfos_in) {
         return;
     }
 
-    if (sinfos_out) {
-        sinfos_out->assign(n_stream, slot_info{});
-    }
-
-    if (sinfos_in && sinfos_in->size() != n_stream) {
-        throw std::runtime_error("failed to restore kv span: mirrored slot layout has the wrong stream count");
-    }
-
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
-    if (n_stream_cur != n_stream) {
+    if (n_stream_cur != n_stream && !(state_stream_remap() && n_stream_cur <= LLAMA_MAX_SEQ)) {
         throw std::runtime_error("n_stream mismatch");
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
+    if (sinfos_out) {
+        sinfos_out->assign(n_stream_cur, slot_info{});
+    }
+
+    if (sinfos_in && sinfos_in->size() != n_stream_cur) {
+        throw std::runtime_error("failed to restore kv span: mirrored slot layout has the wrong stream count");
+    }
+
+    for (uint32_t s = 0; s < n_stream_cur; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
 

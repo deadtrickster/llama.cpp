@@ -1875,7 +1875,7 @@ def test_a_slow_device_does_not_make_a_seat_rewrite_its_conversation(tmp_path):
          f"batch that has not finished yet are not gone from anything. {reset[:2]}")
 
 
-def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
+def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path, monkeypatch):
     """A record and a slot file are laid out for the geometry they were written under - the context per slot, how
     many sequences share it, the speculative draft's window, the draft model - and the key carries all of it. A run
     under another geometry used to find files it could not lay out and fail on them: "mismatched r row size" for
@@ -1884,6 +1884,8 @@ def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
+    # the path key names the slot count; the portable default does not
+    monkeypatch.setenv("LLAMA_ARG_CACHE_TIER_MODEL_KEY", "path")
 
     def mk(parallel: int, log: str):
         sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_tier_disk_mib=0)
@@ -1950,7 +1952,7 @@ def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
         f"the slot file of this geometry did not restore: {res.status_code} {res.body}"
 
 
-def test_a_peer_of_another_geometry_is_neither_read_nor_removed(tmp_path):
+def test_a_peer_of_another_geometry_is_neither_read_nor_removed(tmp_path, monkeypatch):
     """A restore reads through the mover's staging or on the loop, and both are handed entries the index built;
     a record of another geometry is not one of them. A peer directory is where a stranger is most dangerous - a
     peer is read only, and its bytes are not this replica's to punch - so the reader here has an empty own
@@ -1960,6 +1962,8 @@ def test_a_peer_of_another_geometry_is_neither_read_nor_removed(tmp_path):
     own    = str(tmp_path / "own")
     peer   = str(tmp_path / "peer")
     othr   = str(tmp_path / "other")
+    # the path key names the slot count; the portable default does not
+    monkeypatch.setenv("LLAMA_ARG_CACHE_TIER_MODEL_KEY", "path")
     for d in (own, peer, othr):
         os.makedirs(d)
 

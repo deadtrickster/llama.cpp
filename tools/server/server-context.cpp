@@ -3232,6 +3232,25 @@ private:
         return strcmp(e, "1") == 0 ? std::string(llama_build_info()) : std::string(e);
     }
 
+    // cells a pooled (k-pool) indexer selects, top_k + kpool - 1, or 0 when the model has none
+    int64_t pooled_indexer_selection() const {
+        char arch[128] = {0};
+        if (llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) < 0) {
+            return 0;
+        }
+        const auto meta = [&](const char * name) -> int64_t {
+            char buf[64] = {0};
+            const std::string key = std::string(arch) + ".attention.indexer." + name;
+            if (llama_model_meta_val_str(model_tgt, key.c_str(), buf, sizeof(buf)) < 0) {
+                return 0;
+            }
+            return std::strtoll(buf, nullptr, 10);
+        };
+        const int64_t kpool = meta("kpool");
+        const int64_t top_k = meta("top_k");
+        return kpool > 0 && top_k > 0 ? top_k + kpool - 1 : 0;
+    }
+
     std::string build_prompt_cache_model_key(bool legacy = false) const {
         std::string desc;
         {
@@ -3257,6 +3276,10 @@ private:
         fp += "|n_params=" + std::to_string(llama_model_n_params(model_tgt));
         if (!portable) {
             fp += "|n_ctx="  + std::to_string(n_ctx);
+        } else if (const int64_t n_sel = pooled_indexer_selection(); n_sel > 0) {
+            // a context the whole selection covers never scores the pooled indexer, and leaves the pooled keys
+            // unwritten (glm5next); a restore trusts them, so such records are not read where the context scores
+            fp += "|idx_scored=" + std::to_string(n_ctx > n_sel ? 1 : 0);
         }
         fp += "|type_k=" + std::to_string((int) params_base.cache_type_k);
         fp += "|type_v=" + std::to_string((int) params_base.cache_type_v);
@@ -10411,7 +10434,8 @@ private:
                         const std::string theirs = slot_file_geometry(filepath);
                         const std::string mine   = build_prompt_cache_model_key();
 
-                        if (!theirs.empty() && theirs != mine) {
+                        // the path key is this geometry too, only spelled more narrowly: files saved under it read
+                        if (!theirs.empty() && theirs != mine && theirs != build_prompt_cache_model_key(/*legacy*/ true)) {
                             SLT_WRN(*slot, "'%s' was written under another geometry (%s; this server is %s): not "
                                     "restored, and not removed\n", filepath.c_str(), theirs.c_str(), mine.c_str());
 
