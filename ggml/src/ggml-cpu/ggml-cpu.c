@@ -1358,6 +1358,19 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+// GGML_BATCH_INVARIANT=1: no llamafile sgemm, whose tiling sums a row in another order than the per-row dot products
+// and is taken or not by the shape. The k-quant switch at 8 columns is not covered yet.
+static bool ggml_cpu_batch_invariant(void) {
+    static atomic_int on = -1; // threads may race to the first read, they all store the same value
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char * env = getenv("GGML_BATCH_INVARIANT");
+        v = env != NULL && atoi(env) != 0;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1417,7 +1430,7 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (!params->use_ref && src1_cont) {
+    if (!params->use_ref && !ggml_cpu_batch_invariant() && src1_cont) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1495,7 +1508,7 @@ UseGgmlGemm1:;
     ggml_barrier(params->threadpool);
 
 #if GGML_USE_LLAMAFILE
-    if (!params->use_ref && src1->type != vec_dot_type) {
+    if (!params->use_ref && !ggml_cpu_batch_invariant() && src1->type != vec_dot_type) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
