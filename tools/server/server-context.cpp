@@ -6483,6 +6483,8 @@ private:
         slot.callback_on_release = [this](int id_slot) {
             n_slot_release++;
             queue_tasks.pop_deferred_task(id_slot, [this](const server_task & t) { return admission_rank(t); });
+            // [restore-wait] a finished seat's cells are evictable now: a restore waiting for cells asks again
+            queue_tasks.pop_restore_waits();
         };
 
         slot.callback_on_reset = [this](const server_slot & slot) {
@@ -7310,6 +7312,15 @@ private:
     // fallback prefill, and every resend of it is a fresh chance to defer it again
     static constexpr int64_t pool_restore_wait_max_ms = 15000;
 
+    // [restore-wait] free cells when the loop last looked, so a growth retries the launches waiting for cells
+    size_t restore_wait_free_seen = 0;
+
+    // [restore-wait] what an admitted restore keeps free past its record and tail: a decode margin, at most an
+    // eighth of the pool, so a small pool is not asked for more than it has
+    size_t restore_margin() const {
+        return std::min<size_t>(2048, std::max<size_t>(16, pool_size() / 8)) + 1 + slots.size();
+    }
+
     // [pool-restore] a cached conversation coming back into `slot` for a prompt `tokens_new`: room for the entry
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
@@ -7368,9 +7379,19 @@ private:
             // [restore-wait] admitted only with room for the whole request: the record, the new tail and a decode margin,
             // so a seat that took the restore does not sit on it waiting for the next cells
             const size_t tail = tokens_new.size() > cur->prompt.tokens.size() ? tokens_new.size() - cur->prompt.tokens.size() : 0;
-            const size_t need = cur->prompt.tokens.size() + tail + 2048 + 1 + slots.size();
+            const size_t need = cur->prompt.tokens.size() + tail + restore_margin();
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
             return need > have ? need - have : 0;
+        };
+
+        // [restore-wait] a static pool smaller than what the admission asks for never admits it: waiting is a hang
+        const auto never_fits = [&]() -> bool {
+            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+            if (cur == nullptr || pool_elastic()) {
+                return false;
+            }
+            const size_t tail = tokens_new.size() > cur->prompt.tokens.size() ? tokens_new.size() - cur->prompt.tokens.size() : 0;
+            return cur->prompt.tokens.size() + tail + restore_margin() > (size_t) pool_size();
         };
 
         if (!pool_room_for(slot, need_more, n_tokens, "a cached conversation coming back")) {
@@ -7404,7 +7425,15 @@ private:
             // [restore-wait] a saved state is never discarded for a prefill while it can still come back: the wait is
             // the flag's time cap alone (an escape hatch), every resend waits again, and a fallthrough is logged
             const int64_t cap_ms = params_base.pool_restore_wait_ms;
-            if (cap_ms > 0 && wait_deadline_ms != nullptr) {
+            if (cap_ms > 0 && wait_deadline_ms != nullptr && never_fits()) {
+                SRV_WRN("[pool] restore of %zu tokens can never be admitted in a %u-cell pool: prefilling now\n",
+                        n_tokens, pool_size());
+                SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_NEVER_FITS__\n");
+                *wait_deadline_ms = 0;
+                if (wait_started_ms != nullptr) {
+                    *wait_started_ms = 0;
+                }
+            } else if (cap_ms > 0 && wait_deadline_ms != nullptr) {
                 const int64_t now_ms = ggml_time_ms();
                 if (*wait_deadline_ms == 0) {
                     // [pool-restore-wait] the budget belongs to the CONVERSATION, not the task: a resend is a
@@ -11941,6 +11970,16 @@ private:
         // passes even if no seat freed and no read landed since it last asked: the expiry is the event
         if (queue_tasks.restore_wait_expired(ggml_time_ms())) {
             queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+        }
+
+        // [restore-wait] cells freed by any path (an eviction, a park, a sequence dropped) are a reason to ask
+        // again; a release asks on its own. Free cells only, so an idle loop does not cycle the waits
+        {
+            const size_t n_free = params_base.kv_unified ? pool_cells_free() : 0;
+            if (n_free > restore_wait_free_seen && queue_tasks.has_restore_waits()) {
+                queue_tasks.pop_restore_waits();
+            }
+            restore_wait_free_seen = n_free;
         }
         spec_round_lap(__LINE__);
 

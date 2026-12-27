@@ -122,6 +122,15 @@ public:
     // task was queued is stale by the time a seat frees up
     void pop_deferred_task(int id_slot, const std::function<int(const server_task &)> & rank_fn = {});
 
+    // [restore-wait] every launch waiting for pool cells goes back in line to ask again: cells may have freed.
+    // Returns how many. A launch still short is deferred again with its bound unchanged
+    size_t pop_restore_waits();
+
+    bool has_restore_waits() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return restore_wait_earliest_ms != 0;
+    }
+
     size_t n_deferred() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return queue_tasks_deferred.size();

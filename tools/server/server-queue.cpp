@@ -219,6 +219,26 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
     condition_tasks.notify_one();
 }
 
+size_t server_queue::pop_restore_waits() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    size_t n = 0;
+    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
+        if (it->restore_wait_deadline_ms == 0) {
+            ++it;
+            continue;
+        }
+        queue_tasks.push_back(std::move(*it));
+        it = queue_tasks_deferred.erase(it);
+        n++;
+    }
+    if (n > 0) {
+        recompute_restore_wait_locked();
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+    return n;
+}
+
 void server_queue::begin_shutdown() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     shutting_down = true;

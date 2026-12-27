@@ -669,3 +669,80 @@ def test_health_fails_when_waiting_work_makes_no_progress(tmp_path):
         assert age >= STALL_MS / 1000.0, age
     finally:
         server.stop()
+
+
+# --- a restore waiting for pool cells runs as soon as a seat frees them ----
+#
+# The wait for cells was retried only when its 30 min bound passed: a generation that finished and left its cells
+# evictable woke nobody, and the restore sat deferred while the loop idled. The case holds the pool with a running
+# generation, sends a restore that cannot be admitted beside it, and requires the restore to land promptly after the
+# generation is released.
+
+WAIT_GEN_N = 120
+WAIT_LAND_MS = 500   # from the generation's release to the restore landing: a couple of loop passes, not the 1 s wake
+
+
+def test_a_restore_waiting_for_cells_runs_when_a_seat_frees_them(tmp_path):
+    cache = cache_dir_of(tmp_path, "wait")
+
+    server = make_reserve_server(cache, str(tmp_path / "write.log"), slice_ms=0)
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        rec = head + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    log_r = str(tmp_path / "read.log")
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off")
+    server.start()
+    try:
+        # the running generation leaves fewer free cells than the restore's admission asks for
+        n_gen = RESERVE_CTX - len(rec) - 64 - WAIT_GEN_N
+        gen = tok(server, GEN_UNIT * 120)[:n_gen]
+        assert len(gen) == n_gen, f"precondition: the generator prompt is {len(gen)} tokens, wanted {n_gen}"
+        rec_gen = {"stamps": [], "text": "", "timings": {}, "done": False}
+        out = {}
+
+        def gen_long():
+            out["gen"] = stream(server, gen, WAIT_GEN_N, id_slot=0, rec=rec_gen)
+
+        tg = threading.Thread(target=gen_long)
+        tg.start()
+        deadline = time.time() + 60
+        while not rec_gen["stamps"] and time.time() < deadline:
+            time.sleep(0.002)
+        assert rec_gen["stamps"], "the generating seat never produced a token"
+
+        def restore():
+            out["restore"] = greedy(server, probe, n_predict=8, id_slot=1)
+
+        tr = threading.Thread(target=restore, daemon=True)
+        tr.start()
+        tg.join(timeout=120)
+        tr.join(timeout=30)
+        assert "restore" in out, (
+            "the restore was still waiting 30 s after the generation that held the cells finished:\n"
+            + l2_lines(read(log_r)))
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    assert "__TEST_TAG_POOL_RESTORE_WAIT__" in text, (
+        "precondition: the restore was admitted at once, so it never waited for cells:\n" + l2_lines(text))
+    assert "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in text
+    assert "__TEST_TAG_POOL_RESTORE_WAIT_LANDED__" in text, "the restore never landed after its wait:\n" + l2_lines(text)
+    assert out["restore"]["timings"]["cache_n"] >= len(rec) - 16, out["restore"]["timings"]
+
+    released = landed = None
+    for line in text.splitlines():
+        if released is None and re.search(r"slot\s+release: id\s+0 \|", line):
+            released = stamp_of(line)
+        if released is not None and landed is None and "[pool] restore after waiting" in line:
+            landed = stamp_of(line)
+    assert released is not None and landed is not None, "precondition: no release or landing line in the log"
+    assert (landed - released) * 1000.0 <= WAIT_LAND_MS, (
+        f"the restore landed {1000.0 * (landed - released):.0f} ms after the seat holding the cells was released")
