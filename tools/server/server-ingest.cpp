@@ -1037,6 +1037,43 @@ ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mu
     return nullptr;
 }
 
+bool ingest_forget_conv(const std::string & key) {
+    auto & g = G();
+    if (key.empty() || g.convs.empty()) {
+        return false;
+    }
+    ingest_conv * found = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g.conv_mtx);
+        for (auto & c : g.convs) {
+            if (c->key == key) {
+                found = c.get();
+                break;
+            }
+        }
+    }
+    if (found == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(found->mtx);
+    if (found->key != key) {
+        return false; // recycled for another key while this waited
+    }
+    found->key.clear();
+    found->valid    = false;
+    found->disabled = false;
+    found->verified = false;
+    found->last_use = 0;
+    found->chunks.clear();
+    found->msg_end.clear();
+    found->stubs.clear();
+    found->has_media.clear();
+    found->parts.clear();
+    found->tmpl_text.clear();
+    found->tokens.clear();
+    return true;
+}
+
 ingest_stats ingest_get_stats() {
     auto & g = G();
     std::lock_guard<std::mutex> lk(g.stats_mtx);

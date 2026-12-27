@@ -32,6 +32,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_CACHE_PROBE, // read-only warmth check, see docs/HARNESS-HINTS.md
+    SERVER_TASK_TYPE_SESSION_RELEASE, // DELETE /v1/sessions/<id>: drop what one session holds
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -312,6 +313,11 @@ struct server_task {
     std::string cache_owner;
     // [shard] X-Cache-Takeover: 1 - become the writer of the conversation restored from that owner
     bool cache_takeover = false;
+
+    // [session-release] X-Session-Id as sent, the conversation this request belongs to. For
+    // SERVER_TASK_TYPE_SESSION_RELEASE, the session to drop, and whether its preamble entries stay
+    std::string session_id;
+    bool        session_keep_preamble = false;
 
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
@@ -827,6 +833,29 @@ struct server_task_result_cache_probe : server_task_result {
     json data = json::object();
 
     virtual json to_json() override;
+};
+
+// [session-release] what DELETE /v1/sessions/<id> dropped on the loop. lineage is filled by the route
+struct server_task_result_session_release : server_task_result {
+    int    seats        = 0;
+    int    ram_entries  = 0;
+    int    disk_records = 0;
+    int    lineage      = 0;
+    size_t cells        = 0;
+    size_t bytes_freed  = 0;
+    bool   deferred     = false;
+
+    virtual json to_json() override {
+        return json {
+            { "seats",        seats },
+            { "ram_entries",  ram_entries },
+            { "disk_records", disk_records },
+            { "lineage",      lineage },
+            { "bytes_freed",  bytes_freed },
+            { "deferred",     deferred },
+            { "cells",        cells },
+        };
+    }
 };
 
 struct server_task_result_slot_save_load : server_task_result {

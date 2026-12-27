@@ -134,6 +134,7 @@ it at compaction with a short tail.
   and each branch reuses the shared prefix from whichever tier holds it and prefills only its own tail.
 - Several lineages under one `X-Session-Id` coexist: ids are independent. The old lineage needs no pin and no
   delete; it ages out through the normal cache eviction and record LRU, and a delta on it then answers `409`.
+  `DELETE /v1/sessions/{id}` drops every lineage of the session at once, with its KV state.
 - At compaction, send the short tail as a delta on the shadow's id with the request's normal `max_tokens` and
   generation prompt. The prompt is token for token the one a full body of the compacted conversation renders.
 

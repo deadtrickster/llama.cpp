@@ -38,6 +38,12 @@ size_t server_delta_record::bytes() const {
 void server_delta_store::put(server_delta_record_ptr rec) {
     const size_t cost = rec->bytes();
     std::lock_guard<std::mutex> lock(mtx);
+    if (!rec->session.empty()) {
+        const auto r = released.find(rec->session);
+        if (r != released.end() && r->second >= rec->t_made_ms) {
+            return;
+        }
+    }
     auto it = map.find(rec->id);
     if (it != map.end()) {
         bytes -= (*it->second)->bytes();
@@ -65,6 +71,37 @@ server_delta_record_ptr server_delta_store::get(const std::string & id, bool tou
         lru.splice(lru.begin(), lru, it->second);
     }
     return *it->second;
+}
+
+size_t server_delta_store::erase_session(const std::string & session, size_t & bytes_out) {
+    if (session.empty()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    released[session] = delta_now_ms();
+    if (released.size() > 4096) {
+        auto oldest = released.begin();
+        for (auto it = released.begin(); it != released.end(); ++it) {
+            if (it->second < oldest->second) {
+                oldest = it;
+            }
+        }
+        released.erase(oldest);
+    }
+    size_t n = 0;
+    for (auto it = lru.begin(); it != lru.end();) {
+        if ((*it)->session == session) {
+            const size_t b = (*it)->bytes();
+            bytes     -= b;
+            bytes_out += b;
+            map.erase((*it)->id);
+            it = lru.erase(it);
+            n++;
+        } else {
+            ++it;
+        }
+    }
+    return n;
 }
 
 size_t server_delta_store::size() const {

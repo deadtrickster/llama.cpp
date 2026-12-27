@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -47,6 +48,8 @@ struct server_delta_record {
     int64_t t_made_ms = 0;
     int64_t t_used_ms = 0;
 
+    std::string session; // [session-release] X-Session-Id of the request that made it, "" = none
+
     size_t bytes() const;
 };
 
@@ -62,8 +65,13 @@ struct server_delta_store {
     size_t size() const;
     size_t bytes_held() const;
 
+    // [session-release] drop the session's records, and refuse the ones its turns in flight put later: a record
+    // made before the release is that session's. Returns how many went; `bytes` adds what they held
+    size_t erase_session(const std::string & session, size_t & bytes);
+
   private:
     mutable std::mutex mtx;
+    std::map<std::string, int64_t> released; // session -> when, bounded
     std::list<server_delta_record_ptr> lru;
     std::unordered_map<std::string, std::list<server_delta_record_ptr>::iterator> map;
     size_t bytes  = 0;

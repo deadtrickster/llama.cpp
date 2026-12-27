@@ -139,6 +139,7 @@ struct server_routes {
     server_http_context::handler_t post_control;
     server_http_context::handler_t post_cache_probe;
     server_http_context::handler_t get_delta_state;
+    server_http_context::handler_t delete_session; // [session-release] DELETE /v1/sessions/:id
     server_http_context::handler_t post_responses_oai;
     server_http_context::handler_t post_responses_tok_oai;
     server_http_context::handler_t post_transcriptions_oai;
@@ -179,6 +180,7 @@ private:
     // [delta] chat completions with delta turns enabled, docs/delta-turns.md
     std::unique_ptr<server_res_generator> handle_chat_delta(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_delta_state(const server_http_req & req);
+    std::unique_ptr<server_res_generator> handle_session_release(const server_http_req & req);
     json delta_probe(const server_http_req & req, const llama_tokens & tokens);
     std::unique_ptr<server_delta_store> delta_store;
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
