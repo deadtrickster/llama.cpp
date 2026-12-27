@@ -486,3 +486,63 @@ def test_two_lineages_of_one_session_and_the_old_one_ages_out(tmp_path):
     st = state_of(shadow.send([{"role": "user", "content": "go on"}], extend=False))
     assert st["hit"] == "seat", st
     server.stop()
+
+
+# [branch] one id continued twice (after a compaction swap the live chain and the shadow both go on from it): ids are
+# immutable, each continuation gets its own, and both read the shared prefix from whichever tier holds it
+
+def branch(server: ServerProcess, base: Lineage, tail: list, priority: str | None = None) -> requests.Response:
+    b, _ = body_bytes(tail, None, previous_response_id=base.prev_id, conversation_hash=base.prev_hash, max_tokens=8)
+    hdr = dict(base.headers)
+    if priority:
+        hdr["x-llama-priority"] = priority
+    return post(server, b, hdr)
+
+
+def full_prompt_tokens(server: ServerProcess, messages: list) -> int:
+    b, _ = body_bytes(messages, None, max_tokens=1)
+    res = post(server, b)
+    assert res.status_code == 200, res.text[:300]
+    return res.json()["usage"]["prompt_tokens"]
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_one_id_continued_by_two_branches(tmp_path, concurrent):
+    server = make_server(tmp_path, slots=2, cache_ram=256, template=SHADOW_TEMPLATE)
+    server.start()
+    base = Lineage(server, [SYSTEM, {"role": "user", "content": "Shared history " * 60}], "s-5")
+    state_of(base.send([], extend=False))
+    base.history.append({"role": "assistant", "content": "ok"})
+    tails = [[{"role": "assistant", "content": "ok"}, {"role": "user", "content": f"branch {k} " * (10 + 5 * k)}]
+             for k in range(2)]
+
+    results: list = [None, None]
+    if concurrent:
+        threads = [threading.Thread(target=lambda k=k: results.__setitem__(k, branch(server, base, tails[k])))
+                   for k in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    else:
+        for k in range(2):
+            results[k] = branch(server, base, tails[k])
+
+    ids = set()
+    for k, res in enumerate(results):
+        # LLAMA_DELTA_VERIFY=1: a 200 is a prompt token-identical to the full render of base + this tail
+        st = state_of(res)
+        body = res.json()
+        print(f"branch {k} ({'concurrent' if concurrent else 'sequential'}): hit {st['hit']}, reused {st['reused']}, "
+              f"prefilled {st['prefilled']}")
+        assert st["response_id"] and st["response_id"] != base.prev_id
+        ids.add(st["response_id"])
+        want = full_prompt_tokens(server, base.history[:-1] + tails[k])
+        assert body["usage"]["prompt_tokens"] == want
+        # the shared history is not prefilled again
+        assert st["reused"] > st["prefilled"], st
+    assert len(ids) == 2
+    # the base id is untouched by both: a third branch still continues from it
+    st = state_of(branch(server, base, [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "third"}]))
+    assert st["hit"] in ("seat", "ram"), st
+    server.stop()
