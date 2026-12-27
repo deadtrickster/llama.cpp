@@ -268,7 +268,7 @@ def test_the_default_write_permit_holds_a_deep_conversation(tmp_path):
 
 
 STAGE_WALK = re.compile(r"write-through walks (\d+) of (\d+) window\(s\)")
-GROUPS_NEW = re.compile(r"\+\s*(\d+) of \d+ row groups new")
+GROUPS_NEW = re.compile(r"\+\s*(\d+) of \d+ (?:row groups new|chunk row group)")
 
 
 def _stage_run(cache_dir: str, stage_bytes: int | None) -> str:

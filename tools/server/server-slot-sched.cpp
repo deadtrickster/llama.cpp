@@ -4212,7 +4212,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
         std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows, int n_whole_prev,
         const std::vector<cache_group_id> & draft_in, std::vector<cache_group_id> * draft_out_ptr,
-        wt_record * rec, int trigger, int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt) {
+        wt_record * rec, int trigger, int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt, bool split_tail) {
     groups_out.clear();
 
     wt_prof prof;
@@ -4350,7 +4350,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // [stage-cap] --cache-tier-wt-stage-mib: a deep conversation's windows are gigabytes, and every byte of them is a copy
     // on the server thread with the batch waiting. A capped pass walks fewer windows and leaves the rest as the next
     // pass's backlog; the record it writes is priced as before, since the checkpoint states dominate it.
-    if (!tail && wt_stage_cap > 0 && n_groups > (int) groups.size()) {
+    // A tip record over the cap stages its first windows as a chunk, rows only; the record comes with the last piece
+    if (wt_stage_cap > 0 && n_groups > (int) groups.size()) {
         const llama_pos p0 = (llama_pos) groups.size() * group_tokens;
         size_t per_window = llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
         if (ctx_dft != nullptr && l2_record_version(packs_ckpt != nullptr, state_dtype) >= L2_SPILL_VERSION_DRAFT &&
@@ -4361,9 +4362,18 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             const int fit = (int) std::max<size_t>(1, wt_stage_cap / per_window);
             const int n_new = n_groups - (int) groups.size();
             if (fit < n_new) {
+                if (tail && !split_tail) {
+                    SRV_INF(" - L2: a tip record of %d window(s) is over --cache-tier-wt-stage-mib (%.3f MiB) and this "
+                            "caller cannot write it in pieces: not now\n", n_new, (double) wt_stage_cap / (1024.0 * 1024.0));
+                    return 0;
+                }
                 n_groups = (int) groups.size() + fit;
-                SRV_INF(" - L2: write-through walks %d of %d window(s) this pass: --cache-tier-wt-stage-mib caps it at %.3f MiB\n",
-                        fit, n_new, (double) wt_stage_cap / (1024.0 * 1024.0));
+                if (tail) {
+                    tail  = false;
+                    chunk = true;
+                }
+                SRV_INF(" - L2: write-through walks %d of %d window(s) this pass%s: --cache-tier-wt-stage-mib caps it at %.3f MiB\n",
+                        fit, n_new, chunk ? ", rows only" : "", (double) wt_stage_cap / (1024.0 * 1024.0));
             }
         }
     }

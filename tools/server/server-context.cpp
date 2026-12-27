@@ -571,9 +571,46 @@ static void alloc_ctx_format(char * buf, size_t n) {
              g_actx_processing.load(), g_actx_deferred.load(), g_actx_installing.load(), g_actx_task, g_actx_prompt);
 }
 
+// a tip record from a seat, in pieces of --cache-tier-wt-stage-mib when it is over that. Only a caller that may wait
+// for each piece to land takes the pieces (`wait_pieces`); the others are told "not now" and nothing is staged.
+// True when the record was staged
+static bool prompt_write_tip_groups(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft,
+        llama_seq_id seq_id, const server_prompt & prompt, const std::vector<cache_group_id> & groups_in,
+        const std::vector<cache_group_id> & draft_in, int ckpt_tokens, int recorded_ckpt, bool wait_pieces) {
+    std::vector<cache_group_id> groups = groups_in;
+    std::vector<cache_group_id> draft  = draft_in;
+
+    const int n     = (int) prompt.tokens.size();
+    const int limit = prompt_cache.group_tokens > 0 ? n / prompt_cache.group_tokens + 2 : 2;
+
+    for (int piece = 0; piece < limit; ++piece) {
+        std::vector<cache_group_id> groups_out;
+        std::vector<cache_group_id> draft_out;
+        server_prompt_cache::wt_record rec;
+
+        const size_t staged = prompt_cache.write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, seq_id, groups_out,
+                /*tail*/ true, 0, -1, draft, &draft_out, &rec, L2_WEAR_EVICT, ckpt_tokens,
+                recorded_ckpt, /*chosen_ckpt*/ nullptr, /*split_tail*/ wait_pieces);
+        if (staged == 0) {
+            return false;
+        }
+        if (rec.written) {
+            return true;
+        }
+
+        // a rows-only piece: the next one continues from it once it has landed, so one piece is staged at a time
+        groups = std::move(groups_out);
+        draft  = std::move(draft_out);
+        prompt_cache.wait_writes();
+        prompt_cache.poll_writes();
+    }
+
+    return false;
+}
+
 static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt, int n_written = 0,
         const std::vector<cache_group_id> * wt_groups = nullptr, const std::vector<cache_group_id> * wt_draft_groups = nullptr, bool must_save = false,
-        int ckpt_tokens = -1, int recorded_ckpt = 0) {
+        int ckpt_tokens = -1, int recorded_ckpt = 0, bool wait_pieces = false) {
     if (prompt.tokens.size() == 0) {
         return false;
     }
@@ -628,14 +665,9 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
             return false;
         }
         if (prompt_cache.record_grouped) {
-            std::vector<cache_group_id> groups_out;
-            std::vector<cache_group_id> draft_out;
-
-            return prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), groups_in,
-                        ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
+            return prompt_write_tip_groups(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, groups_in,
                         wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
-                        wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
-                        /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0;
+                        ckpt_tokens, recorded_ckpt, wait_pieces);
         }
         return prompt_cache.write_through(prompt, (int) prompt.tokens.size(), ctx_tgt, ctx_dft, seq_id,
                                           ckpt_tokens, recorded_ckpt, /*chosen_ckpt*/ nullptr,
@@ -647,14 +679,9 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // reaches the disk, whatever the shape. Only a state the tier refuses (no tier, or over its limit) is written
     // from the seat, in the configured shape: a tier kept from writing what it could hold is wear nothing asked for
     if (wt_groups != nullptr && no_media && !hold) {
-        std::vector<cache_group_id> groups_out;
-        std::vector<cache_group_id> draft_out;
-
-        if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), groups_in,
-                    ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
+        if (prompt_write_tip_groups(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, groups_in,
                     wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
-                    wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
-                    /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
+                    ckpt_tokens, recorded_ckpt, wait_pieces)) {
             return true;
         }
     }
@@ -674,13 +701,8 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
         // only when the seat itself is further behind than the disk is: a seat that has written past the record
         // already has a list, and the pass above is the one that continues it
         if (cover.covered > n_written) {
-            std::vector<cache_group_id> groups_out;
-            std::vector<cache_group_id> draft_out;
-
-            if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), cover.groups,
-                        ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
-                        cover.draft_groups, &draft_out, /*rec*/ nullptr,
-                        /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
+            if (prompt_write_tip_groups(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, cover.groups,
+                        cover.draft_groups, ckpt_tokens, recorded_ckpt, wait_pieces)) {
                 SRV_INF(" - L2: the release wrote only the rows past the record of %d tokens, %d token(s) on disk\n",
                         cover.covered, (int) prompt.tokens.size() - cover.covered);
                 return true;
@@ -795,6 +817,10 @@ struct server_sequence {
     // saved to the cache and is never evicted - and only while it is set may the install roll the sequence back:
     // an id that changed hands would lose somebody else's conversation
     bool installing = false;
+
+    // a tip record over --cache-tier-wt-stage-mib went out as its first piece: the rest follow a pass at a time
+    bool    pieces_owed        = false;
+    int64_t t_release_moved_ms = 0;   // when its pieces last staged something
 
     // OFFLOADED only: the whole KV state, target and draft. A shared buffer, so a flush can hand these bytes to the
     // prompt cache instead of copying them at the one moment a process holds the most of them
@@ -1156,7 +1182,7 @@ struct server_slot {
     // the whole windows seen at the last write-through pass, the line between the backlog and this pass's own windows
     int wt_n_whole = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache, bool must_save = false) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, bool must_save = false, bool wait_pieces = false) const {
         // [draft-state] a seat that drafts nothing records no draft either: a draft with no rows below the
         // conversation is what a later restore cannot use, so it is left out and the record stays one that a
         // restore can bring whole (see prompt_load)
@@ -1170,7 +1196,7 @@ struct server_slot {
         return prompt_state_save(prompt_cache, ctx_tgt, spec_off ? nullptr : ctx_dft, seq_id, prompt, n_written,
                 wt_groups.empty() ? nullptr : &wt_groups,
                 wt_draft_groups.empty() ? nullptr : &wt_draft_groups, must_save,
-                prompt_cache.ckpt_tokens, wt_ckpt_depth);
+                prompt_cache.ckpt_tokens, wt_ckpt_depth, wait_pieces);
     }
 
     // [mover] `not_ready`: the record is being read on the mover thread and the caller must hand the seat back and
@@ -2931,7 +2957,7 @@ private:
             // flush cheap - idle sleep and shutdown are the two moments the file has to be complete
             if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s), seq_wt_groups(s),
                                     seq_wt_draft_groups(s), /*must_save*/ true,
-                                    prompt_cache->ckpt_tokens)) {
+                                    prompt_cache->ckpt_tokens, 0, /*wait_pieces*/ true)) {
                 n_saved++;
             } else if (prompt_cache->contains(prompt)) {
                 // the normal case: this conversation is already in the cache, so declining
@@ -4663,9 +4689,10 @@ private:
             if (prompt_cache) {
                 // the seat's written point travels with the save: rows already on disk are adopted, not copied
                 // out of the pool a second time
+                // a forced eviction loses the conversation unless the save lands, so it waits for its pieces
                 const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
                                                       seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force,
-                                                      prompt_cache->ckpt_tokens);
+                                                      prompt_cache->ckpt_tokens, 0, /*wait_pieces*/ force);
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -4673,6 +4700,8 @@ private:
                     SRV_WRN("purging %s %d with %zu tokens (saved to the prompt cache, %s)\n", where, which, nt, why);
                 } else if (!force) {
                     SRV_WRN("%s %d: state exceeds the prompt cache limit - keeping its context instead of purging it\n", where, which);
+                    // written in pieces on the passes that follow, so a later eviction finds it on disk
+                    s.pieces_owed = s.pieces_owed || seq_drain_possible(s);
                     return false;
                 } else {
                     SRV_WRN("purging %s %d with %zu tokens (the prompt cache refused it, conversation lost, %s)\n", where, which, nt, why);
@@ -5023,21 +5052,39 @@ private:
             }
         }
 
+        std::vector<cache_group_id> groups_out;
+        std::vector<cache_group_id> draft_out;
+        server_prompt_cache::wt_record rec;
+
         const auto write = [&]() -> size_t {
-            std::vector<cache_group_id> groups_out;
-            std::vector<cache_group_id> draft_out;
+            groups_out.clear();
+            draft_out.clear();
+            rec = {};
             return prompt_cache->write_through_groups(prompt, n, groups_in, ctx_tgt, dft, s.seq_id, groups_out,
-                    /*tail*/ true, 0, -1, draft_in, dft != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
+                    /*tail*/ true, 0, -1, draft_in, &draft_out, &rec,
                     /*trigger*/ L2_WEAR_EVICT, prompt_cache->ckpt_tokens, s.wt_ckpt_depth);
         };
 
-        size_t staged = write();
-        if (staged == 0 && prompt_cache->wt_staged_bytes > 0) {
-            prompt_cache->wait_writes();   // the permit was full: let the writes in flight land, then once more
-            prompt_cache->poll_writes();
+        // over --cache-tier-wt-stage-mib the record comes as rows-only pieces and then the record: one piece staged at
+        // a time, each landing before the next
+        size_t staged = 0;
+        const int limit = n / std::max(1, prompt_cache->group_tokens) + 2;
+        for (int piece = 0; piece < limit; ++piece) {
             staged = write();
+            if (staged == 0 && prompt_cache->wt_staged_bytes > 0) {
+                prompt_cache->wait_writes();   // the permit was full: let the writes in flight land, then once more
+                prompt_cache->poll_writes();
+                staged = write();
+            }
+            if (staged == 0 || rec.written) {
+                break;
+            }
+            groups_in = std::move(groups_out);
+            draft_in  = std::move(draft_out);
+            prompt_cache->wait_writes();
+            prompt_cache->poll_writes();
         }
-        if (staged == 0 || prompt_cache->states.empty()) {
+        if (staged == 0 || !rec.written || prompt_cache->states.empty()) {
             return false;
         }
 
@@ -7695,6 +7742,7 @@ private:
                     seq_erase(*s);
                 } else if (prompt.tokens.size() > 0) {
                     SRV_WRN("sequence %d: state exceeds the prompt cache limit - keeping its context instead of clearing it\n", s->seq_id);
+                    s->pieces_owed = s->pieces_owed || seq_drain_possible(*s);
                 }
             }
         }
@@ -8396,7 +8444,7 @@ private:
                     return ckpt->n_tokens > n_kv;
                 });
 
-                if (slot.prompt_save(*prompt_cache)) {
+                if (slot.prompt_save(*prompt_cache, /*must_save*/ false, /*wait_pieces*/ true)) {
                     prompt_cache->update();
                     SLT_WRN(slot, "spilled %d tokens to the prompt cache\n", n_kv);
                     SLT_DBG(slot, "%s", "__TEST_TAG_POOL_EXHAUSTED_SPILL__\n");
@@ -10773,7 +10821,7 @@ private:
             }
 
             prompt_cache->next_release = {};
-            if (takeover && staged > 0) {
+            if (takeover && staged > 0 && rec.written) {
                 slot.takeover_owner.clear();
                 slot.takeover_record.clear();
             }
@@ -10786,6 +10834,8 @@ private:
                     if (takeover) {
                         slot.wt_tip_at = rec.n_recorded;
                     }
+                } else if (at_tip && slot.seq != nullptr) {
+                    slot.seq->pieces_owed = true;
                 }
             }
         } else {
@@ -11013,6 +11063,9 @@ private:
         if (wrote_record != nullptr) {
             *wrote_record = rec.written;
         }
+        if (!rec.written) {
+            s->pieces_owed = true;
+        }
 
         SRV_INF(" - L2: tip record of an idle conversation, %d tokens (%.3f MiB staged)\n", n, staged / (1024.0 * 1024.0));
 
@@ -11112,9 +11165,11 @@ private:
                 continue;
             }
 
-            if (rec) {
-                (s->slot != nullptr ? s->slot->wt_tip_at : s->wt_tip_at) = recorded;
+            if (!rec) {
+                ++it;   // a rows-only piece of a record over the stage cap: the next pass continues it
+                continue;
             }
+            (s->slot != nullptr ? s->slot->wt_tip_at : s->wt_tip_at) = recorded;
             SRV_INF(" - L2: fallback record of %d tokens here (%.1f MiB staged)\n", prompt.n_tokens(),
                     staged / (1024.0 * 1024.0));
             fwd_fallback_tries.erase(*it);
@@ -11248,7 +11303,12 @@ private:
 
         if (best != nullptr && prompt_cache->periodic_allowed(now) && writer_idle) {
             auto & prompt = const_cast<server_prompt &>(seq_prompt(*best));
-            const size_t staged = seq_write_tip(*best, L2_WEAR_PERIODIC, nullptr, /*whole_ok*/ true);
+            bool wrote = false;
+            const size_t staged = seq_write_tip(*best, L2_WEAR_PERIODIC, &wrote, /*whole_ok*/ true);
+            if (staged > 0 && !wrote) {
+                prompt_cache->periodic_charge(now, staged);   // a rows-only piece: the record comes at a later pass
+                return;
+            }
             if (staged > 0) {
                 prompt_cache->periodic_charge(now, staged);
                 SRV_INF(" - L2: checkpoint of %s sequence %d, %d tokens unsaved for %.0f s (%.3f MiB), it keeps "
@@ -11294,10 +11354,144 @@ private:
         return std::max(0, (int) prompt.n_tokens() / gt - (int) groups.size());
     }
 
+    // [release] whether a sequence's record can be written here at all: with no disk tier, or for a conversation this
+    // box does not write, a drain would wait for a record that never comes
+    bool seq_drain_possible(const server_sequence & s) const {
+        if (!prompt_cache || ctx_tgt == nullptr || s.seq_id < 0 || prompt_cache->disk_dir.empty() ||
+                !prompt_cache->record_grouped || !prompt_cache->groups_enabled(ctx_tgt)) {
+            return false;
+        }
+        const auto & prompt = seq_prompt(s);
+        if (prompt.tokens.empty() || prompt.tokens.has_media() || !prompt_cache->forward_of(prompt).empty()) {
+            return false;
+        }
+        return prompt_cache->released.empty() || !prompt_cache->is_released(prompt);
+    }
+
+    // the tokens the sequence's cells hold, which is what a record of it can cover
+    int seq_kv_tokens(const server_sequence & s) const {
+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
+        return std::min<int>((int) pos_max + 1, seq_prompt(s).n_tokens());
+    }
+
+    // a landed record covers everything the cells hold: the save that hands them over has at most the tail left
+    bool seq_drain_done(const server_sequence & s) const {
+        const int n = seq_kv_tokens(s);
+        if (n > 0 && seq_windows_left(s) > 0) {
+            return false;   // the cheap answer first: covered_by() walks every record
+        }
+        return n <= 0 || prompt_cache->covered_by(seq_prompt(s)).covered >= n;
+    }
+
+    bool seq_record_in_flight(const server_sequence & s) const {
+        const auto & tokens = seq_prompt(s).tokens;
+        for (const auto & st : prompt_cache->states) {
+            if (st.writing && !st.dropped && st.prompt.tokens.size() <= tokens.size() &&
+                    st.prompt.tokens.get_common_prefix(tokens) == st.prompt.tokens.size()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // one piece of a sequence's unwritten state: its windows a stage at a time, then its record. True when something
+    // was staged
+    bool seq_drain_step(server_sequence & s) {
+        int stage_windows = 1 << 20;
+        if (prompt_cache->wt_stage_cap > 0) {
+            const size_t per = llama_state_seq_get_size_span(ctx_tgt, s.seq_id, 0, (llama_pos) prompt_cache->group_tokens);
+            stage_windows = per > 0 ? (int) std::max<size_t>(1, prompt_cache->wt_stage_cap / per) : 1;
+        }
+
+        if (seq_windows_left(s) > 0) {
+            return prompt_walk_idle(s, stage_windows);
+        }
+        if (seq_record_in_flight(s)) {
+            return false;   // its landing wakes the loop
+        }
+
+        auto & prompt  = const_cast<server_prompt &>(seq_prompt(s));
+        auto & groups  = s.slot != nullptr ? s.slot->wt_groups       : s.wt_groups;
+        auto & dgroups = s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups;
+        auto & written = s.slot != nullptr ? s.slot->wt_n_tokens     : s.wt_n_tokens;
+        int  & recorded = s.slot != nullptr ? s.slot->wt_n_recorded  : s.wt_n_recorded;
+        int  & depth    = s.slot != nullptr ? s.slot->wt_ckpt_depth  : s.wt_ckpt_depth;
+
+        const int gt = prompt_cache->group_tokens;
+        const int n  = seq_kv_tokens(s);
+        if (groups.size() != (size_t) written / (size_t) gt) {
+            groups.clear();
+            dgroups.clear();
+        }
+
+        std::vector<cache_group_id> out;
+        std::vector<cache_group_id> out_draft;
+        server_prompt_cache::wt_record rec;
+        rec.n_recorded = recorded;
+        int chosen = 0;
+
+        const size_t staged = prompt_cache->write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, s.seq_id, out,
+                /*tail*/ true, 0, n / gt, dgroups, &out_draft, &rec, L2_WEAR_EVICT, prompt_cache->ckpt_tokens, depth,
+                &chosen);
+        if (staged == 0) {
+            return false;
+        }
+        if (chosen > 0) {
+            depth = chosen;
+        }
+        groups  = std::move(out);
+        dgroups = std::move(out_draft);
+        written = (int) groups.size() * gt;
+        if (rec.written) {
+            recorded = rec.n_recorded;
+        }
+        return true;
+    }
+
+    // [release] the sequences owed the rest of a split record: a piece each per pass, until a record covers them. A
+    // drain that stages nothing for a minute stops
+    void prompt_release_drain() {
+        if (!prompt_cache) {
+            return;
+        }
+
+        const int64_t now = ggml_time_ms();
+
+        for (auto & s : seqs) {
+            if (!s.pieces_owed) {
+                continue;
+            }
+            if (seq_running(s) || s.offloaded() || s.mid_flight() || seq_installing(s) || !seq_drain_possible(s) ||
+                    seq_drain_done(s)) {
+                s.pieces_owed        = false;
+                s.t_release_moved_ms = 0;
+            } else if (seq_drain_step(s) || s.t_release_moved_ms == 0) {
+                s.t_release_moved_ms = now;
+            } else if (now - s.t_release_moved_ms > 60000) {
+                SRV_WRN("[release] sequence %d: nothing of its record could be staged for 60 s, its pieces stop\n",
+                        s.seq_id);
+                s.pieces_owed        = false;
+                s.t_release_moved_ms = 0;
+            }
+        }
+    }
+
+public:
+    // [release] a drain keeps the loop turning on a quiet server: a refused piece has no landing to wake it
+    bool release_drain_due() const {
+        for (const auto & s : seqs) {
+            if (s.pieces_owed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
     // walk one chunk of an idle conversation's windows, or write its record when the walk is within a chunk of
     // the tip. The seat that drove it is gone, so the walk runs here, a chunk per pass while another request
     // keeps the loop turning; an eviction that finds it mid-walk would pay the whole distance at once
-    bool prompt_walk_idle(server_sequence & s) {
+    bool prompt_walk_idle(server_sequence & s, int chunk_windows_min = 0) {
         auto & prompt = const_cast<server_prompt &>(seq_prompt(s));
         const int gt = prompt_cache->group_tokens;
 
@@ -11324,7 +11518,7 @@ private:
 
         // an idle sequence makes no window whole itself: everything left is backlog, and the last stretch goes
         // out as the record, which names the whole list and carries the rows past the boundary
-        const int  chunk_windows = prompt_cache->wt_chunk_windows(ctx_tgt, s.seq_id);
+        const int  chunk_windows = std::max(prompt_cache->wt_chunk_windows(ctx_tgt, s.seq_id), chunk_windows_min);
         const bool tail          = remaining <= chunk_windows;
 
         std::vector<cache_group_id> out;
@@ -11370,7 +11564,7 @@ private:
         }
 
         SRV_INF(" - L2: sequence %d wrote through %d tokens (%.3f MiB) to the disk cache while idle%s\n", s.seq_id,
-                written, staged / (1024.0 * 1024.0), tail ? ", its record" : "");
+                written, staged / (1024.0 * 1024.0), rec.written ? ", its record" : "");
         return true;
     }
 
@@ -12033,6 +12227,9 @@ private:
         // [wear] the safety net: a conversation nobody is using and nobody is waiting for, with no record of its
         // whole length, is written down once it has been idle long enough
         prompt_idle_write();
+
+        // [release] the pieces of a record over the stage cap, on idle passes too
+        prompt_release_drain();
 
         // [l2-mirror] periodic write-through, so a hard kill / OOM / power loss loses at most
         // --cache-tier-spill-seconds of the RAM tier instead of all of it. the entries stay resident - a
@@ -16394,6 +16591,8 @@ void server_context::start_loop() {
     if (params.cache_ram_first) {
         periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->ram_first_due() || periodic_wake(); };
     }
+    // [release] a record owed its pieces: a refused piece has no landing to wake the loop
+    periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->release_drain_due() || periodic_wake(); };
     // [tip] an idle seated conversation is due its tip record on a quiet server: nothing else runs the loop
     if (params.cache_tip_records) {
         periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->tip_idle_due() || periodic_wake(); };

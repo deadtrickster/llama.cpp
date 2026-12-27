@@ -1041,7 +1041,8 @@ struct server_prompt_cache {
     // bounds only the backlog: windows whole at the seat's last pass (`n_whole_prev`, -1 = all of them) and still
     // unwritten, never the ones the pass itself made whole. The draft context's rows are groups too, carried in
     // `draft_in` / `draft_out` window for window with the target's; a draft that cannot be windowed leaves them
-    // untouched and rides in the record whole
+    // untouched and rides in the record whole. A tip record whose windows exceed wt_stage_cap stages the first of
+    // them as a rows-only chunk (`rec` stays unwritten, `groups_out` advances); with `split_tail` off it stages nothing
     size_t write_through_groups(const server_prompt & prompt, int n_tokens,
                                 const std::vector<cache_group_id> & groups_in,
                                 llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
@@ -1049,7 +1050,7 @@ struct server_prompt_cache {
                                 int n_whole_prev = -1, const std::vector<cache_group_id> & draft_in = {},
                                 std::vector<cache_group_id> * draft_out = nullptr, wt_record * rec = nullptr,
                                 int trigger = L2_WEAR_PER_TURN, int ckpt_tokens = -1, int recorded_ckpt = 0,
-                                int * chosen_ckpt = nullptr);
+                                int * chosen_ckpt = nullptr, bool split_tail = true);
 
     // how many windows one write-through call covers: the model's own window cost against a byte budget, so a seat
     // that is far behind its list walks the distance in chunks instead of one copy of the conversation.

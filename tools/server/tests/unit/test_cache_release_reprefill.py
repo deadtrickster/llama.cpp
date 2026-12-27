@@ -1,0 +1,121 @@
+import os
+import re
+import time
+
+import pytest
+from utils import *
+
+# Returning turns that re-prefilled under load: a tip record staged past --cache-tier-wt-stage-mib and refused by the
+# strict arena.
+
+MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+TEMPLATE = "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}assistant:"
+
+SYSTEM = "You are a careful assistant with a long and detailed set of instructions. " * 4
+OTHER_SYSTEM = "Completely unrelated rules about gardening, soil, and the watering of tomatoes. " * 4
+FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
+SNOW = "Snow fell on the mountain pass and the road closed for the night before the trucks came. "
+
+# small enough that a whole conversation's rows do not fit one stage, large enough for its pieces
+ARENA = {"LLAMA_STATE_BUF_ARENA_MIB": "16", "LLAMA_STATE_BUF_ARENA_STRICT": "1"}
+
+
+def make_server(cache_dir: str, log: str, *args: str, env: dict | None = None, **kw) -> ServerProcess:
+    if not os.path.exists(MODEL):
+        pytest.skip(f"test model not available: {MODEL}")
+    sp = ServerProcess()
+    sp.model_file = MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 512
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.temperature = 0.0
+    sp.n_predict = 8
+    sp.cache_ram = 16
+    sp.slot_save_path = cache_dir
+    sp.cache_tier_disk_mib = 256
+    sp.cache_wt_tokens = 32
+    sp.cache_group_tokens = 32
+    sp.checkpoint_min_step = 32
+    sp.kv_unified = True
+    sp.jinja = True
+    sp.chat_template = TEMPLATE
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", **(env or {})}
+    sp.extra_args = list(args)
+    for k, v in kw.items():
+        setattr(sp, k, v)
+    return sp
+
+
+def deep_server(cache_dir: str, log: str, *args: str, env: dict | None = None, **kw) -> ServerProcess:
+    """A seat deep enough that its rows are several stages of --cache-tier-wt-stage-mib, and no RAM tier to hold a
+    released state: what is not on disk is lost"""
+    kw = {"n_ctx": 4096, "override_kv": "qwen4exp.context_length=int:4096", "cache_ram": 0,
+          "cache_wt_tokens": 0, "cache_wt_stage_mib": 1, "n_ctx_checkpoints": 4, "checkpoint_min_step": 1024, **kw}
+    return make_server(cache_dir, log, *args, env=env, **kw)
+
+
+def chat(server: ServerProcess, messages: list[dict]) -> dict:
+    res = server.make_request("POST", "/v1/chat/completions", data={
+        "messages": messages, "n_predict": 8, "cache_prompt": True})
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body
+
+
+def n_tokens(server: ServerProcess, messages: list[dict]) -> int:
+    res = server.make_request("POST", "/apply-template", data={"messages": messages})
+    assert res.status_code == 200
+    res = server.make_request("POST", "/tokenize", data={"content": res.body["prompt"], "parse_special": True})
+    assert res.status_code == 200
+    return len(res.body["tokens"])
+
+
+def kill(server: ServerProcess) -> None:
+    """no flush at exit: what is on disk is what the serving path wrote"""
+    server.process.kill()
+    server.process.wait()
+    server.stop()
+
+
+def test_a_tip_record_over_the_stage_cap_is_written_in_pieces(tmp_path):
+    """The reply-end record at the conversation's tip covers every window the seat has not written. Over
+    --cache-tier-wt-stage-mib it goes in pieces the strict arena can place; one stage of all of them is refused, and
+    a restart without a flush then finds no record."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX * 200}]
+
+    server = deep_server(cache_dir, log, "--cache-tier-record-at-tip", env=ARENA)
+    server.start()
+    try:
+        r = chat(server, first)
+        n_first = n_tokens(server, first)
+        time.sleep(1.5)   # the pieces land one after another, each waking the loop for the next
+    finally:
+        kill(server)
+
+    text = open(log).read()
+    assert "rows only" in text, "the tip record was not split at the stage cap"
+
+    log2 = str(tmp_path / "again.log")
+    server = deep_server(cache_dir, log2)
+    server.start()
+    try:
+        again = first + [{"role": "assistant", "content": r["choices"][0]["message"]["content"]},
+                         {"role": "user", "content": "And then?"}]
+        out = chat(server, again)
+    finally:
+        server.stop()
+
+    assert out["timings"]["cache_n"] >= n_first - 64, (out["timings"], n_first)
