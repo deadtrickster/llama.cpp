@@ -667,6 +667,51 @@ bool ingest_tokenize_tail(const llama_vocab * vocab, const ingest_conv & conv, c
     return true;
 }
 
+int32_t ingest_prefix_tokens(const llama_vocab * vocab, const ingest_tokenized & tok, size_t chars, size_t * tokenized) {
+    const auto & pieces = tok.pieces;
+    if (pieces.empty() || tok.parts.size() != pieces.size()) {
+        return -1;
+    }
+    const int32_t bos = llama_vocab_get_add_bos(vocab) ? 1 : 0;
+    const int32_t eos = llama_vocab_get_add_eos(vocab) ? 1 : 0;
+    size_t at = 0, seg = 0, seg_at = 0;
+    bool inside = false;
+    for (size_t p = 0; p < pieces.size(); p++) {
+        if (tok.parts[p].seg) {
+            seg    = p;
+            seg_at = at;
+        }
+        if (chars < at + pieces[p].len) {
+            inside = true;
+            break;
+        }
+        at += pieces[p].len;
+    }
+    if (!inside) {
+        return chars == at ? (int32_t) tok.tokens.size() - bos - eos : -1;
+    }
+    const int32_t base = (int32_t) tok.parts[seg].tok_off - bos;
+    if (chars == seg_at) {
+        return base;
+    }
+    // a segment after the first starts with a special token: an offset inside it leaves raw text that the side before
+    // the cut would tokenize together with it
+    if (seg > 0 && chars < seg_at + special_at(specials(vocab), pieces[seg].ptr, pieces[seg].len, 0)) {
+        return -1;
+    }
+    static thread_local std::string head;
+    head.clear();
+    for (size_t p = seg; p < pieces.size() && seg_at + head.size() < chars; p++) {
+        head.append(pieces[p].ptr, std::min(pieces[p].len, chars - seg_at - head.size()));
+    }
+    if (tokenized != nullptr) {
+        *tokenized += head.size();
+    }
+    // a buffer of 0 tokens: the count comes back negated, nothing is written
+    const int32_t n = llama_tokenize(vocab, head.data(), (int32_t) head.size(), nullptr, 0, false, true);
+    return base + (n < 0 ? -n : n);
+}
+
 //
 // request
 //
@@ -1071,6 +1116,14 @@ ingest_stats ingest_get_stats() {
     auto & g = G();
     std::lock_guard<std::mutex> lk(g.stats_mtx);
     return g.stats;
+}
+
+void ingest_set_last(bool hit, uint64_t us, uint64_t allocs) {
+    auto & g = G();
+    std::lock_guard<std::mutex> lk(g.stats_mtx);
+    g.stats.last_hit    = hit ? 1 : 0;
+    g.stats.last_us     = us;
+    g.stats.last_allocs = allocs;
 }
 
 void ingest_count(uint64_t ingest_stats::*field, uint64_t n) {

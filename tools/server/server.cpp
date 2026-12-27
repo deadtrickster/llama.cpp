@@ -239,6 +239,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
             {"verify_fail",   st.verify_fail},
             {"bytes_matched", st.bytes_matched},
             {"bytes_scanned", st.bytes_scanned},
+            {"span_tokenized", st.span_tokenized},
+            {"span_direct",   st.span_direct},
+            {"last_hit",      st.last_hit},
+            {"last_us",       st.last_us},
+            {"last_allocs",   st.last_allocs},
         });
         return res;
     }));

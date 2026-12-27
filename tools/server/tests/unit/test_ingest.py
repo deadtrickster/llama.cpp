@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 import requests
@@ -151,3 +152,57 @@ def test_ingest_takes_a_body_larger_than_the_ring_on_the_full_path():
         assert _post(s, "/v1/chat/completions/input_tokens", _body(_turns(2)[-1]), "small")[0] == 200
     finally:
         s.stop()
+
+
+def _long_conversation(n_msgs=263, fill_lines=345):
+    """letibot-shaped: system, a user turn, read/result pairs, a closing user turn; about 4 MB at the defaults"""
+    fill = "the caravan crossed the desert counting wells and arguing about maps; water was rationed\n" * fill_lines
+    msgs = [{"role": "system", "content": "You are careful.\n" + fill}, {"role": "user", "content": "Find the bug"}]
+    t = 0
+    while len(msgs) < n_msgs - 1:
+        cid = f"call_{t}"
+        msgs.append({"role": "assistant", "reasoning_content": "step " * 80, "content": "",
+                     "tool_calls": [{"id": cid, "type": "function",
+                                     "function": {"name": "read", "arguments": json.dumps({"path": f"src/{t}.c"})}}]})
+        msgs.append({"role": "tool", "tool_call_id": cid, "content": f"// file {t}\n" + fill})
+        t += 1
+    msgs.append({"role": "user", "content": "and now?"})
+    return msgs
+
+
+# the full path counts the message spans from the prompt's own tokens: a span offset costs the rest of its segment, not
+# a tokenization of the prompt up to it (the last user turn of a 4 MB body is a 4 MB tokenization). The verify run
+# counts every offset the old way too and fails on any difference
+# the test models have none of the template's special tokens, so a whole-prompt tokenization is one segment: this
+# needs a vocab that has them (INGEST_VOCAB_MODEL, e.g. a Qwen3 GGUF)
+VOCAB_MODEL = os.environ.get("INGEST_VOCAB_MODEL", "")
+
+
+def _vocab_server(**kw):
+    if not VOCAB_MODEL or not os.path.exists(VOCAB_MODEL):
+        pytest.skip("INGEST_VOCAB_MODEL not set")
+    s = _server(**kw)
+    s.model_hf_repo = None
+    s.model_hf_file = None
+    s.model_file = VOCAB_MODEL
+    s.n_gpu_layer = 0
+    s.n_ctx = 4096
+    s.offline = True
+    return s
+
+
+def test_ingest_full_path_counts_spans_without_tokenizing_prefixes():
+    s = _vocab_server(ingest=True, verify=True, ring_mib=8)
+    s.start()
+    try:
+        body = _body(_long_conversation())
+        assert len(body) > 4_000_000
+        st, res = _post(s, "/v1/chat/completions/input_tokens", body, "long")
+        assert st == 200, res
+        stats = _stats(s)
+    finally:
+        s.stop()
+    assert stats["full"] == 1, stats
+    assert stats["verify_fail"] == 0, stats
+    assert stats["span_direct"] == 0, stats
+    assert stats["span_tokenized"] < len(body) // 100, stats
