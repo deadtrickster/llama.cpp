@@ -20224,6 +20224,89 @@ static bool delta_verify() {
     return v;
 }
 
+// [delta] what a delta body is refused for without rendering anything: the record, the hash, the tail, the server.
+// false with a reason is a 409 resend_full, false without one a 400 (message says why)
+bool server_routes::delta_check(const json & body, bool touch, server_delta_record_ptr & prev, std::string & reason,
+                                std::string & message) const {
+    if (!body.at("previous_response_id").is_string()) {
+        reason  = "unknown_id";
+        message = "previous_response_id must be a string";
+        return false;
+    }
+    const std::string prev_id = body.at("previous_response_id").get<std::string>();
+    prev = delta_store->get(prev_id, touch);
+    if (!prev) {
+        reason  = "unknown_id";
+        message = "no state for " + prev_id + " on this server";
+        return false;
+    }
+    const std::string hash = json_value(body, "conversation_hash", std::string());
+    if (hash != prev->body_hash) {
+        reason  = "hash_mismatch";
+        message = "conversation_hash does not match the request that produced " + prev_id;
+        return false;
+    }
+    if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
+        message = "a delta request needs the new messages in 'messages'";
+        return false;
+    }
+    if (server_delta_has_media(body.at("messages"))) {
+        reason  = "media";
+        message = "media in a delta tail is not supported";
+        return false;
+    }
+    const bool text_only_server = ctx_server.mctx == nullptr || token_cache_enabled();
+    if (!text_only_server || prev->single != params.chat_input_special) {
+        reason  = "template_unsafe";
+        message = "this server does not tokenize chat prompts as text";
+        return false;
+    }
+    return true;
+}
+
+static server_http_res_ptr delta_miss_response(const std::string & reason, const std::string & message) {
+    auto res = std::make_unique<server_http_res>();
+    res->status = 409;
+    res->headers["x-llama-delta-hit"] = "gone";
+    res->data = safe_json_to_str({{ "error", {
+        { "code",    "resend_full" },
+        { "type",    "delta_miss" },
+        { "reason",  reason },
+        { "message", message },
+    }}});
+    SRV_INF("[delta] 409 %s: %s (before the admission stream)\n", reason.c_str(), message.c_str());
+    return res;
+}
+
+// [delta] run on the body before a streaming request waits at the admission gate: once that stream has sent its 200
+// headers a refusal can only travel inside it. nullptr: go on, the handler runs as usual
+server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) const {
+    const std::string_view raw(req.body);
+    if (raw.find("\"previous_response_id\"") == std::string_view::npos) {
+        return nullptr;
+    }
+    const json body = json::parse(req.body);
+    if (!body.contains("previous_response_id") || body.at("previous_response_id").is_null()) {
+        return nullptr;
+    }
+    if (!params.delta_turns) {
+        return delta_miss_response("disabled", "this server runs with --no-delta-turns: send the whole conversation");
+    }
+    server_delta_record_ptr prev;
+    std::string reason, message;
+    if (delta_check(body, /*touch*/ false, prev, reason, message)) {
+        return nullptr;
+    }
+    if (reason.empty()) {
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response(message, ERROR_TYPE_INVALID_REQUEST);
+        res->status = json_value(err, "code", 400);
+        res->data   = safe_json_to_str({{ "error", err }});
+        return res;
+    }
+    return delta_miss_response(reason, message);
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const server_http_req & req) {
     const int64_t t_start = ggml_time_us();
 
@@ -20346,30 +20429,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
         t_render_ms = (t1 - t0) / 1000.0;
     } else {
-        if (!body.at("previous_response_id").is_string()) {
-            return miss("unknown_id", "previous_response_id must be a string");
+        server_delta_record_ptr prev;
+        std::string reason, message;
+        if (!delta_check(body, /*touch*/ true, prev, reason, message)) {
+            if (reason.empty()) {
+                auto res = create_response();
+                res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            return miss(reason, message);
         }
-        const std::string prev_id = body.at("previous_response_id").get<std::string>();
-        auto prev = delta_store->get(prev_id);
-        if (!prev) {
-            return miss("unknown_id", "no state for " + prev_id + " on this server");
-        }
-        const std::string hash = json_value(body, "conversation_hash", std::string());
-        if (hash != prev->body_hash) {
-            return miss("hash_mismatch", "conversation_hash does not match the request that produced " + prev_id);
-        }
-        if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
-            auto res = create_response();
-            res->error(format_error_response("a delta request needs the new messages in 'messages'", ERROR_TYPE_INVALID_REQUEST));
-            return res;
-        }
+        const std::string prev_id = prev->id;
         const json tail = body.at("messages");
-        if (server_delta_has_media(tail)) {
-            return miss("media", "media in a delta tail is not supported");
-        }
-        if (!text_only_server || prev->single != params.chat_input_special) {
-            return miss("template_unsafe", "this server does not tokenize chat prompts as text");
-        }
 
         json body2 = body;
         body2.erase("previous_response_id");

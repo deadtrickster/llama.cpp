@@ -222,7 +222,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy
     ctx_http.post("/completions",              ex_wrapper(routes.post_completions));
     ctx_http.post("/v1/completions",           ex_wrapper(routes.post_completions_oai));
-    ctx_http.post_ingest("/chat/completions",  ex_wrapper(routes.post_chat_completions));
+    // [delta] a delta refusal is answered before a streaming request waits at the gate, so it keeps its 409
+    const auto chat_precheck = ex_wrapper([&routes](const server_http_req & r) { return routes.precheck_chat(r); });
+    ctx_http.post_ingest("/chat/completions",  ex_wrapper(routes.post_chat_completions), chat_precheck);
     // [ingest] counters of the byte-match path, for tests and benches
     ctx_http.get ("/ingest/stats",             ex_wrapper([](const server_http_req &) {
         const ingest_stats st = ingest_get_stats();
@@ -240,7 +242,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
         });
         return res;
     }));
-    ctx_http.post_ingest("/v1/chat/completions", ex_wrapper(routes.post_chat_completions));
+    ctx_http.post_ingest("/v1/chat/completions", ex_wrapper(routes.post_chat_completions), chat_precheck);
     ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
     ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));

@@ -1207,8 +1207,19 @@ struct gate_stream {
         if (inner_res->status == 200) {
             sse_error_event(out, 400, "stream expected: the request sent Accept: text/event-stream without \"stream\": true");
         } else {
-            out += "data: ";
-            out += inner_res->data;
+            // the headers said 200 already: the error object carries the status the request would have had
+            json err;
+            try {
+                err = json::parse(inner_res->data);
+            } catch (const std::exception &) {
+                err = json();
+            }
+            if (err.is_object() && err.contains("error") && err.at("error").is_object()) {
+                err["error"]["status"] = inner_res->status;
+                out += "data: " + safe_json_to_str(err);
+            } else {
+                out += "data: " + inner_res->data;
+            }
             out += "\n\n";
         }
         return false;
@@ -1219,7 +1230,8 @@ struct gate_stream {
 // stream; `admit` is set when it was admitted at once, and the caller goes on as before
 static bool gate_or_stream(const server_http_context::handler_t & handler, const httplib::Request & req,
                            httplib::Response & res, size_t n_body, std::shared_ptr<void> & admit,
-                           const std::function<bool(std::string &)> & read_body, std::string * body, bool use_ring) {
+                           const std::function<bool(std::string &)> & read_body, std::string * body, bool use_ring,
+                           const server_http_context::handler_t * precheck) {
     int status = 0;
     if (!wants_event_stream(req) || req.is_multipart_form_data()) {
         admit = g_admit.acquire(request_class(req), n_body, req.is_connection_closed, status);
@@ -1241,6 +1253,26 @@ static bool gate_or_stream(const server_http_context::handler_t & handler, const
     } else if (!read_body(st->body)) {
         res.status = 400;
         return true;
+    }
+    // a refusal the body earns by itself is answered now, with its own status: past the headers below it could only
+    // be an event inside a 200
+    if (precheck != nullptr && *precheck) {
+        server_http_req_ptr pre = std::make_unique<server_http_req>(server_http_req{
+            get_params(req),
+            get_headers(req),
+            req.path,
+            build_query_string(req),
+            std::move(st->body),
+            {},
+            req.is_connection_closed,
+            nullptr
+        });
+        server_http_res_ptr refused = (*precheck)(*pre);
+        if (refused) {
+            process_handler_response(std::move(pre), refused, res);
+            return true;   // st goes with this scope, and its ticket with it
+        }
+        st->body = std::move(pre->body);
     }
     st->handler  = &handler;
     st->req      = &req;
@@ -1278,10 +1310,11 @@ static bool gate_or_stream(const server_http_context::handler_t & handler, const
 // the body is in hand (or, with ingest, in the slot's ring): admit, translate a form, run the handler
 static void post_body(const server_http_context::handler_t & handler, const httplib::Request & req,
                       httplib::Response & res, std::string body, std::map<std::string, uploaded_file> files,
-                      std::shared_ptr<void> admit, size_t n_body, ingest_slot * slot) {
+                      std::shared_ptr<void> admit, size_t n_body, ingest_slot * slot,
+                      const server_http_context::handler_t * precheck) {
     if (!admit && g_admit.cap > 0 && n_body >= g_admit.min_body) {
         if (slot == nullptr && files.empty()) {
-            if (gate_or_stream(handler, req, res, n_body, admit, {}, &body, /*use_ring*/ false)) {
+            if (gate_or_stream(handler, req, res, n_body, admit, {}, &body, /*use_ring*/ false, precheck)) {
                 return;
             }
         } else {
@@ -1302,13 +1335,14 @@ static void post_body(const server_http_context::handler_t & handler, const http
     process_handler_response(std::move(request), response, res);
 }
 
-void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
+void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler,
+                               const server_http_context::handler_t & precheck) const {
     handlers.emplace(path, handler);
-    auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
+    auto callback = [handler, precheck](const httplib::Request & req, httplib::Response & res) {
         // the body is taken, not copied: httplib does not read it after the handler
         std::string body = std::move(const_cast<httplib::Request &>(req).body);
         const size_t n = body.size();
-        post_body(handler, req, res, std::move(body), {}, nullptr, n, nullptr);
+        post_body(handler, req, res, std::move(body), {}, nullptr, n, nullptr, &precheck);
     };
     const std::string full_path = path_prefix + path;
     for (const auto & srv : pimpl->servers) {
@@ -1316,14 +1350,15 @@ void server_http_context::post(const std::string & path, const server_http_conte
     }
 }
 
-void server_http_context::post_ingest(const std::string & path, const server_http_context::handler_t & handler) const {
+void server_http_context::post_ingest(const std::string & path, const server_http_context::handler_t & handler,
+                                      const server_http_context::handler_t & precheck) const {
     if (!ingest_get_config().enabled) {
-        post(path, handler);
+        post(path, handler, precheck);
         return;
     }
     handlers.emplace(path, handler);
     // [ingest] the body goes from the socket into a fixed ring as it arrives, see server-ingest.h
-    auto callback = [handler](const httplib::Request & req, httplib::Response & res,
+    auto callback = [handler, precheck](const httplib::Request & req, httplib::Response & res,
                               const httplib::ContentReader & reader) {
         const std::string cl = req.get_header_value("Content-Length");
         const bool chunked = !req.get_header_value("Transfer-Encoding").empty();
@@ -1377,7 +1412,7 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
                 });
             }
             const size_t n = body.size();
-            post_body(handler, req, res, std::move(body), std::move(files), nullptr, n, nullptr);
+            post_body(handler, req, res, std::move(body), std::move(files), nullptr, n, nullptr, &precheck);
             return;
         }
 
@@ -1398,7 +1433,7 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
                 });
                 return ok && body.size() == n;
             };
-            if (gate_or_stream(handler, req, res, n, admit, read_all, nullptr, /*use_ring*/ true)) {
+            if (gate_or_stream(handler, req, res, n, admit, read_all, nullptr, /*use_ring*/ true, &precheck)) {
                 return;
             }
             if (!admit) {
@@ -1429,7 +1464,7 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
             return;
         }
         ir.finish();
-        post_body(handler, req, res, std::string(), {}, std::move(admit), n, slot);
+        post_body(handler, req, res, std::string(), {}, std::move(admit), n, slot, &precheck);
     };
     const std::string full_path = path_prefix + path;
     for (const auto & srv : pimpl->servers) {
