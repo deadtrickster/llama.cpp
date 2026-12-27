@@ -37,6 +37,9 @@ tensor-parallel GPU groups inside a layer split (`--tp-devices`).
 Builds and runs like upstream. What changed and why, with measurements:
 [docs/leti-changes.md](docs/leti-changes.md).
 
+Logit drift per model, the upstream changes and production flags that move KL and the check that our
+patches keep it at 0 with default flags: [docs/leti-kl.md](docs/leti-kl.md).
+
 ## Quick start
 
 A few options to get `llama.cpp` installed on your machine:
