@@ -274,3 +274,72 @@ def test_a_full_arena_says_not_now():
     assert not PARKED.findall(r["log"])
     assert r["i0"]["status"] == 200
     same_answer(r["b0"]["body"], ref["b0"]["body"])
+
+
+PREAMBLE = ("You are a careful assistant. Effort: 75 (range 1-100, the higher the value, the more thorough the "
+            "reasoning). Answer in one short sentence. ") * 4
+
+
+def run_burst(extra: list[str]) -> dict:
+    """the production shape of the re-take: four deep batch prefills hold the seats, then three interactive requests
+    in a burst whose shared preamble sits only on disk, so each launch first waits for a read off the loop"""
+    log = server_log_path()
+    sp = mk(log, extra)
+    sp.cache_ram = 2
+    sp.slot_save_path = take_tmpdir("seat-l2-")
+    sp.cache_tier_disk_mib = 256
+    sp.cache_group_tokens = 0
+    sp.start()
+    out: dict = {}
+    th = []
+    try:
+        # the preamble's record, pushed out of the 2 MiB RAM tier to disk by neighbours
+        complete(sp, PREAMBLE, 1, "batch", out, "warm")
+        for k in range(8):
+            complete(sp, text(f"n{k}", 25), 1, "batch", out, f"n{k}")
+        for i in range(SEATS):
+            t = threading.Thread(target=complete, args=(sp, text(f"p{i}", LONG), N_BATCH_PREDICT, "batch", out, f"b{i}"))
+            t.start()
+            th.append(t)
+        wait_seats(sp, SEATS)
+        time.sleep(3.0)
+        burst = [threading.Thread(target=complete, args=(sp, PREAMBLE + f"Question {j}: what is {j} plus {j}?", 4,
+                                                          None, out, f"i{j}")) for j in range(3)]
+        for t in burst:
+            t.start()
+        for t in burst + th:
+            t.join()
+    finally:
+        sp.stop()
+    for k, v in out.items():
+        assert v["status"] == 200, (k, v["body"])
+    out["log"] = open(log).read()
+    return out
+
+
+def test_a_park_seats_the_request_that_asked_for_it():
+    # the seat a park frees is the asker's: it is not retaken by a parked batch prefill while the asker's read
+    # completes, so each interactive request parks at most one batch prefill and is answered within one park
+    r = run_burst(["--seat-priority"])
+    assert "off the loop" in r["log"], "precondition: no interactive launch waited for a disk read"
+    parks = PARKED.findall(r["log"])
+    askers = re.findall(r"\(park \d+ of \d+\) for interactive task (\d+)", r["log"])
+    assert len(askers) == len(set(askers)), f"an interactive request parked twice: {askers}"
+    # and the seat its park emptied is not retaken by a parked batch prefill before the asker is seated
+    held: dict = {}
+    for line in r["log"].splitlines():
+        m = re.search(r"slot seat_priorit: id +(\d+) .*\) for interactive task (\d+)", line)
+        if m:
+            held[m.group(1)] = m.group(2)
+            continue
+        m = re.search(r"launch_slot_: id +\d+ \| task (\d+) \| processing task", line)
+        if m:
+            held = {k: v for k, v in held.items() if v != m.group(1)}
+            continue
+        m = re.search(r"seat_acquire: id +(\d+) \| task (\d+) \| resumed prefill", line)
+        if m:
+            assert m.group(1) not in held, f"batch {m.group(2)} retook seat {m.group(1)} emptied for {held[m.group(1)]}"
+    assert len(parks) <= 3, parks
+    first_batch = min(r[f"b{i}"]["t1"] for i in range(SEATS))
+    for j in range(3):
+        assert r[f"i{j}"]["t1"] < first_batch, f"interactive {j} waited for a batch prefill"
