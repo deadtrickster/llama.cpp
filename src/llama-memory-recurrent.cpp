@@ -1233,6 +1233,11 @@ bool llama_memory_recurrent::find_slot_impl(const llama_ubatch & ubatch, const s
             if (!rs_replay) {
                 src_cell.rs_max = 0;
             }
+            // an empty cell left outside the copied range holds no state: a src kept there would mark another cell
+            // referenced, so it cannot be the zero source, and would hand that cell's state to the next sequence
+            if (keep != nullptr && (src_id < min || src_id > max) && src_cell.is_empty()) {
+                src_cell.src = -1;
+            }
 
             // swap tails
             for (uint32_t j = 0; j < size; ++j) {
