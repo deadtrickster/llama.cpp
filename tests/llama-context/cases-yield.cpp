@@ -490,6 +490,157 @@ struct case_layer_yield_unbind : ctx_test {
     }
 };
 
+// the server's speculative step inside a pause: a decoder verifies two drafts, both are rejected (seq_rm), and a seat
+// is released, which frees low cells. The re-drafted tokens land in other cells at the same positions, so the
+// sequence keeps its cell count while its cells change. Edits made inside the pause must survive the paused decode
+struct case_layer_yield_draft_rm : ctx_test {
+    const char * name() const override { return "yield-draft-rm"; }
+
+    const char * description() const override {
+        return "drafts rejected and a seat released inside a pause, re-drafted into other cells: logits bit-identical";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const int32_t n_layer = llama_model_n_layer(mr.model);
+
+        constexpr llama_seq_id seq_dec  = 0;
+        constexpr llama_seq_id seq_pre  = 1;
+        constexpr llama_seq_id seq_free = 2;
+        constexpr llama_pos    n_free   = 4;
+        constexpr llama_pos    n_dec    = 8;
+        constexpr llama_pos    n_pre    = 64;
+        constexpr llama_pos    n_draft  = 2;
+
+        if (n_layer < 2) {
+            return case_result::skip("one layer: nothing to pause between");
+        }
+        if (arch_reserves_single_seq(mr.model)) {
+            return case_result::skip("the graph reserve takes one sequence");
+        }
+
+        const auto make = [&]() {
+            ctx_opts opts;
+            opts.n_ctx      = 1024;
+            opts.n_batch    = n_pre;
+            opts.n_ubatch   = n_pre;
+            opts.n_seq_max  = 3;
+            opts.n_rs_seq   = 4;
+            opts.kv_unified = 1;
+            return mr.ctx(opts);
+        };
+
+        // the released seat's cells first, so they are the low hole the re-drafted tokens fill
+        const auto warm = [&](llama_context * ctx) {
+            return decode_gen(ctx, n_vocab, seq_free, 0, n_free) && decode_gen(ctx, n_vocab, seq_dec, 0, n_dec);
+        };
+
+        const auto prefill = [&](llama_context * ctx) {
+            common_batch batch(ctx);
+            for (llama_pos i = 0; i < n_pre; ++i) {
+                batch.add(gen_token(n_vocab, seq_pre, i), i, seq_pre, i == n_pre - 1);
+            }
+            return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        };
+
+        // the accepted token and two drafts, then the drafts rejected and the other seat released
+        // 0 done, 1 the decode failed, 2 the memory refused the partial removal (recurrent state without rollback)
+        const auto step = [&](llama_context * ctx) {
+            common_batch batch(ctx);
+            for (llama_pos p = n_dec; p <= n_dec + n_draft; ++p) {
+                batch.add(gen_token(n_vocab, seq_dec, p), p, seq_dec, true);
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return 1;
+            }
+            llama_memory_t mem = llama_get_memory(ctx);
+            if (!llama_memory_seq_rm(mem, seq_dec, n_dec + 1, -1)) {
+                return 2;
+            }
+            return llama_memory_seq_rm(mem, seq_free, -1, -1) ? 0 : 1;
+        };
+
+        // the re-drafted tokens at the rejected positions
+        const auto redraft = [&](llama_context * ctx, std::vector<float> & out) {
+            common_batch batch(ctx);
+            for (llama_pos p = n_dec + 1; p <= n_dec + n_draft; ++p) {
+                batch.add(gen_token(n_vocab, seq_dec, p + 1000), p, seq_dec, true);
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return false;
+            }
+            return read_rows(ctx, n_vocab, false, { 0, 1 }, out);
+        };
+
+        std::vector<float> ref;
+        {
+            llama_context_ptr ctx = make();
+            if (!ctx) {
+                return case_result::fail("context init failed");
+            }
+            if (llama_get_memory(ctx.get()) == nullptr) {
+                return case_result::skip("no memory: nothing to decode beside a prefill");
+            }
+            CTX_REQUIRE(warm(ctx.get()), "reference: prompts failed");
+            CTX_REQUIRE(prefill(ctx.get()), "reference: prefill failed");
+            const int rc = step(ctx.get());
+            if (rc == 2) {
+                return case_result::skip("the memory refuses a partial removal");
+            }
+            CTX_REQUIRE(rc == 0, "reference: draft step failed");
+            CTX_REQUIRE(redraft(ctx.get(), ref), "reference: re-draft failed");
+        }
+
+        struct run_state {
+            llama_context * ctx = nullptr;
+            const std::function<int(llama_context *)> * step = nullptr;
+            int32_t n_calls = 0;
+            bool    ok      = false;
+        };
+
+        std::vector<float> got;
+        run_state st;
+        int64_t   n_yield = 0;
+        {
+            llama_context_ptr ctx = make();
+            if (!ctx) {
+                return case_result::fail("context init failed");
+            }
+            CTX_REQUIRE(warm(ctx.get()), "yield: prompts failed");
+
+            const std::function<int(llama_context *)> step_fn = step;
+            st.ctx  = ctx.get();
+            st.step = &step_fn;
+            const llama_yield_callback cb = [](void * ud) {
+                auto * s = static_cast<run_state *>(ud);
+                if (s->n_calls++ == 0) {
+                    s->ok = (*s->step)(s->ctx) == 0;
+                }
+            };
+            CTX_REQUIRE(llama_set_layer_yield(ctx.get(), 1, 32, cb, &st), "llama_set_layer_yield refused");
+            if (!llama_layer_yield_ready(ctx.get())) {
+                return case_result::skip("the context cannot pause");
+            }
+            CTX_REQUIRE(prefill(ctx.get()), "yield: prefill failed");
+            n_yield = llama_layer_yield_count(ctx.get());
+            llama_set_layer_yield(ctx.get(), 0, 0, nullptr, nullptr);
+            if (n_yield == 0) {
+                return case_result::skip("no l_out-<il> or l_last-<il> node in the graph");
+            }
+            CTX_REQUIRE(st.ok, "yield: the draft step inside the pause failed");
+            CTX_REQUIRE(redraft(ctx.get(), got), "yield: re-draft failed");
+        }
+
+        logits_diff diff;
+        CTX_REQUIRE(rows_equal(got, ref, diff),
+                "re-drafted logits differ (max diff " + std::to_string(diff.diff_max) + ", " + std::to_string(diff.n_nan) + " nan)");
+
+        TLOG_INF("%s: %s: %lld pauses, re-drafted logits bit-identical\n", __func__, name(), (long long) n_yield);
+
+        return case_result::pass();
+    }
+};
+
 } // namespace
 
 std::vector<ctx_test_ptr> make_yield_cases() {
@@ -500,5 +651,6 @@ std::vector<ctx_test_ptr> make_yield_cases() {
     res.emplace_back(new case_layer_yield(true,  false, 1, 1024, true));
     res.emplace_back(new case_layer_yield(true,  false, 1, 1024, true, 4));
     res.emplace_back(new case_layer_yield_unbind());
+    res.emplace_back(new case_layer_yield_draft_rm());
     return res;
 }
