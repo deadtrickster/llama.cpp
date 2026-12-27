@@ -3186,6 +3186,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_PIN_PREAMBLE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--expert-tap"}, "N",
+        string_format("[expert-tap] debug: read every MoE layer's expert picks of the target and log, every N decodes, "
+            "the mean distinct experts a layer by window rows (1-64). It sets an eval callback, so graphs run in "
+            "pieces, uncaptured and unfused: slow. 0 = off (default: %d)", params.expert_tap),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--expert-tap must be >= 0");
+            }
+            params.expert_tap = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_TAP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--state-buf-pool-max-mib"}, "N",
         string_format("[state-buf-pool] freed state-buffer slabs, kept mapped and mlocked for reuse, above N MiB are "
             "unmapped back to the OS on the server's periodic pass. 0 = off, the pool keeps up to "
