@@ -72,6 +72,7 @@ struct generation_params {
     bool                                  add_inference = false;
     bool                                  tool_grammar_lazy = false; // the tool grammar may be handed to the sampler lazily
     bool                                  tool_none_strip   = false; // tool_choice=none: drop tool-call blocks from the reply
+    bool                                  tool_none_reminder = false; // tool_choice=none: a latest_reminder says calls are off
     bool                                  mark_input    = true;  // whether to mark input strings in the jinja context
     common_peg_tokens                     specials;
 

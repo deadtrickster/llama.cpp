@@ -290,6 +290,7 @@ struct realtime_conversation {
         inputs.chat_template_kwargs  = chat.chat_template_kwargs;
         inputs.tool_grammar_lazy     = chat.tool_grammar_lazy;
         inputs.tool_none_strip       = chat.tool_none_strip;
+        inputs.tool_none_reminder    = chat.tool_none_reminder;
         inputs.tools                 = tools;
         return inputs;
     }

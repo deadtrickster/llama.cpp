@@ -166,6 +166,19 @@ static const char * DEEPSEEK_V4_1_MIN_TEMPLATE = R"({%- for m in messages -%}
 {%- if reasoning_effort is defined and reasoning_effort is not none -%}<｜effort={{ reasoning_effort }}｜>{%- endif -%}
 {%- if add_generation_prompt -%}<｜Assistant｜>{%- if enable_thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endif -%})";
 
+// DeepSeek V4.1 stand-in that renders latest_reminder as the real template does: the turn after the last user
+// message opens first, the reminder follows inside it
+static const char * DEEPSEEK_V4_1_REMINDER_TEMPLATE = R"({%- for m in messages -%}
+{%- if m.role == 'system' -%}<｜System｜>{{ m.content }}
+{%- elif m.role == 'user' -%}<｜User｜>{{ m.content }}
+{%- if (loop.last and add_generation_prompt) or (not loop.last and messages[loop.index0 + 1].role == 'latest_reminder') -%}<｜Assistant｜>{%- if enable_thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endif -%}
+{%- elif m.role == 'latest_reminder' -%}<｜latest_reminder｜>{{ m.content }}
+{%- elif m.role == 'assistant' -%}<｜Assistant｜></think>{{ m.content }}
+{%- for tc in m.tool_calls or [] -%}<｜DSML｜ calls><｜DSML｜ invoke name="{{ tc.function.name }}"></｜DSML｜ invoke></｜DSML｜ calls>{%- endfor -%}
+<｜end▁of▁sentence｜>
+{%- endif -%}
+{%- endfor -%})";
+
 // Inkling 2 stand-in: the real template ships in the GGUF; this keeps only the message blocks,
 // one per content part, and the tokens used for detection
 static const char * INKLING2_MIN_TEMPLATE = R"({%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>"} -%}
@@ -9744,6 +9757,54 @@ static void test_replayed_reasoning_field() {
     assert_equals(std::string("r"), msgs[1].reasoning_content);
 }
 
+static void test_deepseek_v4_1_tool_none_reminder() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string reminder =
+        "<｜latest_reminder｜>Tool calls are disabled for this reply. Do not call any tool; answer in plain text.";
+    common_chat_templates_ptr with_role(common_chat_templates_init(nullptr, DEEPSEEK_V4_1_REMINDER_TEMPLATE));
+    common_chat_templates_ptr without_role(common_chat_templates_init(nullptr, DEEPSEEK_V4_1_MIN_TEMPLATE));
+    auto apply = [&](const common_chat_templates * tmpls, bool on, common_chat_tool_choice choice, bool thinking) {
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { message_user };
+        inputs.tools                 = { get_time_tool };
+        inputs.tool_choice           = choice;
+        inputs.add_generation_prompt = true;
+        inputs.enable_thinking       = thinking;
+        inputs.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
+        inputs.tool_none_reminder    = on;
+        return common_chat_templates_apply(tmpls, inputs);
+    };
+
+    for (bool thinking : { false, true }) {
+        const auto off = apply(with_role.get(), false, COMMON_CHAT_TOOL_CHOICE_NONE, thinking);
+        const auto on  = apply(with_role.get(), true, COMMON_CHAT_TOOL_CHOICE_NONE, thinking);
+        // the reminder comes after the whole prompt without it, the parser prefix stays the same
+        assert_equals(off.prompt.str() + reminder, on.prompt.str());
+        assert_equals(off.generation_prompt, on.generation_prompt);
+        // other tool choices and templates without the role are untouched
+        assert_equals(apply(with_role.get(), false, COMMON_CHAT_TOOL_CHOICE_AUTO, thinking).prompt.str(),
+                      apply(with_role.get(), true, COMMON_CHAT_TOOL_CHOICE_AUTO, thinking).prompt.str());
+        assert_equals(apply(without_role.get(), false, COMMON_CHAT_TOOL_CHOICE_NONE, thinking).prompt.str(),
+                      apply(without_role.get(), true, COMMON_CHAT_TOOL_CHOICE_NONE, thinking).prompt.str());
+    }
+
+    // the reply after the reminder parses as plain content
+    common_chat_templates_inputs inputs;
+    inputs.messages              = { message_user };
+    inputs.tools                 = { get_time_tool };
+    inputs.tool_choice           = COMMON_CHAT_TOOL_CHOICE_NONE;
+    inputs.add_generation_prompt = true;
+    inputs.enable_thinking       = true;
+    inputs.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
+    inputs.tool_none_reminder    = true;
+    common_chat_session session(with_role.get(), nullptr, inputs, {});
+    const auto & msg = session.finish(common_chat_input(std::string("thinking</think>It is noon.")));
+    assert_equals(std::string("thinking"), msg.reasoning_content);
+    assert_equals(std::string("It is noon."), msg.content);
+    assert_equals(size_t(0), msg.tool_calls.size());
+}
+
 static void test_deepseek_v4_1_message_fields() {
     LOG_DBG("%s\n", __func__);
 
@@ -10560,6 +10621,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_thinking_retention();
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
+        test_deepseek_v4_1_tool_none_reminder();
         test_replayed_reasoning_field();
         test_inkling2_media_blocks();
         test_media_marker_marks();

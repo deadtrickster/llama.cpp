@@ -5778,6 +5778,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOL_NONE_STRIP"));
     add_opt(common_arg(
+        {"--tool-none-reminder"},
+        string_format(
+            "with tool_choice=none, add a latest_reminder message after the last message that says tool calls are "
+            "off for this reply. It renders after every kept prefix, so cached turns stay warm (default: %s). "
+            "DeepSeek V4.1 templates with a latest_reminder role only",
+            params.tool_none_reminder ? "enabled" : "disabled"
+        ),
+        [](common_params & params) {
+            params.tool_none_reminder = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOL_NONE_REMINDER"));
+    add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
         [](common_params & params, const std::string & value) {
