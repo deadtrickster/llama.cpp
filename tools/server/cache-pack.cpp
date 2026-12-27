@@ -103,9 +103,6 @@ cache_buf_pool::cache_buf_pool(size_t max_idle_bytes) : max_idle_(max_idle_bytes
         mib = (size_t) std::max(0LL, std::atoll(env));
     }
     max_out_ = mib << 20;
-    if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_OUT_WAIT_MS"); env != nullptr && *env != '\0') {
-        out_wait_ms_ = std::max(0LL, std::atoll(env));
-    }
 }
 
 cache_buf_pool::~cache_buf_pool() {
@@ -143,8 +140,11 @@ size_t cache_buf_pool::size_class(size_t n) {
     return (a + step - 1) / step * step;
 }
 
-uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
+uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
     got = 0;
+    if (not_now != nullptr) {
+        *not_now = false;
+    }
 
     if (cap == 0) {
         return nullptr;
@@ -182,18 +182,25 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
     const size_t want = size_class(cap);
 
     if (max_out_ > 0) {
-        std::unique_lock<std::mutex> lk(mtx_);
+        std::lock_guard<std::mutex> lk(mtx_);
 
         if (c_.bytes_out + want > max_out_) {
-            c_.n_waited++;
-            if (!cv_out_.wait_for(lk, std::chrono::milliseconds(out_wait_ms_),
-                                  [&] { return c_.bytes_out + want <= max_out_; })) {
-                c_.n_over++;
+            c_.n_not_now++;
+            if (not_now != nullptr) {
+                *not_now = true;
             }
+            return nullptr;
         }
+        // claimed under the lock, so two readers cannot both pass the cap
+        c_.bytes_out += want;
     }
 
     uint8_t * p = l2_aligned_alloc(want);
+
+    if (p == nullptr && max_out_ > 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        c_.bytes_out -= std::min(c_.bytes_out, want);
+    }
 
     if (p == nullptr) {
         return nullptr;
@@ -203,7 +210,9 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
         std::lock_guard<std::mutex> lk(mtx_);
 
         c_.n_alloc++;
-        c_.bytes_out += want;
+        if (max_out_ == 0) {
+            c_.bytes_out += want;
+        }
         c_.peak_out = std::max(c_.peak_out, c_.bytes_out);
     }
 
@@ -261,13 +270,19 @@ void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
     }
 }
 
+bool cache_buf_pool::wait_give_back(int64_t ms) {
+    std::unique_lock<std::mutex> lk(mtx_);
+    const size_t out = c_.bytes_out;
+    return cv_out_.wait_for(lk, std::chrono::milliseconds(ms), [&] { return c_.bytes_out < out; });
+}
+
 cache_buf_pool::counters cache_buf_pool::stats() const {
     std::lock_guard<std::mutex> lk(mtx_);
 
     return c_;
 }
 
-bool cache_group_bytes::reserve(size_t cap, cache_buf_pool * pool) {
+bool cache_group_bytes::reserve(size_t cap, cache_buf_pool * pool, bool * not_now) {
     release();
 
     if (cap == 0) {
@@ -277,7 +292,7 @@ bool cache_group_bytes::reserve(size_t cap, cache_buf_pool * pool) {
     if (pool != nullptr) {
         size_t got = 0;
 
-        ptr_ = pool->acquire(cap, got);
+        ptr_ = pool->acquire(cap, got, not_now);
 
         if (ptr_ == nullptr) {
             return false;
@@ -1995,9 +2010,13 @@ size_t cache_pack_store::read_many_impl(const std::vector<cache_group_id> & ids,
                     l2_group_dst d;
 
                     if (owned != nullptr) {
-                        if (!(*owned)[l.i].reserve((size_t) cache_pack_store::align_up(l.size), buf_pool_)) {
-                            errs[slot] = "cannot allocate " + std::to_string(cache_pack_store::align_up(l.size))
-                                       + " bytes for a group of " + l.path;
+                        bool not_now = false;
+                        if (!(*owned)[l.i].reserve((size_t) cache_pack_store::align_up(l.size), buf_pool_, &not_now)) {
+                            // [l2-ring] at the readers' cap this one-call read stops: the caller rolls back and
+                            // prefills (or, for a draft, goes without), nothing is allocated past the cap
+                            errs[slot] = not_now ? "the L2 read buffers are at their cap (LLAMA_SERVER_L2_BUF_OUT_MIB)"
+                                                 : "cannot allocate " + std::to_string(cache_pack_store::align_up(l.size))
+                                                   + " bytes for a group of " + l.path;
                             break;
                         }
 
@@ -2263,7 +2282,24 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                         buf.release();
                     }
 
-                    if (buf.capacity() >= need || buf.reserve(need, pool_)) {
+                    bool have = buf.capacity() >= need;
+                    while (!have) {
+                        bool not_now = false;
+                        have = buf.reserve(need, pool_, &not_now);
+                        if (have || !not_now) {
+                            break;
+                        }
+                        // [l2-ring] the readers' cap: this slot waits for a buffer to come back. Its installer sees
+                        // the turn not ready and yields the loop (sliced) until it is
+                        {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            if (stop_) {
+                                break;
+                            }
+                        }
+                        pool_->wait_give_back(20);
+                    }
+                    if (have) {
                         ok = l2_read_group_into(fd, direct, l.path, l.offset, l.size,
                                                 l2_group_dst{ buf.data(), buf.capacity() }, why);
                     } else {

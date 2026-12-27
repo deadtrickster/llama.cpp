@@ -109,11 +109,12 @@ public:
     // the process's pool, capped by LLAMA_SERVER_L2_BUF_POOL_MIB. Never destroyed: a store may free into it at exit
     static cache_buf_pool & shared();
 
-    // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed.
-    // A fresh allocation that would take the bytes out past LLAMA_SERVER_L2_BUF_OUT_MIB waits for readers to give
-    // buffers back, up to LLAMA_SERVER_L2_BUF_OUT_WAIT_MS, and is then made and counted: a wait without an end could
-    // stall a restore whose installer holds the loop while other streams hold the rest
-    uint8_t * acquire(size_t cap, size_t & got);
+    // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed, or "not
+    // now" (`*not_now` set) when a fresh allocation would take the bytes readers hold past LLAMA_SERVER_L2_BUF_OUT_MIB:
+    // the caller waits, yields or skips, nothing is allocated past the cap. An idle buffer is reused either way
+    uint8_t * acquire(size_t cap, size_t & got, bool * not_now = nullptr);
+    // wait up to `ms` for a give_back; false when none came
+    bool      wait_give_back(int64_t ms);
     void      give_back(uint8_t * p, size_t cap);
 
     // what a fresh allocation is rounded to: 16 steps per power of two, so a class is within 1/16 of any request
@@ -128,8 +129,7 @@ public:
         size_t   bytes_idle = 0;
         size_t   bytes_out  = 0; // held by readers now
         size_t   peak_out   = 0; // the most ever held by readers at once
-        uint64_t n_waited   = 0; // fresh allocations that waited for the out cap
-        uint64_t n_over     = 0; // fresh allocations made past the out cap after the wait
+        uint64_t n_not_now  = 0; // fresh allocations refused at the out cap
     };
 
     counters stats() const;
@@ -143,11 +143,10 @@ private:
     };
 
     mutable std::mutex      mtx_;
-    std::condition_variable cv_out_; // a give_back that brings the bytes out under the cap
+    std::condition_variable cv_out_; // a give_back, for a reader told "not now"
     std::vector<item>       idle_; // oldest first: an over-cap give_back frees from the front
     const size_t            max_idle_;
     size_t                  max_out_ = 0; // 0 = no cap
-    int64_t                 out_wait_ms_ = 1000;
     counters                c_;
 };
 
@@ -187,7 +186,7 @@ public:
 
     // room for a read of `cap` bytes, ALIGN aligned. false when the allocation failed. With a pool the buffer
     // comes from it and release() gives it back there
-    bool reserve(size_t cap, cache_buf_pool * pool = nullptr);
+    bool reserve(size_t cap, cache_buf_pool * pool = nullptr, bool * not_now = nullptr);
     // the group really holds `n` bytes: what a hash and an install are given
     void commit(size_t n) { n_ = n <= cap_ ? n : cap_; }
 

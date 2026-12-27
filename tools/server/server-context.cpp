@@ -12558,10 +12558,10 @@ private:
                 // restore read buffers: allocs should stop growing once the first restores have run
                 const auto bp = cache_buf_pool::shared().stats();
                 if (bp.n_alloc > 0) {
-                    SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB (peak %zu of a %zu MiB cap, %llu waited, %llu over) | allocs %llu, reuses %llu, frees %llu\n",
+                    SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB (peak %zu of a %zu MiB cap, %llu not now) | allocs %llu, reuses %llu, frees %llu\n",
                             bp.bytes_idle >> 20, bp.n_idle, cache_buf_pool::shared().max_idle_bytes() >> 20,
                             bp.bytes_out >> 20, bp.peak_out >> 20, cache_buf_pool::shared().max_out_bytes() >> 20,
-                            (unsigned long long) bp.n_waited, (unsigned long long) bp.n_over,
+                            (unsigned long long) bp.n_not_now,
                             (unsigned long long) bp.n_alloc, (unsigned long long) bp.n_reuse,
                             (unsigned long long) bp.n_free);
                 }
