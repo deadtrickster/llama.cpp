@@ -510,6 +510,9 @@ static llama_state_seq_flags state_flags(const common_params & params, llama_sta
 static std::atomic<int> g_actx_processing{0};
 static std::atomic<int> g_actx_deferred{0};
 static std::atomic<int> g_actx_installing{0};
+// [stall] work in flight that owes progress: seats computing (not waiting for audio) and generations off their seat
+static std::atomic<int> g_actx_running{0};
+static std::atomic<int> g_actx_suspended{0};
 
 // [stall] progress age for /health and /metrics: the last decode or slot launch. Waiting work with no progress
 // for the bound means the server cannot serve, whatever the process looks like
@@ -530,7 +533,8 @@ static int64_t health_stall_ms() {
 struct server_stall {
     bool    stalled   = false;
     int64_t age_ms    = 0;
-    int     n_waiting = 0;   // deferred tasks plus requests waiting at the HTTP admission gate
+    int     n_waiting = 0;   // deferred tasks, requests waiting at the HTTP admission gate, suspended generations
+    int     n_running = 0;   // seats computing
 };
 
 static server_stall server_stall_now() {
@@ -541,9 +545,11 @@ static server_stall server_stall_now() {
     int n_in = 0, n_wait = 0;
     size_t b_in = 0, b_wait = 0;
     server_http_admit_stats(n_in, b_in, n_wait, b_wait);
-    st.n_waiting = g_actx_deferred.load() + n_wait;
+    st.n_waiting = g_actx_deferred.load() + n_wait + g_actx_suspended.load();
+    st.n_running = g_actx_running.load();
 
-    st.stalled = health_stall_ms() > 0 && t > 0 && st.n_waiting > 0 && st.age_ms >= health_stall_ms();
+    // slow is healthy; owing work and making none is not, whether the work waits or sits on a seat
+    st.stalled = health_stall_ms() > 0 && t > 0 && st.n_waiting + st.n_running > 0 && st.age_ms >= health_stall_ms();
     return st;
 }
 
@@ -759,6 +765,15 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     return write_from_seat();
 }
 
+// [pool-drop] what the pool looked like when a move was refused. A retry before any of it changes is refused again
+struct pool_wait_mark {
+    bool     set        = false;
+    uint64_t n_release  = 0;   // seats released (a generation finished, a seat handed back)
+    size_t   cells_free = 0;
+    size_t   arena_free = 0;
+    size_t   need       = 0;   // the copy the arena refused
+};
+
 struct server_slot;
 
 // [seq] One record per live sequence (T2.3). A sequence is a llama_seq_id and the KV cells it holds; a
@@ -907,6 +922,15 @@ struct server_sequence {
     // pass is a spin, and the backoff doubles per failed attempt. 0 = no wait running
     int64_t t_next_resume_ms = 0;
 
+    // [pool-drop] its cells were dropped for a re-prefill: the resume installs nothing. A generation decodes
+    // `recompute` again and continues; a prefill starts over. `n_cells_owed` is what it holds once back
+    bool         dropped      = false;
+    llama_tokens recompute;
+    size_t       n_cells_owed = 0;
+
+    // [pool-drop] a move out of the pool was refused at this point; it is not tried again before something changed
+    pool_wait_mark move_mark;
+
     bool seated()     const { return slot != nullptr; }
     bool mid_flight() const { return task != nullptr; }
     bool offloaded()  const { return seq_id < 0; }
@@ -925,6 +949,9 @@ struct server_sequence {
         stats = {};
         n_accepted_per_pos.clear();
         n_draft_pos_attempt.clear();
+        dropped = false;
+        recompute.clear();
+        n_cells_owed = 0;
     }
 };
 
@@ -1889,8 +1916,9 @@ struct server_slot {
     // keeps the id, nothing is copied (T2.4). An idle seat moves its prompt into the record; a generating
     // seat moves the mid-flight state too, so a later seat_acquire() produces the identical continuation -
     // which is why the field list mirrors reset() exactly. Never during prefill: the prompt is only half in
-    // the KV, so that returns false and changes nothing.
-    bool seat_release() {
+    // the KV, so that returns false and changes nothing. `notify` false: the caller wakes the queue itself, once it
+    // knows the seat stays free.
+    bool seat_release(bool notify = true) {
         GGML_ASSERT(seq && seq->slot == this);
 
         // [park] a prefill can leave too: what is in the KV is the prompt's first prompt.n_tokens() tokens
@@ -1981,7 +2009,8 @@ struct server_slot {
         seq    = nullptr;
         seq_id = -1;
 
-        if (mid_flight) {
+        // without `notify` the caller is moving the sequence out of the pool and logs what became of it
+        if (mid_flight && notify) {
             if (s.in_prefill) {
                 SLT_INF(*this, "parked at %d of %d prompt tokens (sequence %d stays resident, zero copy)\n",
                         s.prompt.n_tokens(), s.task->n_tokens(), s.seq_id);
@@ -1989,14 +2018,18 @@ struct server_slot {
                 SLT_INF(*this, "suspended after %d generated tokens (sequence %d stays resident, zero copy)\n",
                         s.n_decoded_at_suspend, s.seq_id);
             }
+        }
 
+        if (mid_flight) {
             // hand the seat back WITHOUT release(): task has already moved out, and callback_on_reset() must
             // NOT run - it publishes a FINISHED generation's stats. seat_acquire() restores `stats`; the final
             // release() counts them once.
             state = SLOT_STATE_IDLE;
             t_last_used = ggml_time_us();
             reset();
-            callback_on_release(id);
+            if (notify) {
+                callback_on_release(id);
+            }
         }
 
         return true;
@@ -2004,8 +2037,9 @@ struct server_slot {
 
     // [seq] Drive `s` from this seat, the inverse of seat_release(). The seat must be idle and unbound, `s`
     // unseated and holding an id. A finished record is just re-seated (its next task goes through the normal
-    // launch); a mid-flight one resumes generating where it stopped. No KV moves.
-    void seat_acquire(server_sequence & s) {
+    // launch); a mid-flight one resumes generating where it stopped. No KV moves. `undo`: the release this
+    // reverses never left the tick, so nothing is logged and the seat keeps its seating time.
+    void seat_acquire(server_sequence & s, bool undo = false) {
         GGML_ASSERT(!seq && !is_processing());
         GGML_ASSERT(!s.seated() && !s.offloaded());
 
@@ -2021,7 +2055,7 @@ struct server_slot {
 
         // what the sequence brought to the seat, before any reuse touches it: a conversation restored with four
         // states and seated with one lost them on the way here, and nothing else says so at INFO
-        if (!prompt.checkpoints.empty()) {
+        if (!prompt.checkpoints.empty() && !undo) {
             std::string depths;
             for (const auto & c : prompt.checkpoints) {
                 depths += string_format("%s[n=%" PRId64 " task %d]", depths.empty() ? "" : " ", c->n_tokens, c->id_task);
@@ -2092,7 +2126,28 @@ struct server_slot {
         sampler_bind(*task);
 
         has_next_token = true;
-        t_seated_us    = ggml_time_us();
+        if (!undo) {
+            t_seated_us = ggml_time_us();
+        }
+
+        // [pool-drop] its cells were dropped: a generation decodes what it had again, then continues
+        if (s.dropped) {
+            s.dropped      = false;
+            s.n_cells_owed = 0;
+            if (!s.in_prefill) {
+                preempt_tokens      = std::move(s.recompute);
+                preempt_state       = SLOT_STATE_GENERATING;
+                preempt_checkpoints = std::move(prompt.checkpoints);
+                prompt.checkpoints.clear();
+                s.recompute.clear();
+                state = SLOT_STATE_PREEMPTED;
+
+                SLT_INF(*this, "resumed at %d generated tokens after %" PRId64 " ms dropped: recomputing %zu tokens "
+                        "(sequence %d)\n", s.n_decoded_at_suspend, ggml_time_ms() - s.t_suspended_ms,
+                        preempt_tokens.size(), seq_id);
+                return;
+            }
+        }
 
         if (s.in_prefill) {
             // [park] back to the prompt loop: it finds `prompt` as a prefix of the task's tokens and continues
@@ -2101,6 +2156,9 @@ struct server_slot {
             s.in_prefill = false;
             prefill_resumed = true;
 
+            if (undo) {
+                return;
+            }
             SLT_INF(*this, "resumed prefill at %d of %d prompt tokens after %" PRId64 " ms parked (sequence %d)\n",
                     prompt.n_tokens(), task->n_tokens(), ggml_time_ms() - s.t_suspended_ms, seq_id);
             return;
@@ -2108,6 +2166,9 @@ struct server_slot {
 
         state = SLOT_STATE_GENERATING;
 
+        if (undo) {
+            return;
+        }
         SLT_INF(*this, "resumed at %d generated tokens after %" PRId64 " ms suspended (sequence %d)\n",
                 s.n_decoded_at_suspend, ggml_time_ms() - s.t_suspended_ms, seq_id);
     }
@@ -2739,6 +2800,15 @@ private:
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
+
+    // [pool-drop] the "not now" answers of a full pool, for the [mem] line
+    uint64_t n_pool_move_refused = 0;   // a move out of the pool (disk, then copy) was refused
+    uint64_t n_pool_move_waited  = 0;   // a move not tried again: nothing changed since its refusal
+    uint64_t n_pool_kept         = 0;   // a victim that could not leave kept its seat
+    uint64_t n_pool_drop_prefill = 0;   // dropped for a re-prefill
+    uint64_t n_pool_drop_gen     = 0;   // dropped for a recompute
+    uint64_t n_pool_no_id        = 0;   // a launch found no sequence id
+    uint64_t no_id_release_seen  = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -5059,9 +5129,11 @@ private:
                     s.prompt.owner.c_str());
             s.prompt.owner.clear();
         }
+        // a prompt with media is written like any other: its record is cut at the tip, where tokens and positions
+        // are both known, and windowed by position
         const server_prompt & prompt = s.prompt;
         const int n = (int) prompt.tokens.size();
-        if (n <= 0 || prompt.tokens.has_media()) {
+        if (n <= 0) {
             return false;
         }
 
@@ -5114,11 +5186,15 @@ private:
             prompt_cache->poll_writes();
         }
         if (staged == 0 || !rec.written || prompt_cache->states.empty()) {
+            SRV_INF("[move] sequence %d (task %d, %d tokens): its record was not written now (%s)\n", s.seq_id,
+                    s.task->id, n, staged == 0 ? "nothing staged" : "no record");
             return false;
         }
 
         server_prompt_cache_state & st = prompt_cache->states.back();
         if ((int) st.prompt.n_tokens() != n || st.uid == 0) {
+            SRV_INF("[move] sequence %d (task %d, %d tokens): the newest entry is not its record\n", s.seq_id,
+                    s.task->id, n);
             return false;
         }
         const uint64_t uid = st.uid;
@@ -5133,6 +5209,7 @@ private:
             }
         }
         if (!landed) {
+            SRV_INF("[move] sequence %d (task %d, %d tokens): its record did not land\n", s.seq_id, s.task->id, n);
             return false;
         }
 
@@ -5197,8 +5274,7 @@ private:
         } catch (const common_state_buf_full &) {
             s.data_tgt = common_state_buf();
             s.data_dft = common_state_buf();
-            SRV_WRN("[arena] no room to copy sequence %d (%.1f MiB) now: it stays resident\n", s.seq_id,
-                    (sz_tgt + sz_dft) / 1048576.0);
+            SRV_WRN("[arena] no room to copy sequence %d (%.1f MiB) now\n", s.seq_id, (sz_tgt + sz_dft) / 1048576.0);
             return false;
         }
         llama_state_seq_get_data_ext(ctx_tgt, s.data_tgt.data(), sz_tgt, s.seq_id, state_flags(params_base));
@@ -5352,6 +5428,7 @@ private:
 
                 bytes_in  = st.spill_bytes;
                 groups_in = st.groups.size();
+                seq_cache_let_go(st);
                 return SEQ_CACHE_GROUPED;
             }
 
@@ -5371,10 +5448,21 @@ private:
             }
 
             bytes_in = s.data_tgt.size() + s.data_dft.size();
+            seq_cache_let_go(st);
             return s.data_tgt.empty() ? SEQ_CACHE_LOST : SEQ_CACHE_WHOLE;
         }
 
         return SEQ_CACHE_LOST;   // the record the write-down named is no longer in the tier
+    }
+
+    // [pool-drop] the read a resume made of its own record stays on disk; its RAM is the state arena's, which the next
+    // move out of a full pool stages in, so it goes now instead of whenever the tier's ladder gets to it
+    static void seq_cache_let_go(server_prompt_cache_state & st) {
+        if (!st.spilled() || st.writing || st.loading) {
+            return;
+        }
+        st.data     = {};
+        st.resident = false;
     }
 
     // [host-ram] the state a generation was written down to is gone - its record was released under a newer one,
@@ -5570,6 +5658,12 @@ private:
     // stays offloaded with its bytes intact and the id is left free. (T1.4)
     bool seq_restore(server_sequence & s, llama_seq_id id) {
         GGML_ASSERT(s.offloaded() && s.mid_flight());
+
+        // [pool-drop] nothing was kept to install: the seat recomputes it (seat_acquire)
+        if (s.dropped) {
+            s.seq_id = id;
+            return true;
+        }
 
         // a budget pass wrote this state down and gave its bytes back: it comes back out of the entry it named,
         // which is the record's own read and never a second sampling of anything. A read that failed while the
@@ -6469,12 +6563,16 @@ private:
         }
 
         if (allow_offload) {
-            auto cands = seq_mid_flight(/*resident_only*/ true);
-            if (!cands.empty()) {
+            // [pool-drop] a yielded generation's id, when it can leave the pool. One that cannot keeps it, and the
+            // newcomer waits for a release
+            for (auto * s : seq_mid_flight(/*resident_only*/ true)) {
+                if (s->installing || !seq_may_move(*s)) {
+                    continue;
+                }
                 // [pool-suspend] the third place a pool reason makes a copy: handing this sequence's id over
-                pool_suspend_admit(*cands.front(), "a sequence id for another conversation");
-                id = cands.front()->seq_id;
-                if (seq_move_out(*cands.front())) {
+                pool_suspend_admit(*s, "a sequence id for another conversation");
+                id = s->seq_id;
+                if (seq_try_move_out(*s)) {
                     return id;
                 }
             }
@@ -6659,17 +6757,34 @@ private:
         server_sequence * v = victim->seq;
         const int64_t t_now = ggml_time_us();
 
+        // [pool-drop] with `offload` the point is its id and cells: a victim that cannot leave the pool is not taken
+        if (offload && !seq_may_move(*v)) {
+            return nullptr;
+        }
+
         SLT_WRN(*victim, "preempted after %d generated tokens and %" PRId64 " ms on the seat: task %d %s (suspended %" PRId64 " ms)\n",
                 (int) victim->stats.n_gen, (t_now - victim->t_seated_us) / 1000,
                 waiting.task ? waiting.task->id : -1, why, ggml_time_ms() - waiting.t_suspended_ms);
 
-        if (!victim->seat_release()) {
+        const int64_t t_seated = victim->t_seated_us;
+        const int     n_gen    = (int) victim->stats.n_gen;
+        const int     id_seq   = victim->seq_id;
+        if (!victim->seat_release(/*notify*/ !offload)) {
             // a generating seat with a task always releases; if it ever does not, nothing was touched
             return nullptr;
         }
 
         if (offload) {
-            seq_move_out(*v);
+            if (!seq_try_move_out(*v)) {
+                // [pool-drop] it keeps its seat and its cells: the waiting one waits for a release
+                victim->seat_acquire(*v, /*undo*/ true);
+                victim->t_seated_us = t_seated;
+                n_pool_kept++;
+                SLT_WRN(*victim, "%s", "cannot leave the pool now: it keeps its seat\n");
+                return nullptr;
+            }
+            SLT_INF(*victim, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
+            victim->callback_on_release(victim->id);
         }
 
         SRV_DBG("%s", "__TEST_TAG_DEADLINE_PREEMPT__\n");
@@ -6736,21 +6851,189 @@ private:
         return false;
     }
 
-    // rung 1b: a yielded generation that holds cells while waiting for a seat gives them up
-    bool pool_offload_waiting() {
+    // [pool-drop] the pool as a refused move saw it
+    pool_wait_mark pool_mark_now(size_t need) const {
+        pool_wait_mark m;
+        m.set        = true;
+        m.n_release  = n_slot_release;
+        m.cells_free = pool_cells_free();
+        m.arena_free = pool_arena_free();
+        m.need       = need;
+        return m;
+    }
+
+    static size_t pool_arena_free() {
+        size_t size = 0, used = 0, n_fallback = 0;
+        common_state_buf_arena_stats(size, used, n_fallback);
+        return size == 0 ? SIZE_MAX : size - std::min(size, used);
+    }
+
+    // [pool-drop] something a refused move waits for: a seat released, cells freed, or arena room for its copy
+    bool pool_changed_since(const pool_wait_mark & m) const {
+        if (!m.set) {
+            return true;
+        }
+        const size_t arena_free = pool_arena_free();
+        return n_slot_release != m.n_release || pool_cells_free() > m.cells_free ||
+               (arena_free > m.arena_free && arena_free >= m.need);
+    }
+
+    // [pool-drop] may a move of `s` be tried now? Not again before something changed since its last refusal
+    bool seq_may_move(server_sequence & s) {
+        if (pool_changed_since(s.move_mark)) {
+            return true;
+        }
+        n_pool_move_waited++;
+        return false;
+    }
+
+    // [pool-drop] the move out of the pool, recorded when refused
+    bool seq_try_move_out(server_sequence & s) {
+        if (seq_move_out(s)) {
+            s.move_mark = {};
+            return true;
+        }
+        s.move_mark = pool_mark_now(seq_suspend_cost(s));
+        n_pool_move_refused++;
+        return false;
+    }
+
+    // [pool-drop] cells a generation needs to finish: its token budget, else the rest of its context
+    static int64_t slot_cells_to_finish(const server_slot & slot) {
+        const int64_t left_ctx = std::max<int64_t>(0, (int64_t) slot.n_ctx - slot.prompt.n_tokens());
+        const int64_t left_gen = slot.n_remaining();
+        return left_gen >= 0 ? std::min(left_gen, left_ctx) : left_ctx;
+    }
+
+    // [pool-drop] the sequence that always gets its cells, so the pool drains: the running generation that needs the
+    // fewest to finish; with none running, the prefill closest to done; with neither, the recompute closest to done
+    const server_slot * pool_protected() const {
+        const server_slot * best = nullptr;
+        int64_t best_need = INT64_MAX;
+        const auto consider = [&](const server_slot & slot, int64_t need) {
+            if (need < best_need || (need == best_need && best != nullptr && slot.t_seated_us < best->t_seated_us)) {
+                best      = &slot;
+                best_need = need;
+            }
+        };
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_GENERATING && slot.task && slot.bound()) {
+                consider(slot, slot_cells_to_finish(slot));
+            }
+        }
+        if (best != nullptr) {
+            return best;
+        }
+        for (const auto & slot : slots) {
+            if ((slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED ||
+                 slot.state == SLOT_STATE_DONE_PROMPT) && slot.task && slot.bound()) {
+                consider(slot, (int64_t) slot.task->n_tokens() - slot.prompt.n_tokens());
+            }
+        }
+        if (best != nullptr) {
+            return best;
+        }
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PREEMPTED && slot.task && slot.bound()) {
+                consider(slot, (int64_t) slot.preempt_tokens.size() - slot.prompt.n_tokens());
+            }
+        }
+        return best;
+    }
+
+    // [pool-drop] can `s` (off its seat, resident) give its cells up for a later re-prefill? A prefill starts over
+    // through the prompt loop; a generation replays text tokens only, so one with media cannot
+    bool seq_droppable(const server_sequence & s) const {
+        if (!params_base.kv_unified || s.offloaded() || s.installing || !s.mid_flight()) {
+            return false;
+        }
+        if (s.prompt.tokens.empty()) {
+            return false;
+        }
+        return s.in_prefill || !s.prompt.tokens.has_media();
+    }
+
+    // [pool-drop] the last way out of a full pool: the sequence's cells go and its id with it, nothing is copied.
+    // A prefill begins again from its first token; a generation decodes the tokens it had again, then continues
+    // from the token it sampled. It comes back only when the pool has room for all of it
+    bool seq_drop(server_sequence & s, const char * why) {
+        GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
+        if (!seq_droppable(s)) {
+            return false;
+        }
+
+        const llama_seq_id id     = s.seq_id;
+        const size_t       n_held = s.prompt.tokens.size();
+
+        seq_mem.seq_rm(id, -1, -1);
+
+        if (s.in_prefill) {
+            s.prompt.clear();
+            s.prompt.pinned_n_tokens.clear();
+            s.prompt.turn_start_n_tokens.clear();
+            s.prompt.deep_reuse = false;
+            s.wt_n_tokens       = 0;
+            s.wt_n_whole        = 0;
+            s.wt_n_recorded     = 0;
+            s.wt_ckpt_depth     = 0;
+            s.wt_pending_tokens = 0;
+            s.wt_pending_due_ms = 0;
+            s.wt_groups.clear();
+            s.wt_draft_groups.clear();
+            s.n_cells_owed = (size_t) s.task->n_tokens();
+            n_pool_drop_prefill++;
+        } else {
+            s.recompute = s.prompt.tokens.get_text_tokens();
+            s.prompt.tokens.clear();
+            s.n_cells_owed = s.recompute.size();
+            // the draft's rows are not rebuilt by the target's batch: this turn goes on without drafting
+            s.spec_off = true;
+            n_pool_drop_gen++;
+        }
+
+        s.dropped           = true;
+        s.seq_id            = -1;
+        s.cache_uid         = 0;
+        s.move_mark         = {};
+        s.n_resume_failures = 0;
+        s.t_next_resume_ms  = 0;
+
+        SRV_WRN("[pool] sequence %d dropped for a later re-prefill (task %d, %s, %zu cells freed): nothing could take "
+                "it out of the pool - %s\n", id, s.task->id, s.in_prefill ? "a prefill" : "a generation", n_held, why);
+        SRV_DBG("%s", "__TEST_TAG_POOL_DROP__\n");
+        return true;
+    }
+
+    // rung 1b: a yielded generation that holds cells while waiting for a seat gives them up. With `may_drop` (the
+    // asker is the protected sequence) one that cannot move is dropped for a re-prefill
+    bool pool_offload_waiting(bool may_drop = false) {
         if (!params_base.kv_unified) {
             return false;
         }
 
-        auto cands = seq_mid_flight(/*resident_only*/ true);
-        if (cands.empty()) {
-            return false;
+        const auto cands = seq_mid_flight(/*resident_only*/ true);
+        for (auto * s : cands) {
+            if (s->installing || !seq_may_move(*s)) {
+                continue;
+            }
+            // [pool-suspend] this rung copies a yielded generation out for another job's cells, so it is one of the
+            // places --pool-suspend-host-max-mib applies
+            pool_suspend_admit(*s, "a yielded generation giving its cells up");
+            if (seq_try_move_out(*s)) {
+                return true;
+            }
         }
-        // [pool-suspend] this rung copies a yielded generation out for another job's cells, so it is one of the
-        // places --pool-suspend-host-max-mib applies
-        pool_suspend_admit(*cands.front(), "a yielded generation giving its cells up");
-
-        return seq_move_out(*cands.front());
+        if (may_drop) {
+            for (auto * s : cands) {
+                if (s->seated() || s->offloaded()) {
+                    continue;   // a move above may have changed it
+                }
+                if (seq_drop(*s, "a yielded generation giving its cells up")) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // the cells the sequences with an id occupy: one per token under --kv-unified, where the pool is one span
@@ -6792,7 +7075,16 @@ private:
             return true;
         }
 
-        return pool_cells_held() + s.prompt.tokens.size() + pool_resume_margin() <= (size_t) llama_n_ctx(ctx_tgt);
+        return pool_cells_held() + seq_resume_cells(s) + pool_resume_margin() <= (size_t) llama_n_ctx(ctx_tgt);
+    }
+
+    // the cells a sequence holds once it is back. [pool-drop] A dropped one comes back for all of it at once, or it
+    // would be dropped again - but never for more than an empty pool holds, so one always can
+    size_t seq_resume_cells(const server_sequence & s) const {
+        const size_t n_ctx  = (size_t) llama_n_ctx(ctx_tgt);
+        const size_t margin = pool_resume_margin();
+        const size_t owed   = std::min(s.n_cells_owed, n_ctx > margin ? n_ctx - margin : 0);
+        return std::max(s.prompt.tokens.size(), owed);
     }
 
     // the processing slots with tokens pending in the batch from `off` on, with how many each
@@ -6902,7 +7194,7 @@ private:
             for (;;) {
                 if (!pool_has_room_for(s)) {
                     // [pool] the cells it needs, from the device first
-                    const size_t need = s.prompt.tokens.size() + pool_resume_margin();
+                    const size_t need = seq_resume_cells(s) + pool_resume_margin();
                     const size_t have = pool_cells_free();
                     if (need > have) {
                         pool_grow(need - have, /*urgent*/ false, "resuming a suspended generation");
@@ -6920,7 +7212,7 @@ private:
                             reach += seq_prompt(o).tokens.size();
                         }
                     }
-                    if (s.prompt.tokens.size() + 1 + slots.size() > reach) {
+                    if (seq_resume_cells(s) + 1 + slots.size() > reach) {
                         break;
                     }
                 }
@@ -7061,6 +7353,10 @@ private:
             if (!pool_may_take_runner(slot, nullptr)) {
                 continue;
             }
+            // [pool-drop] a runner whose move was refused is not taken again before something changed
+            if (slot.seq == nullptr || !pool_changed_since(slot.seq->move_mark)) {
+                continue;
+            }
             cands.push_back(&slot);
         }
         if (cands.empty()) {
@@ -7088,15 +7384,24 @@ private:
         SLT_WRN(slot, "KV pool full: suspending this running generation with a copy (%d tokens in the KV, %zu more cells needed) - %s\n",
                 slot.prompt.n_tokens(), n_more, why);
 
-        if (!slot.seat_release()) {
+        const int64_t t_seated = slot.t_seated_us;
+        const int     n_gen    = (int) slot.stats.n_gen;
+        const int     id_seq   = slot.seq_id;
+        if (!slot.seat_release(/*notify*/ false)) {
             // a generating seat with a task always releases; if it ever does not, nothing was touched
             return false;
         }
 
-        // [arena] no room to move it now: the seat is given up zero-copy, the sequence stays resident, no room made
-        if (!seq_move_out(*s)) {
+        // [pool-drop] no room to move it now: it keeps its seat and its cells, and the restore waits
+        if (!seq_try_move_out(*s)) {
+            slot.seat_acquire(*s, /*undo*/ true);
+            slot.t_seated_us = t_seated;
+            n_pool_kept++;
+            SLT_WRN(slot, "%s", "cannot leave the pool now: it keeps its seat\n");
             return false;
         }
+        SLT_INF(slot, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
+        slot.callback_on_release(slot.id);
 
         SRV_DBG("%s", "__TEST_TAG_POOL_SUSPEND_FOR_ROOM__\n");
 
@@ -7135,7 +7440,12 @@ private:
         if (pool_grow(n_more, /*urgent*/ true, why)) {
             return true;
         }
-        if (pool_offload_waiting()) {
+
+        // [pool-drop] the protected sequence always gets its cells: when nothing can move out of the pool, another
+        // sequence's cells are dropped for a re-prefill. Anyone else waits for a move or a release
+        const bool may_drop = asker != nullptr && asker == pool_protected();
+
+        if (pool_offload_waiting(may_drop)) {
             return true;
         }
         for (int pass = 0; pass < 2; ++pass) {
@@ -7150,7 +7460,9 @@ private:
         // the alternative to an empty batch.
         const bool wait_policy = params_base.pool_admit_policy == 0;
 
-        const auto pick_running = [&](bool self) -> server_slot * {
+        // `others`: any generation but the asker, whatever the policy says - the protected asker's drop rung.
+        // `movable`: only a victim whose move may succeed now (none refused since the last change)
+        const auto pick_running = [&](bool self, bool others, bool movable) -> server_slot * {
             if (no_suspend) {
                 return nullptr;
             }
@@ -7162,7 +7474,14 @@ private:
                 if (slot.task->is_parent() || slot.task->is_child()) {
                     continue;
                 }
-                if (self ? (&slot != asker) : (&slot == keep || !pool_may_take_runner(slot, asker))) {
+                if (others) {
+                    if (&slot == asker || &slot == keep || slot.prompt.tokens.has_media()) {
+                        continue;
+                    }
+                } else if (self ? (&slot != asker) : (&slot == keep || !pool_may_take_runner(slot, asker))) {
+                    continue;
+                }
+                if (movable && !pool_changed_since(slot.seq->move_mark)) {
                     continue;
                 }
                 if (!pick || slot.prompt.n_tokens() > pick->prompt.n_tokens()) {
@@ -7172,36 +7491,124 @@ private:
             return pick;
         };
 
-        server_slot * victim  = wait_policy ? nullptr : pick_running(/*self*/ false);
-        bool          parking = false;
-        if (!victim && !no_park) {
+        const auto pick_prefill = [&](bool movable) -> server_slot * {
+            if (no_park) {
+                return nullptr;
+            }
+            server_slot * pick = nullptr;
             for (auto & slot : slots) {
-                if (!pool_parkable(slot, keep, asker)) {
+                if (!pool_parkable(slot, keep, asker) || (!movable && &slot == asker)) {
                     continue;
                 }
-                if (!victim || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
-                    victim = &slot;
+                if (movable && !pool_changed_since(slot.seq->move_mark)) {
+                    continue;
+                }
+                if (!pick || slot.prompt.n_tokens() > pick->prompt.n_tokens()) {
+                    pick = &slot;
                 }
             }
+            return pick;
+        };
+
+        // the moves, in the order the policy has always taken them; a victim that cannot leave keeps its seat. The
+        // protected asker drops a victim other than itself whose move was refused
+        server_slot * victim  = wait_policy ? nullptr : pick_running(/*self*/ false, /*others*/ false, /*movable*/ true);
+        bool          parking = false;
+        if (!victim) {
+            victim  = pick_prefill(/*movable*/ true);
             parking = victim != nullptr;
         }
         if (!victim) {
-            victim = pick_running(/*self*/ true);
+            victim = pick_running(/*self*/ true, /*others*/ false, /*movable*/ true);
         }
-        if (!victim) {
+        if (victim && pool_move_victim(*victim, parking, n_more, why, may_drop && victim != asker)) {
+            return true;
+        }
+        if (!may_drop) {
             return false;
         }
 
-        return pool_move_victim(*victim, parking, n_more, why);
+        // [pool-drop] nothing could move: the protected asker takes cells from a prefill, else another generation,
+        // else a recompute in progress. They come back for a re-prefill once the pool has room for them
+        victim  = pick_prefill(/*movable*/ false);
+        parking = victim != nullptr;
+        if (!victim) {
+            victim = pick_running(/*self*/ false, /*others*/ true, /*movable*/ false);
+        }
+        if (victim) {
+            return pool_move_victim(*victim, parking, n_more, why, /*may_drop*/ true);
+        }
+        return pool_drop_recompute(asker, why);
+    }
+
+    // [pool-drop] a seat recomputing a dropped generation gives the cells it has recomputed so far back, and starts
+    // over once the pool has room for all of it. Only for the protected asker, with nothing else left to take
+    bool pool_drop_recompute(const server_slot * asker, const char * why) {
+        server_slot * victim = nullptr;
+        for (auto & slot : slots) {
+            if (&slot == asker || slot.state != SLOT_STATE_PREEMPTED || !slot.bound() || slot.prompt.n_tokens() <= 0) {
+                continue;
+            }
+            if (!victim || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                victim = &slot;
+            }
+        }
+        if (victim == nullptr) {
+            return false;
+        }
+
+        const int n_held = victim->prompt.n_tokens();
+        batch_drop_pending(*victim, 0);
+        batch_anchor_moved(*victim);
+        seq_mem.seq_rm(victim->seq_id, -1, -1);
+        victim->prompt.tokens.clear();
+        n_pool_drop_gen++;
+
+        SLT_WRN(*victim, "[pool] recompute dropped at %d of %zu tokens (%d cells freed): it starts over when the pool "
+                "has room - %s\n", n_held, victim->preempt_tokens.size(), n_held, why);
+        return true;
+    }
+
+    // the batch's compatibility anchor (lora, embeddings) must stay a seated slot with tokens in the batch
+    void batch_anchor_moved(const server_slot & slot) {
+        if (batch.slot_batched != &slot) {
+            return;
+        }
+        batch.slot_batched = nullptr;
+        for (auto & other : slots) {
+            if (&other == &slot || !other.is_processing() || !other.task) {
+                continue;
+            }
+            for (const auto & t : batch.tokens) {
+                if (t.seq_id == other.seq_id) {
+                    batch.slot_batched = &other;
+                    break;
+                }
+            }
+            if (batch.slot_batched) {
+                break;
+            }
+        }
     }
 
     // [park] the one tail that moves a computing slot's cells out with a copy, shared by both ladders so a
-    // restore frees exactly what the same request's prefill would
-    bool pool_move_victim(server_slot & slot, bool parking, size_t n_more, const char * why) {
+    // restore frees exactly what the same request's prefill would. [pool-drop] A victim that cannot leave the pool
+    // keeps its seat, unless `may_drop` lets its cells go for a re-prefill: a seat never ends up given back while
+    // its sequence still holds every cell
+    bool pool_move_victim(server_slot & slot, bool parking, size_t n_more, const char * why, bool may_drop = false) {
+        server_sequence * s = slot.seq;
+        if (s == nullptr) {
+            return false;
+        }
+        const bool may_move = seq_may_move(*s);
+        if (!may_move && !(may_drop && (parking || !slot.prompt.tokens.has_media()))) {
+            return false;
+        }
+
         // [pool-suspend] the copy this would make is what the host ceiling pays for: it writes an older one down
         // first, or takes this one over the ceiling, and never refuses - so nothing below is skipped
-        if (slot.seq != nullptr) {
-            pool_suspend_admit(*slot.seq, why);
+        if (may_move) {
+            pool_suspend_admit(*s, why);
         }
 
         // its tokens in the batch built so far were never decoded: cut the prompt back to the KV
@@ -7224,31 +7631,35 @@ private:
                     slot.prompt.n_tokens(), n_pending, n_more, why);
         }
 
-        // the batch's compatibility anchor (lora, embeddings) must stay a seated slot with tokens in the batch
-        if (batch.slot_batched == &slot) {
-            batch.slot_batched = nullptr;
-            for (auto & other : slots) {
-                if (&other == &slot || !other.is_processing() || !other.task) {
-                    continue;
-                }
-                for (const auto & t : batch.tokens) {
-                    if (t.seq_id == other.seq_id) {
-                        batch.slot_batched = &other;
-                        break;
-                    }
-                }
-                if (batch.slot_batched) {
-                    break;
-                }
-            }
-        }
+        batch_anchor_moved(slot);
 
-        server_sequence * s = slot.seq;
-        const bool released = slot.seat_release();
+        const int64_t t_seated = slot.t_seated_us;
+        const int     n_kv     = slot.prompt.n_tokens();
+        const int     n_prompt = slot.task->n_tokens();
+        const int     n_gen    = (int) slot.stats.n_gen;
+        const int     id_seq   = slot.seq_id;
+        const bool released = slot.seat_release(/*notify*/ false);
         GGML_ASSERT(released);
-        if (!seq_move_out(*s)) {
-            return false;   // [arena] parked zero-copy and still resident: no room was made
+
+        bool out = may_move && seq_try_move_out(*s);
+        if (!out && may_drop) {
+            out = seq_drop(*s, why);
         }
+        if (!out) {
+            // [pool-drop] nothing took it out of the pool: it runs on, and the asker waits for a release
+            slot.seat_acquire(*s, /*undo*/ true);
+            slot.t_seated_us = t_seated;
+            n_pool_kept++;
+            SLT_WRN(slot, "cannot leave the pool now: it keeps its seat (%s) and %s waits\n",
+                    parking ? "a prefill" : "a generation", why);
+            return false;
+        }
+        if (parking) {
+            SLT_INF(slot, "parked at %d of %d prompt tokens (sequence %d left the pool)\n", n_kv, n_prompt, id_seq);
+        } else {
+            SLT_INF(slot, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
+        }
+        slot.callback_on_release(slot.id);
 
         SRV_DBG("%s", parking ? "__TEST_TAG_POOL_PARK_PREFILL__\n" : "__TEST_TAG_POOL_SUSPEND__\n");
         return true;
@@ -7263,7 +7674,8 @@ private:
         }
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (!pool_parkable(slot, keep, asker)) {
+            // [pool-drop] a prefill whose move was refused is not parked again before something changed
+            if (!pool_parkable(slot, keep, asker) || !pool_changed_since(slot.seq->move_mark)) {
                 continue;
             }
             if (victim == nullptr || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
@@ -8064,7 +8476,12 @@ private:
                 SLT_INF(*ret, "re-seated resident sequence %d (%d tokens, zero copy)\n", ret->seq_id, ret->prompt.n_tokens());
             }
         } else if (!bound_here && seq_new_for(*ret, "new conversation") == nullptr) {
-            SLT_ERR(*ret, "%s", "no sequence id could be acquired for the task\n");
+            // [pool-drop] a normal wait while the pool is full: counted in [mem], logged once per release
+            if (n_pool_no_id++ == 0 || n_slot_release != no_id_release_seen) {
+                no_id_release_seen = n_slot_release;
+                SLT_WRN(*ret, "no sequence id could be acquired for the task: it waits for a release (%llu so far)\n",
+                        (unsigned long long) n_pool_no_id);
+            }
             return nullptr;
         }
 
@@ -11995,10 +12412,18 @@ private:
     void publish_live() {
         {
             int n_proc = 0;
+            int n_run  = 0;
             for (const auto & slot : slots) {
                 n_proc += slot.is_processing() ? 1 : 0;
+                n_run  += slot.is_processing() && !slot.audio_wait && slot.state != SLOT_STATE_WAIT_OTHER ? 1 : 0;
+            }
+            int n_susp = 0;
+            for (const auto & sq : seqs) {
+                n_susp += sq.mid_flight() && !sq.seated() ? 1 : 0;
             }
             g_actx_processing.store(n_proc);
+            g_actx_running.store(n_run);
+            g_actx_suspended.store(n_susp);
             g_actx_deferred.store((int) queue_tasks.queue_tasks_deferred_size());
             g_actx_installing.store(prompt_cache && prompt_cache->install_in_flight() ? 1 : 0);
             if (g_progress_ms.load(std::memory_order_relaxed) == 0) {
@@ -12524,6 +12949,11 @@ private:
                         (unsigned long long) n_install_lost);
                 SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu\n",
                         (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned);
+                SRV_INF("[mem] full pool: moves refused %llu, retries waiting for a change %llu, victims kept their seat "
+                        "%llu, dropped for a re-prefill %llu prefills + %llu generations, launches without an id %llu\n",
+                        (unsigned long long) n_pool_move_refused, (unsigned long long) n_pool_move_waited,
+                        (unsigned long long) n_pool_kept, (unsigned long long) n_pool_drop_prefill,
+                        (unsigned long long) n_pool_drop_gen, (unsigned long long) n_pool_no_id);
                 {
                     size_t n_fr = 0, b_fr = 0;
                     common_state_buf_fresh_stats(n_fr, b_fr);
@@ -12638,7 +13068,10 @@ private:
                 // 30 s floor, and a restore that succeeds clears it. A sequence past its deadline is never gated -
                 // RULE 1 is a guarantee on time asleep, not a suggestion
                 if (s.offloaded() && !force && s.t_next_resume_ms > ggml_time_ms()) {
-                    continue;
+                    // [pool-drop] a dropped sequence waits for cells to free, not for a clock
+                    if (!s.dropped || !pool_changed_since(s.move_mark)) {
+                        continue;
+                    }
                 }
 
                 // the seat a preemption freed for this sequence, if one was needed on the way
@@ -12683,6 +13116,9 @@ private:
                         if (may_wait) {
                             if (s.n_resume_failures++ == 0) {
                                 SRV_WRN("failed to resume a suspended generation (%d tokens in): no room in the KV pool yet, waiting\n", n_gen_at);
+                            }
+                            if (s.dropped) {
+                                s.move_mark = pool_mark_now(SIZE_MAX);
                             }
                             s.t_next_resume_ms = ggml_time_ms() + std::min<int64_t>(
                                     200LL << std::min(s.n_resume_failures, 7), 30000);
@@ -12997,6 +13433,9 @@ private:
             if (!slot.is_processing() || slot.task->type != SERVER_TASK_TYPE_TTS) {
                 return;
             }
+
+            // [stall] a TTS step decodes outside the shared batch, and is progress all the same
+            progress_mark();
 
             llama_set_embeddings(ctx_tgt, true);
 
@@ -13849,12 +14288,27 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
-                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                    int32_t n_add = std::min<int32_t>((int32_t) slot.preempt_tokens.size() - slot.prompt.n_tokens(),
+                                                      n_batch - batch.size());
+                    if (params_base.kv_unified) {
+                        // [pool-drop] a recompute that has not started waits until the pool holds all of it, unless it
+                        // is the protected sequence; every chunk is admitted like a prefill's
+                        if (slot.prompt.n_tokens() == 0 && &slot != pool_protected() &&
+                                pool_cells_free() < slot.preempt_tokens.size() + pool_resume_margin()) {
+                            return;
+                        }
+                        if (n_add <= 0 || !pool_admit(slot, n_add, "a recompute")) {
+                            return;
+                        }
+                        if (slot.state != SLOT_STATE_PREEMPTED) {
+                            return;
+                        }
+                    } else if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
 
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
-                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                    while (n_add-- > 0 && slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
                         add_ok &= batch.add(slot.seq_id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
                         slot.prompt.tokens.push_back(cur_tok);
