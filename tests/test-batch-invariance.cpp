@@ -4,13 +4,17 @@
 //   norm: row pos of RMS_NORM over N rows, against N = 1
 //   fa:   one query of FLASH_ATTN_EXT among N queries, and over n_kv cells of which only the first L are visible,
 //         against N = 1 and n_kv = L
-// GGML_BATCH_INVARIANT=1 selects the invariant kernels. Exit 1 on a mismatch, 77 without the backend.
-// --bench prints us per graph at the mm and fa shapes instead; --bench-m M sets the weight rows (default 4096).
+//   sel:  DeepSeek V4.1's selector nodes (router, indexer projections, scores, top-k, compressor sum, output head)
+// GGML_BATCH_INVARIANT=1 selects the invariant kernels; --flag instead flags only the tested node
+// (GGML_TENSOR_FLAG_BATCH_INVARIANT, as GGML_BATCH_INVARIANT_SELECTORS=1 does). Exit 1 on a mismatch, 77 without the
+// backend. --bench prints us per graph at the mm and fa shapes instead (--only sel: the selector shapes);
+// --bench-m M sets the weight rows (default 4096).
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +27,14 @@
 #include <vector>
 
 static ggml_backend_t g_backend = nullptr;
+static bool           g_flag    = false;
+
+static ggml_tensor * flagged(ggml_tensor * t) {
+    if (g_flag) {
+        t->flags |= GGML_TENSOR_FLAG_BATCH_INVARIANT;
+    }
+    return t;
+}
 
 using build_fn = std::function<ggml_tensor *(ggml_context *)>;
 using fill_fn  = std::function<void(ggml_context *)>;
@@ -40,9 +52,15 @@ static std::vector<float> run(const build_fn & build, const fill_fn & fill) {
         fprintf(stderr, "compute failed\n");
         exit(1);
     }
-    GGML_ASSERT(out->type == GGML_TYPE_F32);
+    GGML_ASSERT(out->type == GGML_TYPE_F32 || out->type == GGML_TYPE_I32);
     std::vector<float> res(ggml_nelements(out));
-    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    if (out->type == GGML_TYPE_I32) {
+        std::vector<int32_t> ids(ggml_nelements(out));
+        ggml_backend_tensor_get(out, ids.data(), 0, ggml_nbytes(out));
+        std::copy(ids.begin(), ids.end(), res.begin());
+    } else {
+        ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     return res;
@@ -122,7 +140,7 @@ static void test_mm(ggml_type type, int K, int M) {
             ggml_set_name(W, "w");
             ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
             ggml_set_name(X, "x");
-            return ggml_mul_mat(ctx, W, X);
+            return flagged(ggml_mul_mat(ctx, W, X));
         };
         if (!supported(build)) {
             printf("mm    %-28s unsupported\n", shape.c_str());
@@ -160,7 +178,7 @@ static void test_mmid(ggml_type type, int K, int M, int E, int n_used) {
             ggml_set_name(X, "x");
             ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, N);
             ggml_set_name(ids, "ids");
-            return ggml_mul_mat_id(ctx, W, X, ids);
+            return flagged(ggml_mul_mat_id(ctx, W, X, ids));
         };
         if (!supported(build)) {
             printf("mmid  %-28s unsupported\n", shape.c_str());
@@ -300,14 +318,129 @@ static void test_fa(int D, int H, int Hkv, int L) {
     }
 }
 
+// row N-1 of a per-row op over N rows of ncols, against N = 1; the other rows are random
+static void test_rows(const char * name, int ncols, const std::function<ggml_tensor *(ggml_context *, ggml_tensor *)> & op,
+                      const std::function<std::vector<float>(uint32_t, int)> & gen) {
+    const std::vector<float> x = gen(8, ncols);
+    std::vector<float> ref;
+    const std::string shape = "ncols=" + std::to_string(ncols);
+    for (int N : batch_sizes) {
+        build_fn build = [&](ggml_context * ctx) {
+            ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, N);
+            ggml_set_name(X, "x");
+            return flagged(op(ctx, X));
+        };
+        if (!supported(build)) {
+            printf("%-5s %-28s unsupported\n", name, shape.c_str());
+            return;
+        }
+        std::vector<float> out = run(build, [&](ggml_context * ctx) {
+            std::vector<float> xs = gen(700 + N, ncols*N);
+            memcpy(xs.data() + (size_t) (N - 1)*ncols, x.data(), ncols*sizeof(float));
+            set_from_f32(ggml_get_tensor(ctx, "x"), xs);
+        });
+        const int64_t w = (int64_t) out.size() / N;
+        std::vector<float> row(out.begin() + (N - 1)*w, out.begin() + N*w);
+        if (!strcmp(name, "topk")) {
+            // the set is the result, the order is unspecified
+            std::sort(row.begin(), row.end());
+        }
+        if (N == 1) {
+            ref = row;
+            continue;
+        }
+        report(name, shape, "N=" + std::to_string(N), cmp(row.data(), ref.data(), (int) w), (int) w);
+    }
+}
+
+// lightning indexer: query row N-1 among N rows over n_kv keys, as DeepSeek V4.1's scoring (128 x 32 heads)
+static void test_indexer(int D, int H, int n_kv) {
+    const std::vector<float> q_tgt = rnd((size_t) D*H, 9, 1.0f);
+    const std::vector<float> w_tgt = rnd(H, 10, 1.0f);
+    const std::vector<float> k_all = rnd((size_t) D*n_kv, 11, 1.0f);
+    std::vector<float> ref;
+    const std::string shape = "D=" + std::to_string(D) + " H=" + std::to_string(H) + " n_kv=" + std::to_string(n_kv);
+    for (int N : batch_sizes) {
+        if (N > 512) {
+            break;
+        }
+        build_fn build = [&](ggml_context * ctx) {
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, N, 1);
+            ggml_set_name(q, "q");
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, 1, n_kv, 1);
+            ggml_set_name(k, "k");
+            ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, H, N, 1, 1);
+            ggml_set_name(w, "w");
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, N, 1, 1);
+            ggml_set_name(m, "m");
+            return flagged(ggml_lightning_indexer(ctx, q, k, w, m));
+        };
+        if (!supported(build)) {
+            printf("idx   %-28s unsupported\n", shape.c_str());
+            return;
+        }
+        std::vector<float> out = run(build, [&](ggml_context * ctx) {
+            std::vector<float> q = rnd((size_t) D*H*N, 800 + N, 1.0f);
+            memcpy(q.data() + (size_t) (N - 1)*D*H, q_tgt.data(), (size_t) D*H*sizeof(float));
+            set_from_f32(ggml_get_tensor(ctx, "q"), q);
+            std::vector<float> w = rnd((size_t) H*N, 900 + N, 1.0f);
+            memcpy(w.data() + (size_t) (N - 1)*H, w_tgt.data(), H*sizeof(float));
+            set_from_f32(ggml_get_tensor(ctx, "w"), w);
+            set_from_f32(ggml_get_tensor(ctx, "k"), k_all);
+            std::vector<ggml_fp16_t> m((size_t) n_kv*N, ggml_fp32_to_fp16(0.0f));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), m.data(), 0, m.size()*sizeof(ggml_fp16_t));
+        });
+        const float * row = out.data() + (size_t) (N - 1)*n_kv;
+        if (N == 1) {
+            ref.assign(row, row + n_kv);
+            continue;
+        }
+        report("idx", shape, "N=" + std::to_string(N), cmp(row, ref.data(), n_kv), n_kv);
+    }
+}
+
+// DeepSeek V4.1 Flash selector shapes (hidden 5120): the nodes GGML_BATCH_INVARIANT_SELECTORS=1 flags
+static void test_selectors() {
+    test_mm(GGML_TYPE_F32,  5120, 384);   // router ffn_gate_inp
+    test_mm(GGML_TYPE_Q8_0, 5120, 1280);  // attn_q_a, feeds the indexer query
+    test_mm(GGML_TYPE_BF16, 1280, 4096);  // indexer.attn_q_b
+    test_mm(GGML_TYPE_BF16, 5120, 32);    // indexer.proj
+    test_mm(GGML_TYPE_BF16, 5120, 512);   // attn_compressor_kv / _gate
+    test_mm(GGML_TYPE_BF16, 512, 128);    // indexer.attn_k
+    test_mm(GGML_TYPE_Q6_K, 5120, 16384); // output head (129280 rows in the model)
+    test_indexer(128, 32, 4096);
+    // scores with ties: a coarse grid, so the k-th value is shared by several columns
+    const auto ties = [](uint32_t seed, int n) {
+        std::vector<float> v = rnd(n, seed, 64.0f);
+        for (float & x : v) {
+            x = std::floor(x);
+        }
+        return v;
+    };
+    for (int ncols : { 512, 9472 }) {
+        test_rows("topk", ncols, [](ggml_context * ctx, ggml_tensor * x) {
+            return ggml_top_k(ctx, x, 128);
+        }, ties);
+    }
+    const auto plain = [](uint32_t seed, int n) {
+        return rnd(n, seed, 1.0f);
+    };
+    // the compressor sums ratio values per channel: 4 (CSA) and 128 (HCA)
+    for (int ncols : { 4, 128 }) {
+        test_rows("sumr", ncols, [](ggml_context * ctx, ggml_tensor * x) {
+            return ggml_sum_rows(ctx, x);
+        }, plain);
+    }
+}
+
 static void bench_mm(ggml_type type, int K, int M) {
-    for (int N : { 1, 8, 32, 128, 512, 2048 }) {
+    for (int N : { 1, 4, 8, 16, 32, 128, 512, 2048 }) {
         ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx = ggml_init(ip);
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_tensor * W = ggml_new_tensor_2d(ctx, type, K, M);
         ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
-        ggml_tensor * out = ggml_mul_mat(ctx, W, X);
+        ggml_tensor * out = flagged(ggml_mul_mat(ctx, W, X));
         if (!ggml_backend_supports_op(g_backend, out)) {
             ggml_free(ctx);
             return;
@@ -380,6 +513,8 @@ int main(int argc, char ** argv) {
             bench = true;
         } else if (!strcmp(argv[i], "--bench-m") && i + 1 < argc) {
             bench_m = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--flag")) {
+            g_flag = true;
         } else if (!strcmp(argv[i], "--only") && i + 1 < argc) {
             only = argv[++i];
         } else {
@@ -398,11 +533,23 @@ int main(int argc, char ** argv) {
     }
     g_backend = ggml_backend_dev_init(dev, nullptr);
     const char * bi = getenv("GGML_BATCH_INVARIANT");
-    printf("device %s, GGML_BATCH_INVARIANT=%s\n", ggml_backend_dev_name(dev), bi ? bi : "(unset)");
+    printf("device %s, GGML_BATCH_INVARIANT=%s, node flag %s\n", ggml_backend_dev_name(dev), bi ? bi : "(unset)",
+           g_flag ? "on" : "off");
 
     // DeepSeek V4.1 Flash: hidden 4096, attention output and shared expert shapes; the expert weights are Q2_K/IQ2/Q8_0
     const ggml_type mm_types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K, GGML_TYPE_Q6_K, GGML_TYPE_BF16, GGML_TYPE_F16 };
     if (bench) {
+        if (only == "sel") {
+            // decode and verify widths dominate; N=2048 is a prefill ubatch
+            bench_mm(GGML_TYPE_F32,  5120, 384);
+            bench_mm(GGML_TYPE_Q8_0, 5120, 1280);
+            bench_mm(GGML_TYPE_BF16, 1280, 4096);
+            bench_mm(GGML_TYPE_BF16, 5120, 32);
+            bench_mm(GGML_TYPE_BF16, 5120, 512);
+            bench_mm(GGML_TYPE_Q6_K, 5120, 129280);
+            ggml_backend_free(g_backend);
+            return 0;
+        }
         if (only.empty() || only == "mm") {
             for (ggml_type t : mm_types) {
                 bench_mm(t, 4096, bench_m);
@@ -427,6 +574,9 @@ int main(int argc, char ** argv) {
         for (ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_Q8_0 }) {
             test_mmid(t, 4096, 1024, 32, 4);
         }
+    }
+    if (only.empty() || only == "sel") {
+        test_selectors();
     }
     if (only.empty() || only == "fa") {
         test_fa(128, 8, 2, 1000);
