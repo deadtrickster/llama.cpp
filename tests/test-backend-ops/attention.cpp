@@ -1044,6 +1044,77 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_LIGHTNING_INDEXER with per-row key blocks (ggml_lightning_indexer_ids)
+struct test_lightning_indexer_ids : public test_case {
+    const int64_t nh;  // num indexer heads
+    const int64_t kv;  // kv size
+    const int64_t nb;  // batch size
+    const int64_t ns;  // num streams
+    const int64_t nid; // blocks per row
+    const int     bs;  // block size
+    const ggml_type type_K;
+
+    std::string vars() override {
+        return VARS_TO_STR7(nh, kv, nb, ns, nid, bs, type_K);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_lightning_indexer_ids(int64_t nh = 32, int64_t kv = 300, int64_t nb = 4, int64_t ns = 1, int64_t nid = 16, int bs = 8,
+            ggml_type type_K = GGML_TYPE_F16)
+        : nh(nh), kv(kv), nb(nb), ns(ns), nid(nid), bs(bs), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, nh, nb, ns);
+        ggml_set_param(q);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, 128, 1, kv, ns);
+        ggml_set_param(k);
+        ggml_set_name(k, "k");
+
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
+        ggml_set_param(w);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * ids = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, nid, nb, 1, ns);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * out = ggml_lightning_indexer_ids(ctx, q, k, w, m, ids, bs);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+        // distinct blocks per row, ascending; the last block may run past kv and a few ids are past it
+        const int64_t nblk = (kv + bs - 1) / bs;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "ids") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::vector<int32_t> all(nblk + 2);
+                std::iota(all.begin(), all.end(), 0);
+                for (int64_t r = 0; r < nb*ns; r++) {
+                    std::shuffle(all.begin(), all.end(), rng);
+                    std::sort(all.begin(), all.begin() + nid);
+                    std::copy(all.begin(), all.begin() + nid, data.begin() + r*nid);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_LIM_MASK
 struct test_lim_mask : public test_case {
     const ggml_type type;
@@ -2443,6 +2514,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    // per-row key blocks: the one-row kernels (mma, vec), ids past the keys score -inf
+    for (int64_t nh : { 4, 32, 64 }) {
+        for (auto [nb, ns] : { std::pair{1, 1}, std::pair{4, 2}, std::pair{70, 1} }) {
+            for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+                test_cases.emplace_back(new test_lightning_indexer_ids(nh, 301, nb, ns, 16, 8, type_K));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_lightning_indexer_ids(32, 300, 4, 1, 40, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_ids(32, 20001, 4, 2, 2048, 8, GGML_TYPE_F16));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

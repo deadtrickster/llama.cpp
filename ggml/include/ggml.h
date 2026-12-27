@@ -2574,6 +2574,22 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // the indexer over a list of key blocks per query row
+    //
+    // ids:     [n_ids,      n_batch,    1,       ne3 ] !! i32 !! blocks of block_size rows of k (and columns of mask)
+    // res:     [n_ids*block_size, n_batch, 1,    ne3 ]
+    //
+    // res[j, t, s] is ggml_lightning_indexer's res[ids[j/block_size, t, s]*block_size + j%block_size, t, s];
+    // a row outside [0, n_kv) scores -inf
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_ids(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * ids,
+            int                   block_size);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

@@ -1087,12 +1087,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     auto handle_lightning_indexer = [&](
             const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
-        // query rows split (ggml_meta_shard): q by rows (axis 2), weights and mask by rows (axis 1), keys mirrored
+        // query rows split (ggml_meta_shard): q by rows (axis 2), weights, mask and per-row key ids by rows (axis 1), keys mirrored
+        const bool has_ids = tensor->src[4] != nullptr;
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
-                src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1) {
+                src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1 &&
+                (!has_ids || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1)) {
             return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
         }
-        for (size_t i = 0; i < 4; i++) {
+        for (size_t i = 0; i < (has_ids ? 5u : 4u); i++) {
             GGML_ASSERT(src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};

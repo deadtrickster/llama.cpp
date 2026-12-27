@@ -6743,12 +6743,14 @@ struct ggml_tensor * ggml_gated_delta_net(
 
 // ggml_lightning_indexer
 
-struct ggml_tensor * ggml_lightning_indexer(
+static struct ggml_tensor * ggml_lightning_indexer_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
         struct ggml_tensor  * weights,
-        struct ggml_tensor  * mask) {
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * ids,
+        int                   block_size) {
 
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
@@ -6764,8 +6766,16 @@ struct ggml_tensor * ggml_lightning_indexer(
     GGML_ASSERT(      q->ne[3] == k->ne[3]);
     GGML_ASSERT(      k->ne[3] == weights->ne[3]);
     GGML_ASSERT(weights->ne[3] % mask->ne[3] == 0);
+    if (ids) {
+        GGML_ASSERT(ids->type  == GGML_TYPE_I32);
+        GGML_ASSERT(ids->ne[1] == q->ne[2]);
+        GGML_ASSERT(ids->ne[2] == 1);
+        GGML_ASSERT(ids->ne[3] == q->ne[3]);
+        GGML_ASSERT(ids->nb[0] == sizeof(int32_t));
+        GGML_ASSERT(block_size >= 1);
+    }
 
-    int64_t ne[4] = { k->ne[2], q->ne[2], 1, q->ne[3] };
+    int64_t ne[4] = { ids ? ids->ne[0]*block_size : k->ne[2], q->ne[2], 1, q->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op   = GGML_OP_LIGHTNING_INDEXER;
@@ -6773,8 +6783,30 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+    result->src[4] = ids;
+    ggml_set_op_params_i32(result, 0, ids ? block_size : 1);
 
     return result;
+}
+
+struct ggml_tensor * ggml_lightning_indexer(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask) {
+    return ggml_lightning_indexer_impl(ctx, q, k, weights, mask, NULL, 1);
+}
+
+struct ggml_tensor * ggml_lightning_indexer_ids(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * ids,
+        int                   block_size) {
+    return ggml_lightning_indexer_impl(ctx, q, k, weights, mask, ids, block_size);
 }
 
 // ggml_dsv4_hc_comb

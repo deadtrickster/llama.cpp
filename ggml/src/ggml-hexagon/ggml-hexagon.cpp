@@ -3314,6 +3314,11 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
         return false;
     }
 
+    // the indexer with per-row key ids (ggml_lightning_indexer_ids)
+    if (op->op == GGML_OP_LIGHTNING_INDEXER && op->src[4] != nullptr) {
+        return false;
+    }
+
     // src_scale(op, 1) is an activation quantization hint for quantized-activation backends, ignored for F32/F16 activations
     bool supp = false;
     if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {

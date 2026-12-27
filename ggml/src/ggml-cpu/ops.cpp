@@ -13542,6 +13542,7 @@ void ggml_compute_forward_lightning_indexer(
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
+    const ggml_tensor * r = dst->src[4]; // optional row ids per query
 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
@@ -13574,7 +13575,8 @@ void ggml_compute_forward_lightning_indexer(
     ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
     GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
 
-    const int nr  = n_kv;
+    const int bs  = r ? ggml_get_op_params_i32(dst, 0) : 1;
+    const int nr  = r ? (int) r->ne[0]*bs : n_kv;
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -13593,7 +13595,13 @@ void ggml_compute_forward_lightning_indexer(
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
-            for (int ik = ir0; ik < ir1; ++ik) {
+            const int32_t * r_row = r ? (const int32_t *) ((const char *) r->data + t*r->nb[1] + s*r->nb[3]) : nullptr;
+            for (int ir = ir0; ir < ir1; ++ir) {
+                const int64_t ik = r_row ? (int64_t) r_row[ir/bs]*bs + ir%bs : ir;
+                if (ik < 0 || ik >= n_kv) {
+                    dst_row[ir] = -INFINITY;
+                    continue;
+                }
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
@@ -13610,7 +13618,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ir] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
         }
     }
