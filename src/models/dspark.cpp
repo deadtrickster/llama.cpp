@@ -232,6 +232,39 @@ static bool dspark_greedy_conf() {
     return v;
 }
 
+// [draft-dtoh] LLAMA_DSPARK_DRAFT_DTOH=1: a draft without the Markov context returns [conf, ids, logits] of each row's
+// top DSPARK_DTOH_TOP_K in h_nextn and no logits, so the host reads one copy. common/speculative.cpp reads the same env
+static bool dspark_draft_dtoh() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_DSPARK_DRAFT_DTOH");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return v;
+}
+
+// the draft sampler's top-k in common/speculative.cpp
+static constexpr int64_t DSPARK_DTOH_TOP_K = 10;
+
+// [conf, top-k ids, top-k logits] per row of logits [n_vocab, n_tok] into h_nextn; drops the logits output
+static void dspark_dtoh_pack(llm_graph_context & g, ggml_tensor * logits, ggml_tensor * conf) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t n_vocab = logits->ne[0];
+    const int64_t n_tok   = logits->ne[1];
+    const int64_t n_embd  = g.hparams.n_embd;
+    const int64_t k       = std::min(DSPARK_DTOH_TOP_K, n_vocab);
+    GGML_ASSERT(1 + 2*k <= n_embd);
+    ggml_tensor * ids  = ggml_top_k(ctx0, logits, k); // [k, n_tok]
+    ggml_tensor * vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, logits, 1, n_vocab, n_tok), ids), k, n_tok);
+    if (conf == nullptr) {
+        conf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tok), 1.0f);
+    }
+    ggml_tensor * row = ggml_concat(ctx0, ggml_concat(ctx0, conf, ggml_cast(ctx0, ids, GGML_TYPE_F32), 0), vals, 0);
+    row = ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
+    g.res->t_h_nextn = row;
+    g.res->t_logits  = nullptr;
+    ggml_build_forward_expand(g.gf, row);
+}
+
 // true when every draft row of the ubatch draws at 1/temp 0, i.e. argmax (the anchor rows hold f_rnn)
 static bool dspark_draws_greedy(const llama_ubatch & ubatch, int64_t n_embd_state) {
     const int64_t n_blocks = ubatch.n_seqs_unq;
@@ -300,6 +333,10 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     // runtime tokens per block in this ubatch (anchor + drafted positions), bounded by training block_size
     const int64_t block_drafts = n_tok / n_blocks;
     if (block_drafts > block_size) {
+        // no Markov bias here, but a draft-dtoh host still reads packed rows: pack the plain logits
+        if (!rnn_state && dspark_draft_dtoh()) {
+            dspark_dtoh_pack(g, base, nullptr);
+        }
         return;
     }
 
@@ -499,11 +536,19 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
     out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
 
+    ggml_tensor * conf = nullptr;
     if (has_conf) {
-        ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
+        conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
         conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
         conf = ggml_reshape_2d(ctx0, conf, 1, n_tok);
+    }
 
+    if (!rnn_state && dspark_draft_dtoh()) {
+        dspark_dtoh_pack(g, out, conf);
+        return;
+    }
+
+    if (has_conf) {
         // note: broadcast the [1, n_tok] confidences to n_embd-wide rows to be able to reuse `llama_get_embeddings_nextn`
         conf = ggml_repeat(ctx0, conf, res->t_embd);
         res->t_h_nextn = conf;
