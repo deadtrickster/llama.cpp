@@ -4379,6 +4379,7 @@ private:
                 /* json_schema           */ params_base.sampling.json_schema
             };
             chat_params.tool_none_strip = params_base.tool_none_strip;
+            chat_params.tool_none_reminder = params_base.tool_none_reminder;
             chat_params.prompt_hints    = params_base.prompt_hints;
 
             {

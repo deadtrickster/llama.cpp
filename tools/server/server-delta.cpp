@@ -239,6 +239,9 @@ std::string server_delta_params_key(const common_chat_templates_inputs & in) {
     add(in.force_pure_content ? "1" : "0");
     add(in.tool_grammar_lazy ? "1" : "0");
     add(in.tool_none_strip ? "1" : "0");
+    if (in.tool_none_reminder) {
+        add("tool_none_reminder");
+    }
     add(in.add_bos ? "1" : "0");
     add(in.add_eos ? "1" : "0");
     for (const auto & [k, v] : in.chat_template_kwargs) {
