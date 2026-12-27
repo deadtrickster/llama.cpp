@@ -620,6 +620,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // Batch invariant: every quantized weight runs on MMQ whatever ne11; the vector and few-row kernels reduce
+    // in another order. MMQ then tiles without stream-k, see launch_mul_mat_q_impl.
+    if (ggml_cuda_batch_invariant() && ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne11, 0)) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+        return scale_fold;
+    }
+
     // GGML_HIP_SKINNY_SPLIT=<MiB>: a 9-32 column MUL_MAT over a weight of at most MiB runs as column chunks of <= 8 on
     // the vector kernels. A batched verify of several streams lands here; the GEMM paths price these small weights at
     // a few dozen GB/s, three vector passes over a few MB cost less
