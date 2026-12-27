@@ -8,12 +8,14 @@
 #include "chat.h"
 
 #include <functional>
+#include <deque>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 struct server_delta_record {
     std::string id;
@@ -65,13 +67,27 @@ struct server_delta_store {
     size_t size() const;
     size_t bytes_held() const;
 
+    // the id left this store under its byte budget (the last 64k evictions are remembered)
+    bool was_evicted(const std::string & id) const;
+
   private:
+    void note_evicted(const std::string & id);
+    std::deque<std::string>         evicted_order;
+    std::unordered_set<std::string> evicted;
+
     mutable std::mutex mtx;
     std::list<server_delta_record_ptr> lru;
     std::unordered_map<std::string, std::list<server_delta_record_ptr>::iterator> map;
     size_t bytes  = 0;
     size_t budget = 0;
 };
+
+// [delta] response ids carry where they were made: 6 chars of this backend (host and port), 6 of this process, 20
+// random, after "chatcmpl-". An unknown id is then told apart: another backend's, an earlier process's, or ours
+std::string server_delta_new_id(const std::string & backend);
+
+// why the store holds no record for `id`: evicted, restarted, other_backend or never_seen
+std::string server_delta_unknown_cause(const server_delta_store & store, const std::string & id, const std::string & backend);
 
 // one past the last byte of the last element of the top-level array `key` of a JSON object, npos when there is none
 size_t server_delta_array_end(std::string_view body, const char * key = "messages");

@@ -267,6 +267,11 @@ uint64_t      ingest_slot_lease(ingest_slot * s);
 // the conversation for a key, found or recycled (LRU), returned locked
 ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mutex> & lock);
 
+// [delta] a full body under this key would take the byte-prefix path: the previous turn's bytes are kept for it
+bool ingest_conv_holds(const std::string & key);
+// the same for a conversation whose lock the caller holds
+bool ingest_conv_ready(const ingest_conv & c);
+
 // chunk hashes and message ends of the request's body, kept for the next turn
 void ingest_commit_bytes(ingest_request & r);
 

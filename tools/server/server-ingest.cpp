@@ -1037,6 +1037,36 @@ ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mu
     return nullptr;
 }
 
+bool ingest_conv_holds(const std::string & key) {
+    auto & g = G();
+    if (key.empty() || g.convs.empty()) {
+        return false;
+    }
+    ingest_conv * found = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g.conv_mtx);
+        for (auto & c : g.convs) {
+            if (c->key == key) {
+                found = c.get();
+                break;
+            }
+        }
+    }
+    if (found == nullptr) {
+        return false;
+    }
+    // a request reading it holds the lock for as long as its body is parsed: it is not waited for
+    std::unique_lock<std::mutex> lk(found->mtx, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        return false;
+    }
+    return found->key == key && found->valid && !found->disabled && !found->chunks.empty();
+}
+
+bool ingest_conv_ready(const ingest_conv & c) {
+    return c.valid && !c.disabled && !c.chunks.empty();
+}
+
 ingest_stats ingest_get_stats() {
     auto & g = G();
     std::lock_guard<std::mutex> lk(g.stats_mtx);

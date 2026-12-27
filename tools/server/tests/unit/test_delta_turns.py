@@ -100,6 +100,7 @@ class Conversation:
         self.prev_id = None
         self.prev_hash = None
         self.last = None
+        self.headers: dict | None = None
 
     def turn(self, delta: bool = True, extra: dict | None = None) -> requests.Response:
         if delta and self.prev_id is not None:
@@ -108,7 +109,7 @@ class Conversation:
             # the delta fields are volatile: after the messages. The hash of this body is what the next turn sends
         else:
             b, h = body_bytes(self.history, extra)
-        res = post(self.server, b)
+        res = post(self.server, b, self.headers)
         self.last = res
         if res.status_code == 200:
             body = res.json()
@@ -546,3 +547,61 @@ def test_one_id_continued_by_two_branches(tmp_path, concurrent):
     st = state_of(branch(server, base, [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "third"}]))
     assert st["hit"] in ("seat", "ram"), st
     server.stop()
+
+
+def test_unknown_id_says_why(tmp_path):
+    """an unknown id's 409 names its cause, and whether the full body will start from the previous turn's bytes"""
+    b, _ = body_bytes([{"role": "user", "content": "hi"}], None, previous_response_id="chatcmpl-nope",
+                      conversation_hash="0")
+
+    server = make_server(tmp_path / "one", disk=True, extra_env={"LLAMA_DELTA_TURNS_BYTES": "1"})
+    server.start()
+    try:
+        assert error_of(post(server, b))["cause"] == "never_seen"
+
+        # the store keeps one record: B's turn evicts A's
+        a = Conversation(server, "A")
+        a.headers = {"X-Session-Id": "sess-a"}
+        state_of(a.turn())
+        bconv = Conversation(server, "B")
+        state_of(bconv.turn())
+        a.add_user("Continue the story.")
+        err = error_of(a.turn())
+        assert err["reason"] == "unknown_id" and err["cause"] == "evicted", err
+        assert err["full_hits_prefix"] is True, err
+
+        # a session the ingest path holds nothing for
+        c = Conversation(server, "C")
+        c.prev_id, c.prev_hash, c.sent = a.prev_id, a.prev_hash, len(c.history)
+        c.headers = {"X-Session-Id": "sess-nobody"}
+        c.add_user("More.")
+        err = error_of(c.turn())
+        assert err["full_hits_prefix"] is False, err
+
+        # another backend's id
+        other = make_server(tmp_path / "two", disk=True)
+        other.start()
+        try:
+            d = Conversation(other, "D")
+            state_of(d.turn())
+            d.server = server
+            d.add_user("Continue.")
+            assert error_of(d.turn())["cause"] == "other_backend"
+        finally:
+            other.stop()
+
+        # an earlier process of this backend: the same host and port
+        e = Conversation(server, "E")
+        state_of(e.turn())
+        port = server.server_port
+        server.stop()
+        import utils as _u
+        _u._PORTS_TAKEN.add(port)
+        server.server_port = port
+        server._port_claimed = True
+        server.start()
+        e.add_user("Continue.")
+        assert error_of(e.turn())["cause"] == "restarted"
+    finally:
+        server.stop()
+

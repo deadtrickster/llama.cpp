@@ -50,6 +50,7 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <malloc.h>
 #include <unistd.h>
+#include <strings.h>
 #endif
 #include <exception>
 #include <memory>
@@ -17375,7 +17376,17 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
-    delta_store = std::make_unique<server_delta_store>((size_t) std::max(1, params.delta_turns_mib) << 20);
+    // LLAMA_DELTA_TURNS_BYTES: test hook, a budget below a MiB so a test can watch records leave
+    const char * delta_bytes = getenv("LLAMA_DELTA_TURNS_BYTES");
+    delta_store = std::make_unique<server_delta_store>(delta_bytes != nullptr ? (size_t) std::max(1ll, atoll(delta_bytes))
+                                                                               : (size_t) std::max(1, params.delta_turns_mib) << 20);
+    {
+        char host[256] = {};
+        if (gethostname(host, sizeof(host) - 1) != 0) {
+            host[0] = 0;
+        }
+        delta_backend = std::string(host) + ":" + std::to_string(params.port);
+    }
     init_routes();
     server_http_set_queue_waiting([this]() { return queue_tasks.n_waiting(); });
 
@@ -19501,8 +19512,8 @@ static bool delta_verify() {
 
 // [delta] what a delta body is refused for without rendering anything: the record, the hash, the tail, the server.
 // false with a reason is a 409 resend_full, false without one a 400 (message says why)
-bool server_routes::delta_check(const json & body, bool touch, server_delta_record_ptr & prev, std::string & reason,
-                                std::string & message) const {
+bool server_routes::delta_check(const server_http_req & req, const json & body, bool touch, server_delta_record_ptr & prev,
+                                std::string & reason, std::string & message, json & extra) const {
     if (!body.at("previous_response_id").is_string()) {
         reason  = "unknown_id";
         message = "previous_response_id must be a string";
@@ -19513,6 +19524,18 @@ bool server_routes::delta_check(const json & body, bool touch, server_delta_reco
     if (!prev) {
         reason  = "unknown_id";
         message = "no state for " + prev_id + " on this server";
+        // why, and whether the full body that follows would still start from the previous turn's bytes
+        std::string key;
+        for (const auto & [k, v] : req.headers) {
+            if (k.size() == 12 && strcasecmp(k.c_str(), "x-session-id") == 0) {
+                key = v;
+            }
+        }
+        extra["cause"]            = server_delta_unknown_cause(*delta_store, prev_id, delta_backend);
+        // this request's own conversation is locked by it while the handler runs
+        const ingest_conv * own = req.ingest != nullptr && req.ingest->req.conv_lock.owns_lock() ? req.ingest->req.conv : nullptr;
+        extra["full_hits_prefix"] = ingest_get_config().enabled &&
+                                    (own != nullptr ? ingest_conv_ready(*own) : ingest_conv_holds(key));
         return false;
     }
     const std::string hash = json_value(body, "conversation_hash", std::string());
@@ -19539,16 +19562,21 @@ bool server_routes::delta_check(const json & body, bool touch, server_delta_reco
     return true;
 }
 
-static server_http_res_ptr delta_miss_response(const std::string & reason, const std::string & message) {
+static server_http_res_ptr delta_miss_response(const std::string & reason, const std::string & message,
+                                               const json & extra = json::object()) {
     auto res = std::make_unique<server_http_res>();
     res->status = 409;
     res->headers["x-llama-delta-hit"] = "gone";
-    res->data = safe_json_to_str({{ "error", {
+    json err = {
         { "code",    "resend_full" },
         { "type",    "delta_miss" },
         { "reason",  reason },
         { "message", message },
-    }}});
+    };
+    for (const auto & [k, v] : extra.items()) {
+        err[k] = v;
+    }
+    res->data = safe_json_to_str({{ "error", err }});
     SRV_INF("[delta] 409 %s: %s (before the admission stream)\n", reason.c_str(), message.c_str());
     return res;
 }
@@ -19569,7 +19597,8 @@ server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) co
     }
     server_delta_record_ptr prev;
     std::string reason, message;
-    if (delta_check(body, /*touch*/ false, prev, reason, message)) {
+    json extra = json::object();
+    if (delta_check(req, body, /*touch*/ false, prev, reason, message, extra)) {
         return nullptr;
     }
     if (reason.empty()) {
@@ -19579,22 +19608,26 @@ server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) co
         res->data   = safe_json_to_str({{ "error", err }});
         return res;
     }
-    return delta_miss_response(reason, message);
+    return delta_miss_response(reason, message, extra);
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const server_http_req & req) {
     const int64_t t_start = ggml_time_us();
 
-    auto miss = [&](const std::string & reason, const std::string & message) {
+    auto miss = [&](const std::string & reason, const std::string & message, const json & extra = json::object()) {
         auto res = create_response();
         res->status = 409;
         res->headers["x-llama-delta-hit"] = "gone";
-        res->data = safe_json_to_str({{ "error", {
+        json err = {
             { "code",    "resend_full" },
             { "type",    "delta_miss" },
             { "reason",  reason },
             { "message", message },
-        }}});
+        };
+        for (const auto & [k, v] : extra.items()) {
+            err[k] = v;
+        }
+        res->data = safe_json_to_str({{ "error", err }});
         SRV_INF("[delta] 409 %s: %s\n", reason.c_str(), message.c_str());
         return res;
     };
@@ -19612,7 +19645,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     bool                    have_spans  = false;
 
     server_delta_req dreq;
-    dreq.cmpl_id = gen_chatcmplid();
+    dreq.cmpl_id = server_delta_new_id(delta_backend);
     dreq.state   = std::make_shared<json>(json::object());
 
     const bool is_delta = maybe_delta && body.contains("previous_response_id") && !body.at("previous_response_id").is_null();
@@ -19746,13 +19779,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     } else {
         server_delta_record_ptr prev;
         std::string reason, message;
-        if (!delta_check(body, /*touch*/ true, prev, reason, message)) {
+        json extra = json::object();
+        if (!delta_check(req, body, /*touch*/ true, prev, reason, message, extra)) {
             if (reason.empty()) {
                 auto res = create_response();
                 res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            return miss(reason, message);
+            return miss(reason, message, extra);
         }
         const std::string prev_id = prev->id;
         const json tail = body.at("messages");

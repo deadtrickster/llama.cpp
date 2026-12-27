@@ -1,5 +1,8 @@
 #include "server-delta.h"
 
+#include <chrono>
+#include <random>
+
 #include "hash/hash.h"
 #include "log.h"
 
@@ -51,8 +54,71 @@ void server_delta_store::put(server_delta_record_ptr rec) {
         const auto & last = lru.back();
         bytes -= last->bytes();
         map.erase(last->id);
+        note_evicted(last->id);
         lru.pop_back();
     }
+}
+
+void server_delta_store::note_evicted(const std::string & id) {
+    if (evicted.insert(id).second) {
+        evicted_order.push_back(id);
+    }
+    while (evicted_order.size() > 65536) {
+        evicted.erase(evicted_order.front());
+        evicted_order.pop_front();
+    }
+}
+
+bool server_delta_store::was_evicted(const std::string & id) const {
+    std::lock_guard<std::mutex> lock(mtx);
+    return evicted.count(id) > 0;
+}
+
+static const char * DELTA_ID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+static std::string delta_tag(uint64_t h) {
+    std::string out(6, '0');
+    for (int i = 0; i < 6; i++) {
+        out[i] = DELTA_ID_CHARS[h % 62];
+        h /= 62;
+    }
+    return out;
+}
+
+static const std::string & delta_boot_tag() {
+    static const std::string tag = [] {
+        std::random_device rd;
+        return delta_tag(((uint64_t) rd() << 32) ^ rd() ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count());
+    }();
+    return tag;
+}
+
+static std::string delta_backend_tag(const std::string & backend) {
+    return delta_tag(std::hash<std::string>{}(backend) * 0x9E3779B97F4A7C15ull);
+}
+
+std::string server_delta_new_id(const std::string & backend) {
+    std::random_device rd;
+    std::mt19937_64 gen(((uint64_t) rd() << 32) ^ rd());
+    std::string rnd(20, '0');
+    for (auto & c : rnd) {
+        c = DELTA_ID_CHARS[gen() % 62];
+    }
+    return "chatcmpl-" + delta_backend_tag(backend) + delta_boot_tag() + rnd;
+}
+
+std::string server_delta_unknown_cause(const server_delta_store & store, const std::string & id, const std::string & backend) {
+    static const std::string prefix = "chatcmpl-";
+    if (id.size() != prefix.size() + 32 || id.compare(0, prefix.size(), prefix) != 0) {
+        return "never_seen";
+    }
+    if (id.compare(prefix.size(), 6, delta_backend_tag(backend)) != 0) {
+        return "other_backend";
+    }
+    if (id.compare(prefix.size() + 6, 6, delta_boot_tag()) != 0) {
+        return "restarted";
+    }
+    return store.was_evicted(id) ? "evicted" : "never_seen";
 }
 
 server_delta_record_ptr server_delta_store::get(const std::string & id, bool touch) {

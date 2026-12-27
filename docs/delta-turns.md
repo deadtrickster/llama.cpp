@@ -81,7 +81,11 @@ what it sent.
 
 `reason` is for logs; the client acts on `code` only:
 
-- `unknown_id` - the server never had this id, evicted its record, or restarted.
+- `unknown_id` - the server never had this id, evicted its record, or restarted. The error says which in
+  `cause`: `evicted` (the record left under `--delta-turns-mib`), `restarted` (an earlier process of this backend
+  made the id), `other_backend` (another host or port made it), `never_seen`. `full_hits_prefix` says whether the
+  full body that follows will start from the previous turn's bytes on this server (the ingest path holds them for
+  this `X-Session-Id`).
 - `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected: the
   deepest state any tier holds for the new prompt covers less than 90% of the previous prompt
   (`LLAMA_DELTA_MIN_REUSE`), or does not reach past the first user turn. Another conversation's

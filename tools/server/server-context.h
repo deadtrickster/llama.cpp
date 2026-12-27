@@ -179,8 +179,9 @@ private:
     // [delta] chat completions with delta turns enabled, docs/delta-turns.md
     std::unique_ptr<server_res_generator> handle_chat_delta(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_delta_state(const server_http_req & req);
-    bool delta_check(const json & body, bool touch, std::shared_ptr<server_delta_record> & prev, std::string & reason,
-                     std::string & message) const;
+    bool delta_check(const server_http_req & req, const json & body, bool touch, std::shared_ptr<server_delta_record> & prev,
+                     std::string & reason, std::string & message, json & extra) const;
+    std::string delta_backend; // [delta] this backend's identity in its response ids: host and port
 
   public:
     // [delta] the delta refusals a body earns before it waits at the admission gate, see server_http_context::post_ingest
