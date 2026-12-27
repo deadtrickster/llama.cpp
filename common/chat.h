@@ -487,6 +487,9 @@ struct common_chat_session_params {
     bool message_spans_deferred = false;
 };
 
+// message-span renders of the real conversation, process-wide: the stub renders answer the rest (LLAMA_CHAT_SPANS_STUB)
+uint64_t common_chat_span_real_renders();
+
 // byte offsets in the prompt that message_spans() is counted from
 struct common_chat_span_chars {
     bool                has_system = false;

@@ -241,6 +241,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
             {"bytes_scanned", st.bytes_scanned},
             {"span_tokenized", st.span_tokenized},
             {"span_direct",   st.span_direct},
+            {"span_real_renders", common_chat_span_real_renders()},
             {"last_hit",      st.last_hit},
             {"last_us",       st.last_us},
             {"last_allocs",   st.last_allocs},
