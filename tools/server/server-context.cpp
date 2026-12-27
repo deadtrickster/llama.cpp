@@ -14254,10 +14254,12 @@ private:
             int64_t       best_cls = 0;
             int64_t       best_key = 0;
             for (auto & slot : slots) {
+                // a STARTED seat has not matched its prompt against what the seat holds yet: a seat restored with
+                // a longer conversation shows nothing left here and would never get the pass it needs to find out
                 if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
                         (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
                         !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
-                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
+                        (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task->n_tokens() - slot.prompt.n_tokens() <= 0)) {
                     continue;
                 }
                 int64_t cls = slot.task->priority ? 1 : 0;
