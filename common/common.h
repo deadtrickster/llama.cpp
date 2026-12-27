@@ -978,6 +978,7 @@ struct common_params {
     // re-prefilling it. Off: no such checkpoint, and the grid/min-step placement alone
     bool cache_pin_preamble = true;
     bool cache_salt         = false; // [salt] a request's cache_salt keys its cached state
+    int32_t prompt_logprobs_rows = 0; // [prompt-logprobs] rows a batch may score for prompt_logprobs, 0 = off
     // [cache-ladder] whether the pressure rung that sheds RAM leaves the entry its MTP draft state. The draft is not
     // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
     // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM

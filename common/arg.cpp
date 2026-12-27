@@ -3196,6 +3196,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_SALT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--prompt-logprobs-rows"}, "N",
+        string_format("[prompt-logprobs] for measuring: a request's `prompt_logprobs` (0-20 alternatives) scores up "
+            "to the last N prompt rows it computes, read as the server reads any prompt. Reserves N more output rows "
+            "(N x n_vocab floats on host and device); a scored request samples on the host. 0 = off (default: %d)",
+            params.prompt_logprobs_rows),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prompt-logprobs-rows must be >= 0");
+            }
+            params.prompt_logprobs_rows = value;
+        }
+    ).set_env("LLAMA_ARG_PROMPT_LOGPROBS_ROWS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--state-buf-pool-max-mib"}, "N",
         string_format("[state-buf-pool] freed state-buffer slabs, kept mapped and mlocked for reuse, above N MiB are "
             "unmapped back to the OS on the server's periodic pass. 0 = off, the pool keeps up to "

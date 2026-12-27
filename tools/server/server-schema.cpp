@@ -358,6 +358,13 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             }));
     }
 
+    // [prompt-logprobs] off: the field is not read, as before
+    if (params_base.prompt_logprobs_rows > 0) {
+        add((new field_num("prompt_logprobs", params.prompt_logprobs))
+            ->set_hard_limits(-1, 20)
+            ->set_desc("Return the log-probability of each prompt token this request computes (the last --prompt-logprobs-rows of them) and N alternatives; -1 = none"));
+    }
+
     //
     // Token-level fields (require vocab)
     //

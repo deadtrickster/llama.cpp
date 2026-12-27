@@ -195,7 +195,59 @@ static common_speculative_output_limits server_output_limits(const common_params
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
+
+    // [prompt-logprobs] the scored prompt rows of a batch come on top of the generating rows
+    if (params.prompt_logprobs_rows > 0) {
+        result.total = std::min<int32_t>(std::max<int32_t>(result.total, params.n_batch),
+                result.total + params.prompt_logprobs_rows);
+    }
     return result;
+}
+
+// [prompt-logprobs] the log-probability of `next` under one row's logits, and the n_top most likely tokens
+static json server_prompt_logprob(const llama_context * ctx, const float * logits, int32_t n_vocab, llama_token next, int32_t n_top) {
+    float max_l = -INFINITY;
+    for (int32_t i = 0; i < n_vocab; i++) {
+        max_l = std::max(max_l, logits[i]);
+    }
+    double sum = 0.0;
+    for (int32_t i = 0; i < n_vocab; i++) {
+        sum += std::exp((double) logits[i] - max_l);
+    }
+    const double lse = max_l + std::log(sum);
+
+    json entry = {
+        {"id",      next},
+        {"token",   common_token_to_piece(ctx, next, true)},
+        {"logprob", (double) logits[next] - lse},
+    };
+    if (n_top > 0) {
+        // ties keep the lower id first, so two runs over the same bits list the same tokens
+        std::vector<llama_token> top;
+        top.reserve(n_top + 1);
+        for (int32_t i = 0; i < n_vocab; i++) {
+            if ((int32_t) top.size() == n_top && logits[i] <= logits[top.back()]) {
+                continue;
+            }
+            auto it = std::upper_bound(top.begin(), top.end(), i, [&](llama_token a, llama_token b) {
+                return logits[a] > logits[b];
+            });
+            top.insert(it, i);
+            if ((int32_t) top.size() > n_top) {
+                top.pop_back();
+            }
+        }
+        json alts = json::array();
+        for (const llama_token t : top) {
+            alts.push_back({
+                {"id",      t},
+                {"token",   common_token_to_piece(ctx, t, true)},
+                {"logprob", (double) logits[t] - lse},
+            });
+        }
+        entry["top_logprobs"] = std::move(alts);
+    }
+    return entry;
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -864,6 +916,8 @@ struct server_sequence {
     size_t       n_sent_text  = 0;
     llama_tokens generated_tokens;
     std::vector<completion_token_output> generated_token_probs;
+    json         lp_entries;
+    int32_t      lp_from = -1;
     json         json_schema;
     llama_token  sampled = 0;
     int32_t      n_predict_max = -1;
@@ -918,6 +972,8 @@ struct server_sequence {
         generated = {};
         generated_tokens.clear();
         generated_token_probs.clear();
+        lp_entries = nullptr;
+        lp_from    = -1;
         spec_draft.clear();
         spec_prompt.clear();
         spec_i_batch.clear();
@@ -1138,6 +1194,12 @@ struct server_slot {
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
+
+    // [prompt-logprobs] one entry per prompt token from lp_from on, null where its row was not scored; lp_rows are
+    // the rows of the batch being built that are scored (batch index, prompt index of the row)
+    json    lp_entries;
+    int32_t lp_from = -1;
+    std::vector<std::pair<int32_t, int32_t>> lp_rows;
 
     bool has_next_token = true;
     bool has_new_line   = false;
@@ -1544,6 +1606,9 @@ struct server_slot {
         }
         generated_tokens.clear();
         generated_token_probs.clear();
+        lp_entries = nullptr;
+        lp_from    = -1;
+        lp_rows.clear();
         json_schema = json();
 
         preempt_tokens.clear();
@@ -1595,6 +1660,9 @@ struct server_slot {
         if (t.params.sampling.backend_sampling) {
             return false;
         }
+        if (t.params.prompt_logprobs >= 0) {
+            return false;
+        }
         if (t.type == SERVER_TASK_TYPE_TTS) {
             return false;
         }
@@ -1627,6 +1695,9 @@ struct server_slot {
             const bool need_pre_sample_logits = t.params.sampling.n_probs > 0 && !t.params.post_sampling_probs;
 
             bool use_backend_sampling = t.params.sampling.backend_sampling;
+
+            // [prompt-logprobs] a bound chain caps the outputs of its sequence, the scored prompt rows go past it
+            use_backend_sampling &= t.params.prompt_logprobs < 0;
 
             // the round asks for device sampling even when the request did not: a speculative round costs a
             // vocab of logits per verify row on the host. The sampler's own veto still wins - a grammar or a
@@ -1952,6 +2023,8 @@ struct server_slot {
             s.n_sent_text            = n_sent_text;
             s.generated_tokens       = generated_tokens;
             s.generated_token_probs  = generated_token_probs;
+            s.lp_entries             = std::move(lp_entries);
+            s.lp_from                = lp_from;
             s.json_schema            = json_schema;
             s.sampled                = sampled;
             s.n_predict_max          = n_predict_max;
@@ -2066,6 +2139,8 @@ struct server_slot {
         n_sent_text            = s.n_sent_text;
         generated_tokens       = s.generated_tokens;
         generated_token_probs  = s.generated_token_probs;
+        lp_entries             = std::move(s.lp_entries);
+        lp_from                = s.lp_from;
         json_schema            = s.json_schema;
         sampled                = s.sampled;
         n_predict_max          = s.n_predict_max;
@@ -2546,6 +2621,7 @@ private:
     llama_context * ctx_tgt = nullptr;
 
     server_batch batch;
+    int32_t      n_lp_batch = 0; // [prompt-logprobs] prompt rows scored in the batch being built
 
     // [layer-yield] see --prefill-yield-layers. A hold tick's batch is a prefill alone: the generating slots step
     // inside its pauses, each step in batch_yield while the prefill's batch stays as llama_decode read it
@@ -9109,6 +9185,14 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
+        if (slot.lp_from >= 0) {
+            res->prompt_logprobs = {
+                {"from",     slot.lp_from},
+                {"n_cached", slot.stats.n_prompt_cached},
+                {"content",  slot.lp_entries},
+            };
+        }
+
         queue_results.send(std::move(res));
     }
 
@@ -13318,6 +13402,10 @@ private:
         // start populating the batch for this iteration
         batch.clear();
         snap_locked = false;
+        n_lp_batch  = 0;
+        iterate(slots, [&](server_slot & slot) {
+            slot.lp_rows.clear();
+        });
 
         rt_plan_tick();
 
@@ -14455,6 +14543,17 @@ private:
                             slot.prompt.tokens.set_salt(input_tokens.salt());
                         }
 
+                        // [prompt-logprobs] the tokens whose rows this request computes, after the cached prefix; a
+                        // resumed prefill keeps the entries it brought back
+                        if (slot.task->params.prompt_logprobs >= 0 && slot.lp_from < 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                            const int32_t n_prompt = slot.task->n_tokens();
+                            slot.lp_from    = std::max<int32_t>(n_past + 1, n_prompt - params_base.prompt_logprobs_rows);
+                            slot.lp_entries = json::array();
+                            for (int32_t t = slot.lp_from; t < n_prompt; ++t) {
+                                slot.lp_entries.push_back(nullptr);
+                            }
+                        }
+
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
@@ -15256,11 +15355,22 @@ private:
                         // embedding requires all tokens in the batch to be output;
                         // MTP also wants logits at every prompt position so the
                         // streaming hook can mirror t_h_nextn into ctx_dft.
-                        add_ok &= batch.add(slot.seq_id,
+                        // [prompt-logprobs] a row is scored when the token after it is in the range asked for
+                        const int32_t i_row  = slot.prompt.n_tokens();
+                        const bool    lp_row = slot.lp_from >= 0 && i_row + 1 >= slot.lp_from &&
+                                               i_row + 1 < slot.task->n_tokens() &&
+                                               n_lp_batch < params_base.prompt_logprobs_rows;
+
+                        const bool row_ok = batch.add(slot.seq_id,
                             cur_tok,
                             /* pos       = */ slot.prompt.tokens.pos_next(),
-                            /* output    = */ slot.need_embd(),
+                            /* output    = */ slot.need_embd() || lp_row,
                             /* is_prompt = */ true);
+                        add_ok &= row_ok;
+                        if (lp_row && row_ok) {
+                            slot.lp_rows.emplace_back(batch.size() - 1, i_row);
+                            n_lp_batch++;
+                        }
                         slot.set_batch_span(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
@@ -15933,6 +16043,26 @@ private:
         };
 
         iterate(slots, [&](server_slot & slot) {
+            // [prompt-logprobs] the scored rows of this view, before the sampling below reads the last one
+            if (!slot.lp_rows.empty() && slot.task && slot.lp_from >= 0) {
+                const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+                auto it = slot.lp_rows.begin();
+                while (it != slot.lp_rows.end()) {
+                    const auto [i_b, i_row] = *it;
+                    if (!is_inside_view(i_b)) {
+                        ++it;
+                        continue;
+                    }
+                    const llama_token next = slot.task->tokens[i_row + 1];
+                    const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_b - off);
+                    const int32_t i_out  = i_row + 1 - slot.lp_from;
+                    if (logits != nullptr && next != LLAMA_TOKEN_NULL && i_out >= 0 && i_out < (int32_t) slot.lp_entries.size()) {
+                        slot.lp_entries[i_out] = server_prompt_logprob(slot.ctx_tgt, logits, n_vocab, next, slot.task->params.prompt_logprobs);
+                    }
+                    it = slot.lp_rows.erase(it);
+                }
+            }
+
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {

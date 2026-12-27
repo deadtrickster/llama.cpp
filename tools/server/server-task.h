@@ -111,6 +111,9 @@ struct task_params {
     // [salt] the request's cache_salt hashed, 0 = none. Read only with --cache-salt
     uint64_t cache_salt = 0;
 
+    // [prompt-logprobs] alternatives per scored prompt row, -1 = none. Read only with --prompt-logprobs-rows
+    int32_t prompt_logprobs = -1;
+
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
 
@@ -582,6 +585,8 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<completion_token_output> probs_output;
     std::vector<std::string>  response_fields;
 
+    json prompt_logprobs; // [prompt-logprobs] null unless the request asked for it
+
     task_params generation_params;
 
     // response formatting
@@ -604,6 +609,8 @@ struct server_task_result_cmpl_final : server_task_result {
     }
 
     virtual json to_json() override;
+
+    json to_json_any();
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
