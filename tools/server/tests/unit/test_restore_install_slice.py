@@ -564,7 +564,9 @@ CANCEL_AFTER_S  = 1.0
 AFTER_TIMEOUT_S = 60
 
 
-def test_a_cancelled_restore_releases_its_seat(tmp_path):
+def cancelled_restore(tmp_path, env: dict | None = None) -> tuple:
+    """a record, then a server whose only seat starts installing it in slices and whose client goes away mid-install.
+    Returns the running server, its log and a prompt that matches no record"""
     cache = cache_dir_of(tmp_path, "cancel")
     one_seat = {"n_slots": 1, "parallel_max": 1, "server_metrics": True}
 
@@ -582,11 +584,11 @@ def test_a_cancelled_restore_releases_its_seat(tmp_path):
     log_r = str(tmp_path / "read.log")
     server = make_server(cache, log_r, slice_ms=SLICE_MS, cache_write_at_reply_end="off", **one_seat)
     server.env["LLAMA_SERVER_TEST_INSTALL_DELAY_US"] = str(CANCEL_DELAY_US)
+    server.env.update(env or {})
     server.start()
     try:
         other = tok(server, GEN_HEAD)
 
-        # the restore starts, and its client goes away while the install is still in slices
         body = json.dumps({"prompt": probe, "n_predict": 8, "temperature": 0.0, "top_k": 1,
                            "cache_prompt": True, "stream": True}).encode()
         host, port = server.server_host, server.server_port
@@ -602,7 +604,15 @@ def test_a_cancelled_restore_releases_its_seat(tmp_path):
         assert "is dropped: no task is waiting" in read(log_r), (
             "precondition: the cancel never dropped an install in flight, so this run proves nothing:\n"
             + l2_lines(read(log_r)))
+    except BaseException:
+        server.stop()
+        raise
+    return server, log_r, other
 
+
+def test_a_cancelled_restore_releases_its_seat(tmp_path):
+    server, log_r, other = cancelled_restore(tmp_path)
+    try:
         try:
             r = server.make_request("POST", "/completion", data={
                 "prompt": other, "n_predict": 4, "temperature": 0.0, "top_k": 1, "cache_prompt": True},
@@ -615,5 +625,47 @@ def test_a_cancelled_restore_releases_its_seat(tmp_path):
         m = server.make_request("GET", "/metrics")
         assert m.status_code == 200
         assert re.search(r"^llamacpp:restores_dropped_total 1\b", m.body, re.M), m.body[-2000:]
+        assert re.search(r"^llamacpp:stalled 0\b", m.body, re.M), m.body[-2000:]
+        assert server.make_request("GET", "/health").status_code == 200
+    finally:
+        server.stop()
+
+
+STALL_MS = 3000
+
+
+def test_health_fails_when_waiting_work_makes_no_progress(tmp_path):
+    """the same shape with the seat leaked on purpose (the bug, kept behind a test knob): the next request waits
+    forever, and /health has to say so instead of answering ok"""
+    server, log_r, other = cancelled_restore(tmp_path, env={
+        "LLAMA_SERVER_TEST_LEAK_DROPPED_SEAT": "1", "LLAMA_SERVER_HEALTH_STALL_MS": str(STALL_MS)})
+    try:
+        def stuck():
+            try:
+                server.make_request("POST", "/completion", data={
+                    "prompt": other, "n_predict": 4, "temperature": 0.0, "top_k": 1, "cache_prompt": True},
+                    timeout=AFTER_TIMEOUT_S)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=stuck, daemon=True)
+        t.start()
+
+        h = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            h = server.make_request("GET", "/health")
+            if h.status_code == 503:
+                break
+            time.sleep(0.25)
+        assert h is not None and h.status_code == 503, (
+            f"/health answered {h.status_code if h else None} while a request waited on a leaked seat: {h.body if h else ''}"
+            f"\n" + l2_lines(read(log_r)))
+        assert "stalled" in json.dumps(h.body), h.body
+
+        m = server.make_request("GET", "/metrics")
+        assert re.search(r"^llamacpp:stalled 1\b", m.body, re.M), m.body[-2000:]
+        age = float(re.search(r"^llamacpp:progress_age_seconds ([\d.]+)", m.body, re.M).group(1))
+        assert age >= STALL_MS / 1000.0, age
     finally:
         server.stop()
