@@ -40,6 +40,88 @@ struct server_http_admit_gate {
     uint64_t next       = 0;
     std::set<std::pair<int, uint64_t>> waiting;
 
+    // [queue-pos] a place in line that its holder waits on in steps, so a stream can talk while it waits
+    struct ticket {
+        std::pair<int, uint64_t> key;
+        size_t n      = 0;
+        bool   queued = false;
+    };
+
+    // take a place; false (status 503) over the waiting cap. `token` is set when the request fits at once
+    bool enqueue(int cls, size_t n, ticket & t, std::shared_ptr<void> & token, int & status) {
+        std::unique_lock<std::mutex> lk(mtx);
+        if (wait_cap > 0 && n_wait > 0 && bytes_wait + n > wait_cap) {
+            status = 503;
+            return false;
+        }
+        t.key    = std::make_pair(cls, next++);
+        t.n      = n;
+        t.queued = true;
+        waiting.insert(t.key);
+        n_wait++;
+        bytes_wait += n;
+        if (fits_locked(t)) {
+            token = admit_locked(t);
+        }
+        return true;
+    }
+
+    // wait up to `ms` for the turn: the token once admitted, nullptr until then
+    std::shared_ptr<void> wait(ticket & t, int ms) {
+        std::unique_lock<std::mutex> lk(mtx);
+        if (!fits_locked(t)) {
+            cv.wait_for(lk, std::chrono::milliseconds(ms));
+        }
+        return fits_locked(t) ? admit_locked(t) : nullptr;
+    }
+
+    void cancel(ticket & t) {
+        std::unique_lock<std::mutex> lk(mtx);
+        if (!t.queued) {
+            return;
+        }
+        waiting.erase(t.key);
+        t.queued = false;
+        n_wait--;
+        bytes_wait -= t.n;
+        cv.notify_all();
+    }
+
+    // 1-based place among the requests waiting here, and how many wait
+    void place(const ticket & t, int & pos, int & n) {
+        std::unique_lock<std::mutex> lk(mtx);
+        pos = 0;
+        for (const auto & k : waiting) {
+            pos++;
+            if (k == t.key) {
+                break;
+            }
+        }
+        n = n_wait;
+    }
+
+    bool fits_locked(const ticket & t) const {
+        return t.queued && !waiting.empty() && *waiting.begin() == t.key && n_in < cap &&
+               (n_in == 0 || cap_bytes == 0 || bytes_in + t.n <= cap_bytes);
+    }
+
+    std::shared_ptr<void> admit_locked(ticket & t) {
+        waiting.erase(t.key);
+        t.queued = false;
+        n_wait--;
+        bytes_wait -= t.n;
+        n_in++;
+        bytes_in += t.n;
+        cv.notify_all();
+        const size_t n = t.n;
+        return std::shared_ptr<void>(this, [this, n](void *) {
+            std::lock_guard<std::mutex> g(mtx);
+            n_in--;
+            bytes_in -= n;
+            cv.notify_all();
+        });
+    }
+
     // a token whose release admits the next request; nullptr and a status when the request is not admitted
     std::shared_ptr<void> acquire(int cls, size_t n, const std::function<bool()> & closed, int & status) {
         std::unique_lock<std::mutex> lk(mtx);
@@ -87,6 +169,13 @@ struct server_http_admit_gate {
 };
 
 static server_http_admit_gate g_admit;
+
+// [queue-pos] requests waiting for a seat inside the server: they are ahead of everything at the gate
+static std::function<int()> g_queue_waiting;
+
+void server_http_set_queue_waiting(std::function<int()> fn) {
+    g_queue_waiting = std::move(fn);
+}
 
 void server_http_admit_stats(int & n_in, size_t & bytes_in, int & n_wait, size_t & bytes_wait) {
     std::lock_guard<std::mutex> g(g_admit.mtx);
@@ -953,19 +1042,10 @@ static void set_admit_refusal(httplib::Response & res, int status) {
     }), "application/json; charset=utf-8");
 }
 
-// the body is in hand (or, with ingest, in the slot's ring): admit, translate a form, run the handler
-static void post_body(const server_http_context::handler_t & handler, const httplib::Request & req,
-                      httplib::Response & res, std::string body, std::map<std::string, uploaded_file> files,
-                      std::shared_ptr<void> admit, size_t n_body, ingest_slot * slot) {
-    if (!admit && g_admit.cap > 0 && n_body >= g_admit.min_body) {
-        int status = 0;
-        admit = g_admit.acquire(request_class(req), n_body, req.is_connection_closed, status);
-        if (!admit) {
-            set_admit_refusal(res, status);
-            return;
-        }
-    }
-
+// run the handler on an admitted body (with ingest, in the slot's ring); a form is translated first
+static void run_handler(const server_http_context::handler_t & handler, const httplib::Request & req,
+                        std::string body, std::map<std::string, uploaded_file> files, std::shared_ptr<void> admit,
+                        ingest_slot * slot, server_http_req_ptr & request, server_http_res_ptr & response) {
     if (slot == nullptr && req.is_multipart_form_data()) {
         // translate text fields to a JSON object and use it as the body
         json form_json = json::object();
@@ -993,7 +1073,7 @@ static void post_body(const server_http_context::handler_t & handler, const http
         }
     }
 
-    server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
+    request = std::make_unique<server_http_req>(server_http_req{
         get_params(req),
         get_headers(req),
         req.path,
@@ -1005,11 +1085,220 @@ static void post_body(const server_http_context::handler_t & handler, const http
     });
     request->ingest = slot;
     const uint64_t lease = slot != nullptr ? ingest_slot_lease(slot) : 0;
-    server_http_res_ptr response = handler(*request);
+    response = handler(*request);
     // the handler is done with the ring and the conversation (it may have let them go already); the response
     // may stream on without them
     request->ingest = nullptr;
     ingest_release_slot_if(slot, lease);
+}
+
+static bool wants_event_stream(const httplib::Request & req) {
+    return req.get_header_value("Accept").find("text/event-stream") != std::string::npos;
+}
+
+static void sse_error_event(std::string & out, int code, const std::string & message) {
+    out += "data: ";
+    out += safe_json_to_str(json {{"error", {{"code", code}, {"message", message}, {"type", "invalid_request_error"}}}});
+    out += "\n\n";
+}
+
+// [queue-pos] a request that asked for an event stream and has to wait at the gate: the headers go out now, the
+// wait is told as `: queued N/M` comments, and the handler runs when the gate admits it. Its body is held, counted
+// as waiting bytes, as on the plain path
+struct gate_stream {
+    const server_http_context::handler_t * handler = nullptr;
+    const httplib::Request *               req     = nullptr;
+    std::string                            body;
+    bool                                   use_ring = false;
+    server_http_admit_gate::ticket         t;
+    std::shared_ptr<void>                  admit;
+    server_http_req_ptr                    inner_req;
+    server_http_res_ptr                    inner_res;
+    bool    streaming = false;   // the handler answered with a stream, which is forwarded from here
+    bool    seated    = false;   // the handler's stream did not say `: seated` itself
+    int     pos       = 0;
+    int     depth     = 0;
+    int64_t t_sent_ms = 0;
+
+    ~gate_stream() {
+        g_admit.cancel(t);
+        if (inner_res) {
+            inner_res->on_complete();
+        }
+    }
+
+    void place(int & p, int & d) {
+        int gp = 0, gn = 0;
+        g_admit.place(t, gp, gn);
+        const int ahead = g_queue_waiting ? g_queue_waiting() : 0;
+        p = ahead + gp;
+        d = ahead + gn;
+    }
+
+    // the body goes into an ingest ring as it would have from the socket
+    ingest_slot * fill_ring() {
+        ingest_slot * slot = ingest_acquire_slot(req->is_connection_closed);
+        if (slot == nullptr) {
+            return nullptr;
+        }
+        ingest_request & ir = slot->req;
+        ir.key = req->get_header_value("X-Session-Id");
+        ingest_conv * conv = ingest_find_conv(ir.key, ir.conv_lock);
+        ir.begin(&slot->ring, body.size(), conv);
+        for (size_t off = 0; off < body.size(); off += 64u << 10) {
+            const size_t len = std::min<size_t>(64u << 10, body.size() - off);
+            slot->ring.write(body.data() + off, len);
+            ir.size += len;
+            ir.on_bytes();
+        }
+        ir.finish();
+        std::string().swap(body);
+        return slot;
+    }
+
+    bool next(std::string & out) {
+        if (streaming) {
+            if (seated) {
+                seated = false;
+                out += ": seated\n\n";
+            }
+            static thread_local std::string chunk;
+            chunk.clear();
+            const bool more = inner_res->next(chunk);
+            out += chunk;
+            return more;
+        }
+        if (!admit) {
+            admit = g_admit.wait(t, 250);
+        }
+        if (!admit) {
+            if (req->is_connection_closed()) {
+                return false;
+            }
+            int p = 0, d = 0;
+            place(p, d);
+            const int64_t now = ggml_time_ms();
+            if (p != pos || d != depth || now - t_sent_ms >= 5000) {
+                pos       = p;
+                depth     = d;
+                t_sent_ms = now;
+                char buf[64];
+                const int n = snprintf(buf, sizeof(buf), ": queued %d/%d\n\n", p, d);
+                out.append(buf, std::min<size_t>((size_t) std::max(n, 0), sizeof(buf) - 1));
+            }
+            return true;
+        }
+
+        ingest_slot * slot = nullptr;
+        if (use_ring) {
+            slot = fill_ring();
+            if (slot == nullptr) {
+                sse_error_event(out, 499, "client gone");
+                return false;
+            }
+        }
+        run_handler(*handler, *req, use_ring ? std::string() : std::move(body), {}, std::move(admit), slot,
+                    inner_req, inner_res);
+        if (inner_res->is_stream()) {
+            streaming = true;
+            seated    = inner_res->headers.find("X-Llama-Queue-Position") == inner_res->headers.end();
+            return true;
+        }
+        if (inner_res->status == 200) {
+            sse_error_event(out, 400, "stream expected: the request sent Accept: text/event-stream without \"stream\": true");
+        } else {
+            out += "data: ";
+            out += inner_res->data;
+            out += "\n\n";
+        }
+        return false;
+    }
+};
+
+// the body is in hand or about to be read; `n_body` is its declared size. True when the request went into a gate
+// stream; `admit` is set when it was admitted at once, and the caller goes on as before
+static bool gate_or_stream(const server_http_context::handler_t & handler, const httplib::Request & req,
+                           httplib::Response & res, size_t n_body, std::shared_ptr<void> & admit,
+                           const std::function<bool(std::string &)> & read_body, std::string * body, bool use_ring) {
+    int status = 0;
+    if (!wants_event_stream(req) || req.is_multipart_form_data()) {
+        admit = g_admit.acquire(request_class(req), n_body, req.is_connection_closed, status);
+        if (!admit) {
+            set_admit_refusal(res, status);
+        }
+        return false;
+    }
+    auto st = std::make_shared<gate_stream>();
+    if (!g_admit.enqueue(request_class(req), n_body, st->t, admit, status)) {
+        set_admit_refusal(res, status);
+        return false;
+    }
+    if (admit) {
+        return false;   // its turn at once: no early headers, the request runs as before
+    }
+    if (body != nullptr) {
+        st->body = std::move(*body);
+    } else if (!read_body(st->body)) {
+        res.status = 400;
+        return true;
+    }
+    st->handler  = &handler;
+    st->req      = &req;
+    st->use_ring = use_ring;
+    st->place(st->pos, st->depth);
+    st->t_sent_ms = ggml_time_ms();
+    res.status = 200;
+    res.set_header("X-Accel-Buffering", "no");
+    res.set_header("X-Llama-Queue-Position", std::to_string(st->pos));
+    res.set_header("X-Llama-Queue-Depth", std::to_string(st->depth));
+    std::string first = ": queued " + std::to_string(st->pos) + "/" + std::to_string(st->depth) + "\n\n";
+    res.set_chunked_content_provider("text/event-stream",
+        [st, first = std::move(first)](size_t, httplib::DataSink & sink) mutable -> bool {
+            static thread_local std::string out;
+            out.clear();
+            bool more = true;
+            if (!first.empty()) {
+                out.swap(first);
+            } else {
+                more = st->next(out);
+            }
+            if (!out.empty() && !sink.write(out.data(), out.size())) {
+                return false;
+            }
+            if (!more) {
+                sink.done();
+            }
+            return true;
+        },
+        [st](bool) mutable { st.reset(); });
+    SRV_DBG("[queue-pos] a stream waits at the admission gate at %d/%d: headers sent\n", st->pos, st->depth);
+    return true;
+}
+
+// the body is in hand (or, with ingest, in the slot's ring): admit, translate a form, run the handler
+static void post_body(const server_http_context::handler_t & handler, const httplib::Request & req,
+                      httplib::Response & res, std::string body, std::map<std::string, uploaded_file> files,
+                      std::shared_ptr<void> admit, size_t n_body, ingest_slot * slot) {
+    if (!admit && g_admit.cap > 0 && n_body >= g_admit.min_body) {
+        if (slot == nullptr && files.empty()) {
+            if (gate_or_stream(handler, req, res, n_body, admit, {}, &body, /*use_ring*/ false)) {
+                return;
+            }
+        } else {
+            int status = 0;
+            admit = g_admit.acquire(request_class(req), n_body, req.is_connection_closed, status);
+            if (!admit) {
+                set_admit_refusal(res, status);
+            }
+        }
+        if (!admit) {
+            return;
+        }
+    }
+
+    server_http_req_ptr request;
+    server_http_res_ptr response;
+    run_handler(handler, req, std::move(body), std::move(files), std::move(admit), slot, request, response);
     process_handler_response(std::move(request), response, res);
 }
 
@@ -1111,13 +1400,25 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
             return;
         }
 
-        // admitted on the declared length, before the body is read: a waiting request holds its socket only
+        // admitted on the declared length, before the body is read: a waiting request holds its socket only.
+        // [queue-pos] one that asked for an event stream reads its body and waits in a gate stream instead
         std::shared_ptr<void> admit;
         if (g_admit.cap > 0 && n >= g_admit.min_body) {
-            int status = 0;
-            admit = g_admit.acquire(request_class(req), n, req.is_connection_closed, status);
+            const auto read_all = [&](std::string & body) {
+                body.reserve(n);
+                const bool ok = reader([&](const char * data, size_t len) {
+                    if (body.size() + len > n) {
+                        return false;
+                    }
+                    body.append(data, len);
+                    return true;
+                });
+                return ok && body.size() == n;
+            };
+            if (gate_or_stream(handler, req, res, n, admit, read_all, nullptr, /*use_ring*/ true)) {
+                return;
+            }
             if (!admit) {
-                set_admit_refusal(res, status);
                 return;
             }
         }
