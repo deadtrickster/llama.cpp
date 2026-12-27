@@ -2809,6 +2809,7 @@ private:
     uint64_t n_pool_drop_gen     = 0;   // dropped for a recompute
     uint64_t n_pool_no_id        = 0;   // a launch found no sequence id
     uint64_t no_id_release_seen  = 0;
+    bool     batch_live          = false;   // `batch` is being built this pass, not the last one decoded
     uint64_t n_hol_waits         = 0;   // [hol] launches held behind a launch waiting for pool cells
     uint64_t hol_release_seen    = 0;
 
@@ -5253,6 +5254,11 @@ private:
     // the disk move when it is possible, the host copy otherwise
     // false: neither was possible now, and the sequence is still resident under its id
     bool seq_move_out(server_sequence & s) {
+        // [pool-drop] a prefill with nothing in the KV has nothing to write or copy: its id goes, and it prefills
+        // when the pool has room for it
+        if (s.in_prefill && s.prompt.tokens.empty()) {
+            return seq_drop(s, "a prefill with nothing in the KV");
+        }
         if (seq_move_to_disk(s)) {
             return true;
         }
@@ -6950,7 +6956,7 @@ private:
             return false;
         }
         if (s.prompt.tokens.empty()) {
-            return false;
+            return s.in_prefill;   // nothing to free but its id; it starts its prefill over
         }
         return s.in_prefill || !s.prompt.tokens.has_media();
     }
@@ -7410,11 +7416,28 @@ private:
         return true;
     }
 
+    // tokens `slot` has in the batch built so far, not decoded yet. Between two passes the batch is the last one,
+    // decoded: a launch's restore ladder that counted it cut a parked prefill's decoded tokens off its prompt
+    int32_t batch_pending_of(const server_slot & slot) const {
+        if (!batch_live) {
+            return 0;
+        }
+        int32_t n = 0;
+        for (int32_t i = 0; i < batch.size(); i++) {
+            n += batch.tokens[i].seq_id == slot.seq_id;
+        }
+        return n;
+    }
+
     // [park] a prefill that may be parked: its prompt is in the KV (a fresh launch holds none, and parking it
     // would free nothing) and its state is one the prompt loop sits in. Never the asker under --pool-admit
     // wait: its own cells are what it is asking for
     bool pool_parkable(const server_slot & slot, const server_slot * keep, const server_slot * asker) const {
         if (&slot == keep || !slot.is_processing() || !slot.task || !slot.bound() || slot.prompt.n_tokens() <= 0) {
+            return false;
+        }
+        // [pool-drop] its first chunk still pending in the batch holds no cell: parking it frees nothing
+        if (slot.prompt.n_tokens() <= batch_pending_of(slot)) {
             return false;
         }
         if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT &&
@@ -7614,16 +7637,15 @@ private:
         }
 
         // its tokens in the batch built so far were never decoded: cut the prompt back to the KV
-        int32_t n_pending = 0;
-        for (int32_t i = 0; i < batch.size(); i++) {
-            n_pending += batch.tokens[i].seq_id == slot.seq_id;
-        }
+        const int32_t n_pending = batch_pending_of(slot);
         if (!slot_drop_pending(slot, n_pending)) {
             return false;
         }
         slot.spec_draft.clear();
         slot.spec_i_batch.clear();
-        batch_drop_pending(slot, 0);
+        if (batch_live) {
+            batch_drop_pending(slot, 0);
+        }
 
         if (parking) {
             SLT_WRN(slot, "KV pool full: parking the largest prefill with a copy (%d of %d prompt tokens in the KV, %d pending, %zu more cells needed) - %s\n",
@@ -12605,6 +12627,7 @@ private:
 
             loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {}
             ~loop_busy_guard() {
+                self->batch_live = false;
                 m.loop_busy_us += (uint64_t) (ggml_time_us() - t0);
                 const int64_t tp = ggml_time_us();
                 self->publish_live();
@@ -13795,6 +13818,7 @@ private:
 
         // start populating the batch for this iteration
         batch.clear();
+        batch_live = true;
         snap_locked = false;
 
         rt_plan_tick();
