@@ -115,6 +115,20 @@ The refusals that need a render or a cache probe (`params_changed`, `prefix_chan
 `data: {"error":{"code":"resend_full","type":"delta_miss","reason":"...","message":"...","status":409}}`, and the
 stream ends. The client treats an `error` event with `code: resend_full` exactly as a `409`.
 
+## Queue position and progress (streaming)
+
+A streaming request that waits for a seat gets `X-Llama-Queue-Position` / `X-Llama-Queue-Depth` headers at once and
+SSE comments while it waits:
+
+- `: queued N/M` - its place and the queue's depth. While it is being restored it is out of the queue and says
+  `: queued 0/M` with every restore line, so the position never goes silent.
+- `: restoring <tier> D/T tokens` and `: progress restore D/T tokens eta_ms E` - restore progress; the ETA comes
+  from this restore's own rate, or from the rate measured over earlier restores until it has one (`-1`: nothing
+  measured yet).
+- `: seated` - it has a seat; prefill and generation follow.
+- Prefill progress, with `"return_progress": true`: `prompt_progress` carries `eta_ms` from the prefill's own rate
+  (`-1` until it has computed a token).
+
 ## Retry rule
 
 On `409 resend_full`: resend once with the full conversation and without `previous_response_id`

@@ -3,6 +3,7 @@
 #include "common.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -482,6 +483,14 @@ struct result_prompt_progress {
     int32_t cache = 0;
     int32_t processed = 0;
     int64_t time_ms = 0;
+
+    // [queue-pos] the prefill's ETA from its own rate: tokens it computed (not the cached ones) per ms. -1: none yet
+    int64_t eta_ms() const {
+        const int64_t computed = (int64_t) processed - cache;
+        return computed > 0 && time_ms > 0
+            ? (int64_t) ((double) std::max<int64_t>(0, (int64_t) total - processed) * (double) time_ms / (double) computed)
+            : -1;
+    }
 
     json to_json() const;
 };
