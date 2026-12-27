@@ -547,6 +547,235 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
 }
 #endif // !defined(GGML_USE_HIP)
 
+#if !defined(GGML_USE_HIP)
+// GGML_CUDA_F32_MATVEC_SPLIT: F32 weights with few rows (router, HC mixes). mul_mat_vec_f puts a row's chains in one
+// block, so 24 rows fill 24 SMs. Here each (row, warp) slot of that block is a warp of its own, R slots a warp, loads
+// U steps ahead, then mul_mat_vec_f32_split_reduce replays the block reduction: every FMA chain and add is unchanged.
+static bool ggml_cuda_f32_matvec_split_enabled() {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_F32_MATVEC_SPLIT");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+template <int ncols_dst, int R, int U>
+static __global__ void __launch_bounds__(128) mul_mat_vec_f32_split_chains(
+        const float * x_ptr, const float * y_ptr, float * part_ptr, const int ncols2, const int nslots, const int nw,
+        const int block_size, const int niter, const int stride_row, const int stride_col_y2) {
+    constexpr int warp_size = 32;
+    const float * GGML_CUDA_RESTRICT x    = x_ptr;
+    const float * GGML_CUDA_RESTRICT y    = y_ptr;
+    float       * GGML_CUDA_RESTRICT part = part_ptr;
+
+    const int lane = threadIdx.x % warp_size;
+    const int gw   = blockIdx.x*(blockDim.x/warp_size) + threadIdx.x/warp_size;
+
+    int  tid[R];
+    bool live[R];
+    const float2 * x2[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int slot = gw*R + r;
+        live[r] = slot < nslots;
+        const int row = live[r] ? slot / nw : 0;
+        tid[r] = (live[r] ? slot % nw : 0)*warp_size + lane;
+        x2[r]  = (const float2 *) (x + int64_t(row)*stride_row);
+    }
+    const float2 * y2 = (const float2 *) y;
+
+    ggml_cuda_pdl_sync();
+
+    float sumf[R][ncols_dst];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            sumf[r][j] = 0.0f;
+        }
+    }
+
+    for (int i0 = 0; i0 < niter; i0 += U) {
+        float2 tmpx[R][U];
+        float2 tmpy[R][U][ncols_dst];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int col2 = tid[r] + (i0 + u)*block_size;
+                if (live[r] && col2 < ncols2) {
+                    tmpx[r][u] = __ldcs(x2[r] + col2);
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        tmpy[r][u][j] = y2[j*stride_col_y2 + col2];
+                    }
+                }
+            }
+        }
+        // the same per-thread order as mul_mat_vec_f: steps ascending, columns inner, .x before .y
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int col2 = tid[r] + (i0 + u)*block_size;
+                if (live[r] && col2 < ncols2) {
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        ggml_cuda_mad(sumf[r][j], tmpx[r][u].x, tmpy[r][u][j].x);
+                        ggml_cuda_mad(sumf[r][j], tmpx[r][u].y, tmpy[r][u][j].y);
+                    }
+                }
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            sumf[r][j] = warp_reduce_sum<warp_size>(sumf[r][j]);
+        }
+        if (lane == 0 && live[r]) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                part[int64_t(gw*R + r)*ncols_dst + j] = sumf[r][j];
+            }
+        }
+    }
+}
+
+// one thread per (row, column): the cross-warp butterfly of mul_mat_vec_f over buf_iw, lanes >= nw holding zeros
+template <int ncols_dst>
+static __global__ void mul_mat_vec_f32_split_reduce(
+        const float * part_ptr, float * dst_ptr, const int nrows, const int nw, const int stride_col_dst) {
+    const float * GGML_CUDA_RESTRICT part = part_ptr;
+    float       * GGML_CUDA_RESTRICT dst  = dst_ptr;
+
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (i >= nrows*ncols_dst) {
+        return;
+    }
+    const int row = i / ncols_dst;
+    const int j   = i % ncols_dst;
+
+    float value;
+    if (nw == 1) {
+        value = part[int64_t(row)*ncols_dst + j];
+    } else {
+        // offsets 16 and 8 add zero lanes (+ 0.0f keeps signed zeros equal), offsets 4, 2 and 1 combine the warp sums
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            v[k] = ((k < nw ? part[(int64_t(row)*nw + k)*ncols_dst + j] : 0.0f) + 0.0f) + 0.0f;
+        }
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float t[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                t[k] = v[k] + v[k ^ offset];
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                v[k] = t[k];
+            }
+        }
+        value = v[0];
+    }
+    ggml_cuda_pdl_lc();
+    dst[int64_t(j)*stride_col_dst + row] = value;
+}
+
+template <int ncols_dst>
+static void mul_mat_vec_f32_split_cuda(
+        ggml_backend_cuda_context & ctx, const float * x, const float * y, float * dst, const int64_t ncols, const int64_t nrows,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst, const int block_size) {
+    const int device = ggml_cuda_get_device();
+    const int nsm    = ggml_cuda_info().devices[device].nsm;
+    const int nw     = block_size / 32;
+    const int nslots = nrows*nw;
+    const int ncols2 = ncols/2;
+    const int niter  = (ncols2 + block_size - 1) / block_size;
+
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), int64_t(nslots)*ncols_dst);
+
+    // two slots a warp once one each would not fit in one wave at 1024 threads an SM
+    constexpr int warps_per_block = 4;
+    const bool two = int64_t(nslots)*32 > int64_t(nsm)*1024;
+    const int  nwarps = two ? (nslots + 1)/2 : nslots;
+    const ggml_cuda_kernel_launch_params chains_params = {
+        dim3((nwarps + warps_per_block - 1) / warps_per_block, 1, 1), dim3(warps_per_block*32, 1, 1), 0, ctx.stream()};
+    if (two) {
+        ggml_cuda_kernel_launch(mul_mat_vec_f32_split_chains<ncols_dst, 2, (ncols_dst <= 2 ? 4 : 2)>, chains_params,
+            x, y, part.get(), ncols2, nslots, nw, block_size, niter, (int) stride_row, (int) (stride_col_y/2));
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_f32_split_chains<ncols_dst, 1, (ncols_dst <= 2 ? 8 : 4)>, chains_params,
+            x, y, part.get(), ncols2, nslots, nw, block_size, niter, (int) stride_row, (int) (stride_col_y/2));
+    }
+
+    const int nout = nrows*ncols_dst;
+    const ggml_cuda_kernel_launch_params reduce_params = {dim3((nout + 127) / 128, 1, 1), dim3(128, 1, 1), 0, ctx.stream()};
+    ggml_cuda_kernel_launch(mul_mat_vec_f32_split_reduce<ncols_dst>, reduce_params, (const float *) part.get(), dst, (int) nrows, nw,
+        (int) stride_col_dst);
+}
+
+// the block size launch_mul_mat_vec_f_cuda picks on NVIDIA (warp size 32, at most 256 threads)
+static int mul_mat_vec_f_block_size_nvidia(const int64_t ncols) {
+    int64_t block_size_best = 32;
+    int64_t niter_best      = (ncols + 2*32 - 1) / (2*32);
+    for (int64_t block_size = 2*32; block_size <= 256; block_size += 32) {
+        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    return (int) block_size_best;
+}
+
+static bool mul_mat_vec_f32_split(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (!ggml_cuda_f32_matvec_split_enabled() || ids || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+            dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (fusion && (fusion->gate || fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale)) {
+        return false;
+    }
+    const int device = ggml_cuda_get_device();
+    if (ggml_cuda_info().devices[device].warp_size != 32 || !GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc)) {
+        return false;
+    }
+    const int64_t ncols = src0->ne[0];
+    const int64_t nrows = src0->ne[1];
+    const int64_t ncols_dst = src1->ne[1];
+    if (src0->ne[2]*src0->ne[3] != 1 || src1->ne[2]*src1->ne[3] != 1 || ncols_dst < 1 || ncols_dst > 4 || nrows > 1024 ||
+            ncols % 2 != 0 || ncols > INT_MAX/2) {
+        return false;
+    }
+    const int64_t stride_row     = src0->nb[1] / sizeof(float);
+    const int64_t stride_col_y   = src1->nb[1] / sizeof(float);
+    const int64_t stride_col_dst =  dst->nb[1] / sizeof(float);
+    if (stride_row % 2 != 0 || stride_col_y % 2 != 0) {
+        return false;
+    }
+    const int block_size = mul_mat_vec_f_block_size_nvidia(ncols);
+    const float * x = (const float *) src0->data;
+    const float * y = (const float *) src1->data;
+    float       * d = (float       *)  dst->data;
+    switch (ncols_dst) {
+        case 1: mul_mat_vec_f32_split_cuda<1>(ctx, x, y, d, ncols, nrows, stride_row, stride_col_y, stride_col_dst, block_size); break;
+        case 2: mul_mat_vec_f32_split_cuda<2>(ctx, x, y, d, ncols, nrows, stride_row, stride_col_y, stride_col_dst, block_size); break;
+        case 3: mul_mat_vec_f32_split_cuda<3>(ctx, x, y, d, ncols, nrows, stride_row, stride_col_y, stride_col_dst, block_size); break;
+        case 4: mul_mat_vec_f32_split_cuda<4>(ctx, x, y, d, ncols, nrows, stride_row, stride_col_y, stride_col_dst, block_size); break;
+        default: return false;
+    }
+    return true;
+}
+#endif // !defined(GGML_USE_HIP)
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
     typename T_dst = float>
 static void mul_mat_vec_f_switch_fusion(
@@ -938,6 +1167,12 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
             }
         }
     };
+
+#if !defined(GGML_USE_HIP)
+    if (mul_mat_vec_f32_split(ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
+#endif // !defined(GGML_USE_HIP)
 
     switch (src0->type) {
         case GGML_TYPE_F32: {
