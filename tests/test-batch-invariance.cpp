@@ -268,14 +268,16 @@ static std::vector<float> run_fa(int D, int H, int Hkv, int N, int n_kv, int L) 
 }
 
 static void test_fa(int D, int H, int Hkv, int L) {
+    // the cache view is padded to 256 cells, as llama.cpp does and as the GQA kernels require
+    const int n_kv0 = GGML_PAD(L, 256);
     const std::string shape = "D=" + std::to_string(D) + " H=" + std::to_string(H) + "/" + std::to_string(Hkv) +
         " L=" + std::to_string(L);
     {
         build_fn build = [&](ggml_context * ctx) {
             ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, H);
-            ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, L, Hkv);
-            ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, L, Hkv);
-            ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, L, 1);
+            ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, n_kv0, Hkv);
+            ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, n_kv0, Hkv);
+            ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv0, 1);
             return ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f, 0.0f, 0.0f);
         };
         if (!supported(build)) {
@@ -284,16 +286,16 @@ static void test_fa(int D, int H, int Hkv, int L) {
         }
     }
     const int n = D*H;
-    const std::vector<float> ref = run_fa(D, H, Hkv, 1, L, L);
+    const std::vector<float> ref = run_fa(D, H, Hkv, 1, n_kv0, L);
     for (int N : { 2, 4, 8, 16, 32, 64, 128, 512 }) {
-        const std::vector<float> o = run_fa(D, H, Hkv, N, L, L);
+        const std::vector<float> o = run_fa(D, H, Hkv, N, n_kv0, L);
         report("fa", shape, "N=" + std::to_string(N), cmp(o.data(), ref.data(), n), n);
     }
     for (int N : { 1, 64 }) {
-        const std::vector<float> base = N == 1 ? ref : run_fa(D, H, Hkv, N, L, L);
-        for (int extra : { 1, 256, 1024, 4096, 16384 }) {
-            const std::vector<float> o = run_fa(D, H, Hkv, N, L + extra, L);
-            report("fa", shape, "N=" + std::to_string(N) + " n_kv=L+" + std::to_string(extra), cmp(o.data(), base.data(), n), n);
+        const std::vector<float> base = N == 1 ? ref : run_fa(D, H, Hkv, N, n_kv0, L);
+        for (int extra : { 256, 1024, 4096, 16384 }) {
+            const std::vector<float> o = run_fa(D, H, Hkv, N, n_kv0 + extra, L);
+            report("fa", shape, "N=" + std::to_string(N) + " n_kv=" + std::to_string(n_kv0 + extra), cmp(o.data(), base.data(), n), n);
         }
     }
 }
