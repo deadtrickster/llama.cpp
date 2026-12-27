@@ -8076,6 +8076,7 @@ private:
             }
             if (bf != nullptr) {
                 SLT_WRN(*bf, "[backfill] task %d overran: %s takes its cells back\n", bf->task->id, why);
+                sched_explain_victim("backfill_overrun", SA_VICTIM_BACKFILL, bf, n_more, keep, asker, /*drop_rung*/ false);
                 if (pool_move_victim(*bf, bf->state != SLOT_STATE_GENERATING, n_more, why, /*may_drop*/ true)) {
                     return true;
                 }
@@ -8497,12 +8498,22 @@ private:
         const bool parking = victim->state != SLOT_STATE_GENERATING;
         SLT_WRN(*victim, "[backfill] task %d overran the reservation of task %d: it leaves the pool\n",
                 victim->task->id, restore_asker_id);
+        sched_explain_victim("take_backfills", SA_VICTIM_BACKFILL, victim, n_more, nullptr, nullptr, /*drop_rung*/ false);
         return pool_move_victim(*victim, parking, n_more, why, /*may_drop*/ true);
     }
 
     // [backfill] may `task`, arriving behind the head waiting for cells, launch now? EASY: it fits in cells the head
     // never needs, it is predicted done before the head's reservation, or moving it out then is cheap
-    backfill_verdict backfill_check(const server_task & task, const server_queue::cell_head_info & head) {
+    // [sched] what backfill_check() decided from, for its EXPLAIN record
+    struct backfill_view {
+        backfill_forecast  f;
+        backfill_candidate c;
+        double             overrun = 0.0;
+        bool               aged    = false;
+    };
+
+    backfill_verdict backfill_check(const server_task & task, const server_queue::cell_head_info & head,
+                                    backfill_view * view = nullptr) {
         size_t borrowed = 0;
         std::vector<backfill_holder> holders;
         for (const auto & s : slots) {
@@ -8560,6 +8571,9 @@ private:
         const bool aged = head.started_ms > 0 && ggml_time_ms() - head.started_ms >= aging_ms;
 
         const backfill_verdict v = backfill_decide(c, f, bf_class_of(task.lane).share(), move_budget_s, aged);
+        if (view != nullptr) {
+            *view = { f, c, bf_class_of(task.lane).share(), aged };
+        }
         SRV_DBG("[backfill] task %d behind task %d: %s (cells %zu, finish %.2f s, move %.2f s; reservation %.2f s, "
                 "spare %zu)\n", task.id, head.id, backfill_verdict_str(v), c.cells, c.finish_s, c.move_s,
                 f.reserve_s, f.spare);
@@ -9714,6 +9728,7 @@ private:
                 if (now < deadline) {
                     task.restore_wait_deadline_ms = deadline;
                     task.restore_wait_started_ms  = task.arena_wait_started_ms;
+                    sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_ARENA, deadline - now);
                     prompt_cache->update();
                     return false;
                 }
@@ -11473,8 +11488,11 @@ private:
                             (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)) {
                         const auto head = queue_tasks.cell_head();
                         if (head.set && task.id > head.id && std::max(0, task.lane) >= head.lane) {
-                            bf_verdict = backfill_check(task, head);
+                            backfill_view bf_view;
+                            bf_verdict = backfill_check(task, head, sched_obs.on() ? &bf_view : nullptr);
+                            sched_explain_cells(task, head, bf_verdict, bf_view);
                             if (bf_verdict == BACKFILL_NO) {
+                                sched_explain_admit(task, SA_DEFER_CELLS, nullptr);
                                 if (n_hol_waits++ == 0 || n_slot_release != hol_release_seen) {
                                     hol_release_seen = n_slot_release;
                                     SRV_INF("[backfill] task %d waits: it would delay task %d, waiting for pool cells "
@@ -18371,6 +18389,48 @@ private:
             r.trust  = ST_NONE;
             r.shadow = action == SA_DEFER_AGED ? (uint8_t) SA_LAUNCH : action;
             r.agree  = r.shadow == r.action;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] a later arrival against the head waiting for pool cells: the EASY verdict and what it was computed
+    // from. The shadow plan allows only SPARE while the rates it rests on are untrusted (H1)
+    void sched_explain_cells(const server_task & task, const server_queue::cell_head_info & head, backfill_verdict v,
+                             const backfill_view & bv) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_CELLS;
+        r.action = (uint8_t) v;
+        r.site   = "backfill";
+        r.task   = task.id;
+        r.cls    = (int8_t) std::clamp(task.lane, -1, 2);
+        r.heur   = 1;
+        const auto fin = [](double x) { return std::isfinite(x) ? (float) x : -1.0f; };
+        r.est[0] = fin(bv.f.reserve_s);
+        r.est[1] = fin(bv.c.finish_s);
+        r.est[2] = fin(bv.c.move_s);
+        r.est[3] = (float) bv.overrun;
+        r.v[0]   = (int64_t) bv.c.cells;
+        r.v[1]   = (int64_t) bv.f.spare;
+        r.v[2]   = (int64_t) head.need;
+        r.v[3]   = head.id;
+        if (sched_obs.shadow_on) {
+            const int64_t now = ggml_time_ms();
+            const int streams = sched_streams();
+            sched_trust trust = ST_NONE;
+            sched_trust_merge(trust, sched_obs.stats.get(SS_PREFILL_TPS, sched_stats::prefill_bucket(0, streams > 0 ? 1 : 0), now).trust);
+            sched_trust_merge(trust, sched_obs.stats.get(SS_DECODE_MS, sched_stats::decode_bucket(std::max(streams, 1), std::max(streams, 1), 0), now).trust);
+            r.trust = trust;
+            if (trust == ST_TRUSTED) {
+                r.mode   = SM_COST;
+                r.shadow = r.action;
+            } else {
+                r.mode   = SM_HEURISTIC;
+                r.shadow = v == BACKFILL_SPARE ? (uint8_t) SA_CELLS_SPARE : (uint8_t) SA_CELLS_NO;
+            }
+            r.agree = r.shadow == r.action;
         }
         sched_emit(r);
     }
