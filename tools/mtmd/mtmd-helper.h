@@ -112,6 +112,12 @@ MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(
                     bool placeholder,
                     struct mtmd_helper_init_opt opt);
 
+// a placeholder bitmap of a still image, from its header only: the size and the SHA-256 id, no pixels decoded
+// tokenizing it gives the same chunks as the decoded image, without their data
+// returns nullptr for anything that is not a still image Wuffs reads (audio, video, webp)
+// this function is thread-safe
+MTMD_API mtmd_bitmap * mtmd_helper_bitmap_init_placeholder_from_buf(const unsigned char * buf, size_t len);
+
 enum mtmd_helper_media_type {
     MTMD_HELPER_MEDIA_TYPE_UNKNOWN,
     MTMD_HELPER_MEDIA_TYPE_IMAGE,

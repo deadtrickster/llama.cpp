@@ -5500,6 +5500,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HTTP_ADMIT_MIB"));
     add_opt(common_arg(
+        {"--media-store-chunks"}, "N",
+        string_format("[media-store] decoded image/audio chunks the server holds at once, shared by every prompt; its "
+            "byte cap is N times the largest chunk the projector makes. A request whose media does not fit waits. "
+            "0 = no store and no cap (default: %d)", params.media_store_chunks),
+        [](common_params & params, int value) {
+            params.media_store_chunks = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_STORE_CHUNKS"));
+    add_opt(common_arg(
+        {"--media-store-mib"}, "N",
+        string_format("[media-store] the media store's byte cap instead of the one --media-store-chunks gives (default: %d)",
+            params.media_store_mib),
+        [](common_params & params, int value) {
+            params.media_store_mib = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_STORE_MIB"));
+    add_opt(common_arg(
         {"--http-wait-mib"}, "N",
         string_format("[admit] raw request bytes the waiting requests may hold; a request over it is answered 503 with "
             "Retry-After. 0 = no cap (default: %d)", params.http_wait_mib),

@@ -568,7 +568,8 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty() || next_response) {
+            if (!running || !queue_tasks.empty() || next_response || wake_requested) {
+                wake_requested = false;
                 break; // go back to process new tasks or terminate
             }
 
@@ -612,9 +613,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || next_response || !running);
+                    return (!queue_tasks.empty() || next_response || !running || wake_requested);
                 });
                 if (res) {
+                    wake_requested = false;
                     break; // new task arrived or terminate
                 }
                 if (periodic_wake) {
@@ -635,6 +637,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
     }
 
     worker_stop();
+}
+
+void server_queue::wake() {
+    wake_requested = true;
+    condition_tasks.notify_one();
 }
 
 void server_queue::cleanup_pending_task(int id_target) {

@@ -536,22 +536,50 @@ private:
 static std::atomic<uint64_t> g_media_copies{0};
 static std::atomic<uint64_t> g_media_copy_bytes{0};
 
-static mtmd_input_chunk * media_chunk_copy(const mtmd_input_chunk * chunk) {
-    g_media_copies.fetch_add(1, std::memory_order_relaxed);
-    if (!mtmd_input_chunk_is_placeholder(chunk)) {
-        g_media_copy_bytes.fetch_add(mtmd_input_chunk_get_payload_bytes(chunk), std::memory_order_relaxed);
-    }
-    return mtmd_input_chunk_copy(chunk);
-}
-
 void server_media_copy_stats(uint64_t & n, uint64_t & bytes) {
     n     = g_media_copies.load(std::memory_order_relaxed);
     bytes = g_media_copy_bytes.load(std::memory_order_relaxed);
 }
 
+// [media-store] the chunks are taken out of the list, not copied. A chunk's part is its place among the media chunks
+// in a row with its id: the slices of one image share the image's id
 server_tokens::server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd) : has_mtmd(has_mtmd) {
+    const bool  keyed   = server_media_enabled();
+    std::string prev_id;
+    uint32_t    run     = 0;
     for (size_t i = 0; i < mtmd_chunks.size(); ++i) {
-        push_back(mtmd_chunks[i]);
+        const mtmd_input_chunk * chunk = mtmd_chunks[i];
+        const auto type = mtmd_input_chunk_get_type(chunk);
+        if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            size_t n_tokens;
+            const auto * text_tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
+            for (size_t k = 0; k < n_tokens; ++k) {
+                push_back(text_tokens[k]);
+            }
+            continue;
+        }
+        GGML_ASSERT(type == MTMD_INPUT_CHUNK_TYPE_IMAGE || type == MTMD_INPUT_CHUNK_TYPE_AUDIO);
+        GGML_ASSERT(has_mtmd);
+
+        const char * id_c = mtmd_input_chunk_get_id(chunk);
+        const std::string id = id_c != nullptr ? id_c : "";
+        run = !id.empty() && id == prev_id ? run + 1 : 0;
+        prev_id = id;
+
+        server_media_ref ref;
+        ref.meta = server_media_chunk(mtmd_input_chunks_take(mtmd_chunks.ptr.get(), i), mtmd_input_chunk_free);
+        ref.part = run;
+        if (!mtmd_input_chunk_is_placeholder(ref.meta.get())) {
+            ref.full = ref.meta;
+        }
+        if (keyed) {
+            ref.key = server_media_chunk_key(ref.meta.get(), ref.part);
+        }
+
+        const size_t n_tokens = mtmd_input_chunk_get_n_tokens(ref.meta.get());
+        const size_t start_idx = tokens.size();
+        tokens.insert(tokens.end(), n_tokens, LLAMA_TOKEN_NULL);
+        map_idx_to_media[start_idx] = std::move(ref);
     }
 }
 
@@ -688,7 +716,7 @@ bool server_tokens::has_media() const {
     return !map_idx_to_media.empty();
 }
 
-const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
+const server_media_ref & server_tokens::find_chunk(size_t idx) const {
     auto it = map_idx_to_media.find(idx);
     if (it != map_idx_to_media.end()) {
         return it->second;
@@ -696,7 +724,7 @@ const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
     throw std::runtime_error("Chunk not found");
 }
 
-std::pair<const mtmd::input_chunk_ptr *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
+std::pair<const server_media_ref *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
     auto it = map_idx_to_media.upper_bound(idx);
     if (it != map_idx_to_media.end()) {
         return { &it->second, it->first };
@@ -711,58 +739,42 @@ void server_tokens::push_back(llama_token tok) {
     tokens.emplace_back(tok);
 }
 
-void server_tokens::push_back(const mtmd_input_chunk * chunk) {
-    auto type = mtmd_input_chunk_get_type(chunk);
-    if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE || type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
-        GGML_ASSERT(has_mtmd);
-        const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
-        size_t start_idx = tokens.size();
-        for (size_t i = 0; i < n_tokens; ++i) {
-            tokens.emplace_back(LLAMA_TOKEN_NULL);
-        }
-        mtmd::input_chunk_ptr new_chunk(media_chunk_copy(chunk));
-        map_idx_to_media[start_idx] = std::move(new_chunk);
-    } else if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
-        size_t n_tokens;
-        const auto * text_tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
-        for (size_t i = 0; i < n_tokens; ++i) {
-            push_back(text_tokens[i]);
-        }
-    } else {
-        GGML_ABORT("Invalid chunk type");
-    }
+void server_tokens::push_back(const server_media_ref & ref) {
+    GGML_ASSERT(has_mtmd && ref);
+    const size_t start_idx = tokens.size();
+    tokens.insert(tokens.end(), mtmd_input_chunk_get_n_tokens(ref.get()), LLAMA_TOKEN_NULL);
+    map_idx_to_media[start_idx] = ref;
 }
 
-void server_tokens::push_back_placeholder(const mtmd_input_chunk * chunk) {
-    auto type = mtmd_input_chunk_get_type(chunk);
-    if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE || type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
-        GGML_ASSERT(has_mtmd);
-        mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_get_placeholder(chunk));
-        GGML_ASSERT(new_chunk != nullptr && "failed to create placeholder chunk");
-        const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
-        size_t start_idx = tokens.size();
-        for (size_t i = 0; i < n_tokens; ++i) {
-            tokens.emplace_back(LLAMA_TOKEN_NULL);
-        }
-        map_idx_to_media[start_idx] = std::move(new_chunk);
+void server_tokens::push_back_placeholder(const server_media_ref & ref) {
+    GGML_ASSERT(has_mtmd && ref);
+    // no file: a prompt that is not going to encode the chunk must not hold its bytes in the store
+    server_media_ref out;
+    out.key  = ref.key;
+    out.part = ref.part;
+    out.decode_bytes = ref.decode_bytes;
+    if (mtmd_input_chunk_is_placeholder(ref.meta.get())) {
+        out.meta = ref.meta;
     } else {
-        push_back(chunk);
+        // a chunk decoded at tokenization has no metadata-only form yet; the metadata is small
+        mtmd_input_chunk * ph = mtmd_input_chunk_get_placeholder(ref.meta.get());
+        GGML_ASSERT(ph != nullptr && "failed to create placeholder chunk");
+        out.meta = server_media_chunk(ph, mtmd_input_chunk_free);
     }
+    const size_t start_idx = tokens.size();
+    tokens.insert(tokens.end(), mtmd_input_chunk_get_n_tokens(out.meta.get()), LLAMA_TOKEN_NULL);
+    map_idx_to_media[start_idx] = std::move(out);
 }
 
-void server_tokens::push_back(server_tokens & tokens) {
-    size_t start_idx = size();
-    for (size_t i = 0; i < tokens.size(); i++) {
-        push_back(tokens[i]);
-    }
-    if (tokens.has_mtmd) {
+void server_tokens::push_back(const server_tokens & other) {
+    const size_t start_idx = size();
+    tokens.insert(tokens.end(), other.tokens.begin(), other.tokens.end());
+    if (!other.map_idx_to_media.empty()) {
         // Assert if we are copying MTMD chunks to a server_tokens that does not have mtmd.
         // We could also just check, but this will prevent silently dropping MTMD data.
         GGML_ASSERT(has_mtmd);
-        for (auto it = tokens.map_idx_to_media.begin(); it != tokens.map_idx_to_media.end(); ) {
-            auto * chunk = tokens.map_idx_to_media[it->first].get();
-            mtmd::input_chunk_ptr new_chunk(media_chunk_copy(chunk));
-            map_idx_to_media[start_idx + it->first] = std::move(new_chunk);
+        for (const auto & [idx, ref] : other.map_idx_to_media) {
+            map_idx_to_media[start_idx + idx] = ref;
         }
     }
 }
@@ -833,11 +845,13 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
             throw std::runtime_error("Cannot load media chunk from server tokens state");
         }
 
-        mtmd::input_chunk_ptr chunk(mtmd_input_chunk_load(chunk_data.data(), chunk_data.size()));
+        mtmd_input_chunk * chunk = mtmd_input_chunk_load(chunk_data.data(), chunk_data.size());
         if (!chunk) {
             throw std::runtime_error("Cannot load media chunk from server tokens state");
         }
-        result.map_idx_to_media[start_idx] = std::move(chunk);
+        server_media_ref ref;
+        ref.meta = server_media_chunk(chunk, mtmd_input_chunk_free);
+        result.map_idx_to_media[start_idx] = std::move(ref);
     }
 
     if (reader.remaining() >= sizeof(llama_token)) {
@@ -1202,14 +1216,329 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
     return n_media == map_idx_to_media.size();
 }
 
-server_tokens server_tokens::clone() const {
+// [media-store] the chunks one file makes, decoded on their own: the data does not depend on where the file sits in
+// a prompt (what does - a lead pad, an image index - is metadata, kept from the prompt's own chunk)
+static std::vector<mtmd::input_chunk_ptr> media_decode_file(mtmd_context * mctx, const std::vector<uint8_t> & file) {
+    mtmd::bitmap bmp(mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), false, mtmd_helper_init_opt_default()).bitmap);
+    if (!bmp.ptr) {
+        throw std::runtime_error("Failed to load image or audio file");
+    }
+    mtmd_input_part part = { nullptr, bmp.ptr.get() };
+    const mtmd_input_part * parts[] = { &part };
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts, 1, /* add_special */ false) != 0) {
+        throw std::runtime_error("Failed to tokenize media file");
+    }
+    server_media_note_decode();
+    std::vector<mtmd::input_chunk_ptr> out;
+    for (size_t i = 0; i < chunks.size(); i++) {
+        if (mtmd_input_chunk_get_type(chunks[i]) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            out.emplace_back(mtmd_input_chunks_take(chunks.ptr.get(), i));
+        }
+    }
+    return out;
+}
+
+// [media-store] decode `file` and give the data to every ref in `refs` (all of that file, none with data yet),
+// taking the bytes out of `r`. The decoded chunks are moved into the refs' metadata, never copied
+static void media_fill(mtmd_context * mctx, const std::vector<const server_media_ref *> & refs, server_media_reservation & r) {
+    std::vector<mtmd::input_chunk_ptr> src;
+    for (const server_media_ref * ref : refs) {
+        if ((ref->full = server_media_find(ref->key))) {
+            continue;
+        }
+        if (src.empty() || !src[ref->part % src.size()]) {
+            src = media_decode_file(mctx, *ref->file);
+            if (src.empty()) {
+                throw server_media_mismatch("the media file decoded to no media chunk");
+            }
+        }
+        auto & from = src[ref->part % src.size()];
+        mtmd_input_chunk * chunk = mtmd_input_chunk_graft(ref->meta.get(), from.get());
+        if (chunk == nullptr) {
+            throw server_media_mismatch("the decoded media does not match the chunk its header made");
+        }
+        from.reset();
+        ref->full = server_media_intern(ref->key, chunk, r);
+        GGML_ASSERT(ref->full && "media store: the reservation did not cover the decoded chunk");
+    }
+}
+
+void server_tokens::bind_media(mtmd_context * mctx, const std::vector<raw_buffer> & files, const std::vector<bool> & from_header) {
+    if (!server_media_enabled() || map_idx_to_media.empty()) {
+        return;
+    }
+
+    // the files the header-made chunks will be decoded from, now or after their data was let go
+    struct file_info {
+        server_media_key  key;
+        std::string       id;
+        server_media_file ref;
+    };
+    std::vector<file_info> fi(files.size());
+    size_t   new_bytes = 0;
+    uint32_t new_slots = 0;
+    for (size_t i = 0; i < files.size(); i++) {
+        if (i >= from_header.size() || !from_header[i]) {
+            continue;
+        }
+        fi[i].key = hash_sha256(files[i].data(), files[i].size());
+        fi[i].id  = hash_sha256_hex(files[i].data(), files[i].size());
+        // held from here on: a file the store has costs nothing
+        if (!(fi[i].ref = server_media_find_file(fi[i].key))) {
+            new_bytes += files[i].size();
+            new_slots += 1;
+        }
+    }
+    {
+        server_media_reservation r;
+        r.files = true;
+        if (new_slots > 0) {
+            const auto st = server_media_reserve(r, new_bytes, new_slots, /* wait */ true);
+            if (st == SERVER_MEDIA_GONE) {
+                throw server_media_gone("the client went away while its media waited for room");
+            }
+            if (st == SERVER_MEDIA_TOO_BIG) {
+                throw std::invalid_argument(string_format("the request's media files (%zu bytes) do not fit half the media store (%zu bytes, --media-store-chunks)",
+                        new_bytes, server_media_cap()));
+            }
+        }
+        for (size_t i = 0; i < files.size(); i++) {
+            if (!fi[i].id.empty() && !fi[i].ref) {
+                fi[i].ref = server_media_intern_file(fi[i].key, raw_buffer(files[i]), r);
+                GGML_ASSERT(fi[i].ref);
+            }
+        }
+    }
+
+    // what decoding a file holds at once: its pixels and every chunk of one occurrence of it
+    std::map<std::string, uint64_t> decode_bytes;
+    for (auto & [idx, ref] : map_idx_to_media) {
+        const mtmd_input_chunk * c = ref.meta.get();
+        if (!mtmd_input_chunk_is_placeholder(c)) {
+            continue;
+        }
+        const std::string id = mtmd_input_chunk_get_id(c) ? mtmd_input_chunk_get_id(c) : "";
+        for (const auto & f : fi) {
+            if (!f.id.empty() && f.id == id) {
+                ref.file = f.ref;
+                break;
+            }
+        }
+        if (ref.file && ref.part == 0) {
+            mtmd_helper_media_meta mm;
+            uint64_t px = 0;
+            if (mtmd_helper_get_media_meta(ref.file->data(), ref.file->size(), mtmd_helper_init_opt_default(), &mm) == 0) {
+                // the decoder's pixels, the bitmap's copy and the preprocessor's copy, 3 bytes each
+                px = (uint64_t) mm.width * mm.height * 3 * 3;
+            }
+            decode_bytes[id] = std::max(decode_bytes[id], px);
+        }
+    }
+    {
+        // add the chunks of each occurrence: a run of parts 0..n-1
+        std::map<std::string, uint64_t> run_bytes;
+        for (auto & [idx, ref] : map_idx_to_media) {
+            if (!ref.file) {
+                continue;
+            }
+            const std::string id = mtmd_input_chunk_get_id(ref.meta.get());
+            run_bytes[id] = (ref.part == 0 ? 0 : run_bytes[id]) + mtmd_input_chunk_get_payload_bytes(ref.meta.get());
+            decode_bytes[id + "#run"] = std::max(decode_bytes[id + "#run"], run_bytes[id]);
+        }
+        for (auto & [idx, ref] : map_idx_to_media) {
+            if (ref.file) {
+                const std::string id = mtmd_input_chunk_get_id(ref.meta.get());
+                ref.decode_bytes = decode_bytes[id] + decode_bytes[id + "#run"];
+            }
+        }
+    }
+
+    // chunks decoded at tokenization (audio, video, webp): counted in the store, shared when it has them already
+    {
+        size_t   bytes = 0;
+        uint32_t slots = 0;
+        for (const auto & [idx, ref] : map_idx_to_media) {
+            if (ref.full && ref.full == ref.meta && !server_media_find(ref.key)) {
+                bytes += mtmd_input_chunk_get_payload_bytes(ref.meta.get());
+                slots += 1;
+            }
+        }
+        server_media_reservation r;
+        if (slots > 0) {
+            const auto st = server_media_reserve(r, bytes, slots, /* wait */ true);
+            if (st == SERVER_MEDIA_GONE) {
+                throw server_media_gone("the client went away while its media waited for room");
+            }
+            if (st == SERVER_MEDIA_TOO_BIG) {
+                throw std::invalid_argument(string_format("the request's media (%zu bytes) does not fit the media store (%zu bytes, --media-store-chunks)",
+                        bytes, server_media_cap()));
+            }
+        }
+        for (auto & [idx, ref] : map_idx_to_media) {
+            if (!ref.full || ref.full != ref.meta) {
+                continue;
+            }
+            // the store takes the chunk over from this prompt, its only owner
+            server_media_chunk own = std::move(ref.meta);
+            ref.full.reset();
+            ref.full = server_media_adopt(ref.key, std::move(own), r);
+            GGML_ASSERT(ref.full && "media store: the reservation did not cover the chunk");
+            ref.meta = ref.full;
+        }
+    }
+
+    // the data of the header-made chunks: found in the store, or decoded into it now
+    std::map<std::string, std::vector<const server_media_ref *>> missing;
+    size_t   need  = 0;
+    uint32_t slots = 0;
+    for (auto & [idx, ref] : map_idx_to_media) {
+        if (!ref.file || ref.full) {
+            continue;
+        }
+        if ((ref.full = server_media_find(ref.key))) {
+            continue;
+        }
+        if (ref.decode_bytes > server_media_cap() / 2) {
+            throw std::invalid_argument(string_format("an image needs %llu bytes to decode, more than half the media store (%zu bytes, --media-store-chunks)",
+                    (unsigned long long) ref.decode_bytes, server_media_cap()));
+        }
+        const std::string id = mtmd_input_chunk_get_id(ref.meta.get());
+        auto & v = missing[id];
+        if (v.empty()) {
+            need += ref.decode_bytes;
+        }
+        v.push_back(&ref);
+        slots += 1;
+    }
+    if (missing.empty()) {
+        return;
+    }
+    server_media_reservation r;
+    const auto st = need <= server_media_cap() / 2 ? server_media_reserve(r, need, slots, /* wait */ true) : SERVER_MEDIA_TOO_BIG;
+    if (st == SERVER_MEDIA_GONE) {
+        throw server_media_gone("the client went away while its media waited for room");
+    }
+    if (st != SERVER_MEDIA_OK) {
+        // more than the half of the store that decodes go into: the prompt goes on without the data and decodes it
+        // a file at a time at prefill, each let go once in the KV
+        SRV_DBG("[media-store] %zu bytes to decode do not fit half the store (%zu): decoded at prefill\n", need, server_media_cap());
+        server_media_note_lazy();
+        return;
+    }
+    SRV_DBG("[media-store] decoding %zu file(s), %zu bytes reserved\n", missing.size(), need);
+    for (const auto & [id, refs] : missing) {
+        media_fill(mctx, refs, r);
+    }
+}
+
+server_media_status server_tokens::ensure_data(mtmd_context * mctx, size_t idx) const {
+    const server_media_ref & ref = find_chunk(idx);
+    if (ref.has_data()) {
+        return SERVER_MEDIA_OK;
+    }
+    if (!ref.file) {
+        // nothing to decode it from: a chunk read from a record, or a prompt tokenized for counting only
+        throw std::runtime_error("a media chunk to encode has no data");
+    }
+    if ((ref.full = server_media_find(ref.key))) {
+        return SERVER_MEDIA_OK;
+    }
+    // this chunk and every later one of the same file that needs it, out of one decode
+    std::vector<const server_media_ref *> refs;
+    uint32_t slots = 0;
+    for (auto it = map_idx_to_media.find(idx); it != map_idx_to_media.end(); ++it) {
+        if (it->second.file == ref.file && !it->second.has_data()) {
+            refs.push_back(&it->second);
+            slots++;
+        }
+    }
+    server_media_reservation r;
+    const auto st = server_media_reserve(r, ref.decode_bytes, slots, /* wait */ false);
+    if (st != SERVER_MEDIA_OK) {
+        if (st == SERVER_MEDIA_TOO_BIG) {
+            throw std::runtime_error(string_format("a media file needs %llu bytes to decode, more than half the media store (%zu)",
+                    (unsigned long long) ref.decode_bytes, server_media_cap()));
+        }
+        return st;
+    }
+    media_fill(mctx, refs, r);
+    return SERVER_MEDIA_OK;
+}
+
+size_t server_tokens::drop_data_below(size_t n) const {
+    size_t n_dropped = 0;
+    for (const auto & [idx, ref] : map_idx_to_media) {
+        if (idx >= n) {
+            break;
+        }
+        if (ref.full && ref.file && ref.full != ref.meta) {
+            ref.full.reset();
+            n_dropped++;
+        }
+    }
+    if (n_dropped > 0) {
+        server_media_note_dropped(n_dropped);
+    }
+    return n_dropped;
+}
+
+size_t server_media_probe_max_chunk(mtmd_context * mctx) {
+    if (mctx == nullptr || !mtmd_support_vision(mctx)) {
+        return 0;
+    }
+    // the preprocessors cap the pixels an image is resized to: the largest chunk comes from a large image, of any
+    // aspect. Placeholders: only the sizes are computed
+    static const uint32_t sizes[][2] = {
+        { 16384, 16384 }, { 8192, 8192 }, { 4096, 4096 }, { 2048, 2048 }, { 1024, 1024 }, { 512, 512 },
+        { 16384, 1024 }, { 1024, 16384 }, { 8192, 512 }, { 512, 8192 }, { 3840, 2160 }, { 2160, 3840 }, { 64, 64 },
+    };
+    size_t best = 0;
+    for (const auto & wh : sizes) {
+        mtmd::bitmap bmp(mtmd_bitmap_init(wh[0], wh[1], nullptr));
+        mtmd_input_part part = { nullptr, bmp.ptr.get() };
+        const mtmd_input_part * parts[] = { &part };
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        try {
+            if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts, 1, false) != 0) {
+                continue;
+            }
+        } catch (const std::exception &) {
+            continue;
+        }
+        for (size_t i = 0; i < chunks.size(); i++) {
+            best = std::max(best, mtmd_input_chunk_get_payload_bytes(chunks[i]));
+        }
+    }
+    return best;
+}
+
+void server_tokens::release_media() const {
+    for (const auto & [idx, ref] : map_idx_to_media) {
+        if (ref.full && ref.full == ref.meta) {
+            // decoded at tokenization: the metadata-only form instead
+            if (mtmd_input_chunk * ph = mtmd_input_chunk_get_placeholder(ref.meta.get())) {
+                ref.meta = server_media_chunk(ph, mtmd_input_chunk_free);
+            }
+        }
+        ref.full.reset();
+        ref.file.reset();
+    }
+}
+
+server_tokens server_tokens::clone(bool with_data) const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
-    for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
-        size_t idx = it->first;
-        const mtmd::input_chunk_ptr & chunk = it->second;
-        res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(media_chunk_copy(chunk.get()));
+    for (const auto & [idx, ref] : map_idx_to_media) {
+        if (with_data || !ref.full || mtmd_input_chunk_is_placeholder(ref.get())) {
+            res.map_idx_to_media[idx] = ref;
+        } else {
+            server_tokens one;
+            one.has_mtmd = true;
+            one.push_back_placeholder(ref);
+            res.map_idx_to_media[idx] = std::move(one.map_idx_to_media.begin()->second);
+        }
     }
     return res;
 }
@@ -1341,14 +1670,28 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
+// [media-store] from_header: still images are read from their header only, their data is decoded into the media
+// store by bind_media(); from_header[i] says which files were
 static void load_mtmd_bitmaps(
         mtmd_context * mctx,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder,
         mtmd::bitmaps & bitmaps,
-        std::vector<mtmd_helper::video_ptr> & videos) {
-    for (auto & file : files) {
+        std::vector<mtmd_helper::video_ptr> & videos,
+        std::vector<bool> * from_header = nullptr) {
+    if (from_header) {
+        from_header->assign(files.size(), false);
+    }
+    for (size_t i = 0; i < files.size(); i++) {
+        const auto & file = files[i];
+        if (from_header && !is_placeholder) {
+            if (mtmd_bitmap * bmp = mtmd_helper_bitmap_init_placeholder_from_buf(file.data(), file.size())) {
+                bitmaps.entries.emplace_back(bmp);
+                (*from_header)[i] = true;
+                continue;
+            }
+        }
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
@@ -1360,16 +1703,19 @@ static void load_mtmd_bitmaps(
     }
 }
 
-server_tokens process_mtmd_prompt(
+static server_tokens process_mtmd_prompt_impl(
         mtmd_context * mctx,
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        bool header) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+    std::vector<bool> from_header;
+    header = header && server_media_enabled() && !is_placeholder;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, header ? &from_header : nullptr);
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1390,7 +1736,41 @@ server_tokens process_mtmd_prompt(
         throw std::runtime_error("Failed to tokenize prompt");
     }
     auto result = server_tokens(chunks, true);
+    if (!is_placeholder) {
+        result.bind_media(mctx, files, from_header);
+    }
     return result;
+}
+
+// [media-store] a chunk its header made that its decoded file does not match is tokenized again from the decoded
+// files, the way it was before the store
+template <typename F>
+static server_tokens media_tokenize_or_decode(F && run) {
+    if (server_media_enabled()) {
+        try {
+            return run(true);
+        } catch (const server_media_mismatch & e) {
+            SRV_WRN("[media-store] %s: tokenizing from the decoded files\n", e.what());
+        } catch (const std::invalid_argument &) {
+            throw;
+        } catch (const server_media_gone &) {
+            throw;
+        } catch (const std::exception & e) {
+            SRV_WRN("[media-store] tokenizing from the file headers failed (%s): tokenizing from the decoded files\n", e.what());
+        }
+    }
+    return run(false);
+}
+
+server_tokens process_mtmd_prompt(
+        mtmd_context * mctx,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    return media_tokenize_or_decode([&](bool header) {
+        return process_mtmd_prompt_impl(mctx, prompt, files, init_opt, is_placeholder, header);
+    });
 }
 
 // LLAMA_SERVER_TOKEN_CACHE_MIB=N: tokens of large chat prompt parts kept by their text (LRU, N MiB of text and ids).
@@ -1506,6 +1886,16 @@ bool tokenize_chat_text_only(const mtmd_context * mctx, const common_chat_sessio
         }));
 }
 
+static server_tokens tokenize_chat_prompt_impl(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        bool chat_input_special,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder,
+        bool header);
+
 server_tokens tokenize_chat_prompt(
         const llama_vocab * vocab,
         mtmd_context * mctx,
@@ -1514,6 +1904,23 @@ server_tokens tokenize_chat_prompt(
         bool chat_input_special,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
+    if (files.empty() || mctx == nullptr || is_placeholder) {
+        return tokenize_chat_prompt_impl(vocab, mctx, session, files, chat_input_special, init_opt, is_placeholder, false);
+    }
+    return media_tokenize_or_decode([&](bool header) {
+        return tokenize_chat_prompt_impl(vocab, mctx, session, files, chat_input_special, init_opt, is_placeholder, header);
+    });
+}
+
+static server_tokens tokenize_chat_prompt_impl(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        bool chat_input_special,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder,
+        bool header) {
     // with chat_input_special, the whole prompt is one template part
     const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
 
@@ -1560,7 +1967,9 @@ server_tokens tokenize_chat_prompt(
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+    std::vector<bool> from_header;
+    header = header && server_media_enabled() && !is_placeholder;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, header ? &from_header : nullptr);
 
     std::vector<mtmd_input_text> texts(segs.size());
     std::vector<mtmd_input_part> parts(segs.size());
@@ -1580,7 +1989,11 @@ server_tokens tokenize_chat_prompt(
     if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
         throw std::runtime_error("Failed to tokenize prompt");
     }
-    return server_tokens(chunks, true);
+    server_tokens result(chunks, true);
+    if (!is_placeholder) {
+        result.bind_media(mctx, files, from_header);
+    }
+    return result;
 }
 
 /**
