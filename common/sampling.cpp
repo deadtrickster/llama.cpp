@@ -748,6 +748,27 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+llama_token common_sampler_sample_candidates(struct common_sampler * gsmpl, const llama_token_data * cand, size_t n) {
+    const auto tm = gsmpl->tm();
+
+    auto & cur_p = gsmpl->cur_p;
+
+    gsmpl->cur.assign(cand, cand + n);
+    cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, false };
+
+    llama_sampler_apply(gsmpl->rbudget, &cur_p);
+
+    if (grammar_should_apply(gsmpl)) {
+        llama_sampler_apply(gsmpl->grmr, &cur_p);
+    }
+
+    llama_sampler_apply(gsmpl->chain, &cur_p);
+
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+
+    return cur_p.data[cur_p.selected].id;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     std::vector<llama_token> result;
     common_sampler_sample_and_accept_n_into(gsmpl, ctx, idxs, draft, result, grammar_first);
