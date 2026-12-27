@@ -2513,9 +2513,16 @@ static const char * ggml_backend_meta_get_name(ggml_backend_t backend) {
     return backend_ctx->name.c_str();
 }
 
+static bool ggml_backend_meta_stats_on();
+static void ggml_backend_meta_stats_report(const char * when);
+
 static void ggml_backend_meta_free(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_meta(backend));
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+    // short runs (tests, one request) never reach the periodic report
+    if (ggml_backend_meta_stats_on()) {
+        ggml_backend_meta_stats_report("at free");
+    }
     delete backend_ctx;
     delete backend;
 }
@@ -2717,23 +2724,34 @@ static const ggml_tensor * nodes_last(const ggml_backend_meta_context * backend_
     return g->nodes[g->n_nodes - 1];
 }
 
+static struct {
+    std::map<std::string, int64_t> fallback;
+    int64_t n_comm = 0;
+    int64_t n_all  = 0;
+} ggml_backend_meta_ar_stats;
+
+static void ggml_backend_meta_stats_report(const char * when) {
+    const auto & st = ggml_backend_meta_ar_stats;
+    GGML_LOG_WARN("meta stats: %lld all-reduces, %lld via communicator, %lld fallback (%s)\n", (long long) st.n_all,
+                  (long long) st.n_comm, (long long) (st.n_all - st.n_comm), when);
+    for (const auto & kv : st.fallback) {
+        GGML_LOG_WARN("  fallback %lld x %s\n", (long long) kv.second, kv.first.c_str());
+    }
+}
+
 static void ggml_backend_meta_stats_count(bool comm_ok, const ggml_tensor * t) {
-    static std::map<std::string, int64_t> fallback;
-    static int64_t n_comm = 0, n_all = 0;
-    n_all++;
+    auto & st = ggml_backend_meta_ar_stats;
+    st.n_all++;
     if (comm_ok) {
-        n_comm++;
+        st.n_comm++;
     } else {
         char key[160];
         snprintf(key, sizeof(key), "%s %s ne0=%lld flags=%d contig=%d", t->name, ggml_type_name(t->type), (long long) t->ne[0],
                  (int) t->flags, (int) ggml_is_contiguous(t));
-        fallback[key]++;
+        st.fallback[key]++;
     }
-    if (n_all % 2000 == 0) {
-        GGML_LOG_WARN("meta stats: %lld all-reduces, %lld via communicator\n", (long long) n_all, (long long) n_comm);
-        for (const auto & kv : fallback) {
-            GGML_LOG_WARN("  fallback %lld x %s\n", (long long) kv.second, kv.first.c_str());
-        }
+    if (st.n_all % 2000 == 0) {
+        ggml_backend_meta_stats_report("periodic");
     }
 }
 
