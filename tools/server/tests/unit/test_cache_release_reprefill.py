@@ -1,5 +1,6 @@
 import os
 import re
+import threading
 import time
 
 import pytest
@@ -21,6 +22,10 @@ SNOW = "Snow fell on the mountain pass and the road closed for the night before 
 DEPTHS = re.compile(r"restored \d+ checkpoint states? with the entry \((\d+) tokens\).*record depths:(.*)")
 PUNCHED = re.compile(r"punched ([0-9.]+) MiB of checkpoint states no record names")
 WAITED = re.compile(r"tokens that are not on disk yet: the task waits while they are written")
+NOT_NOW = re.compile(r"are not on disk yet and a seat is busy: written in pieces")
+
+# a decode step of this model on CPU is a few ms: a gap past this is the server thread doing something else
+STEP_BUDGET_S = 0.1
 
 # small enough that a whole conversation's rows do not fit one stage, large enough for its pieces
 ARENA = {"LLAMA_STATE_BUF_ARENA_MIB": "16", "LLAMA_STATE_BUF_ARENA_STRICT": "1"}
@@ -193,3 +198,81 @@ def test_a_record_rewritten_after_a_restore_keeps_its_checkpoint_states(tmp_path
     assert depths[0] and len(depths[0][0][1].split("[n=")) - 1 >= 3, depths
     assert depths[1] == depths[0], depths
     assert not punched[1], punched
+
+
+
+
+def test_a_forced_eviction_over_the_stage_cap_keeps_the_conversation_and_the_cadence(tmp_path):
+    """A new conversation needs the id of a deep one that is not on disk, its record is over --cache-tier-wt-stage-mib
+    and the strict arena is busy with writes in flight, while the other seat generates. The forced eviction is told
+    "not now": the deep conversation is written in pieces as the writes land, the new one waits for that, and the
+    generating seat keeps its cadence - no piece is waited for on the server thread, and nothing is dropped."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    # every write takes 500 ms, so the arena stays full of staged pieces for seconds; two seats and two ids, so the
+    # new conversation can only have the deep one's
+    env = {**ARENA, "LLAMA_SERVER_L2_WRITE_DELAY_MS": "500"}
+    server = deep_server(cache_dir, log, "--cache-tier-write-at-reply-end", "off", env=env, n_slots=2, seq_max=2,
+                         n_predict=None)
+    server.start()
+
+    window = threading.Event()
+    gaps: list[float] = []
+
+    def generate() -> None:
+        last = None
+        for _ in server.make_stream_request("POST", "/completion", data={
+                "prompt": "Once upon a time", "n_predict": 1200, "ignore_eos": True, "stream": True,
+                "temperature": 0.0, "cache_prompt": False, "id_slot": 0}):
+            now = time.time()
+            if last is not None and window.is_set():
+                gaps.append(now - last)
+            last = now
+
+    deep = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX * 100}]
+    other = [{"role": "system", "content": OTHER_SYSTEM}, {"role": "user", "content": "Another topic. " + SNOW}]
+    th = None
+    try:
+        r = server.make_request("POST", "/v1/chat/completions", data={
+            "messages": deep, "n_predict": 8, "cache_prompt": True, "id_slot": 1})
+        assert r.status_code == 200, r.body
+        n_deep = n_tokens(server, deep)
+
+        th = threading.Thread(target=generate)
+        th.start()
+        time.sleep(0.3)
+
+        window.set()
+        res = server.make_request("POST", "/v1/chat/completions", data={
+            "messages": other, "n_predict": 8, "cache_prompt": True, "id_slot": 1}, timeout=120)
+        window.clear()
+        assert res.status_code == 200, res.body
+        th.join(timeout=120)
+
+        # the next turn reads the record through the same 16 MiB arena the writes in flight hold: let them land, or
+        # the read is refused for room and this case measures the arena instead of the eviction
+        deadline = time.time() + 30
+        while time.time() < deadline and any(f.endswith(".tmp") for f in os.listdir(cache_dir)):
+            time.sleep(0.05)
+
+        again = deep + [{"role": "assistant", "content": r.body["choices"][0]["message"]["content"]},
+                        {"role": "user", "content": "And then?"}]
+        out = server.make_request("POST", "/v1/chat/completions", data={
+            "messages": again, "n_predict": 8, "cache_prompt": True}, timeout=120)
+        assert out.status_code == 200, out.body
+    finally:
+        window.clear()
+        if th is not None:
+            th.join(timeout=120)
+        server.stop()
+
+    text = open(log).read()
+    assert "conversation lost" not in text, "the forced eviction dropped the deep conversation"
+    assert out.body["timings"]["cache_n"] >= n_deep - 64, (out.body["timings"], n_deep)
+    assert gaps, "the generating seat produced nothing while the new conversation took the id"
+    assert max(gaps) < STEP_BUDGET_S, (
+        f"the generating seat stood still {max(gaps) * 1000:.0f} ms while the evicted record was written "
+        f"(budget {STEP_BUDGET_S * 1000:.0f} ms, {len(gaps)} steps)")
+    assert NOT_NOW.search(text), "the eviction did not meet a busy seat with its record unwritten: nothing is proven"
