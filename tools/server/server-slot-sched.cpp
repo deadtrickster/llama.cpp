@@ -7465,6 +7465,15 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             // the draft's rows, sliced the same way as the target's: from a stream when the install has one (its read
             // began with the target's, so the ring is already full by the time a slice gets here), in one read when
             // it has none
+            // [l2-ring] an install that came without one starts it here, not a read of every draft group at once
+            if (job.draft_ok && job.next_dft == 0 && !job.bufs_dft_read && job.rows_dft == nullptr &&
+                    !job.it->draft_groups.empty()) {
+                auto s = std::make_unique<cache_pack_store::stream>();
+                begin_group_read(*job.it, job.it->draft_groups, *s);
+                if (s->started()) {
+                    job.rows_dft = std::move(s);
+                }
+            }
             while (job.draft_ok && job.next_dft < job.it->draft_groups.size()) {
                 if (job.rows_dft != nullptr && job.rows_dft->started()) {
                     size_t            i = 0;
@@ -7748,6 +7757,17 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
 
     if (rows == nullptr) {
         return false;
+    }
+
+    // [l2-ring] a caller that started no read gets one here: reading every group first held a whole record in host
+    // buffers (2.9 GiB for 100k tokens, times the restores in flight), the ring holds LLAMA_SERVER_L2_RING groups
+    std::unique_ptr<cache_pack_store::stream> pre_own;
+    if ((pre == nullptr || !pre->started()) && !it->groups.empty()) {
+        pre_own = std::make_unique<cache_pack_store::stream>();
+        begin_group_read(*it, it->groups, *pre_own);
+        if (pre_own->started()) {
+            pre = pre_own.get();
+        }
     }
 
     // [restore-slice] with a slice budget the install is the staged machine, one slice per pass of the loop; this
@@ -8099,6 +8119,14 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     job->lcp_best   = lcp_best;
     job->t_begin_us = ggml_time_us();
     job->rows_own   = std::move(rows);
+    // [l2-ring] no read started by the caller: start one, so the install never reads the whole record into memory
+    if ((job->rows_own == nullptr || !job->rows_own->started()) && !it->groups.empty()) {
+        auto s = std::make_unique<cache_pack_store::stream>();
+        begin_group_read(*it, it->groups, *s);
+        if (s->started()) {
+            job->rows_own = std::move(s);
+        }
+    }
     job->rows       = job->rows_own.get();
     job->streamed   = job->rows != nullptr && job->rows->started();
     job->store      = store;
