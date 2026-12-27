@@ -2739,6 +2739,105 @@ static void ggml_backend_meta_stats_count(bool comm_ok, const ggml_tensor * t) {
 
 static int64_t ggml_backend_meta_rebuild_us = 0;
 
+// GGML_META_OVERLAP_PROBE=1: on every subgraph rebuild, how much work after each all-reduce does not read its result,
+// i.e. what a side-stream all-reduce could hide without splitting the batch. Reads the graph only.
+static bool ggml_backend_meta_overlap_probe_on() {
+    static const bool on = getenv("GGML_META_OVERLAP_PROBE") != nullptr;
+    return on;
+}
+
+// rough work of one node on one rank: multiply-adds for the products, elements written for the rest
+static double ggml_backend_meta_probe_work(const ggml_tensor * t) {
+    switch (t->op) {
+        case GGML_OP_MUL_MAT:
+            return 2.0 * (double) t->src[0]->ne[0] * (double) ggml_nelements(t);
+        case GGML_OP_MUL_MAT_ID:
+            return 2.0 * (double) t->src[0]->ne[0] * (double) ggml_nelements(t);
+        case GGML_OP_FLASH_ATTN_EXT:
+            return 4.0 * (double) t->src[0]->ne[0] * (double) t->src[1]->ne[1] *
+                (double) (t->src[0]->ne[1] * t->src[0]->ne[2] * t->src[0]->ne[3]);
+        default:
+            return (double) ggml_nelements(t);
+    }
+}
+
+static void ggml_backend_meta_overlap_probe(const ggml_cgraph * cgraph, const std::vector<ggml_tensor *> & nodes0,
+        const std::vector<int> & offsets, bool reduce_last) {
+    const size_t n_sub = offsets.size() - 1;
+    double w_all = 0.0, w_prefix = 0.0, w_indep = 0.0;
+    size_t n_ar = 0, n_prefix = 0, n_indep = 0;
+    double ar_bytes = 0.0;
+    std::map<std::string, double> indep_ops;
+    std::set<const ggml_tensor *> dep;
+
+    auto reads_dep = [&](const ggml_tensor * t) {
+        for (const ggml_tensor * v = t; v != nullptr; v = v->view_src) {
+            if (dep.count(v)) {
+                return true;
+            }
+        }
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            for (const ggml_tensor * v = t->src[s]; v != nullptr; v = v->view_src) {
+                if (dep.count(v)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    for (int k = 0; k < cgraph->n_nodes; k++) {
+        w_all += ggml_backend_meta_probe_work(nodes0[k]);
+    }
+    for (size_t i = 0; i + 1 < n_sub; i++) {
+        const ggml_tensor * reduced = cgraph->nodes[offsets[i + 1] - 1];
+        n_ar++;
+        ar_bytes += (double) ggml_nbytes(nodes0[offsets[i + 1] - 1]);
+        dep.clear();
+        dep.insert(reduced);
+        bool in_prefix = true;
+        for (int k = offsets[i + 1]; k < offsets[i + 2]; k++) {
+            const ggml_tensor * node = cgraph->nodes[k];
+            if (reads_dep(node)) {
+                dep.insert(node);
+                in_prefix = false;
+                continue;
+            }
+            const double w = ggml_backend_meta_probe_work(nodes0[k]);
+            w_indep += w;
+            n_indep++;
+            // keyed by op and name without the layer suffix, e.g. "MUL_MAT attn_q_a"
+            std::string name = node->name;
+            name = name.substr(0, name.find_last_not_of("0123456789") + 1);
+            if (!name.empty() && name.back() == '-') {
+                name.pop_back();
+            }
+            indep_ops[std::string(ggml_op_desc(node)) + " " + name] += w;
+            if (in_prefix) {
+                w_prefix += w;
+                n_prefix++;
+            }
+        }
+    }
+    n_ar += reduce_last ? 1 : 0;
+
+    std::vector<std::pair<double, std::string>> top;
+    for (const auto & kv : indep_ops) {
+        top.emplace_back(kv.second, kv.first);
+    }
+    std::sort(top.rbegin(), top.rend());
+    std::string top_s;
+    for (size_t k = 0; k < top.size() && k < 4; k++) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "%s%s %.1f%%", k ? ", " : "", top[k].second.c_str(), w_all > 0 ? 100.0 * top[k].first / w_all : 0.0);
+        top_s += buf;
+    }
+    GGML_LOG_WARN("meta overlap probe: %d nodes, %zu subgraphs, %zu all-reduces of %.2f MiB per rank, work %.3g; "
+        "not reading the pending all-reduce: in order %zu nodes %.2f%%, any order %zu nodes %.2f%% (%s)\n",
+        cgraph->n_nodes, n_sub, n_ar, ar_bytes / (1024.0 * 1024.0), w_all,
+        n_prefix, w_all > 0 ? 100.0 * w_prefix / w_all : 0.0, n_indep, w_all > 0 ? 100.0 * w_indep / w_all : 0.0, top_s.c_str());
+}
+
 static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
@@ -3098,6 +3197,10 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         }
 
         offsets.push_back(cgraph->n_nodes);
+
+        if (ggml_backend_meta_overlap_probe_on()) {
+            ggml_backend_meta_overlap_probe(cgraph, backend_ctx->backend_configs[0].nodes, offsets, entry->reduce_last);
+        }
 
         if (max_tmp_size > backend_ctx->max_tmp_size) {
             for (size_t j = 0; j < n_backends; j++) {
