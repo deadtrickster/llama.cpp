@@ -9,6 +9,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <tuple>
 
 class llama_memory_hybrid_idx_context;
@@ -1610,6 +1611,16 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
     // module e's row ids of one token at pos; prev[n_prev - s] is the token s positions back, tok < 0 for an embedding
     void engram_hash_one(int e, llama_token tok, const llama_token * prev, llama_pos pos, int32_t * out) const;
+
+    // LLAMA_DSV4_NON_BOS_GUARD: experts that hold the begin-of-text activations, closed to rows at position != 0.
+    // non_bos_col[il] is layer il's column of non_bos_bias ([n_expert, n_cols], -10000 on its experts), -1 if none
+    std::vector<int32_t> non_bos_col;
+    std::vector<float>   non_bos_bias;
+    int32_t              non_bos_n_cols = 0;
+    bool                 non_bos_verify = false; // the gate rows must be the 1214 release's before the guard engages
+    mutable std::once_flag non_bos_once;
+    void non_bos_setup();
+    void non_bos_check() const;
 
     struct graph : public llama_model_deepseek4::graph {
         graph(const llm_graph_params & params);

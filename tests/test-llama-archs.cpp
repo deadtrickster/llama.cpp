@@ -2367,6 +2367,155 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// LLAMA_DSV4_NON_BOS_GUARD closes the listed experts to rows at position != 0: off is bit-identical, row 0 is
+// untouched, later rows never pick a guarded expert, and the pruned last-row graph agrees
+static int test_dsv41_non_bos_guard(const size_t seed, const float stdev) {
+    struct topk_capture {
+        int64_t n_tokens = 0;
+        std::vector<std::vector<int32_t>> rows; // per captured layer, [n_used * n_tokens]
+        int64_t n_used = 0;
+    };
+    auto cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+        auto * cap = (topk_capture *) user_data;
+        const bool want = strncmp(t->name, "ffn_moe_topk-", 13) == 0 && t->type == GGML_TYPE_I32 && t->ne[1] == cap->n_tokens;
+        if (ask) {
+            return want;
+        }
+        if (want) {
+            // a view of the argsort: rows are n_expert apart
+            std::vector<uint8_t> raw(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+            std::vector<int32_t> v(ggml_nelements(t));
+            for (int64_t r = 0; r < t->ne[1]; ++r) {
+                for (int64_t k = 0; k < t->ne[0]; ++k) {
+                    memcpy(&v[r*t->ne[0] + k], raw.data() + r*t->nb[1] + k*t->nb[0], sizeof(int32_t));
+                }
+            }
+            cap->n_used = t->ne[0];
+            cap->rows.push_back(std::move(v));
+        }
+        return true;
+    };
+
+    const uint32_t n_expert_saved = g_n_expert_override;
+    g_n_expert_override = 8;
+    const uint32_t n_expert = 8;
+    const std::vector<llama_token> tokens = get_tokens(16, 128, seed);
+
+    auto set_env = [](const char * guard, const char * pairs) {
+        if (guard) { setenv("LLAMA_DSV4_NON_BOS_GUARD", guard, 1); } else { unsetenv("LLAMA_DSV4_NON_BOS_GUARD"); }
+        if (pairs) { setenv("LLAMA_DSV4_NON_BOS_GUARD_PAIRS", pairs, 1); } else { unsetenv("LLAMA_DSV4_NON_BOS_GUARD_PAIRS"); }
+    };
+    // all outputs, or only the last row (the pruned graph)
+    auto run = [&](const char * guard, const char * pairs, bool last_only, topk_capture * cap) {
+        set_env(guard, pairs);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_DEEPSEEK41, true);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 0;
+        cp.n_threads = 4;
+        cp.n_threads_batch = 4;
+        cp.n_ubatch = 64;
+        if (cap) {
+            cap->n_tokens = (int64_t) tokens.size();
+            cp.cb_eval = cb;
+            cp.cb_eval_user_data = cap;
+        }
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cp));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        common_batch batch(lctx.get());
+        for (uint32_t pos = 0; pos < tokens.size(); pos++) {
+            batch.add(tokens[pos], pos, 0, !last_only || pos + 1 == tokens.size());
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        std::vector<float> ret;
+        for (uint32_t i = last_only ? tokens.size() - 1 : 0; i < tokens.size(); i++) {
+            const float * l = llama_get_logits_ith(lctx.get(), last_only ? -1 : (int32_t) i);
+            ret.insert(ret.end(), l, l + n_vocab);
+        }
+        set_env(nullptr, nullptr);
+        return ret;
+    };
+
+    size_t n_failed = 0;
+    // experts 2..7 guarded on every layer: rows past 0 can only route to 0 and 1
+    std::string pairs;
+    for (int il = 0; il < 7; ++il) {
+        for (uint32_t e = 2; e < n_expert; ++e) {
+            pairs += (pairs.empty() ? "" : ",") + std::to_string(il) + ":" + std::to_string(e);
+        }
+    }
+
+    const std::vector<float> ref = run(nullptr, nullptr, false, nullptr);
+    const std::vector<float> off = run("0", pairs.c_str(), false, nullptr);
+    if (ref != off) {
+        LOG("FAIL: LLAMA_DSV4_NON_BOS_GUARD=0 changed the logits\n");
+        n_failed++;
+    }
+
+    topk_capture cap;
+    const std::vector<float> on = run("1", pairs.c_str(), false, &cap);
+    const size_t n_vocab = ref.size() / tokens.size();
+    if (!std::equal(ref.begin(), ref.begin() + n_vocab, on.begin())) {
+        LOG("FAIL: the guard changed row 0's logits\n");
+        n_failed++;
+    }
+    const std::vector<float> ref_rest(ref.begin() + n_vocab, ref.end());
+    const std::vector<float> on_rest(on.begin() + n_vocab, on.end());
+    const double nmse_rest = nmse(ref_rest, on_rest);
+    if (!(nmse_rest > 1e-6)) {
+        LOG("FAIL: the guard did not change rows past 0 (nmse %.2e)\n", nmse_rest);
+        n_failed++;
+    }
+    if (cap.rows.empty()) {
+        LOG("FAIL: no ffn_moe_topk captured\n");
+        n_failed++;
+    }
+    size_t n_bad = 0;
+    for (const auto & r : cap.rows) {
+        for (int64_t t = 1; t < cap.n_tokens; ++t) {
+            for (int64_t k = 0; k < cap.n_used; ++k) {
+                n_bad += r[t*cap.n_used + k] >= 2;
+            }
+        }
+    }
+    if (n_bad > 0) {
+        LOG("FAIL: %zu picks of a guarded expert at position != 0\n", n_bad);
+        n_failed++;
+    }
+
+    const std::vector<float> last = run("1", pairs.c_str(), true, nullptr);
+    const std::vector<float> on_last(on.end() - n_vocab, on.end());
+    const double nmse_last = nmse(on_last, last);
+    if (!(nmse_last < 1e-10)) {
+        LOG("FAIL: the pruned last-row graph disagrees with the full one (nmse %.2e)\n", nmse_last);
+        n_failed++;
+    }
+
+    bool refused = false;
+    try {
+        run("1", nullptr, false, nullptr);
+    } catch (const std::exception &) {
+        refused = true;
+    }
+    set_env(nullptr, nullptr);
+    if (!refused) {
+        LOG("FAIL: the built-in list loaded on a model that is not DeepSeek-V4.1-Flash-1214\n");
+        n_failed++;
+    }
+
+    LOG("dsv41 non-BOS guard: %zu topk layers checked, nmse(rows past 0) = %.2e, nmse(pruned last row) = %.2e\n",
+        cap.rows.size(), nmse_rest, nmse_last);
+    LOG(n_failed == 0 ? "Summary: dsv41 non-BOS guard test passed\n" : "Summary: dsv41 non-BOS guard test failed\n");
+    g_n_expert_override = n_expert_saved;
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2522,6 +2671,9 @@ int main(int argc, char ** argv) {
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);
+        }
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_DEEPSEEK41) && target_backend == nullptr) {
+            return test_dsv41_non_bos_guard(seed, stdev);
         }
         return ret;
     } catch (const std::exception & err) {

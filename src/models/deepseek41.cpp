@@ -3,9 +3,12 @@
 
 #include "llama-kv-cache-dsv4.h"
 
+#include "hash/hash.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -219,6 +222,125 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_exp * n_expert_shared, n_embd}, 0);
         layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_exp * n_expert_shared}, 0);
     }
+
+    non_bos_setup();
+}
+
+// DeepSeek-V4.1-Flash-1214 keeps position 0's very large activations in these experts. A row of a short prompt routed
+// into one breaks the reply ("Hi"). List from sgl-project/sglang#58929, via TensorFold bff83f21cb and Mia 0230
+static const struct { int layer; int expert; } DSV41_NON_BOS_EXPERTS[] = {
+    { 15, 355 }, { 16,   3 }, { 18, 147 }, { 20, 180 }, { 21, 320 }, { 22, 121 }, { 23, 268 }, { 24, 339 },
+    { 25, 244 }, { 26, 170 }, { 27, 223 }, { 28,   7 }, { 29,  18 }, { 29, 243 }, { 30,  50 }, { 31, 370 },
+    { 33, 332 }, { 34, 344 }, { 35, 282 }, { 35, 316 }, { 35, 364 }, { 37, 290 },
+};
+
+// first 16 bytes of the SHA-256 of each guarded layer's router rows as bf16 [384 x n_embd]: the release's rows, and the
+// same rows rounded once more by a 16-bit pack. The list holds only for these weights
+static const struct { int layer; const char * published; const char * rounded; } DSV41_NON_BOS_GATES[] = {
+    { 15, "1797c19afa3953b49513308c5a611278", "621e40caa3b54d7208ec139a939a99e9" },
+    { 16, "c638227fb13fc4a1fca3d75712e8d9be", "bc39630320630eb4e0da94a696b65fdc" },
+    { 18, "6b2d3d0f29752e455cc0dcc0cc645d39", "19f6731c21dc4b63434de96069141e47" },
+    { 20, "87fefa0056ab93c668d04e408eec54ac", "8e1164e734acf80a44b8930c20d058d3" },
+    { 21, "9e5d9bf2f5b89c4b804fe13b4099b848", "10527ac74d0f1901a4bd7d38557bd250" },
+    { 22, "06b5fb0f735d994a52df7ca074ad9597", "a24b3ea1b2132dc2a28afd21b79f9d38" },
+    { 23, "0aff3dc7a88a36a93ddd3978597c52a6", "13966c0a9500aeeacf6ce2f984e9bd44" },
+    { 24, "eebb459b4dbcdf1aa5bdf8b62c611be8", "df254263abc03a728775575f783b9aba" },
+    { 25, "f95e07e1d5d05d952fe2d019a7b49202", "a0821c7dbc10af6a9a9f8ff702097a3f" },
+    { 26, "3e44db1df7b1dd4f0383cc07f0b389bd", "a3d61d570dcfd67d284d8a3527d84c16" },
+    { 27, "2b83cad5abb8c87105d0ae1d569ebbb4", "5461fff1cefabe8791d3bbd0d9ebd903" },
+    { 28, "5ae53b0bcc6e51365a0f3bccc4c78526", "2208ac96d1d471d788085527f306efbc" },
+    { 29, "df6ee72cb7355429eea69f870d54d56c", "f4341dbeae49b8b29fd3ea6c3866c69b" },
+    { 30, "be6e63d3a6df116f86a8e3c2dcbb4e5c", "be2491f83d47a774db1f904c43d3c075" },
+    { 31, "9020dc2ba34637a99292883c1a088f60", "d0b5fb5fd6c7e1e77633e58d13d746cb" },
+    { 33, "7b960bea1f8f22720261c81b7e76e891", "e2376ae51bb756d03c746f5feb995d01" },
+    { 34, "7f95ed049cdd05da2c6ddd069c6b701b", "b942d96683f73c7e1057fcd4f419ba9d" },
+    { 35, "fdfb4479b6d9ecb2f940ed5c4551e56c", "3cd9d42a1e41cef02abc4fd1da1ab8bf" },
+    { 37, "0c12234f630674ae681a95cf4f6e8ade", "2f2db91b704c96fefbbfae09e65360e6" },
+};
+
+// LLAMA_DSV4_NON_BOS_GUARD=1: the 1214 list, gate rows checked before the first graph.
+// LLAMA_DSV4_NON_BOS_GUARD_PAIRS=layer:expert,... replaces the list and skips the check (tests)
+void llama_model_deepseek41::non_bos_setup() {
+    const char * on = getenv("LLAMA_DSV4_NON_BOS_GUARD");
+    if (on == nullptr || atoi(on) == 0) {
+        return;
+    }
+    const int64_t n_layer  = hparams.n_layer();
+    const int64_t n_expert = hparams.n_expert;
+
+    std::vector<std::pair<int, int>> pairs;
+    if (const char * v = getenv("LLAMA_DSV4_NON_BOS_GUARD_PAIRS")) {
+        const std::string list = v;
+        for (size_t at = 0; at < list.size();) {
+            size_t end = list.find(',', at);
+            end = end == std::string::npos ? list.size() : end;
+            const std::string item = list.substr(at, end - at);
+            int l = -1;
+            int e = -1;
+            if (sscanf(item.c_str(), "%d:%d", &l, &e) != 2 || l < 0 || l >= n_layer || e < 0 || e >= n_expert) {
+                throw std::runtime_error(format("LLAMA_DSV4_NON_BOS_GUARD_PAIRS: bad pair '%s'", item.c_str()));
+            }
+            pairs.emplace_back(l, e);
+            at = end + 1;
+        }
+        LLAMA_LOG_WARN("%s: non-BOS guard on %zu given experts, gate rows not checked\n", __func__, pairs.size());
+    } else {
+        if (n_expert != 384 || n_layer < 38) {
+            throw std::runtime_error(format("LLAMA_DSV4_NON_BOS_GUARD: needs DeepSeek-V4.1-Flash-1214 (384 experts, "
+                    "38+ layers), this model has %" PRId64 " experts and %" PRId64 " layers", n_expert, n_layer));
+        }
+        for (const auto & p : DSV41_NON_BOS_EXPERTS) {
+            pairs.emplace_back(p.layer, p.expert);
+        }
+        non_bos_verify = true;
+    }
+
+    non_bos_col.assign(n_layer, -1);
+    for (const auto & [l, e] : pairs) {
+        if (non_bos_col[l] < 0) {
+            non_bos_col[l] = non_bos_n_cols++;
+            non_bos_bias.resize((size_t) non_bos_n_cols*n_expert, 0.0f);
+        }
+        non_bos_bias[(size_t) non_bos_col[l]*n_expert + e] = -10000.0f;
+    }
+    LLAMA_LOG_INFO("%s: non-BOS guard: %zu experts in %d layers\n", __func__, pairs.size(), non_bos_n_cols);
+}
+
+void llama_model_deepseek41::non_bos_check() const {
+    if (!non_bos_verify) {
+        return;
+    }
+    std::call_once(non_bos_once, [&] {
+        // one form for every layer: a pack holds the release's rows or the rounded ones, never a mix
+        int form = -1;
+        for (const auto & g : DSV41_NON_BOS_GATES) {
+            const ggml_tensor * t = layers[g.layer].ffn_gate_inp;
+            if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_BF16) {
+                throw std::runtime_error(format("LLAMA_DSV4_NON_BOS_GUARD: layer %d router is %s, not F32 or BF16",
+                        g.layer, ggml_type_name(t->type)));
+            }
+            const size_t n = ggml_nelements(t);
+            std::vector<uint16_t> rows(n);
+            if (t->type == GGML_TYPE_BF16) {
+                ggml_backend_tensor_get(t, rows.data(), 0, n*sizeof(uint16_t));
+            } else {
+                std::vector<float> f(n);
+                ggml_backend_tensor_get(t, f.data(), 0, n*sizeof(float));
+                for (size_t i = 0; i < n; ++i) {
+                    rows[i] = ggml_fp32_to_bf16(f[i]).bits;
+                }
+            }
+            const std::string sum = hash_sha256_hex(rows.data(), n*sizeof(uint16_t)).substr(0, 32);
+            const int f = sum == g.published ? 0 : sum == g.rounded ? 1 : -1;
+            if (f < 0 || (form >= 0 && f != form)) {
+                throw std::runtime_error(format("LLAMA_DSV4_NON_BOS_GUARD: layer %d router rows are not "
+                        "DeepSeek-V4.1-Flash-1214's (sha256 %s), the expert list does not apply", g.layer, sum.c_str()));
+            }
+            form = f;
+        }
+        LLAMA_LOG_INFO("%s: non-BOS guard: router rows match DeepSeek-V4.1-Flash-1214 (%s)\n", __func__,
+                form == 0 ? "release rows" : "rounded rows");
+    });
 }
 
 std::unique_ptr<llm_graph_context> llama_model_deepseek41::build_arch_graph(const llm_graph_params & params) const {
@@ -383,6 +505,8 @@ public:
 
     std::vector<ggml_tensor *> engram_ids;
     ggml_tensor * engram_keep = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
+    ggml_tensor * non_bos      = nullptr;   // [n_tokens] 1 for rows at position != 0 (LLAMA_DSV4_NON_BOS_GUARD)
+    ggml_tensor * non_bos_bias = nullptr;   // [n_expert, n_cols] the guarded experts' -10000 per layer column
     ggml_tensor * cand_pin = nullptr;
     bool cand_csa = false;
 
@@ -439,6 +563,17 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
     }
 
     llama_hp_lap(hp_t, "engram set");
+
+    if (non_bos && non_bos->buffer) {
+        std::vector<float> rows(ubatch->n_tokens);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            rows[i] = ubatch->pos[i] != 0 ? 1.0f : 0.0f;
+        }
+        ggml_backend_tensor_set(non_bos, rows.data(), 0, rows.size()*sizeof(float));
+    }
+    if (non_bos_bias && non_bos_bias->buffer) {
+        ggml_backend_tensor_set(non_bos_bias, model.non_bos_bias.data(), 0, ggml_nbytes(non_bos_bias));
+    }
 
     // embedding (image) tokens are hashed DEAD and get no Engram contribution (gate 0)
     if (engram_keep && engram_keep->buffer) {
@@ -579,6 +714,9 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     res &= (engram_keep != nullptr) == (!engram_ids.empty() && params.ubatch.has_embd());
     if (engram_keep) {
         res &= engram_keep->ne[2] == (int64_t) params.ubatch.n_tokens;
+    }
+    if (non_bos) {
+        res &= non_bos->ne[0] == (int64_t) params.ubatch.n_tokens;
     }
     if (cand_pin) {
         const auto & plan = cand_plan(params.ubatch);
@@ -1441,6 +1579,19 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             inp41->cand_pin = cand_pin;
         }
     }
+    ggml_tensor * non_bos      = nullptr;
+    ggml_tensor * non_bos_bias = nullptr;
+    if (model.non_bos_n_cols > 0) {
+        model.non_bos_check();
+        non_bos = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_tokens);
+        ggml_set_input(non_bos);
+        ggml_set_name(non_bos, "non_bos");
+        non_bos_bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_expert, model.non_bos_n_cols);
+        ggml_set_input(non_bos_bias);
+        ggml_set_name(non_bos_bias, "non_bos_bias");
+        inp41->non_bos      = non_bos;
+        inp41->non_bos_bias = non_bos_bias;
+    }
     auto * inp41_ptr = inp41.get();
     res->add_input(std::move(inp41));
 
@@ -1558,6 +1709,13 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                         n_slice_tokens * inp_pos->nb[0],
                         offset * inp_pos->nb[0])), n_rows);
 
+                if (non_bos) {
+                    non_bos = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, non_bos,
+                            n_slice_rows, n_stream,
+                            n_slice_tokens * non_bos->nb[0],
+                            offset * non_bos->nb[0])), n_rows);
+                }
+
                 for (auto *& t : topk_of) {
                     t = slice_4d(t);
                 }
@@ -1627,6 +1785,17 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
         if (ubatch.has_embd() && layer.ffn_exp_probs_b_vl) {
             exp_probs_b = layer.ffn_exp_probs_b_vl;
+        }
+        // the guarded experts are closed to every row but position 0's: a per-row bias [n_expert, n_rows]
+        if (non_bos && model.non_bos_col[il] >= 0) {
+            const int64_t n_cur = cur->ne[1];
+            GGML_ASSERT(non_bos->ne[0] == n_cur);
+            ggml_tensor * col  = ggml_view_2d(ctx0, non_bos_bias, n_expert, 1, non_bos_bias->nb[1],
+                    (size_t) model.non_bos_col[il]*non_bos_bias->nb[1]);
+            ggml_tensor * mask = ggml_mul(ctx0, ggml_repeat_4d(ctx0, col, n_expert, n_cur, 1, 1),
+                    ggml_reshape_2d(ctx0, non_bos, 1, n_cur));
+            exp_probs_b = ggml_add(ctx0, mask, exp_probs_b);
+            cb(exp_probs_b, "ffn_moe_non_bos_bias", il);
         }
 
         // the reference normalizes only when it routes to more than one expert
