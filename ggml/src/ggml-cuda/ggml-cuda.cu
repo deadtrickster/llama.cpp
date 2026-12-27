@@ -3272,6 +3272,7 @@ static cudaError_t ggml_cuda_graph_instantiate_once(cudaGraphExec_t * exec, cuda
     if (fault.first > 0) {
         const int64_t i = ++n_calls;
         if (i >= fault.first && i < fault.first + fault.second) {
+            GGML_LOG_WARN("[graph-degrade] GGML_CUDA_GRAPH_FAULT: instantiation %lld fails\n", (long long) i);
             *exec = nullptr;
             return cudaErrorMemoryAllocation;
         }
