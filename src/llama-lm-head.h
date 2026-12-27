@@ -5,7 +5,7 @@
 // [lm-head-2stage] Two-stage LM head. LLAMA_LM_HEAD_2STAGE=<ggml type> (e.g. q2_K, q3_K, q4_0) turns it on for the
 // target and names the type of the screen, a requantized copy of the head every token is scored with. The row groups
 // holding each output row's best screen scores are listed and only their rows of the real head are computed, the
-// rest of the logits read -1e30. LLAMA_MTP_DRAFT_HEAD_2STAGE=<type> does the same for the MTP draft head.
+// rest of the logits read -1e30. LLAMA_MTP_DRAFT_HEAD_2STAGE=<type> does the same for the MTP and DSpark draft heads.
 // LLAMA_LM_HEAD_2STAGE_GROUP=<rows> (default 128) and LLAMA_LM_HEAD_2STAGE_BLOCKS=<groups per row> (default 64)
 // size the shortlist. LLAMA_LM_HEAD_2STAGE_CHECK=1 computes the full head as well, outputs it, and counts on stderr
 // how often the full head's argmax and top 20 fall outside the shortlist and how many listed logits differ.
