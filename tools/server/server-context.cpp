@@ -7730,8 +7730,8 @@ private:
         return false;
     }
 
-    // [seat-priority] the seat an interactive request takes: the batch prefill with the most prompt left (one that
-    // has not started loses nothing). Between ticks its prompt is what the KV holds, a whole chunk boundary. Never a
+    // [seat-priority] the seat an interactive request takes: the batch prefill parked the fewest times, then the one
+    // with the most prompt left (one that has not started loses nothing). Between ticks its prompt is what the KV holds, a whole chunk boundary. Never a
     // generation, never one that has used its parks
     server_slot * seat_priority_victim(bool & bounded, bool & near_done) {
         bounded   = false;
@@ -7758,7 +7758,9 @@ private:
                 near_done = true;
                 continue;
             }
-            if (l > left) {
+            // the fewest parks first, so the bound is spent evenly and seldom runs out; then the most left
+            if (victim == nullptr || slot.task->n_seat_parks < victim->task->n_seat_parks ||
+                    (slot.task->n_seat_parks == victim->task->n_seat_parks && l > left)) {
                 left   = l;
                 victim = &slot;
             }
