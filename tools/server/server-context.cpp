@@ -18,6 +18,7 @@
 #include "server-backfill.h"
 #include "server-rt-trace.h"
 #include "server-loop-guard.h"
+#include "server-sched-observe.h"
 #include "cache-vfs.h"
 #include "gguf.h"
 #include "server-stream.h"
@@ -567,6 +568,9 @@ static std::string server_stall_metrics(server_queue & queue_tasks) {
     int n_in = 0, n_wait = 0;
     size_t b_in = 0, b_wait = 0;
     server_http_admit_stats(n_in, b_in, n_wait, b_wait);
+    if (const sched_observer * o = sched_observer_get(); o != nullptr) {
+        out += o->metrics(ggml_time_ms());
+    }
     queue_tasks.wait_metrics(out, n_wait);
     return out;
 }
@@ -2913,6 +2917,11 @@ private:
     int     rt_tr_holder   = -1;
     int64_t rt_tr_ub_depth = 0;
 
+    // [sched] S0 observation: EXPLAIN ring, statistics, shadow plan (see sched_init)
+    sched_observer sched_obs;
+    int64_t        sched_chunk_key  = -1;
+    int            sched_admit_seen = -1;   // the task whose admission was just recorded, see defer_task
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -4398,6 +4407,7 @@ private:
             }
         }
         rt_trace_init();
+        sched_init();
         // darwin runs --prefill-fair, and srf's aged key replaces the rotation it chooses with, so fair adds
         // nothing while srf is set: say which rule is in force instead of letting the flags argue silently
         if (params_base.prefill_order_policy == 1 && params_base.prefill_fair) {
@@ -7032,6 +7042,8 @@ private:
 
         server_sequence * v = victim->seq;
         const int64_t t_now = ggml_time_us();
+        sched_explain_victim("deadline_preempt", SA_VICTIM_RUNNER, victim, 0, nullptr, nullptr, /*drop_rung*/ false);
+        sched_move_probe sched_probe(*this, *victim, /*parking*/ false, "deadline_preempt", offload);
 
         // [pool-drop] with `offload` the point is its id and cells: a victim that cannot leave the pool is not taken
         if (offload && !seq_may_move(*v)) {
@@ -7670,6 +7682,8 @@ private:
 
         server_slot &     slot = *victim;
         server_sequence * s    = slot.seq;
+        sched_explain_victim("suspend_for_room", SA_VICTIM_RUNNER, victim, n_more, &keep, &keep, /*drop_rung*/ false);
+        sched_move_probe sched_probe(*this, slot, /*parking*/ false, "suspend_for_room");
 
         SLT_WRN(slot, "KV pool full: suspending this running generation with a copy (%d tokens in the KV, %zu more cells needed) - %s\n",
                 slot.prompt.n_tokens(), n_more, why);
@@ -7859,6 +7873,10 @@ private:
         if (!victim) {
             victim = pick_running(/*self*/ true, /*others*/ false, /*movable*/ true);
         }
+        if (victim) {
+            sched_explain_victim("make_room", parking ? SA_VICTIM_PREFILL : victim == asker ? SA_VICTIM_SELF : SA_VICTIM_RUNNER,
+                                 victim, n_more, keep, asker, /*drop_rung*/ false);
+        }
         if (victim && pool_move_victim(*victim, parking, n_more, why, may_drop && victim != asker)) {
             return true;
         }
@@ -7872,6 +7890,9 @@ private:
         parking = victim != nullptr;
         if (!victim) {
             victim = pick_running(/*self*/ false, /*others*/ true, /*movable*/ false);
+        }
+        if (victim) {
+            sched_explain_victim("make_room_drop", SA_VICTIM_DROP, victim, n_more, keep, asker, /*drop_rung*/ true);
         }
         if (victim) {
             return pool_move_victim(*victim, parking, n_more, why, /*may_drop*/ true);
@@ -7939,6 +7960,7 @@ private:
             return false;
         }
         const bool may_move = seq_may_move(*s);
+        sched_move_probe sched_probe(*this, slot, parking, parking ? "park" : "suspend");
         if (!may_move && !(may_drop && (parking || !slot.prompt.tokens.has_media()))) {
             return false;
         }
@@ -8048,6 +8070,7 @@ private:
                 victim = &slot;
             }
         }
+        sched_explain_victim("park_for_restore", SA_VICTIM_PREFILL, victim, n_more, keep, asker, /*drop_rung*/ false);
         if (victim == nullptr) {
             return false;
         }
@@ -9296,6 +9319,8 @@ private:
             // the cells are decided before any byte is read: a restore that cannot have them costs the
             // comparison in the log and nothing else, and its entry stays on disk for the next turn instead
             // of being read and then refused by the KV cache
+            const sched_restore_view sched_rv = do_load ? sched_restore_view_of(slot, task) : sched_restore_view{};
+            const uint64_t sched_restores0 = prompt_cache->restores_ram.load() + prompt_cache->restores_disk.load();
             bool load_now = do_load;
             size_t cells_avail = 0;
             if (load_now) {
@@ -9318,6 +9343,7 @@ private:
                     cells_avail = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
                 }
                 if (!load_now && restore_wait_ms != 0) {
+                    sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_CELLS, restore_wait_ms - ggml_time_ms());
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
                     // the bound passes, and restores or prefills then depending on whether the room came
@@ -9371,6 +9397,11 @@ private:
             prompt_cache->update();
 
             SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+            if (do_load) {
+                const bool restored = prompt_cache->restores_ram.load() + prompt_cache->restores_disk.load() != sched_restores0;
+                sched_explain_restore(slot, task, sched_rv, not_ready ? SA_RESTORE_FETCHING : restored ? SA_RESTORE_NOW
+                                      : SA_RESTORE_PREFILL, -1);
+            }
 
             // [mover] the record is being read off the loop: hand the seat back, take it out of the batch path,
             // and let the fetch's completion put the task back in line
@@ -10943,6 +10974,14 @@ private:
     // admission_rank), not here: a rank is only true at the moment it decides something. The prompt cache's
     // own writes are settled first, so the index a rank is read off is the current one
     void defer_task(server_task && task) {
+        // [sched] a defer no gate recorded is the --slot-resume-after gate's: all new work waits behind an aged move
+        if (sched_obs.on()) {
+            if (sched_admit_seen != task.id && (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                    seq_offloaded_aged()) {
+                sched_explain_admit(task, SA_DEFER_AGED, nullptr);
+            }
+            sched_admit_seen = -1;
+        }
         if (prompt_cache) {
             prompt_cache->poll_writes();
 
@@ -11056,6 +11095,7 @@ private:
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
+                        sched_explain_admit(task, SA_DEFER_NO_SEAT, nullptr);
                         defer_task(std::move(task));
                         break;
                     }
@@ -11063,6 +11103,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
+                        sched_explain_admit(task, SA_DEFER_SEAT_BUSY, slot);
                         defer_task(std::move(task));
                         break;
                     }
@@ -11074,6 +11115,7 @@ private:
                         child_slots = get_free_slots(n_child_tasks, slot->id);
                         if (child_slots.size() < n_child_tasks) {
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
+                            sched_explain_admit(task, SA_DEFER_CHILDREN, slot);
                             defer_task(std::move(task));
                             break;
                         }
@@ -11109,6 +11151,7 @@ private:
                         if (!seat_held && slot->bound()) {
                             slot->seat_release();
                         }
+                        sched_explain_admit(task, SA_DEFER_FETCH, slot);
                         task.fetch_key = fetch_key;
                         defer_task(std::move(task));
                         break;
@@ -11119,6 +11162,8 @@ private:
                     if (slot->seq != nullptr) {
                         slot->seq->hint_next_turn_at = task.next_turn_at;
                     }
+
+                    sched_explain_admit(task, SA_LAUNCH, slot);
 
                     const auto donor = find_donor(*slot, task);
 
@@ -13584,6 +13629,9 @@ private:
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
                 const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
+                if (sched_obs.on()) {
+                    SRV_INF("[sched] %s\n", sched_obs.summary(ggml_time_ms()).c_str());
+                }
                 SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, sequence copies %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
                         cache_held / G, n_held, prompt_cache ? prompt_cache->limit_size / (1024.0 * 1024.0) : 0.0,
@@ -13778,6 +13826,7 @@ private:
 
                 // the seat a preemption freed for this sequence, if one was needed on the way
                 server_slot * taken = nullptr;
+                double        sched_restore_ms = -1.0;
 
                 if (s.offloaded()) {
                     // it needs an id back: a free one, one more from the model, or a finished conversation's (saved
@@ -13800,6 +13849,7 @@ private:
                     // this one is skipped, not the list: a resident generation behind it may be holding exactly the cells
                     // it waits for, and has to run to free them.
                     bool may_wait = false;
+                    const int64_t sched_t_restore = ggml_time_us();
                     seq_id_reserved = id;
                     bool restored = seq_restore_with_room(s, id, may_wait);
                     while (!restored && force && may_wait) {
@@ -13842,6 +13892,11 @@ private:
 
                     s.n_resume_failures = 0;
                     s.t_next_resume_ms  = 0;
+                    sched_restore_ms = (ggml_time_us() - sched_t_restore) / 1000.0;
+                    if (sched_obs.stats_on) {
+                        sched_obs.stats.add(SS_RESUME_MS, sched_stats::tier_bucket(s.in_prefill ? 0 : 1, (int64_t) s.prompt.tokens.size()),
+                                            sched_restore_ms, ggml_time_ms());
+                    }
                 }
 
                 // the seat, in rising order of cost: the one a preemption just freed; an idle one; a new one; and past
@@ -13866,6 +13921,8 @@ private:
                 }
                 slot->seat_acquire(s);
                 // [pool-admit] the copy this resume paid for buys a turn: the pool may not take it again first
+                sched_explain_resume(*slot, taken != nullptr ? SA_RESUME_PREEMPTED : aged && !nobody_new ? SA_RESUME_DEADLINE
+                                     : SA_RESUME_IDLE, waited_ms, sched_restore_ms, aged);
                 slot->n_gen_floor = (int64_t) slot->stats.n_gen + pool_turn_tokens_for(slot->prompt.n_tokens());
 
                 if (aged) {
@@ -14037,6 +14094,7 @@ private:
                         metrics.add_decode(n_prompt, n_gen, (uint64_t) dt_us);
                         bf_note_decode(n_prompt, n_gen, dt_us);
                         progress_mark();
+                        sched_note_step(n_prompt, n_gen, dt_us);
 
                         // [spec-ctrl] the verify's price by rows, a pure-decode view only, without the draft
                         if (n_prompt == 0 && n_gen > 0 && common_speculative_wants_cost(spec.get())) {
@@ -16060,6 +16118,7 @@ private:
                         n_chunk_max -= tail_absorb;
                     }
                     int32_t n_chunk = std::min(n_chunk_max, slot.task->n_tokens() - slot.prompt.n_tokens());
+                    sched_explain_chunk(slot, n_chunk_max, n_batch, capped, watching);
 
                     // every place the unbalanced flow ends a checkpoint segment, for a prompt at n tokens
                     // last_ck >= 0 stands in for the depth of the last checkpoint, for a plan that looks ahead
@@ -17561,6 +17620,484 @@ private:
     // modulo test only lands when the jump happens to hit a multiple. The
     // threshold is crossed by any jump and re-armed one quantum past wherever
     // n_gen actually is.
+    // [sched] S0 of the adaptive scheduler: EXPLAIN records, the statistics and the shadow plan. Observation only -
+    // no decision reads any of it, and with every --sched-* flag off none of it runs
+    void sched_init() {
+        if (params_base.sched_explain <= 0 && !params_base.sched_stats && !params_base.sched_shadow) {
+            return;
+        }
+        sched_obs.init((size_t) params_base.sched_explain, params_base.sched_explain_log, params_base.sched_stats,
+                       params_base.sched_shadow);
+        sched_observer_set(&sched_obs);
+        SRV_INF("[sched] observing: explain ring %d%s, stats %s, shadow %s\n", params_base.sched_explain,
+                sched_obs.log_lines ? " (logged)" : "", sched_obs.stats_on ? "on" : "off",
+                sched_obs.shadow_on ? "on" : "off");
+    }
+
+    void sched_emit(sched_explain_rec & r) {
+        r.t_ms = ggml_time_ms();
+        if (sched_obs.record(r)) {
+            char buf[1024];
+            SRV_INF("%s\n", sched_explain_format(r, buf, sizeof(buf)));
+        }
+    }
+
+    sched_cost sched_costs() const {
+        return sched_cost{ sched_obs.stats, ggml_time_ms() };
+    }
+
+    static void sched_trust_merge(sched_trust & acc, sched_trust t) {
+        if (t != ST_NONE && (acc == ST_NONE || t > acc)) {
+            acc = t;
+        }
+    }
+
+    static bool sched_in_prefill(const server_slot & s) {
+        return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_DONE_PROMPT ||
+               s.state == SLOT_STATE_STARTED;
+    }
+
+    int sched_streams() const {
+        int n = 0;
+        for (const auto & s : slots) {
+            n += s.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
+        return n;
+    }
+
+    // [sched] ANALYZE: one decode call's rate, keyed by the shape it ran at
+    void sched_note_step(uint64_t n_prompt, uint64_t n_gen, int64_t dt_us) {
+        if (!sched_obs.stats_on || dt_us <= 0) {
+            return;
+        }
+        int     streams = 0;
+        int64_t d_gen   = 0;
+        int64_t d_pre   = 0;
+        for (const auto & s : slots) {
+            if (s.state == SLOT_STATE_GENERATING) {
+                streams++;
+                d_gen = std::max<int64_t>(d_gen, s.prompt.n_tokens());
+            } else if (sched_in_prefill(s)) {
+                d_pre = std::max<int64_t>(d_pre, s.prompt.n_tokens());
+            }
+        }
+        const int64_t now = ggml_time_ms();
+        if (n_prompt > 0) {
+            sched_obs.stats.add(SS_PREFILL_TPS, sched_stats::prefill_bucket(d_pre, n_gen > 0 ? streams : 0),
+                                (double) n_prompt / (dt_us / 1e6), now);
+        } else if (n_gen > 0) {
+            sched_obs.stats.add(SS_DECODE_MS, sched_stats::decode_bucket((int) n_gen, std::max(streams, 1), d_gen),
+                                dt_us / 1000.0, now);
+        }
+    }
+
+    // [sched] the seats a victim was chosen from: the rule that pruned each, the shadow cost of the rest, and the one
+    // the cost model would have taken - the cheapest that frees enough, else the largest
+    void sched_explain_victim(const char * site, uint8_t action, const server_slot * victim, size_t n_more,
+                              const server_slot * keep, const server_slot * asker, bool drop_rung) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_VICTIM;
+        r.action = victim != nullptr ? action : (uint8_t) SA_VICTIM_NONE;
+        r.site   = site;
+        r.heur   = 2;
+        const server_slot * who = asker != nullptr ? asker : keep;
+        r.task   = who != nullptr && who->task ? who->task->id : -1;
+        r.slot   = who != nullptr ? who->id : -1;
+        r.chosen = victim != nullptr ? victim->id : -1;
+        r.v[0]   = (int64_t) n_more;
+
+        const sched_cost    cost  = sched_costs();
+        const server_slot * prot  = pool_protected();
+        sched_trust         trust = ST_NONE;
+        int    best = -1, biggest = -1, actual = -1;
+        double best_ms = 0.0;
+        for (const auto & s : slots) {
+            if (r.n_cand >= SCHED_EXPLAIN_CANDS) {
+                break;
+            }
+            sched_explain_cand & c = r.cand[r.n_cand];
+            c = sched_explain_cand{};
+            const bool gen   = s.state == SLOT_STATE_GENERATING;
+            const bool pre   = sched_in_prefill(s);
+            const bool media = s.prompt.tokens.has_media();
+            c.slot     = (int16_t) s.id;
+            c.task     = s.task ? s.task->id : -1;
+            c.n_tokens = s.prompt.n_tokens();
+            c.flags    = (gen ? SCF_GEN : 0) | (pre ? SCF_PREFILL : 0) | (media ? SCF_MEDIA : 0) |
+                         (&s == prot ? SCF_PROTECTED : 0) | (&s == victim ? SCF_CHOSEN : 0);
+            if (!s.is_processing() || !s.task || !s.bound() || s.task->is_parent() || s.task->is_child() || !(gen || pre)) {
+                c.rule = SR_OUT;
+            } else if (&s == keep) {
+                c.rule = SR_R1;
+            } else if (&s == asker && action != SA_VICTIM_SELF) {
+                c.rule = SR_R9;
+            } else if (gen && drop_rung && media) {
+                c.rule = SR_R6;
+            } else if (gen && !drop_rung && !pool_may_take_runner(s, asker)) {
+                c.rule = params_base.pool_admit_policy == 0 ? SR_R6 : SR_R10;
+            } else if (pre && !pool_parkable(s, keep, asker)) {
+                c.rule = SR_R8;
+            } else if (!drop_rung && !pool_changed_since(s.seq->move_mark)) {
+                c.rule = SR_R2;
+            }
+            if (&s == victim) {
+                actual = r.n_cand;
+            }
+            if (c.rule == SR_NONE) {
+                sched_trust t = ST_NONE;
+                const double ms = cost.victim_ms(gen, drop_rung, c.n_tokens, c.n_tokens, &t);
+                sched_trust_merge(trust, t);
+                c.cost_ms = ms >= 0.0 ? (float) ms : -1.0f;
+                if (ms >= 0.0 && (size_t) c.n_tokens >= n_more && (best < 0 || ms < best_ms)) {
+                    best    = r.n_cand;
+                    best_ms = ms;
+                }
+                if (biggest < 0 || c.n_tokens > r.cand[biggest].n_tokens) {
+                    biggest = r.n_cand;
+                }
+            }
+            r.n_cand++;
+        }
+        r.v[1] = r.n_cand;
+        if (actual >= 0) {
+            r.est[0] = r.cand[actual].cost_ms;
+        }
+        if (sched_obs.shadow_on) {
+            int pick = actual;
+            r.trust  = trust;
+            if (trust == ST_TRUSTED) {
+                r.mode = SM_COST;
+                pick   = best >= 0 ? best : biggest;
+            } else {
+                r.mode = SM_HEURISTIC;
+            }
+            r.shadow_chosen = pick >= 0 ? r.cand[pick].slot : -1;
+            r.shadow        = pick < 0 ? SA_VICTIM_NONE : (r.cand[pick].flags & SCF_GEN) ? SA_VICTIM_RUNNER : SA_VICTIM_PREFILL;
+            if (pick >= 0) {
+                r.cand[pick].flags |= SCF_SHADOW;
+                r.est[1] = r.cand[pick].cost_ms;
+            }
+            r.agree = r.shadow_chosen == r.chosen;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] a victim's move, read off its sequence when the move returns: which path took it out, and how long
+    struct sched_move_probe {
+        server_context_impl * ctx = nullptr;
+        server_slot *         slot = nullptr;
+        server_sequence *     seq  = nullptr;
+        const char *          site = "";
+        bool                  parking = false;
+        int64_t               t0_us   = 0;
+        int                   n_kv    = 0;
+        int                   task    = -1;
+        uint64_t              kept0   = 0;
+        double                est_ms  = -1.0;
+
+        sched_move_probe(server_context_impl & c, server_slot & sl, bool park, const char * where, bool on = true) {
+            if (!on || !c.sched_obs.on() || sl.seq == nullptr) {
+                return;
+            }
+            ctx     = &c;
+            slot    = &sl;
+            seq     = sl.seq;
+            site    = where;
+            parking = park;
+            t0_us   = ggml_time_us();
+            n_kv    = sl.prompt.n_tokens();
+            task    = sl.task ? sl.task->id : -1;
+            kept0   = c.n_pool_kept;
+        }
+        ~sched_move_probe() {
+            if (ctx != nullptr) {
+                ctx->sched_move_done(*this);
+            }
+        }
+    };
+
+    void sched_move_done(const sched_move_probe & p) {
+        const double ms = (ggml_time_us() - p.t0_us) / 1000.0;
+        uint8_t path;
+        if (n_pool_kept != p.kept0 || p.slot->seq == p.seq) {
+            path = SA_MOVE_KEPT;
+        } else if (!p.seq->offloaded()) {
+            path = SA_MOVE_STAGED;
+        } else if (p.seq->dropped) {
+            path = SA_MOVE_DROP;
+        } else if (!p.seq->data_tgt.empty()) {
+            path = SA_MOVE_HOST;
+        } else {
+            path = SA_MOVE_DISK;
+        }
+        const int64_t now = ggml_time_ms();
+        sched_trust trust = ST_NONE;
+        const double est = sched_costs().move_ms(path, p.n_kv, &trust);
+        if (sched_obs.stats_on && (path == SA_MOVE_DISK || path == SA_MOVE_HOST) && p.n_kv > 0) {
+            sched_obs.stats.add(SS_MOVE_MS, sched_stats::tier_bucket(path, p.n_kv), ms * 1000.0 / p.n_kv, now);
+            sched_obs.stats.add(SS_PARK_MS, sched_stats::tier_bucket(p.parking ? 0 : 1, p.n_kv), ms, now);
+        }
+        sched_explain_rec r;
+        r.type   = SD_MOVE;
+        r.action = path;
+        r.site   = p.site;
+        r.task   = p.task;
+        r.slot   = p.slot->id;
+        r.est[0] = (float) ms;
+        r.est[1] = (float) est;
+        r.v[0]   = p.n_kv;
+        r.v[1]   = p.parking ? 1 : 0;
+        sched_emit(r);
+    }
+
+    // [sched] a task launched or deferred, and by which gate
+    void sched_explain_admit(const server_task & task, uint8_t action, const server_slot * slot) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_ADMIT;
+        r.action = action;
+        r.task   = task.id;
+        r.cls    = (int8_t) std::clamp(task.lane, -1, 2);
+        r.slot   = slot != nullptr ? slot->id : -1;
+        r.chosen = r.slot;
+        r.heur   = action == SA_LAUNCH ? 5 : 0;
+        r.v[0]   = (int64_t) task.tokens.size();
+        r.v[1]   = task.lane;
+        sched_admit_seen = task.id;
+        if (sched_obs.shadow_on) {
+            // the design brings an offloaded sequence back by its own reservation, not by holding all new work
+            // behind --slot-resume-after (H8): that gate is the one admission the shadow plan does not take
+            r.mode   = SM_HEURISTIC;
+            r.trust  = ST_NONE;
+            r.shadow = action == SA_DEFER_AGED ? (uint8_t) SA_LAUNCH : action;
+            r.agree  = r.shadow == r.action;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] what a restore would read, priced before the load changes the seat
+    struct sched_restore_view {
+        bool    set    = false;
+        int64_t n      = 0;
+        int64_t cached = 0;
+        int64_t rec_n  = 0;
+        int64_t bytes  = 0;
+        int     tier   = -1;
+    };
+
+    sched_restore_view sched_restore_view_of(const server_slot & slot, const server_task & task) {
+        sched_restore_view v;
+        if (!sched_obs.on() || !prompt_cache) {
+            return v;
+        }
+        v.set    = true;
+        v.n      = (int64_t) task.tokens.size();
+        v.cached = (int64_t) slot.prompt.tokens.get_common_prefix(task.tokens);
+        const server_prompt_cache_state * cand = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
+        if (cand != nullptr) {
+            v.rec_n = (int64_t) cand->prompt.tokens.size();
+            v.bytes = (int64_t) prompt_cache->bytes_to_restore(*cand);
+            v.tier  = cand->resident ? 0 : (cand->from_peer ? 2 : 1);
+        }
+        return v;
+    }
+
+    // [sched] restore now, wait, or prefill - and the comparison D4 half computes: the record's read against
+    // prefilling the tokens it holds beyond what the seat has
+    void sched_explain_restore(const server_slot & slot, const server_task & task, const sched_restore_view & v,
+                               uint8_t action, int64_t wait_left_ms) {
+        if (!v.set) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_RESTORE;
+        r.action = action;
+        r.task   = task.id;
+        r.cls    = (int8_t) std::clamp(task.lane, -1, 2);
+        r.slot   = slot.id;
+        r.heur   = 4;
+        r.v[0]   = v.n;
+        r.v[1]   = v.cached;
+        r.v[2]   = v.bytes;
+        r.v[3]   = v.tier;
+        if (wait_left_ms >= 0) {
+            r.est[2] = (float) wait_left_ms;
+        }
+        sched_trust trust = ST_NONE;
+        double rs = -1.0, pp = -1.0;
+        if (v.tier >= 0 && v.rec_n > v.cached) {
+            const sched_cost cost = sched_costs();
+            rs = cost.restore_ms(v.tier, v.rec_n, (double) v.bytes, &trust);
+            pp = cost.prefill_span_ms(v.cached, v.rec_n, sched_streams() > 0 ? 1 : 0, &trust);
+            r.est[0] = (float) rs;
+            r.est[1] = (float) pp;
+        }
+        if (sched_obs.shadow_on) {
+            const bool restoring = action != SA_RESTORE_PREFILL;
+            r.trust = trust;
+            if (trust == ST_TRUSTED && rs >= 0.0 && pp >= 0.0) {
+                r.mode   = SM_COST;
+                const bool restore_wins = rs <= pp;
+                r.shadow = restore_wins ? (restoring ? action : (uint8_t) SA_RESTORE_NOW) : (uint8_t) SA_RESTORE_PREFILL;
+                r.agree  = restore_wins == restoring;
+            } else {
+                r.mode   = SM_HEURISTIC;
+                r.shadow = action;
+            }
+        }
+        sched_emit(r);
+    }
+
+    // [sched] the prefill chunk a pass runs at, recorded when its shape changes, against the cadence-bounded one
+    void sched_explain_chunk(const server_slot & slot, int32_t n_chunk_max, int32_t n_batch_max, bool capped,
+                             bool watching) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        const int     streams = sched_streams();
+        const int64_t depth   = slot.prompt.n_tokens();
+        const int64_t key     = ((int64_t) n_chunk_max << 12) | ((int64_t) std::min(streams, 255) << 4) |
+                                (watching ? 2 : 0) | (capped ? 1 : 0);
+        if (key == sched_chunk_key) {
+            return;
+        }
+        sched_chunk_key = key;
+
+        sched_explain_rec r;
+        r.type   = SD_CHUNK;
+        r.action = capped ? SA_CHUNK_CAPPED : SA_CHUNK_FULL;
+        r.site   = "prefill_pass";
+        r.task   = slot.task ? slot.task->id : -1;
+        r.cls    = slot.task ? (int8_t) std::clamp(slot.task->lane, -1, 2) : -1;
+        r.slot   = slot.id;
+        r.chosen = n_chunk_max;
+        r.heur   = 3;
+        r.v[0]   = n_chunk_max;
+        r.v[1]   = streams;
+        r.v[2]   = depth;
+        r.v[3]   = params_base.prefill_chunk;
+        const sched_cost cost = sched_costs();
+        sched_trust trust = ST_NONE;
+        const double tick = cost.prefill_ms(n_chunk_max, depth, streams, &trust);
+        r.est[0] = (float) tick;
+        if (sched_obs.shadow_on) {
+            r.shadow        = r.action;
+            r.shadow_chosen = n_chunk_max;
+            if (watching && streams > 0) {
+                double shadow_tick = -1.0;
+                const int32_t c = cost.cadence_chunk(std::max(n_chunk_max, n_batch_max), depth, streams,
+                                                     sched_obs.stall_ms, &trust, &shadow_tick);
+                r.trust = trust;
+                if (trust == ST_TRUSTED && c > 0) {
+                    r.mode          = SM_COST;
+                    r.shadow_chosen = c;
+                    r.shadow        = SA_CHUNK_CAPPED;
+                    r.est[1]        = (float) shadow_tick;
+                } else {
+                    r.mode = SM_HEURISTIC;
+                }
+            } else {
+                // nobody is reading a stream beside it: the whole batch, as today
+                r.mode  = SM_HEURISTIC;
+                r.trust = ST_NONE;
+            }
+            r.agree = r.shadow_chosen == r.chosen;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] a generation that gave its seat up on its quantum. A resumed one is protected by the design's minimum
+    // quantum, 4 x its measured park + resume (30 s while those are not trusted, H8); a fresh one yields as today
+    struct sched_yield_view {
+        int     task     = -1;
+        int     n_tokens = 0;
+        int64_t n_gen    = 0;
+        int64_t seated_us = 0;
+        bool    resumed  = false;
+    };
+
+    sched_yield_view sched_yield_view_of(const server_slot & slot) const {
+        sched_yield_view v;
+        if (!sched_obs.on()) {
+            return v;
+        }
+        v.task      = slot.task ? slot.task->id : -1;
+        v.n_tokens  = slot.prompt.n_tokens();
+        v.n_gen     = (int64_t) slot.stats.n_gen;
+        v.seated_us = slot.t_seated_us;
+        v.resumed   = slot.n_gen_floor > 0;
+        return v;
+    }
+
+    void sched_explain_yield(const server_slot & slot, const sched_yield_view & v, size_t n_waiting) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_YIELD;
+        r.action = SA_YIELD;
+        r.site   = v.resumed ? "quantum_after_resume" : "quantum";
+        r.task   = v.task;
+        r.slot   = slot.id;
+        r.heur   = 8;
+        r.v[0]   = v.n_gen;
+        r.v[1]   = (int64_t) n_waiting;
+        const double seated_ms = v.seated_us > 0 ? (ggml_time_us() - v.seated_us) / 1000.0 : -1.0;
+        r.est[0] = (float) seated_ms;
+        sched_trust trust = ST_NONE;
+        const sched_cost cost = sched_costs();
+        const double park   = cost.park_ms(1, v.n_tokens, &trust);
+        const double resume = cost.resume_ms(1, v.n_tokens, &trust);
+        const bool   costed = trust == ST_TRUSTED && park >= 0.0 && resume >= 0.0;
+        const double quantum = costed ? 4.0 * (park + resume) : 30000.0;
+        r.est[1] = (float) quantum;
+        if (sched_obs.shadow_on) {
+            r.mode   = costed ? SM_COST : SM_HEURISTIC;
+            r.trust  = trust;
+            r.shadow = v.resumed && seated_ms >= 0.0 && seated_ms < quantum ? SA_YIELD_KEEP : SA_YIELD;
+            r.agree  = r.shadow == r.action;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] a parked or suspended sequence took a seat again. The shadow plan does not resume into a pool that
+    // has less than the resume margin left free: that is the resume the next admission parks again (R10)
+    void sched_explain_resume(const server_slot & slot, uint8_t action, int64_t waited_ms, double restore_ms, bool aged) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_RESUME;
+        r.action = action;
+        r.site   = "resume_pass";
+        r.task   = slot.task ? slot.task->id : -1;
+        r.cls    = slot.task ? (int8_t) std::clamp(slot.task->lane, -1, 2) : -1;
+        r.slot   = slot.id;
+        r.chosen = slot.id;
+        r.heur   = 8;
+        r.est[0] = (float) waited_ms;
+        r.est[1] = (float) restore_ms;
+        const size_t free_after = params_base.kv_unified ? pool_cells_free() : 0;
+        const size_t margin     = params_base.kv_unified ? restore_margin() : 0;
+        r.v[0] = slot.prompt.n_tokens();
+        r.v[1] = (int64_t) free_after;
+        r.v[2] = (int64_t) margin;
+        r.v[3] = aged ? 1 : 0;
+        if (sched_obs.shadow_on) {
+            r.mode   = SM_HEURISTIC;
+            r.trust  = ST_NONE;
+            const bool full = params_base.kv_unified && aged && free_after < margin;
+            r.shadow = full ? (uint8_t) SA_RESUME_WAIT : action;
+            r.agree  = !full;
+        }
+        sched_emit(r);
+    }
+
     void slot_maybe_yield(server_slot & slot) {
         // [hint] a background generation (a fold, a title, a probe) gives the seat up four times sooner than
         // an interactive one: nobody is reading it stream, and the person waiting behind it is. An unhinted
@@ -17610,11 +18147,13 @@ private:
             return;
         }
 
+        const sched_yield_view sched_yv = sched_yield_view_of(slot);
         // the sequence stays where it is (resident, mid-flight); only the seat is given up
         server_sequence * s = slot.seq;
         if (slot.seat_release()) {
             SLT_INF(slot, "yielded the slot after %d tokens, %zu waiting\n",
                     s->n_decoded_at_suspend, n_waiting);
+            sched_explain_yield(slot, sched_yv, n_waiting);
         }
     }
 

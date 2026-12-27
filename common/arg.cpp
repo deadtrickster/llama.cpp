@@ -5492,6 +5492,41 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
     add_opt(common_arg(
+        {"--sched-explain"}, "N",
+        string_format("[sched] keep the last N scheduling decisions as EXPLAIN records at GET /sched/explain: candidates, "
+            "the rule that pruned each, the estimates and the choice (default: %d, 0 = off). Observation only",
+            params.sched_explain),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--sched-explain must be >= 0");
+            }
+            params.sched_explain = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_EXPLAIN"));
+    add_opt(common_arg(
+        {"--sched-explain-log"},
+        "[sched] log one compact line per EXPLAIN record (needs --sched-explain)",
+        [](common_params & params) {
+            params.sched_explain_log = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_EXPLAIN_LOG"));
+    add_opt(common_arg(
+        {"--sched-stats"},
+        "[sched] collect moving rates per shape (prefill tok/s by depth, decode ms by rows, restore GB/s, move, park "
+        "and resume ms) with a trust measure, at GET /sched/stats and /metrics. Observation only",
+        [](common_params & params) {
+            params.sched_stats = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_STATS"));
+    add_opt(common_arg(
+        {"--sched-shadow"},
+        "[sched] beside each recorded decision, compute what the cost model would choose and count the "
+        "disagreements; never changes a decision (implies --sched-stats)",
+        [](common_params & params) {
+            params.sched_shadow = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_SHADOW"));
+    add_opt(common_arg(
         {"--props"},
         string_format("enable changing global properties via POST /props (default: %s)", params.endpoint_props ? "enabled" : "disabled"),
         [](common_params & params) {

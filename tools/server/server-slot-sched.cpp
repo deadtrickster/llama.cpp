@@ -1,5 +1,6 @@
 #include "server-slot-sched.h"
 #include "cache-vfs.h"
+#include "server-sched-observe.h"
 
 #include "../../src/llama-ext.h" // staging API: the position-window sequence serializer behind --cache-tier-group-tokens
 
@@ -7436,6 +7437,10 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
     SRV_INF(" - L2: restored %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) from %s\n",
             meta.n_tokens, bytes_read / (1024.0 * 1024.0), t_ms,
             (bytes_read / 1e9) / (t_ms / 1000.0), meta.spill_path.c_str());
+    if (sched_observer * o = sched_observer_get(); o != nullptr && o->stats_on && t_ms > 0.0) {
+        o->stats.add(SS_RESTORE_GBPS, sched_stats::tier_bucket(meta.from_peer ? 2 : 1, meta.n_tokens),
+                     (bytes_read / 1e9) / (t_ms / 1000.0), ggml_time_ms());
+    }
 
     if (bytes_ckpt_store > 0) {
         SRV_INF(" - L2:   + of those, %.3f MiB were checkpoint states read from the checkpoint store and %.3f MiB "
@@ -11032,6 +11037,16 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         }
 
         (hit_ram && !staged ? restores_ram : restores_disk)++;
+        // [sched] a RAM-tier restore, installed between t_start and here; disk reads are counted where they are read
+        if (sched_observer * o = sched_observer_get(); o != nullptr && o->stats_on && !staged && hit_ram) {
+            const double ms = (ggml_time_us() - t_start) / 1000.0;
+            const size_t b  = bytes_to_restore(*it_best);
+            if (ms > 0.0 && b > 0) {
+                o->stats.add(SS_RESTORE_GBPS,
+                             sched_stats::tier_bucket(0, (int64_t) it_best->prompt.tokens.size()),
+                             (b / 1e9) / (ms / 1000.0), ggml_time_ms());
+            }
+        }
 
         install_commit_entry(it_best, prompt);
 
@@ -11041,6 +11056,11 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (staged->t_read_ms > 0.0) {
                 SRV_INF(" - L2:   read off the loop in %.0f ms (%.2f GB/s), installed here\n",
                         staged->t_read_ms, (staged->main.size() / 1e9) / (staged->t_read_ms / 1000.0));
+                if (sched_observer * o = sched_observer_get(); o != nullptr && o->stats_on) {
+                    o->stats.add(SS_RESTORE_GBPS,
+                                 sched_stats::tier_bucket(it_best->from_peer ? 2 : 1, (int64_t) it_best->prompt.tokens.size()),
+                                 (staged->main.size() / 1e9) / (staged->t_read_ms / 1000.0), ggml_time_ms());
+                }
             }
             drop_fetch(staged);
         }

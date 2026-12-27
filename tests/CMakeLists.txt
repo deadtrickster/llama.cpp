@@ -210,6 +210,10 @@ llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cach
 target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-cache-pack PRIVATE vendor::hash cpp-httplib)
 
+# [sched] EXPLAIN ring, statistics and the shadow cost model, no model: bounded, allocation-free, trust transitions
+llama_build_and_test(test-server-sched-observe.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-sched-observe.cpp LABEL behavior)
+target_include_directories(test-server-sched-observe PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+
 # [rt-sched] the decode scheduler's policy against a simulated device, no model
 llama_build_and_test(test-rt-sched.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-rt-sched.cpp LABEL behavior)
 target_include_directories(test-rt-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
