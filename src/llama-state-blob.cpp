@@ -117,8 +117,8 @@ struct blob_out {
 
 } // namespace
 
-// the bytes llama_kv_cache::state_write_span writes: the sequence's own stream first, cells in position order
-size_t llama_state_blob::span(llama_pos p0, llama_pos p1, uint8_t * dst, size_t cap,
+// the bytes llama_kv_cache::state_write_span_rows writes: the sequence's own stream first, cells in position order
+size_t llama_state_blob::span(llama_pos p0, llama_pos p1, uint32_t r0, uint32_t r1, uint8_t * dst, size_t cap,
         void (*visit)(void * ud, const uint8_t * p, size_t n), void * ud) const {
     blob_out out { dst, cap, 0, visit, ud };
 
@@ -131,10 +131,14 @@ size_t llama_state_blob::span(llama_pos p0, llama_pos p1, uint8_t * dst, size_t 
 
         out.put(&kv.n_stream, sizeof(kv.n_stream));
 
-        const auto lo = std::lower_bound(kv.by_pos.begin(), kv.by_pos.end(), p0,
+        const auto w0 = std::lower_bound(kv.by_pos.begin(), kv.by_pos.end(), p0,
                 [&](uint32_t i, llama_pos p) { return kv.pos[i] < p; });
-        const auto hi = std::lower_bound(lo, kv.by_pos.end(), p1,
+        const auto w1 = std::lower_bound(w0, kv.by_pos.end(), p1,
                 [&](uint32_t i, llama_pos p) { return kv.pos[i] < p; });
+
+        const size_t n_win = (size_t) (w1 - w0);
+        const auto   lo    = w0 + (std::ptrdiff_t) std::min<size_t>(r0, n_win);
+        const auto   hi    = w0 + (std::ptrdiff_t) std::min<size_t>(r1, n_win);
 
         const uint32_t n = kv.strm >= 0 ? (uint32_t) (hi - lo) : 0;
         const uint32_t zero = 0;
@@ -184,6 +188,27 @@ size_t llama_state_blob::span(llama_pos p0, llama_pos p1, uint8_t * dst, size_t 
     return out.n;
 }
 
+uint32_t llama_state_blob::n_rows(llama_pos p0, llama_pos p1) const {
+    uint32_t res = 0;
+
+    for (const auto & sec : sections) {
+        if (!sec.kv || sec.rows.strm < 0) {
+            continue;
+        }
+
+        const auto & kv = sec.rows;
+
+        const auto w0 = std::lower_bound(kv.by_pos.begin(), kv.by_pos.end(), p0,
+                [&](uint32_t i, llama_pos p) { return kv.pos[i] < p; });
+        const auto w1 = std::lower_bound(w0, kv.by_pos.end(), p1,
+                [&](uint32_t i, llama_pos p) { return kv.pos[i] < p; });
+
+        res = std::max(res, (uint32_t) (w1 - w0));
+    }
+
+    return res;
+}
+
 size_t llama_state_blob::partial(uint8_t * dst, size_t cap) const {
     blob_out out { dst, cap, 0 };
 
@@ -231,12 +256,25 @@ void llama_state_blob_free(llama_state_blob * blob) {
 }
 
 size_t llama_state_blob_get_size_span(const llama_state_blob * blob, llama_pos p0, llama_pos p1) {
-    return blob->span(p0, p1, nullptr, 0);
+    return llama_state_blob_get_size_span_rows(blob, p0, p1, 0, UINT32_MAX);
+}
+
+size_t llama_state_blob_get_size_span_rows(const llama_state_blob * blob, llama_pos p0, llama_pos p1, uint32_t r0, uint32_t r1) {
+    return blob->span(p0, p1, r0, r1, nullptr, 0);
+}
+
+uint32_t llama_state_blob_n_rows(const llama_state_blob * blob, llama_pos p0, llama_pos p1) {
+    return blob->n_rows(p0, p1);
 }
 
 size_t llama_state_blob_get_data_span(const llama_state_blob * blob, uint8_t * dst, size_t size, llama_pos p0, llama_pos p1) {
+    return llama_state_blob_get_data_span_rows(blob, dst, size, p0, p1, 0, UINT32_MAX);
+}
+
+size_t llama_state_blob_get_data_span_rows(const llama_state_blob * blob, uint8_t * dst, size_t size,
+        llama_pos p0, llama_pos p1, uint32_t r0, uint32_t r1) {
     try {
-        return blob->span(p0, p1, dst, size);
+        return blob->span(p0, p1, r0, r1, dst, size);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
         return 0;
@@ -245,7 +283,12 @@ size_t llama_state_blob_get_data_span(const llama_state_blob * blob, uint8_t * d
 
 size_t llama_state_blob_visit_span(const llama_state_blob * blob, llama_pos p0, llama_pos p1,
         void (*visit)(void * ud, const uint8_t * p, size_t n), void * ud) {
-    return blob->span(p0, p1, nullptr, 0, visit, ud);
+    return llama_state_blob_visit_span_rows(blob, p0, p1, 0, UINT32_MAX, visit, ud);
+}
+
+size_t llama_state_blob_visit_span_rows(const llama_state_blob * blob, llama_pos p0, llama_pos p1, uint32_t r0, uint32_t r1,
+        void (*visit)(void * ud, const uint8_t * p, size_t n), void * ud) {
+    return blob->span(p0, p1, r0, r1, nullptr, 0, visit, ud);
 }
 
 llama_pos llama_state_blob_pos_max(const llama_state_blob * blob) {

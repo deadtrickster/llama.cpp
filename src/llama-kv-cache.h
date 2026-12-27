@@ -200,8 +200,8 @@ public:
     bool state_span_supported() const override;
     bool state_partial_has_rows() const override;
 
-    void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const override;
-    void state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const override;
+    void state_write_span_rows(llama_io_write_i * const * ios, const llama_state_span_rows * spans, uint32_t n, llama_seq_id seq_id) const override;
+    void state_span_n_rows(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts) const override;
     bool state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const override;
     void state_read_span (llama_io_read_i  & io, llama_seq_id seq_id) override;
 
@@ -216,6 +216,10 @@ public:
     // [draft-price] the cells one sequence holds, the maximum over streams
     int64_t seq_n_cells(llama_seq_id seq_id) const override;
     uint32_t get_n_stream() const;
+
+    // the position of cell idx of stream strm, -1 when it is empty: what a cache mirroring this one checks its
+    // own install against
+    llama_pos cell_pos(uint32_t strm, uint32_t idx) const;
     uint32_t get_n_seq_max() const { return n_seq_max; }
 
     bool get_has_shift() const;
@@ -506,6 +510,9 @@ private:
 
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
     };
+
+    std::vector<uint32_t> span_stream_order(llama_seq_id seq_id) const;
+    void span_rows(uint32_t s, llama_seq_id seq_id, llama_pos p0, llama_pos p1, std::vector<std::pair<llama_pos, uint32_t>> & rows) const;
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;

@@ -5973,6 +5973,31 @@ size_t llama_context::state_seq_get_data_span(llama_seq_id seq_id, uint8_t * dst
 }
 
 bool llama_context::state_seq_get_spans(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, size_t * sizes, uint8_t * const * dsts) {
+    std::vector<llama_state_span_rows> spans(n);
+
+    for (uint32_t i = 0; i < n; ++i) {
+        spans[i] = { p0 + (llama_pos) i * win, p0 + (llama_pos) (i + 1) * win, 0, UINT32_MAX };
+    }
+
+    return state_seq_get_spans_rows(seq_id, spans.data(), n, sizes, dsts);
+}
+
+bool llama_context::state_seq_get_span_n_rows(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts) {
+    try {
+        std::fill(counts, counts + n, 0u);
+
+        if (n > 0) {
+            memory->state_span_n_rows(seq_id, p0, win, n, counts);
+        }
+
+        return true;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error counting span rows: %s\n", __func__, err.what());
+        return false;
+    }
+}
+
+bool llama_context::state_seq_get_spans_rows(llama_seq_id seq_id, const llama_state_span_rows * spans, uint32_t n, size_t * sizes, uint8_t * const * dsts) {
     if (n == 0) {
         return true;
     }
@@ -5985,7 +6010,7 @@ bool llama_context::state_seq_get_spans(llama_seq_id seq_id, llama_pos p0, llama
                 ptrs[i] = &ios[i];
             }
 
-            memory->state_write_spans(ptrs.data(), n, seq_id, p0, win);
+            memory->state_write_span_rows(ptrs.data(), spans, n, seq_id);
 
             for (uint32_t i = 0; i < n; ++i) {
                 sizes[i] = ios[i].n_bytes();
@@ -6007,7 +6032,7 @@ bool llama_context::state_seq_get_spans(llama_seq_id seq_id, llama_pos p0, llama
                 ptrs[i] = ios.back().get();
             }
 
-            memory->state_write_spans(ptrs.data(), n, seq_id, p0, win);
+            memory->state_write_span_rows(ptrs.data(), spans, n, seq_id);
 
             for (uint32_t i = 0; i < n; ++i) {
                 got[i] = ios[i]->n_bytes();
@@ -7412,6 +7437,18 @@ bool llama_state_seq_get_spans(llama_context * ctx, llama_seq_id seq_id, llama_p
     ctx->synchronize();
 
     return ctx->state_seq_get_spans(seq_id, p0, win, n, sizes, dsts);
+}
+
+bool llama_state_seq_get_span_n_rows(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_span_n_rows(seq_id, p0, win, n, counts);
+}
+
+bool llama_state_seq_get_spans_rows(llama_context * ctx, llama_seq_id seq_id, const llama_state_span_rows * spans, uint32_t n, size_t * sizes, uint8_t * const * dsts) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_spans_rows(seq_id, spans, n, sizes, dsts);
 }
 
 size_t llama_state_seq_set_data_span(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {

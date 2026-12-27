@@ -168,3 +168,20 @@ std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem) {
 
     return std::vector<ggml_tensor *>(writer.tensors.begin(), writer.tensors.end());
 }
+
+void llama_memory_i::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    llama_io_write_i * const ios[1] = { &io };
+    const llama_state_span_rows span = { p0, p1, 0, UINT32_MAX };
+
+    state_write_span_rows(ios, &span, 1, seq_id);
+}
+
+void llama_memory_i::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
+    std::vector<llama_state_span_rows> spans(n);
+
+    for (uint32_t i = 0; i < n; ++i) {
+        spans[i] = { p0 + (llama_pos) i * win, p0 + (llama_pos) (i + 1) * win, 0, UINT32_MAX };
+    }
+
+    state_write_span_rows(ios, spans.data(), n, seq_id);
+}
