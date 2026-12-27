@@ -1991,8 +1991,9 @@ static __global__ void k_ar_ce_sum_bf16(const nv_bfloat16 * __restrict__ a, cons
         float * __restrict__ dst, const int64_t n) {
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        // rounded to BF16 like the NCCL BF16 sum it replaces
-        dst[i] = __bfloat162float(__float2bfloat16_rn(__bfloat162float(a[i]) + __bfloat162float(b[i])));
+        // rounded to BF16 like the NCCL BF16 sum it replaces. __float2bfloat16 rounds to nearest even on CUDA and HIP,
+        // HIP has no _rn variant
+        dst[i] = __bfloat162float(__float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i])));
     }
 }
 
