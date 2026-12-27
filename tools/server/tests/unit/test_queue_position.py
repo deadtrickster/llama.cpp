@@ -38,7 +38,7 @@ class Stream:
     """one streamed /completion read line by line on its own thread; `close()` is the client going away"""
 
     def __init__(self, name: str, n_predict: int, stream: bool = True, pad: int = 0, accept: bool = False,
-                 chat: bool = False):
+                 chat: bool = False, extra: dict | None = None):
         self.name = name
         self.path = "/v1/chat/completions" if chat else "/completion"
         if chat:
@@ -47,6 +47,7 @@ class Stream:
         else:
             body = {"prompt": f"Once upon a time {name}", "n_predict": n_predict, "temperature": 0.0,
                     "ignore_eos": True, "stream": stream, "cache_prompt": False}
+        body.update(extra or {})
         if pad:
             body["x_pad"] = "x" * pad   # a body past the gate's 64 KiB floor; the server ignores the field
         self.body = json.dumps(body)
@@ -405,3 +406,43 @@ def test_gate_stream_chat_through_the_ingest_ring():
     text = "".join(json.loads(l[5:])["choices"][0]["delta"].get("content") or ""
                    for l in b.lines if l.startswith("data:") and l != "data: [DONE]" and json.loads(l[5:])["choices"])
     assert text, b.lines[:8]
+
+
+# --- [delta] a delta turn the server refuses is a real 409, also for a stream that would wait at the gate ----
+
+def test_gate_stream_delta_refusal_is_a_409_not_an_event():
+    """the refusal is decided before the gate stream sends its 200 headers: the client sees the status it acts on"""
+    global server
+    gate_server()
+    server.start()
+
+    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
+    assert a.got_data.wait(60)
+    b = Stream("B", 16, pad=PAD, accept=True, chat=True,
+               extra={"previous_response_id": "chatcmpl-nobody", "conversation_hash": "0" * 64}).start()
+    assert b.done.wait(HEADERS_S), "B: a refused delta waited at the gate"
+    assert b.status == 409, (b.status, b.headers, b.lines[:3])
+    assert "x-llama-queue-position" not in b.headers, b.headers
+    err = json.loads("".join(b.lines))["error"]
+    assert err["code"] == "resend_full" and err["reason"] == "unknown_id", err
+    assert not a.done.is_set(), "the gate holder was disturbed"
+    a.close()
+
+
+def test_gate_stream_refusal_after_admission_carries_its_status():
+    """a refusal only the handler can make comes after the 200 headers: its event names the status it stands for"""
+    global server
+    gate_server()
+    server.start()
+
+    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
+    assert a.got_data.wait(60)
+    b = Stream("B", 16, pad=PAD, accept=True, chat=True, extra={"n": 0}).start()
+    assert b.got_headers.wait(HEADERS_S)
+    assert b.status == 200 and b.headers.get("x-llama-queue-position") == "1", (b.status, b.headers)
+    a.close()
+    assert b.done.wait(60)
+    data = [l for l in b.lines if l.startswith("data:")]
+    assert len(data) == 1, b.lines
+    e = json.loads(data[0][5:])["error"]
+    assert e["status"] >= 400, e

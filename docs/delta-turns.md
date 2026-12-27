@@ -101,6 +101,14 @@ what it sent.
 
 No silent cold prefill: the server never rebuilds a delta request into a full one by itself.
 
+A streaming request that has to wait at the admission gate (`--http-admit`, `Accept: text/event-stream`) gets its
+`200` headers and `: queued` comments before its handler runs. `unknown_id`, `hash_mismatch`, `media`,
+`template_unsafe` and `disabled` are decided on the body before that stream opens, so they are always a real `409`.
+The refusals that need a render or a cache probe (`params_changed`, `prefix_changed`, `render_error`,
+`verify_mismatch`, `gone`) come after admission; for such a stream they arrive as the stream's one event,
+`data: {"error":{"code":"resend_full","type":"delta_miss","reason":"...","message":"...","status":409}}`, and the
+stream ends. The client treats an `error` event with `code: resend_full` exactly as a `409`.
+
 ## Retry rule
 
 On `409 resend_full`: resend once with the full conversation and without `previous_response_id`
