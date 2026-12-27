@@ -16,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -917,6 +918,106 @@ struct case_skipped_rows : ctx_test {
     }
 };
 
+// a state read into a fresh sequence refills the per-device mirrors of the shared compressed KV with the rows it
+// wrote, not whole tensors: the first decode of a restored conversation pays for its own depth, never the context's.
+// Sets LLAMA_DSV4_MIRROR_ALL, so run it on its own.
+struct case_mirror_refill : ctx_test {
+    const char * name() const override { return "mirror_refill"; }
+
+    const char * description() const override {
+        return "DeepSeek V4.1 mirrors refill only the rows a state read wrote and decode the same logits";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        struct env_scope {
+            std::string prev;
+            bool        had;
+            env_scope() {
+                const char * v = getenv("LLAMA_DSV4_MIRROR_ALL");
+                had  = v != nullptr;
+                prev = had ? v : "";
+                setenv("LLAMA_DSV4_MIRROR_ALL", "1", 1);
+            }
+            ~env_scope() {
+                if (had) {
+                    setenv("LLAMA_DSV4_MIRROR_ALL", prev.c_str(), 1);
+                } else {
+                    unsetenv("LLAMA_DSV4_MIRROR_ALL");
+                }
+            }
+        } env;
+
+        // bytes refilled for a restore of n_past tokens, for two context sizes
+        std::map<std::pair<uint32_t, llama_pos>, size_t> refilled;
+
+        for (const uint32_t n_ctx_seq : { 1024u, 16384u }) {
+            for (const llama_pos n_past : { 40, 200 }) {
+                ctx_opts opts;
+                opts.n_ctx     = 2*n_ctx_seq;
+                opts.n_batch   = 256;
+                opts.n_ubatch  = 256;
+                opts.n_seq_max = 2;
+
+                auto ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx, "failed to create the context");
+                llama_memory_t mem = llama_get_memory(ctx.get());
+
+                CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, 0, n_past), "prefill failed");
+
+                std::vector<uint8_t> state;
+                CTX_REQUIRE(get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "state save failed");
+
+                const size_t before = llama_test_dsv4_mirror_refill_bytes(mem);
+                CTX_REQUIRE(set_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state), "state restore failed");
+
+                // the same next tokens on the original and the restored sequence, the restored one reads its mirrors
+                std::vector<float> logits[2];
+                double ms[2] = {};
+                for (const llama_seq_id s : { 1, 0 }) {
+                    const int64_t t0 = ggml_time_us();
+                    for (llama_pos p = n_past; p < n_past + 4; ++p) {
+                        CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, 0, p), p, s), "decode failed");
+                        std::vector<float> l;
+                        CTX_REQUIRE(get_current_logits(ctx.get(), l), "missing logits");
+                        logits[s].insert(logits[s].end(), l.begin(), l.end());
+                    }
+                    ms[s] = (ggml_time_us() - t0)/1000.0;
+                }
+
+                const size_t bytes = llama_test_dsv4_mirror_refill_bytes(mem) - before;
+                refilled[std::make_pair(n_ctx_seq, n_past)] = bytes;
+
+                const logits_diff diff = compare_logits(logits[0].data(), logits[1].data(), logits[0].size());
+                TLOG_INF("%s: %u cells per seq, %d restored: mirrors refilled %zu bytes, 4 decodes %.2f ms restored vs %.2f ms "
+                        "resident, max diff %g\n", __func__, n_ctx_seq, n_past, bytes, ms[1], ms[0], (double) diff.diff_max);
+
+                CTX_REQUIRE(bytes > 0, "the restore refilled no mirror rows: the model has no mirrors");
+                CTX_REQUIRE(diff.n_nan == 0 && diff.nmse() <= NMSE_THRESHOLD,
+                        "the restored sequence decodes other logits than the original: nmse " + std::to_string(diff.nmse()));
+            }
+        }
+
+        // the refill follows the restored depth, the context size does not enter it
+        const auto at = [&](uint32_t n_ctx_seq, llama_pos n_past) { return refilled[std::make_pair(n_ctx_seq, n_past)]; };
+        for (const llama_pos n_past : { 40, 200 }) {
+            CTX_REQUIRE(at(1024, n_past) == at(16384, n_past),
+                    "the refill of " + std::to_string(n_past) + " tokens grew with the context: " +
+                    std::to_string(at(1024, n_past)) + " -> " + std::to_string(at(16384, n_past)) + " bytes");
+        }
+        CTX_REQUIRE(at(1024, 40) < at(1024, 200), "a deeper restore did not refill more rows");
+
+        return case_result::pass();
+    }
+};
+
 // decoders on non-consecutive sequence ids (a finished conversation left a hole) share one ubatch: the graph is
 // reused every step, the logits are those of the per-run split, and the resident idle sequence is left untouched.
 // Sets LLAMA_DSV4_GAP_SPLIT, so run it on its own.
@@ -1618,6 +1719,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_skipped_rows>());
     cases.push_back(std::make_unique<case_attn_chunk>());
     cases.push_back(std::make_unique<case_seq_gap>());
+    cases.push_back(std::make_unique<case_mirror_refill>());
     cases.push_back(std::make_unique<case_keep_per_seq>());
     cases.push_back(std::make_unique<case_engram_ahead>());
 

@@ -174,8 +174,11 @@ public:
     // reserve-time compressed rows for a ubatch of n_tokens: the deepest view such a ubatch can reach
     uint32_t reserve_comp_n_kv(uint32_t comp_size, uint32_t ratio, uint32_t n_tokens) const;
 
-    // copy the sources into their mirrors after a state read
+    // copy the rows a state read wrote into the sources over to their mirrors
     void refill_comp_mirrors();
+
+    // bytes refill_comp_mirrors has copied since creation
+    size_t get_comp_mirror_refill_bytes() const { return comp_mirror_refill_bytes; }
 
 private:
     llama_hparams hparams_raw;
@@ -208,6 +211,11 @@ private:
     std::vector<int32_t> comp_read;
 
     bool comp_mirrors_stale = false;
+
+    // [csa, hca, lid][stream] rows a state read wrote that the mirrors do not hold yet
+    std::vector<uint32_t> comp_mirror_rows[3];
+    size_t comp_mirror_refill_bytes = 0;
+    std::vector<uint8_t> comp_mirror_staging;
 
     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
     std::unique_ptr<llama_kv_cache>      kv_csa;
