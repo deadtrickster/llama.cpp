@@ -283,6 +283,8 @@ struct server_task {
     // [pool-restore-wait] when that wait was armed, for the landed and timed-out lines. The budget itself
     // lives on the conversation's cache entry - see restore_wait_spent
     int64_t restore_wait_started_ms = 0;
+    // [arena] when the record first found no room in the state arena: the restore wait's bound runs from here
+    int64_t arena_wait_started_ms = 0;
 
     // [backfill] the cells the waiting restore needs free to launch: its reservation
     size_t restore_wait_need = 0;

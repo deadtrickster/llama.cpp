@@ -197,9 +197,10 @@ def _assert_wall(sp: ServerProcess) -> None:
 
 
 def test_a_restore_refused_at_the_pool_wall_without_the_flag_is_prefilled(tmp_path):
-    # today's behaviour, and the flag-off behaviour: the refusal stands and the prompt is computed
+    # the flag-off behaviour: the refusal stands and the prompt is computed. Off is 0 - the default waits
+    # since c9c85c9e39
     cache_dir = str(tmp_path)
-    sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=None)
+    sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=0)
     sp.slot_save_path = cache_dir
     sp.start()
     try:

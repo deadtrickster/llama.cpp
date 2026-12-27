@@ -536,7 +536,7 @@ struct server_prompt_cache {
     // the entry's view once the file is the copy, the log line
     struct l2_write_job;
     std::thread                                 l2_thread;
-    std::mutex                                  l2_mtx;
+    mutable std::mutex                          l2_mtx;
     std::condition_variable                     l2_cv;
     std::deque<std::shared_ptr<l2_write_job>>   l2_queue;
     std::vector<std::shared_ptr<l2_write_job>>  l2_done;
@@ -1109,6 +1109,10 @@ struct server_prompt_cache {
     // the longest prefix of `prompt` a record on disk holds, ignoring `exclude` (the entry asking about itself)
     l2_cover covered_by(const server_prompt & prompt, const server_prompt_cache_state * exclude = nullptr) const;
 
+    // a landed record of exactly these tokens that carries every checkpoint state the prompt holds: writing the prompt
+    // again would add no row and no state
+    bool record_holds(const server_prompt & prompt) const;
+
     // what restoring this entry would read: its payload plus the row groups it names (sizes from the pack
     // index, nothing is read). spill_bytes is 0 for a RAM-tier entry and misses grouped rows
     size_t bytes_to_restore(const server_prompt_cache_state & st);
@@ -1226,6 +1230,13 @@ struct server_prompt_cache {
     // freed: the caller is over the limit with no way down
     bool make_room(size_t need);
 
+    // true while a seat is prefilling or generating: make_room does not wait for a write then, the wait would stall it
+    std::function<bool()> seats_busy;
+    uint64_t              n_room_wait_skipped = 0; // make_room calls that left a write in flight for a busy seat
+
+    // a write is queued, running, or landed and not applied yet: its landing wakes the loop
+    bool writes_in_flight() const;
+
     // `state` is on disk now: the disk-only index entries that are earlier snapshots of the same conversation
     // (a prefix of it, no RAM) have served their purpose and their files go. called once a write has landed,
     // never before - between a longer snapshot's save into RAM and its mirror, the older file is the only
@@ -1300,6 +1311,10 @@ struct server_prompt_cache {
 
     // the same read from the metadata, so a fetch job can do it without the entry
     bool unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt = nullptr);
+
+    // [arena] the last load() read nothing because the state arena had no room: the launch waits for room instead
+    bool load_arena_refused = false;
+    uint64_t n_writes_landed = 0;   // write results applied: each can give state arena room back
     bool unspill_meta_inner(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt);
 
     // a row-group read in flight: the groups are read and verified on other threads while this thread reads the

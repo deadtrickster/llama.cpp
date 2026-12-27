@@ -359,6 +359,8 @@ def test_wire_zstd_restores_the_same_state(tmp_path, owner_z, reader_z):
     # compressed only when both ends have it: negotiated per fetch, and a raw answer reads the same
     owner_log = log_text(str(tmp_path / "owner.log"))
     reader_log = log_text(str(tmp_path / "reader.log"))
+    if owner_z and reader_z and "this build has no zstd" in owner_log:
+        pytest.skip("this build has no zstd: nothing is compressed to check")
     assert ("served z" in owner_log) == (owner_z and reader_z)
     assert ("wire in" in reader_log) == (owner_z and reader_z)
 

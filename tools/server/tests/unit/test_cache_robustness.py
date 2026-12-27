@@ -408,7 +408,8 @@ def test_a_release_whose_windows_are_on_the_disk_saves_only_the_record(tmp_path)
         res = server.make_request("POST", "/completion",
                                   data={"prompt": prompt, "n_predict": 1, "cache_prompt": True})
         assert res.status_code == 200, res.body
-        text = wait_for_log(log, "wrote through", 20.0)
+        # the reply goes out before the release's own write is logged, and the chunk writes log before both
+        text = wait_for_log(log, "stop processing", 20.0)
         settle(cache_dir)
     finally:
         server.stop()

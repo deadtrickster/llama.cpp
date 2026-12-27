@@ -1013,8 +1013,12 @@ struct server_prompt_cache::l2_fetch_job {
     size_t      bytes = 0;          // what the staging holds, counted against stage_bytes_cap
     int64_t     t_done_ms = 0;      // when it finished, for the TTL that drops an unclaimed read
     bool        corrupt = false;    // the record is malformed (a checksum, a torn section): only then may it go
+    bool        arena_full = false; // the state arena had no room for it: the launch waits instead of prefilling
     std::shared_ptr<server_task_watch> watch;   // [queue-pos] the stream waiting on this read
 };
+
+// [arena] set by the last unspill_meta on this thread: it failed for room in the state arena, not for the record
+static thread_local bool l2_arena_refused_tl = false;
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
 // checkpoint (data_* empty). Cheap to read; the KV bulk that follows it in the file is not
@@ -3453,9 +3457,13 @@ bool server_prompt_cache::make_room(size_t need) {
             continue;
         }
 
-        // the cheapest thing still moving: an entry whose record is mid-write. Landing it costs only the wait,
-        // and it turns that entry into shed_recorded's candidate; refusing while the writer is one file away
-        // is what made the tier report itself full against bytes it was already saving
+        // the cheapest thing still moving: an entry whose record is mid-write. Landing it costs only the wait, and it
+        // turns that entry into shed_recorded's candidate. Only while no seat is prefilling or generating: this runs on
+        // the server thread, and the wait would stall every one of them for the length of the write
+        if (!waited && seats_busy && seats_busy()) {
+            waited = true;
+            n_room_wait_skipped++;
+        }
         if (!waited) {
             server_prompt_cache_state * inflight = nullptr;
             for (auto & st : states) {
@@ -5337,6 +5345,29 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
 // what the records on disk already hold of this conversation, longest first: a release that finds one writes only
 // what is past it, and nothing at all when it reaches the prompt's tip. Only a record a restore can read counts -
 // one whose file is there, whose rows the store still holds, and which was written for this same conversation
+bool server_prompt_cache::record_holds(const server_prompt & prompt) const {
+    const size_t n = prompt.tokens.size();
+
+    for (const auto & state : states) {
+        // the same records covered_by() counts
+        if (state.dropped || state.resident || state.writing || state.broken || state.from_peer || state.salvaged ||
+                !state.spilled() || state.spill_bytes == 0 || state.prompt.tokens.size() != n || n == 0) {
+            continue;
+        }
+        if (!are_lora_equal(state.prompt.lora, prompt.lora) || state.prompt.tokens.get_common_prefix(prompt.tokens) != n) {
+            continue;
+        }
+        const bool all = std::all_of(prompt.checkpoints.begin(), prompt.checkpoints.end(), [&](const auto & c) {
+            return l2_ckpt_is_carried(state, c->n_tokens);
+        });
+        if (all) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_prompt & prompt,
         const server_prompt_cache_state * exclude) const {
     l2_cover best;
@@ -5455,6 +5486,7 @@ void server_prompt_cache::mover_worker() {
         const int64_t t0 = ggml_time_us();
         try {
             job->ok = unspill_meta(job->meta, sink, /*yield_units*/ false, &job->corrupt);
+            job->arena_full = !job->ok && l2_arena_refused_tl;
         } catch (const std::exception & e) {
             job->ok  = false;
             job->err = e.what();
@@ -6293,6 +6325,7 @@ void server_prompt_cache::poll_writes() {
         std::lock_guard<std::mutex> lk(l2_mtx);
         done.swap(l2_done);
     }
+    n_writes_landed += done.size();
     // a write-through job's staged bytes die with the job, whatever its result: this is where the permit is
     // given back, on the server thread, so the charge and the release are in one place
     for (const auto & job : done) {
@@ -6673,6 +6706,11 @@ void server_prompt_cache::sweep_dropped() {
     }
 }
 
+bool server_prompt_cache::writes_in_flight() const {
+    std::lock_guard<std::mutex> lk(l2_mtx);
+    return !l2_queue.empty() || l2_in_flight > 0 || !l2_done.empty();
+}
+
 void server_prompt_cache::wait_writes() {
     for (;;) {
         {
@@ -6901,10 +6939,24 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
 
 // [arena] a restore that finds no room in the state arena is a transient miss: the record stays, the seat waits
 bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt) {
+    l2_arena_refused_tl = false;
+
+    // test hook: a write in flight holds the arena, as staged pieces do on a busy box. Never set in production
+    static const bool arena_held_by_writes = std::getenv("LLAMA_SERVER_L2_READ_ARENA_HELD") != nullptr;
+    if (arena_held_by_writes && writes_in_flight()) {
+        SRV_WRN("%s", " - L2: no room in the state arena for this restore now: it waits (test hook)\n");
+        l2_arena_refused_tl = true;
+        if (corrupt != nullptr) {
+            *corrupt = false;
+        }
+        return false;
+    }
+
     try {
         return unspill_meta_inner(meta, sink, yield_units, corrupt);
     } catch (const common_state_buf_full & e) {
         SRV_WRN(" - L2: no room in the state arena for %.1f MiB of this restore now: it waits\n", e.need / (1024.0 * 1024.0));
+        l2_arena_refused_tl = true;
         if (corrupt != nullptr) {
             *corrupt = false;
         }
@@ -10646,6 +10698,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // under it. A view of that file must not cost the whole prompt - drop it, re-list past the rate limit, and
     // let the record that superseded it, or the next best entry, answer. Own records keep the
     // discard-and-prefill behaviour
+    load_arena_refused = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
         bool peer_dead = false;
 
@@ -10768,6 +10821,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                         *peer_dead = !std::filesystem::exists(it_best->spill_path, ec_gone);
                     }
                     erase(it_best);
+                } else if (staged->arena_full) {
+                    load_arena_refused = true;   // the caller waits for room, bounded by the restore wait
+                    SRV_WRN("%s", " - L2: no room in the state arena to read the record now - keeping it, the turn waits\n");
                 } else {
                     // a transient failure (allocation, io, a cancel, a stop) keeps the record: this turn prefills
                     // and the next one tries the read again, instead of a bad afternoon deleting a conversation
@@ -10831,7 +10887,12 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (read == L2_READ_TRANSIENT) {
                 // the read failed for a reason that may pass and the entry is a stub again: nothing is installed -
                 // a partial payload here would be "restored" into the slot as if it were the conversation
-                SRV_WRN("%s", " - L2: could not read the record back this time - keeping it, this turn prefills\n");
+                if (l2_arena_refused_tl) {
+                    load_arena_refused = true;   // the caller waits for room, bounded by the restore wait
+                    SRV_WRN("%s", " - L2: no room in the state arena to read the record now - keeping it, the turn waits\n");
+                } else {
+                    SRV_WRN("%s", " - L2: could not read the record back this time - keeping it, this turn prefills\n");
+                }
                 return true;
             }
         }
