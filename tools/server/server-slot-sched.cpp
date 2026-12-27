@@ -972,6 +972,7 @@ struct server_prompt_cache::l2_fetch_job {
     size_t      bytes = 0;          // what the staging holds, counted against stage_bytes_cap
     int64_t     t_done_ms = 0;      // when it finished, for the TTL that drops an unclaimed read
     bool        corrupt = false;    // the record is malformed (a checksum, a torn section): only then may it go
+    std::shared_ptr<server_task_watch> watch;   // [queue-pos] the stream waiting on this read
 };
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
@@ -5096,6 +5097,9 @@ void server_prompt_cache::mover_worker() {
             job->done = true;
             mover_done++;
         }
+        if (job->watch) {
+            job->watch->done.store(job->watch->total.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
         mover_cv.notify_all();
 
         // the loop may be asleep with nothing to do: the task that asked for these bytes is deferred, and only
@@ -5143,7 +5147,16 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::find_fet
 
 std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_fetch(const server_prompt_cache_state & st,
                                                                                     int want_depth) {
+    // [queue-pos] the task asking now is told its read is under way, also when another task started it
+    const auto watch_read = [&](const std::shared_ptr<l2_fetch_job> & job) {
+        if (watch_next) {
+            job->watch = watch_next;
+            watch_next->restoring(st.from_peer ? 3 : 2, job->done ? (int64_t) st.prompt.n_tokens() : 0,
+                                  (int64_t) st.prompt.n_tokens());
+        }
+    };
     if (auto job = find_fetch(st)) {
+        watch_read(job);
         return job;
     }
 
@@ -5168,6 +5181,7 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
         job->meta.want_depth = want_depth;
     }
     job->bytes = need;
+    watch_read(job);
 
     {
         std::unique_lock<std::mutex> lk(mover_mtx);
@@ -7082,6 +7096,8 @@ struct server_prompt_cache::l2_install_job {
     // left of it against the sequence's live cell count, and the pool holds that back from every other seat
     size_t  claim_tgt   = 0;
     size_t  claim_dft   = 0;
+
+    std::shared_ptr<server_task_watch> watch;   // [queue-pos] the stream waiting on this install
 };
 
 // one step of a grouped install: install until the deadline and return with the job open, or run to the end when
@@ -7947,6 +7963,10 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     job->rows       = job->rows_own.get();
     job->streamed   = job->rows != nullptr && job->rows->started();
     job->store      = store;
+    job->watch      = watch_next;
+    if (job->watch) {
+        job->watch->restoring(it->from_peer ? 3 : 2, 0, (int64_t) it->prompt.n_tokens());
+    }
 
     // [restore-slice] what the install will claim on each side. A window named with a zero hash holds no rows
     // and takes no cells; everything else in the record's span does, the tail past the last whole window
@@ -8107,8 +8127,12 @@ void server_prompt_cache::install_slices(int64_t budget_us,
 
             install_end(job, /*rollback*/ false);
 
+            if (task_cancelled && task_cancelled(job.key)) {
+                install_cancelled_total++;
+            } else {
+                install_dropped_total++;
+            }
             install_live.erase(install_live.begin() + i);
-            install_dropped_total++;
             install_done++;   // the freed seat is a wake for one deferred task
             continue;
         }
@@ -8127,6 +8151,14 @@ void server_prompt_cache::install_slices(int64_t budget_us,
 
         install_step(job, &deadline);
         job.slices++;
+
+        if (job.watch) {
+            // groups in, as tokens of the record: a progress figure, not a cell count
+            const int64_t n = job.watch->total.load(std::memory_order_relaxed);
+            const size_t  g = job.it->groups.size();
+            const int64_t d = job.stage == L2_INSTALL_DONE ? n : g > 0 ? (int64_t) (n * std::min(job.next, g) / g) : 0;
+            job.watch->done.store(d, std::memory_order_relaxed);
+        }
 
         if (job.stage == L2_INSTALL_DONE || job.stage == L2_INSTALL_FAILED) {
             install_done++;

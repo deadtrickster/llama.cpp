@@ -517,6 +517,9 @@ struct server_slot_stats {
     int64_t t_prompt_last = 0;
     int64_t t_gen_last    = 0;
 
+    // [queue-pos] from the request's arrival to its seat, a duration
+    int64_t t_queued_us   = 0;
+
     // can only move one direction: start -> prompt -> gen
     void update_prompt_start() {
         GGML_ASSERT(t_start == 0);
@@ -749,8 +752,10 @@ struct server_metrics {
     uint64_t n_spec_round_fb_budget  = 0;
     uint64_t n_spec_round_fb_other   = 0;
 
-    // sliced restores dropped because their task went away; each one released the seat it was filling
+    // sliced restores dropped because their task went away, a client's cancel not counted; each one released the
+    // seat it was filling
     uint64_t n_restore_dropped = 0;
+    uint64_t n_restore_cancelled = 0;   // [queue-pos] sliced restores whose client cancelled while it waited
 
     // live counters, moved after every successful decode of the main batch: the totals above are only settled
     // when a request finishes, so a long prefill would read as one jump instead of as work in progress

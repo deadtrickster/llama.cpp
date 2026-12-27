@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 
@@ -33,6 +34,11 @@ def parse_metrics(text: str) -> dict:
             types[name] = kind
         elif line.startswith("llamacpp:") and "{" not in line:
             name, value = line.split(" ", 1)
+            # a histogram's _sum and _count share its TYPE line
+            base = re.sub(r"_(sum|count)$", "", name)
+            if name not in types and types.get(base) in ("histogram", "summary"):
+                out[name] = (types[base], float(value))
+                continue
             assert name in types, f"{name} has no # TYPE line"
             out[name] = (types[name], float(value))
     return out
