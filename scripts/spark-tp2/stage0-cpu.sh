@@ -4,6 +4,8 @@
 # 0 fallback all-reduces under GGML_META_STATS=1.
 #   stage0-cpu.sh <bin dir> [out dir]
 # STAGE0_SEEDS, STAGE0_PORT (first of two), STAGE0_THREADS (per rpc-server) override the defaults.
+# STAGE0_RPC=host:port,host:port uses running rpc-servers instead (the Sparks' CUDA ones with NCCL) and
+# adds an INDEX_TP_SHARD arm, which is exact only under NCCL.
 set -euo pipefail
 
 BIN=${1:?usage: $0 <bin dir> [out dir]}
@@ -12,6 +14,7 @@ SEEDS=${STAGE0_SEEDS:-1 2 3}
 PORT0=${STAGE0_PORT:-50871}
 PORT1=$((PORT0 + 1))
 THREADS=${STAGE0_THREADS:-4}
+RPC=${STAGE0_RPC:-}
 
 # production DeepSeek knobs; ATTN_CHUNK 16 splits the test's 64-row ubatch into 4 chunks, 256 is a no-op there.
 # INDEX_TP_SHARD stays off: CPU rpc-servers use the pairwise comm, which rounds large partials to BF16
@@ -20,6 +23,9 @@ ARMS=(
     "prod=LLAMA_DSV4_DEVICE_MASK=1 LLAMA_DSV4_MASK_PRE=1 LLAMA_DSV4_CHUNK_JOIN=1 LLAMA_DSV4_ZERO_LOCAL=1 LLAMA_DSV4_ATTN_CHUNK=256 LLAMA_DSV4_UB_DEPTH=64"
     "chunked=LLAMA_DSV4_DEVICE_MASK=1 LLAMA_DSV4_MASK_PRE=1 LLAMA_DSV4_CHUNK_JOIN=1 LLAMA_DSV4_ZERO_LOCAL=1 LLAMA_DSV4_ATTN_CHUNK=16 LLAMA_DSV4_UB_DEPTH=64"
 )
+if [[ -n $RPC ]]; then
+    ARMS+=("shard=LLAMA_DSV4_DEVICE_MASK=1 LLAMA_DSV4_MASK_PRE=1 LLAMA_DSV4_CHUNK_JOIN=1 LLAMA_DSV4_ZERO_LOCAL=1 LLAMA_DSV4_ATTN_CHUNK=16 LLAMA_DSV4_UB_DEPTH=64 LLAMA_DSV4_INDEX_TP_SHARD=16")
+fi
 
 for b in test-llama-archs ggml-rpc-server; do
     [[ -x $BIN/$b ]] || {
@@ -37,7 +43,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -z $RPC ]]; then
+    RPC=127.0.0.1:$PORT0,127.0.0.1:$PORT1
+    start_local=1
+else
+    start_local=0
+fi
 for port in "$PORT0" "$PORT1"; do
+    ((start_local)) || break
     if ss -ltnH "sport = :$port" | grep -q .; then
         echo "port $port is taken" >&2
         exit 1
@@ -46,6 +59,7 @@ for port in "$PORT0" "$PORT1"; do
     pids+=($!)
 done
 for port in "$PORT0" "$PORT1"; do
+    ((start_local)) || break
     for _ in $(seq 50); do
         ss -ltnH "sport = :$port" | grep -q . && break
         sleep 0.2
@@ -60,7 +74,7 @@ for arm in "${ARMS[@]}"; do
         log=$OUT/$name-s$seed.log
         rc=0
         env "${arm_env[@]}" GGML_META_STATS=1 timeout 1200 "$BIN/test-llama-archs" \
-            --rpc "127.0.0.1:$PORT0,127.0.0.1:$PORT1" -a deepseek41 -s "$seed" -v 3 >"$log" 2>&1 || rc=$?
+            --rpc "$RPC" -a deepseek41 -s "$seed" -v 3 >"$log" 2>&1 || rc=$?
         # the totals line of the last meta backend freed holds the whole run
         total=$(grep -E 'meta stats: .* fallback \(at free\)' "$log" | tail -1 || true)
         n_all=$(sed -nE 's/.*meta stats: ([0-9]+) all-reduces.*/\1/p' <<<"$total")
@@ -74,5 +88,7 @@ for arm in "${ARMS[@]}"; do
         ((ok)) || fail=1
     done
 done
-grep -hE 'communicator' "$OUT"/rpc-*.log | sort | uniq -c | tee -a "$OUT/summary.txt" || true
+if ((start_local)); then
+    grep -hE 'communicator' "$OUT"/rpc-*.log | sort | uniq -c | tee -a "$OUT/summary.txt" || true
+fi
 exit "$fail"
