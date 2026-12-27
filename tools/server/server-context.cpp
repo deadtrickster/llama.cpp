@@ -9632,7 +9632,67 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // [delta] the record of a response id in every tier, deepest state first; tokens rebuilt from the entry that carries
+    // a record read from disk. A peer that wrote since the last listing is listed again (rate-limited)
+    server_delta_record_ptr delta_find(const std::string & id) {
+        server_delta_record_ptr best;
+        size_t best_n = 0;
+        const auto consider = [&](const server_prompt & p) {
+            if (!p.delta || (best && p.tokens.size() <= best_n)) {
+                return;
+            }
+            for (const server_delta_record_ptr & r : { p.delta->get(), p.delta->parent() }) {
+                if (!r || r->id != id) {
+                    continue;
+                }
+                if (auto rr = server_delta_resolve(r, p.tokens)) {
+                    best   = std::move(rr);
+                    best_n = p.tokens.size();
+                    return;
+                }
+            }
+        };
+        for (const auto & slot : slots) {
+            consider(slot.prompt);
+        }
+        for (const auto & s : seqs) {
+            consider(s.prompt);
+        }
+        if (prompt_cache) {
+            for (const auto & st : prompt_cache->states) {
+                consider(st.prompt);
+            }
+            if (!best && prompt_cache->refresh_peers()) {
+                for (const auto & st : prompt_cache->states) {
+                    consider(st.prompt);
+                }
+            }
+        }
+        return best;
+    }
+
     void send_final_response(server_slot & slot) {
+        // [delta] the response finished: the seat's state is now this response's, and so is its record
+        if (slot.task->delta_link) {
+            auto & link = slot.task->delta_link;
+            // a delta turn named its parent when it was looked up; a full request continued what the seat held only if
+            // the seat's tokens still start with that record's
+            if (!link->has_parent() && slot.prompt.delta) {
+                const server_tokens & cur = slot.prompt.tokens;
+                auto par = server_delta_resolve(slot.prompt.delta->get(), cur);
+                bool same = par && par->tokens->size() <= cur.size();
+                for (size_t i = 0; same && i < par->tokens->size(); i++) {
+                    same = (*par->tokens)[i] == cur[i];
+                }
+                if (same) {
+                    link->set_parent(std::move(par));
+                }
+            }
+            link->set_final();
+            slot.prompt.delta = link;
+            server_delta_note_final(slot.task->params.oaicompat_cmpl_id);
+        }
+
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -10923,7 +10983,11 @@ private:
                     try {
                         auto res = std::make_unique<server_task_result_cache_probe>();
                         res->id   = task.id;
-                        res->data = cache_probe(task.tokens, task.cache_probe_media);
+                        if (!task.delta_lookup_id.empty()) {
+                            res->delta = delta_find(task.delta_lookup_id);
+                        } else {
+                            res->data = cache_probe(task.tokens, task.cache_probe_media);
+                        }
                         queue_results.send(std::move(res));
                     } catch (const std::exception & e) {
                         auto err = std::make_unique<server_task_result_error>();
@@ -17834,6 +17898,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
             }
 
+            // after the children: only the parent's response is the one the id names
+            if (delta != nullptr && i == 0) {
+                task.delta_link = delta->link;
+            }
+
             tasks.push_back(std::move(task));
         }
 
@@ -18158,10 +18227,6 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
-    // LLAMA_DELTA_TURNS_BYTES: test hook, a budget below a MiB so a test can watch records leave
-    const char * delta_bytes = getenv("LLAMA_DELTA_TURNS_BYTES");
-    delta_store = std::make_unique<server_delta_store>(delta_bytes != nullptr ? (size_t) std::max(1ll, atoll(delta_bytes))
-                                                                               : (size_t) std::max(1, params.delta_turns_mib) << 20);
     {
         char host[256] = {};
         if (gethostname(host, sizeof(host) - 1) != 0) {
@@ -20247,6 +20312,18 @@ static llama_tokens delta_token_view(const server_tokens & t) {
     return out;
 }
 
+std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id) const {
+    // a lookup reads no state of the routes; the response generator is only its channel to the loop
+    auto res = const_cast<server_routes *>(this)->create_response();
+    server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
+    task.id              = res->rd.get_new_id();
+    task.delta_lookup_id = id;
+    res->rd.post_task(std::move(task), true);
+    auto result = res->rd.next(req.should_stop);
+    const auto * probe = dynamic_cast<const server_task_result_cache_probe *>(result.get());
+    return probe != nullptr ? probe->delta : nullptr;
+}
+
 // tier name and depth of the deepest state a probe found; "gone" below `need`
 static std::pair<std::string, int> delta_best_tier(const json & probe, int need) {
     std::string tier = "gone";
@@ -20302,7 +20379,8 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
         return false;
     }
     const std::string prev_id = body.at("previous_response_id").get<std::string>();
-    prev = delta_store->get(prev_id, touch);
+    (void) touch;
+    prev = delta_lookup(req, prev_id);
     if (!prev) {
         reason  = "unknown_id";
         message = "no state for " + prev_id + " on this server";
@@ -20313,7 +20391,7 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
                 key = v;
             }
         }
-        extra["cause"]            = server_delta_unknown_cause(*delta_store, prev_id, delta_backend);
+        extra["cause"]            = server_delta_unknown_cause(prev_id, delta_backend);
         // this request's own conversation is locked by it while the handler runs
         const ingest_conv * own = req.ingest != nullptr && req.ingest->req.conv_lock.owns_lock() ? req.ingest->req.conv : nullptr;
         extra["full_hits_prefix"] = ingest_get_config().enabled &&
@@ -20444,8 +20522,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (rec) {
             rec->id        = dreq.cmpl_id;
             rec->body_hash = server_delta_body_hash(raw);
-            // the id is usable once the prompt is in the cache: a cancelled extension leaves the lineage where it was
-            *dreq.on_final = [store = delta_store.get(), rec]() { store->put(rec); };
+            // the id is usable once the response finished and the seat carries it: a cancelled extension leaves the
+            // lineage where it was
+            dreq.link->set_record(rec);
         } else {
             SRV_DBG("[delta] %s gets no record: %s\n", dreq.cmpl_id.c_str(), why.c_str());
         }
@@ -20570,6 +20649,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             }
             return miss(reason, message, extra);
         }
+        // another continuation of the same id finds it on whatever seat or entry this response leaves
+        dreq.link->set_parent(prev);
         const std::string prev_id = prev->id;
         const json tail = body.at("messages");
 
@@ -20710,7 +20791,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const server_http_req & req) {
     auto res = create_response();
     const std::string id = req.get_param("response_id");
-    auto rec = params.delta_turns ? delta_store->get(id, false) : nullptr;
+    auto rec = params.delta_turns ? delta_lookup(req, id) : nullptr;
     if (!rec) {
         res->status = 404;
         res->data = safe_json_to_str({{ "response_id", id }, { "tier", "gone" }});

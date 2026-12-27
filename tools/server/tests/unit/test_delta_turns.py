@@ -207,7 +207,9 @@ def push_until(server: ServerProcess, a: Conversation, want: str, limit: int = 1
     probe = {}
     for i in range(limit):
         state_of(Conversation(server, f"other{i}").turn())
-        probe = server.make_request("GET", f"/v1/delta/{a.prev_id}").body
+        res = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+        # the record goes with the last state that held it: an unknown id is a state gone from every tier
+        probe = res.body if res.status_code != 404 else {"tier": "gone"}
         if probe.get("tier") == want:
             break
     return probe
@@ -236,7 +238,7 @@ def test_gone_after_eviction_is_409(tmp_path):
     assert probe.get("tier") == "gone", probe
     a.add_user("Continue the story.")
     err = error_of(a.turn())
-    assert err["reason"] == "gone", err
+    assert err["reason"] in ("gone", "unknown_id"), err
     # the retry rule: the whole conversation, which answers with a new id
     st = state_of(a.turn(delta=False))
     assert st["hit"] == "full" and st["response_id"]
@@ -252,12 +254,53 @@ def test_gone_after_disk_gc_is_409(tmp_path):
     probe = push_until(server, a, "gone", limit=24)
     assert probe.get("tier") == "gone", f"the disk tier kept the state: {probe}"
     a.add_user("Continue the story.")
-    assert error_of(a.turn())["reason"] == "gone"
+    assert error_of(a.turn())["reason"] in ("gone", "unknown_id")
     server.stop()
 
 
-def test_restart_is_409_unknown_id(tmp_path):
+# a record rides the state it describes: the disk tier's record carries it through a restart
+def test_restart_hits_the_record_on_disk(tmp_path):
     server = make_server(tmp_path, disk=True)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    a.add_user("Continue the story.")
+    state_of(a.turn())
+    server.stop()
+    server.start()
+    probe = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+    assert probe.status_code == 200 and probe.body["tier"] == "disk", probe.body
+    a.add_user("And then?")
+    st = state_of(a.turn())
+    assert st["hit"] == "disk" and st["reused"] > st["prefilled"], st
+    server.stop()
+
+
+# another replica that reads this one's directory finds the record in the peer's header and continues the turn
+def test_peer_replica_hits_the_record(tmp_path):
+    a_srv = make_server(tmp_path / "a", disk=True)
+    a_srv.start()
+    a = Conversation(a_srv, "A")
+    state_of(a.turn())
+    a.add_user("Continue the story.")
+    state_of(a.turn())
+    a_srv.stop()
+
+    b_srv = make_server(tmp_path / "b", disk=True)
+    b_srv.cache_disk_peer = [str(tmp_path / "a" / "cache")]
+    b_srv.start()
+    try:
+        a.server = b_srv
+        a.add_user("And then?")
+        st = state_of(a.turn())
+        assert st["hit"] in ("disk", "peer") and st["reused"] > st["prefilled"], st
+    finally:
+        b_srv.stop()
+
+
+# without a disk tier nothing survives a restart, and the 409 says the id is an earlier process's
+def test_restart_without_disk_is_409_unknown_id(tmp_path):
+    server = make_server(tmp_path)
     server.start()
     a = Conversation(server, "A")
     state_of(a.turn())
@@ -447,6 +490,9 @@ def test_a_cancelled_extension_leaves_the_lineage_where_it_was(tmp_path):
     time.sleep(2)
 
     assert server.make_request("GET", f"/v1/delta/{cancelled_id}").status_code == 404
+    b, _ = body_bytes([{"role": "user", "content": "hi"}], None, previous_response_id=cancelled_id, conversation_hash="0")
+    err = error_of(post(server, b))
+    assert err["reason"] == "unknown_id" and err["cause"] == "cancelled", err
     assert server.make_request("GET", f"/v1/delta/{kept_id}").status_code == 200
     # the lineage goes on from its last complete extension
     shadow.history = shadow.history[:kept_sent]
@@ -473,7 +519,7 @@ def test_two_lineages_of_one_session_and_the_old_one_ages_out(tmp_path):
     server.stop()
 
     # no RAM tier and one seat: once the session moves to the shadow lineage, the old one is collected by the
-    # normal eviction and a delta on it is a 409, not a pin
+    # normal eviction and a delta on it is a 409, not a pin. Its record went with its state
     server = make_server(tmp_path / "gc", slots=1, cache_ram=0, template=SHADOW_TEMPLATE)
     server.start()
     main = Lineage(server, [SYSTEM, {"role": "user", "content": "Long conversation " * 40}], "s-4")
@@ -483,7 +529,7 @@ def test_two_lineages_of_one_session_and_the_old_one_ages_out(tmp_path):
         state_of(shadow.send(summary(i + 1) if i else [], extend=True, priority="batch"))
     main.history.append({"role": "assistant", "content": "ok"})
     err = error_of(main.send([{"role": "user", "content": "still there?"}], extend=False))
-    assert err["reason"] == "gone", err
+    assert err["reason"] in ("gone", "unknown_id"), err
     st = state_of(shadow.send([{"role": "user", "content": "go on"}], extend=False))
     assert st["hit"] == "seat", st
     server.stop()
@@ -554,12 +600,12 @@ def test_unknown_id_says_why(tmp_path):
     b, _ = body_bytes([{"role": "user", "content": "hi"}], None, previous_response_id="chatcmpl-nope",
                       conversation_hash="0")
 
-    server = make_server(tmp_path / "one", disk=True, extra_env={"LLAMA_DELTA_TURNS_BYTES": "1"})
+    # one seat, no RAM or disk tier: B's turn takes A's state, and A's record goes with it
+    server = make_server(tmp_path / "one", cache_ram=0)
     server.start()
     try:
         assert error_of(post(server, b))["cause"] == "never_seen"
 
-        # the store keeps one record: B's turn evicts A's
         a = Conversation(server, "A")
         a.headers = {"X-Session-Id": "sess-a"}
         state_of(a.turn())
@@ -579,7 +625,7 @@ def test_unknown_id_says_why(tmp_path):
         assert err["full_hits_prefix"] is False, err
 
         # another backend's id
-        other = make_server(tmp_path / "two", disk=True)
+        other = make_server(tmp_path / "two")
         other.start()
         try:
             d = Conversation(other, "D")

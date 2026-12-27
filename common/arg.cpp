@@ -5557,7 +5557,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DELTA_TURNS"));
     add_opt(common_arg(
         {"--delta-turns-mib"}, "N",
-        string_format("host memory for delta-turn records (prompt tokens and history windows), MiB (default: %d)", params.delta_turns_mib),
+        "unused, kept so launchers that pass it still start: delta-turn records ride the prompt cache's entries and records",
         [](common_params & params, int value) {
             params.delta_turns_mib = value;
         }
