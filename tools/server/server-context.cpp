@@ -7630,6 +7630,46 @@ private:
         return pool_room_for(slot, need_more, n_tokens, why);
     }
 
+    // [draft-price] the draft context follows the pool only in lockstep, so a slot file that grew it alone leaves
+    // it short of a record's draft half. Grow it for that half before any byte is read
+    void draft_room_for_restore(server_slot & slot, const server_tokens & tokens_new) {
+        if (ctx_dft == nullptr || !params_base.kv_unified || !prompt_cache) {
+            return;
+        }
+
+        const server_prompt_cache_state * cand = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+        if (cand == nullptr || cand->degrade_level >= 1) {
+            return;
+        }
+
+        llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+
+        const int64_t free_dft = llama_memory_n_cells_free(mem_dft);
+        if (free_dft < 0) {
+            return;
+        }
+
+        // the install empties this seat's draft sequence before it writes
+        const int64_t own_dft = slot.bound() ? std::max<int64_t>(0, llama_memory_seq_n_cells(mem_dft, slot.seq_id)) : 0;
+        const size_t  have    = (size_t) free_dft + (size_t) own_dft;
+        const size_t  need    = cand->prompt.tokens.size() + 1 + slots.size();
+        if (need <= have) {
+            return;
+        }
+
+        const int32_t  n_dft = llama_n_ctx(ctx_dft);
+        // at least the pool's size, so the draft is back in lockstep and later grows carry it along
+        const uint32_t n_new = pool_pad(std::max<size_t>((size_t) n_dft + (need - have), pool_size()));
+
+        if (llama_set_n_ctx(ctx_dft, n_new)) {
+            SRV_INF("[pool] draft context %d -> %u cells for a cached conversation coming back (%zu tokens, %zu draft cells free)\n",
+                    n_dft, n_new, cand->prompt.tokens.size(), have);
+        } else {
+            SLT_WRN(slot, "the draft context is %d cells with %zu free and the record needs %zu: its draft half will not fit\n",
+                    n_dft, have, need);
+        }
+    }
+
     server_slot * get_slot_by_cmpl_id(const std::string & cmpl_id) {
         if (cmpl_id.empty()) {
             return nullptr;
@@ -8356,6 +8396,9 @@ private:
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms);
                 task.restore_wait_deadline_ms = restore_wait_ms;
                 task.restore_wait_started_ms  = restore_wait_started_ms;
+                if (load_now) {
+                    draft_room_for_restore(slot, task.tokens);
+                }
                 if (load_now && params_base.kv_unified) {
                     // [pool] what a retry may install into: the cells free right now plus this seat's own bound cells,
                     // which the install frees before it writes. The room check priced the entry find() picks; the record
