@@ -605,3 +605,32 @@ def test_unknown_id_says_why(tmp_path):
     finally:
         server.stop()
 
+
+def test_the_hit_is_echoed_in_the_usage_chunk(tmp_path):
+    """x-llama-delta-hit is a header, sent before the stream; the stream's usage chunk says the same at its end"""
+    server = make_server(tmp_path)
+    server.start()
+    try:
+        c = Conversation(server, "U")
+        state_of(c.turn())
+        c.add_user("Go on.")
+        b, _ = body_bytes(c.history[c.sent:], None, previous_response_id=c.prev_id, conversation_hash=c.prev_hash,
+                          stream=True, stream_options={"include_usage": True})
+        res = requests.post(server.make_url("/v1/chat/completions"), data=b, stream=True,
+                            headers={"Content-Type": "application/json"}, timeout=600)
+        assert res.status_code == 200
+        hits = []
+        for line in res.iter_lines():
+            line = line.decode()
+            if line.startswith("data: ") and "[DONE]" not in line:
+                chunk = json.loads(line[6:])
+                if chunk.get("usage"):
+                    hits.append(chunk.get("delta_hit"))
+        assert hits == [res.headers["x-llama-delta-hit"]], (hits, res.headers.get("x-llama-delta-hit"))
+
+        # and a non-streamed body carries it beside delta_state
+        c2 = Conversation(server, "V")
+        body = c2.turn().json()
+        assert body["delta_hit"] == "full", body.get("delta_hit")
+    finally:
+        server.stop()

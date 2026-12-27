@@ -17644,6 +17644,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (!chunk.is_object() || !chunk.contains("choices") || !chunk.at("choices").is_array()) {
                     continue;
                 }
+                // the hit header, again where a client reading the stream's end looks: the usage chunk
+                if (chunk.contains("usage") && !chunk.at("usage").is_null() && st.contains("hit")) {
+                    chunk["delta_hit"] = st.at("hit");
+                }
                 for (const auto & c : chunk.at("choices")) {
                     if (c.contains("finish_reason") && !c.at("finish_reason").is_null()) {
                         chunk["delta_state"] = st;
@@ -17653,6 +17657,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
         } else if (out.is_object()) {
             out["delta_state"] = st;
+            if (st.contains("hit")) {
+                out["delta_hit"] = st.at("hit");
+            }
         }
     };
     auto & rd = res->rd;
