@@ -22,6 +22,7 @@ SNOW = "Snow fell on the mountain pass and the road closed for the night before 
 DEPTHS = re.compile(r"restored \d+ checkpoint states? with the entry \((\d+) tokens\).*record depths:(.*)")
 PUNCHED = re.compile(r"punched ([0-9.]+) MiB of checkpoint states no record names")
 WAITED = re.compile(r"tokens that are not on disk yet: the task waits while they are written")
+RECORD_LANDED = re.compile(r"poll_writes:  - L2: wrote through\s+(\d+) tokens")
 
 # small enough that a whole conversation's rows do not fit one stage, large enough for its pieces
 ARENA = {"LLAMA_STATE_BUF_ARENA_MIB": "16", "LLAMA_STATE_BUF_ARENA_STRICT": "1"}
@@ -231,3 +232,59 @@ def test_a_drain_that_cannot_progress_keeps_the_cells_and_says_so(tmp_path):
     assert "not on disk yet" in text, "precondition: nothing waited for the first conversation's cells"
     assert "the cells are let go" not in text and "conversation lost" not in text, "the stalled drain gave the cells away"
     assert "its cells are kept and the eviction stays not now" in text, "the stall was not reported"
+
+
+def test_an_eviction_covered_by_a_landed_record_writes_nothing(tmp_path):
+    """The idle walk writes a finished conversation whole while the other seat generates, and its record lands.
+    A new conversation then takes its id: the eviction finds every token on disk already and writes no second
+    record of the same tokens."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = deep_server(cache_dir, log, "--cache-tier-write-at-reply-end", "off", n_slots=2, seq_max=2,
+                         n_predict=None)
+    server.start()
+
+    stop = threading.Event()
+
+    def generate() -> None:
+        while not stop.is_set():
+            server.make_request("POST", "/completion", data={
+                "prompt": "Once upon a time", "n_predict": 64, "ignore_eos": True, "temperature": 0.0,
+                "cache_prompt": False, "id_slot": 0}, timeout=60)
+
+    th = None
+    try:
+        deep = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX * 60}]
+        r = server.make_request("POST", "/v1/chat/completions", data={
+            "messages": deep, "n_predict": 8, "cache_prompt": True, "id_slot": 1})
+        assert r.status_code == 200, r.body
+
+        th = threading.Thread(target=generate)
+        th.start()
+
+        # the walk runs while seat 0 keeps the loop turning; wait until its record has landed
+        deadline = time.time() + 30
+        while time.time() < deadline and not RECORD_LANDED.search(open(log).read()):
+            time.sleep(0.05)
+        assert RECORD_LANDED.search(open(log).read()), "precondition: the idle walk's record never landed"
+
+        mark = len(open(log).read())
+        other = [{"role": "system", "content": OTHER_SYSTEM}, {"role": "user", "content": "Another topic. " + SNOW}]
+        res = server.make_request("POST", "/v1/chat/completions", data={
+            "messages": other, "n_predict": 8, "cache_prompt": True, "id_slot": 1}, timeout=120)
+        assert res.status_code == 200, res.body
+        time.sleep(0.5)   # a second record, if one was staged, lands well inside this
+    finally:
+        stop.set()
+        if th is not None:
+            th.join(timeout=60)
+        server.stop()
+
+    text = open(log).read()
+    n_rec = int(RECORD_LANDED.search(text).group(1))
+    after = text[mark:]
+    assert "purging slot 1" in after, "precondition: the deep conversation was not evicted"
+    again = [l for l in after.splitlines() if re.search(rf"L2: wrote through\s+{n_rec} tokens", l)]
+    assert not again, f"the eviction wrote the covered conversation's record again: {again}"
