@@ -1382,7 +1382,10 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
     }
 
-    bool prune_enabled = !cparams.embeddings
+    // LLAMA_DSV41_PRUNE=0: no row pruning after the last KV source layer. The kept rows at the start of the slice
+    // attend over a window cut at the slice start, so the result depends on where the ubatch starts
+    static const bool prune_env = dsv41_env_on("LLAMA_DSV41_PRUNE");
+    bool prune_enabled = prune_env && !cparams.embeddings
             && (hparams.dsv41_cand_src <= prune_layer_id)
             && (prune_layer_id >= 0 && prune_layer_id + 1 < n_layer);
 
