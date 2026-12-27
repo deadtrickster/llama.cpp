@@ -2555,6 +2555,16 @@ static void test_dsml_value_markup(Tester & tst, const std::string & sp) {
         .expect_tool_calls({ { "special_function", R"({"arg1": "256M"})", {} } })
         .run();
 
+    // a reply cut by max_tokens right after the block opener: the opener is not content (the grammar
+    // still wants the rest of the block)
+    tst.test("Let me look.\n\n" + calls_open + "\n")
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .tools({ get_time_tool })
+        .expect_content("Let me look.")
+        .expect_grammar_reject()
+        .run();
+
     // a nested value in the first of two parallel calls
     const std::string nested = "<p>" + param_open + "k\" string=\"false\">1" + param_close + "</p>";
     tst.test(calls_open + "\n" + invoke_open + "get_time\">\n" + param("city", " string=\"true\"", nested) + invoke_close + "\n" +
