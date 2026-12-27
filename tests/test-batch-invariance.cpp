@@ -428,7 +428,7 @@ int main(int argc, char ** argv) {
     }
     if (only.empty() || only == "fa") {
         test_fa(128, 8, 2, 1000);
-        test_fa(512, 16, 1, 1000);
+        test_fa(512, 64, 1, 1000);
     }
     printf("%s: %d failing checks\n", g_fail ? "FAIL" : "PASS", g_fail);
     ggml_backend_free(g_backend);
