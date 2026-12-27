@@ -732,6 +732,46 @@ static const uint32_t L2_SPILL_VERSION_STATE16 = 10;
 // dtype f8), a quarter of their f32 bytes. As at v10 the header and manifest are laid out as at v9, and the reader
 // takes the dtype from each section's own tag
 static const uint32_t L2_SPILL_VERSION_STATEF8 = 11;
+// v12: a window may be named by several ids in a row, each at most --cache-group-tokens rows, when its positions hold
+// more rows than that (an image's tokens share a position). Laid out as v11. Written only for a list with such a
+// window, so a build that takes id i for window i never reads one
+static const uint32_t L2_SPILL_VERSION_ROWS = 12;
+
+// the most rows one group holds: a window's own length, so no group is larger than a text window. 0 writes every
+// window whole (test hook LLAMA_SERVER_L2_ROWS_CAP, the layout before v12)
+static uint32_t l2_rows_cap(int32_t group_tokens) {
+    static const int pin = []() {
+        const char * e = std::getenv("LLAMA_SERVER_L2_ROWS_CAP");
+        return e != nullptr ? std::atoi(e) : -1;
+    }();
+
+    if (pin >= 0) {
+        return (uint32_t) pin;
+    }
+
+    return group_tokens > 0 ? (uint32_t) group_tokens : 0;
+}
+
+// the row runs of the windows from window w0 on, rows[i] rows in window w0 + i: one run per window, or
+// ceil(rows / cap) runs of at most cap rows for a window holding more
+static void l2_window_runs(int32_t gt, int w0, const std::vector<uint32_t> & rows, uint32_t cap,
+        std::vector<llama_state_span_rows> & runs) {
+    runs.clear();
+
+    for (int w = 0; w < (int) rows.size(); ++w) {
+        const llama_pos p0 = (llama_pos) (w0 + w) * gt;
+        const llama_pos p1 = p0 + gt;
+
+        if (cap == 0 || rows[w] <= cap) {
+            runs.push_back({ p0, p1, 0, UINT32_MAX });
+            continue;
+        }
+
+        for (uint32_t r = 0; r < rows[w]; r += cap) {
+            runs.push_back({ p0, p1, r, r + cap >= rows[w] ? UINT32_MAX : r + cap });
+        }
+    }
+}
 
 // which section a manifest entry names, in the order the writer lays them down
 enum l2_section_id : uint32_t {
@@ -1277,10 +1317,10 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
         return false;
     }
 
-    if (version < 2 || version > L2_SPILL_VERSION_STATEF8) {
+    if (version < 2 || version > L2_SPILL_VERSION_ROWS) {
         // not ours to interpret and not ours to delete
         SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
-                path.c_str(), version, L2_SPILL_VERSION_STATEF8);
+                path.c_str(), version, L2_SPILL_VERSION_ROWS);
         return false;
     }
 
@@ -1945,26 +1985,31 @@ static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & 
         return false;
     }
 
-    size_t depth  = 0;
-    size_t n_keep = 0;
-
-    for (const auto & g : entry.groups) {
-        // a window with no rows in it covers its positions with nothing for the store to hold
-        if (g.hash_hi != 0 || g.hash_lo != 0) {
-            if (!packs.exists(g)) {
-                break;
-            }
+    // the leading ids the store holds; a window with no rows in it covers its positions with nothing to hold
+    size_t n_scan = 0;
+    for (; n_scan < entry.groups.size(); ++n_scan) {
+        const auto & g = entry.groups[n_scan];
+        if ((g.hash_hi != 0 || g.hash_lo != 0) && !packs.exists(g)) {
+            break;
         }
-
-        depth += (size_t) g.key.n_window;
-        n_keep++;
     }
+
+    // whole windows only: the window the scan stopped in goes, with every id of it that is still there
+    const auto & g0      = entry.groups[std::min(n_scan, entry.groups.size() - 1)];
+    const int    n_whole = n_scan == entry.groups.size() ? l2_list_windows(entry.groups)
+                                                         : (g0.key.n_window > 0 ? g0.key.pos_lo / g0.key.n_window : 0);
+    const size_t n_keep  = l2_list_ids_for(entry.groups, n_whole);
 
     const size_t n_tokens = entry.tokens.size();
 
-    if (n_keep == 0 || depth > n_tokens) {
+    // windows are positions: past a media chunk they hold more tokens than positions
+    const llama_pos pos_keep = (llama_pos) n_whole * entry.groups[0].key.n_window;
+
+    if (n_keep == 0 || pos_keep > entry.tokens.n_pos_of(n_tokens)) {
         return false;
     }
+
+    const size_t depth = entry.tokens.n_tokens_below_pos(pos_keep);
 
     try {
         entry.tokens.keep_first(depth);
@@ -4376,8 +4421,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // that are gone, so the record covers fewer windows
     std::vector<cache_group_id> groups = groups_in;
 
-    if ((int) groups.size() > n_groups_all) {
-        groups.resize(n_groups_all);
+    if (l2_list_windows(groups) > n_groups_all) {
+        groups.resize(l2_list_ids_for(groups, n_groups_all));
     }
 
     // the rows this pass is about to name, held for as long as it is doing so. Everything below asks the store what
@@ -4443,14 +4488,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // state, copying every row the packs hold, only to persist the little a span cannot carry
     const bool needs_record = tail && (rec == nullptr || !rec->written) && n_pos == n_groups_all * group_tokens;
 
-    if ((int) groups.size() == n_groups_all && !(tail && n_pos > n_groups_all * group_tokens) && !needs_record) {
+    if (l2_list_windows(groups) == n_groups_all && !(tail && n_pos > n_groups_all * group_tokens) && !needs_record) {
         return 0;
     }
 
     // the windows still to write split in two: the backlog, whole at the seat's last pass and still unwritten (a
     // state that came back as a whole record has all of it there), and the ones this pass made whole. A cold
     // prefill has no backlog, and capping its windows left the rest for the release to write in one call
-    const int n_have   = (int) groups.size();
+    const int n_have   = l2_list_windows(groups);
     const int n_prev   = n_whole_prev < 0 ? n_groups_all : n_whole_prev;
     const int backlog  = std::max(0, std::min(n_prev, n_groups_all) - n_have);
     const int fresh    = std::max(0, n_groups_all - std::max(n_prev, n_have));
@@ -4490,8 +4535,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // on the server thread with the batch waiting. A capped pass walks fewer windows and leaves the rest as the next
     // pass's backlog; the record it writes is priced as before, since the checkpoint states dominate it.
     // A tip record over the cap stages its first windows as a chunk, rows only; the record comes with the last piece
-    if (wt_stage_cap > 0 && n_groups > (int) groups.size()) {
-        const llama_pos p0 = (llama_pos) groups.size() * group_tokens;
+    if (wt_stage_cap > 0 && n_groups > n_have) {
+        const llama_pos p0 = (llama_pos) n_have * group_tokens;
         size_t per_window = llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
         if (ctx_dft != nullptr && l2_record_version(packs_ckpt != nullptr, state_dtype) >= L2_SPILL_VERSION_DRAFT &&
                 llama_state_seq_span_supported(ctx_dft) && !llama_state_seq_partial_has_rows(ctx_dft)) {
@@ -4499,14 +4544,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         }
         if (per_window > 0) {
             const int fit = (int) std::max<size_t>(1, wt_stage_cap / per_window);
-            const int n_new = n_groups - (int) groups.size();
+            const int n_new = n_groups - n_have;
             if (fit < n_new) {
                 if (tail && !split_tail) {
                     SRV_INF(" - L2: a tip record of %d window(s) is over --cache-tier-wt-stage-mib (%.3f MiB) and this "
                             "caller cannot write it in pieces: not now\n", n_new, (double) wt_stage_cap / (1024.0 * 1024.0));
                     return 0;
                 }
-                n_groups = (int) groups.size() + fit;
+                n_groups = n_have + fit;
                 if (tail) {
                     tail  = false;
                     chunk = true;
@@ -4583,11 +4628,18 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     size_t bytes_span = 0;
 
     // one walk of each context's cells for all of them, kept for the copy below
-    const int g_first = (int) groups.size();
+    const int g_first = n_have;
     const int n_wnew  = std::max(0, n_groups - g_first);
 
-    std::vector<size_t> sz_tgt(n_wnew, 0);
-    std::vector<size_t> sz_dft(n_wnew, 0);
+    // [rows] a window whose positions hold more rows than it has positions is written as runs of at most that many
+    // rows, the target's and the draft's cut alike so the two lists stay id for id. Text holds one row per position,
+    // so only media can. Only a record that can say so (v12, over the v9 layout) is cut
+    const uint32_t rows_cap = media && version >= L2_SPILL_VERSION_DRAFT ? l2_rows_cap(group_tokens) : 0;
+
+    std::vector<llama_state_span_rows> runs;
+
+    std::vector<size_t> sz_tgt;
+    std::vector<size_t> sz_dft;
 
     if (prof.on) {
         prof.pre = ggml_time_us() - prof.t0;
@@ -4597,21 +4649,43 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         wt_prof::lap lp(prof, prof.size);
         const llama_pos p_first = (llama_pos) g_first * group_tokens;
 
-        if (!llama_state_seq_get_spans(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_wnew, sz_tgt.data(), nullptr) ||
-                (draft_rows && !llama_state_seq_get_spans(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_wnew, sz_dft.data(), nullptr))) {
+        std::vector<uint32_t> rows(n_wnew, 0);
+
+        if (rows_cap > 0) {
+            std::vector<uint32_t> rows_dft(n_wnew, 0);
+
+            if (!llama_state_seq_get_span_n_rows(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_wnew, rows.data()) ||
+                    (draft_rows && !llama_state_seq_get_span_n_rows(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_wnew, rows_dft.data()))) {
+                return 0;
+            }
+
+            for (int w = 0; w < n_wnew; ++w) {
+                rows[w] = std::max(rows[w], rows_dft[w]);
+            }
+        }
+
+        l2_window_runs(group_tokens, g_first, rows, rows_cap, runs);
+
+        sz_tgt.assign(runs.size(), 0);
+        sz_dft.assign(runs.size(), 0);
+
+        if (!llama_state_seq_get_spans_rows(ctx_tgt, seq_id, runs.data(), (uint32_t) runs.size(), sz_tgt.data(), nullptr) ||
+                (draft_rows && !llama_state_seq_get_spans_rows(ctx_dft, seq_id, runs.data(), (uint32_t) runs.size(), sz_dft.data(), nullptr))) {
             return 0;
         }
 
-        for (int w = 0; w < n_wnew; ++w) {
-            bytes_span += sz_tgt[w] + sz_dft[w];
+        for (size_t u = 0; u < runs.size(); ++u) {
+            bytes_span += sz_tgt[u] + sz_dft[u];
         }
     }
+
+    const int n_runs = (int) runs.size();
 
     // price the boundary, once, from the bytes this snapshot is about to write. The rows of these windows are
     // written once and never again (the seat's cursor is the group list), while the record - the state a span
     // cannot carry, the draft state and the checkpoint states - is rewritten at every boundary
     if (wt_auto) {
-        const size_t n_new      = (size_t) (n_groups - (int) groups.size());
+        const size_t n_new      = (size_t) (n_groups - n_have);
         const size_t bytes_record = bytes_part + bytes_drft + l2_sum(ckpt_bytes);
 
         if (n_new > 0 && bytes_span > 0 && bytes_record > 0) {
@@ -4741,21 +4815,20 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         }
     };
 
-    // the windows are copied a slab at a time: one walk of the cells and one locked buffer per slab, which the
+    // the runs are copied a slab at a time: one walk of the cells and one locked buffer per slab, which the
     // staged groups share until the writer is done with them
     static constexpr size_t WT_SLAB_BYTES = 256ull * 1024 * 1024;
 
-    for (int w0 = 0; w0 < n_wnew;) {
-        int    w1   = w0;
+    for (int u0 = 0; u0 < n_runs;) {
+        int    u1   = u0;
         size_t slab_bytes = 0;
 
-        while (w1 < n_wnew && (w1 == w0 || slab_bytes + sz_tgt[w1] + sz_dft[w1] <= WT_SLAB_BYTES)) {
-            slab_bytes += sz_tgt[w1] + sz_dft[w1];
-            w1++;
+        while (u1 < n_runs && (u1 == u0 || slab_bytes + sz_tgt[u1] + sz_dft[u1] <= WT_SLAB_BYTES)) {
+            slab_bytes += sz_tgt[u1] + sz_dft[u1];
+            u1++;
         }
 
-        const int       n_win   = w1 - w0;
-        const llama_pos p_first = (llama_pos) (g_first + w0) * group_tokens;
+        const int n_run = u1 - u0;
 
         common_state_buf slab;
 
@@ -4769,30 +4842,30 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             return 0;
         }
 
-        // target windows first, then the draft's, back to back in the slab
-        std::vector<size_t>    off_tgt(n_win), off_dft(n_win);
-        std::vector<uint8_t *> dst_tgt(n_win), dst_dft(n_win);
+        // target runs first, then the draft's, back to back in the slab
+        std::vector<size_t>    off_tgt(n_run), off_dft(n_run);
+        std::vector<uint8_t *> dst_tgt(n_run), dst_dft(n_run);
         {
             uint8_t * base = slab.data();
             size_t    at   = 0;
-            for (int w = 0; w < n_win; ++w) {
-                off_tgt[w] = at;
-                dst_tgt[w] = base + at;
-                at += sz_tgt[w0 + w];
+            for (int u = 0; u < n_run; ++u) {
+                off_tgt[u] = at;
+                dst_tgt[u] = base + at;
+                at += sz_tgt[u0 + u];
             }
-            for (int w = 0; w < n_win; ++w) {
-                off_dft[w] = at;
-                dst_dft[w] = base + at;
-                at += sz_dft[w0 + w];
+            for (int u = 0; u < n_run; ++u) {
+                off_dft[u] = at;
+                dst_dft[u] = base + at;
+                at += sz_dft[u0 + u];
             }
         }
 
         bool ok;
         {
             wt_prof::lap lp(prof, prof.wdata);
-            ok = llama_state_seq_get_spans(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_win, sz_tgt.data() + w0, dst_tgt.data());
+            ok = llama_state_seq_get_spans_rows(ctx_tgt, seq_id, runs.data() + u0, (uint32_t) n_run, sz_tgt.data() + u0, dst_tgt.data());
             if (ok && draft_rows) {
-                ok = llama_state_seq_get_spans(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_win, sz_dft.data() + w0, dst_dft.data());
+                ok = llama_state_seq_get_spans_rows(ctx_dft, seq_id, runs.data() + u0, (uint32_t) n_run, sz_dft.data() + u0, dst_dft.data());
             }
         }
 
@@ -4800,26 +4873,26 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             // the rows moved under the read - a sequence that shrank mid-snapshot. the snapshot did not land,
             // which is what the caller was told to expect from any 0 return
             SRV_WRN(" - L2: row groups [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
-                    p_first, p_first + n_win * group_tokens, seq_id);
+                    runs[u0].p0, runs[u1 - 1].p1, seq_id);
             groups_out.clear();
             draft_out.clear();
             return 0;
         }
 
-        // the windows' hashes on a few threads: each is a read of its own range of the slab
-        std::vector<std::pair<uint64_t, uint64_t>> h_win(2 * (size_t) n_win, { 0, 0 });
+        // the runs' hashes on a few threads: each is a read of its own range of the slab
+        std::vector<std::pair<uint64_t, uint64_t>> h_run(2 * (size_t) n_run, { 0, 0 });
         {
             wt_prof::lap lp(prof, prof.hash);
             const common_state_buf & cs = slab;
             const auto hash_one = [&](size_t j) {
-                const int    w   = (int) (j % (size_t) n_win);
-                const bool   dft = j >= (size_t) n_win;
-                const size_t sz  = dft ? sz_dft[w0 + w] : sz_tgt[w0 + w];
+                const int    u   = (int) (j % (size_t) n_run);
+                const bool   dft = j >= (size_t) n_run;
+                const size_t sz  = dft ? sz_dft[u0 + u] : sz_tgt[u0 + u];
                 if (sz > 0) {
-                    cache_pack_store::hash128(cs.data() + (dft ? off_dft[w] : off_tgt[w]), sz, h_win[j].first, h_win[j].second);
+                    cache_pack_store::hash128(cs.data() + (dft ? off_dft[u] : off_tgt[u]), sz, h_run[j].first, h_run[j].second);
                 }
             };
-            const size_t n_jobs    = 2 * (size_t) n_win;
+            const size_t n_jobs    = 2 * (size_t) n_run;
             const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, slab_bytes / (16u << 20)));
             if (n_threads <= 1) {
                 for (size_t j = 0; j < n_jobs; ++j) {
@@ -4842,21 +4915,26 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             }
         }
 
-        // window for window, the target's then the draft's, as the two lists name them
-        for (int w = 0; w < n_win; ++w) {
-            const llama_pos p0 = p_first + (llama_pos) w * group_tokens;
+        // run for run, the target's then the draft's, as the two lists name them
+        for (int u = 0; u < n_run; ++u) {
+            const llama_pos p0 = runs[u0 + u].p0;
 
-            name_window(p0, slab, off_tgt[w], sz_tgt[w0 + w], h_win[w], groups_out);
+            name_window(p0, slab, off_tgt[u], sz_tgt[u0 + u], h_run[u], groups_out);
 
-            // the draft's rows for the same window, so a record's two lists stay window for window. A draft
-            // serializer that cannot produce a window leaves the list empty and the record carries the whole
-            // draft state instead
+            // the draft's rows for the same run, so a record's two lists stay id for id. A draft serializer that
+            // cannot produce a window leaves the list empty and the record carries the whole draft state instead
             if (draft_rows) {
-                name_window(p0, slab, off_dft[w], sz_dft[w0 + w], h_win[n_win + w], draft_out);
+                name_window(p0, slab, off_dft[u], sz_dft[u0 + u], h_run[n_run + u], draft_out);
             }
         }
 
-        w0 = w1;
+        u0 = u1;
+    }
+
+    // [rows] a list with a window in several ids is a layout only a v12 reader takes id by id
+    if (!chunk && l2_list_split(groups_out)) {
+        version      = std::max(version, L2_SPILL_VERSION_ROWS);
+        job->version = version;
     }
 
     if (chunk) {
@@ -5147,7 +5225,7 @@ server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_promp
         if (group_tokens > 0 && state.draft_groups.size() == state.groups.size()) {
             // windows are positions: past a media chunk the shared prefix spans fewer of them than tokens
             const size_t lcp_pos  = prompt.tokens.has_media() ? (size_t) prompt.tokens.n_pos_of((size_t) lcp) : (size_t) lcp;
-            const size_t n_shared = std::min<size_t>(state.groups.size(), lcp_pos / (size_t) group_tokens);
+            const size_t n_shared = l2_list_ids_for(state.groups, (int) (lcp_pos / (size_t) group_tokens));
 
             best.groups.assign(state.groups.begin(), state.groups.begin() + n_shared);
             best.draft_groups.assign(state.draft_groups.begin(), state.draft_groups.begin() + n_shared);
@@ -5885,7 +5963,10 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
     }();
     size_t staged = 0;
 
-    const auto stage = [&](const llama_state_blob * b, llama_pos p0, llama_pos p1, std::vector<cache_group_id> & list) {
+    const auto stage = [&](const llama_state_blob * b, const llama_state_span_rows & run, std::vector<cache_group_id> & list) {
+        const llama_pos p0 = run.p0;
+        const llama_pos p1 = run.p1;
+
         cache_group_id id;
         id.key.pos_lo   = p0;
         id.key.n_window = gt;
@@ -5894,7 +5975,7 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
         // already, and only the ones it lacks are copied out
         XXH3_state_t * st = XXH3_createState();
         XXH3_128bits_reset(st);
-        const size_t sz = llama_state_blob_visit_span(b, p0, p1, [](void * ud, const uint8_t * p, size_t n) {
+        const size_t sz = llama_state_blob_visit_span_rows(b, p0, p1, run.r0, run.r1, [](void * ud, const uint8_t * p, size_t n) {
             XXH3_128bits_update(static_cast<XXH3_state_t *>(ud), p, n);
         }, st);
         const XXH128_hash_t h = XXH3_128bits_digest(st);
@@ -5920,7 +6001,7 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
 
         std::vector<char> buf(sz);
 
-        if (llama_state_blob_get_data_span(b, reinterpret_cast<uint8_t *>(buf.data()), sz, p0, p1) != sz) {
+        if (llama_state_blob_get_data_span_rows(b, reinterpret_cast<uint8_t *>(buf.data()), sz, p0, p1, run.r0, run.r1) != sz) {
             return false;
         }
 
@@ -5948,14 +6029,36 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
 
     bool ok = true;
 
+    // [rows] cut as the seat's writer cuts: a window holding more rows than positions goes in runs, both lists alike
+    const uint32_t rows_cap = job.split_media && job.version >= L2_SPILL_VERSION_DRAFT ? l2_rows_cap(gt) : 0;
+
+    std::vector<llama_state_span_rows> runs;
+    std::vector<uint32_t>              rows(1);
+
     for (int g = 0; ok && g < n_groups; ++g) {
         const llama_pos p0 = (llama_pos) g * gt;
 
-        ok = stage(job.split_tgt.get(), p0, p0 + gt, job.groups);
-
-        if (ok && job.split_dft) {
-            ok = stage(job.split_dft.get(), p0, p0 + gt, job.draft_groups);
+        rows[0] = 0;
+        if (rows_cap > 0) {
+            rows[0] = llama_state_blob_n_rows(job.split_tgt.get(), p0, p0 + gt);
+            if (job.split_dft) {
+                rows[0] = std::max(rows[0], llama_state_blob_n_rows(job.split_dft.get(), p0, p0 + gt));
+            }
         }
+
+        l2_window_runs(gt, g, rows, rows_cap, runs);
+
+        for (size_t u = 0; ok && u < runs.size(); ++u) {
+            ok = stage(job.split_tgt.get(), runs[u], job.groups);
+
+            if (ok && job.split_dft) {
+                ok = stage(job.split_dft.get(), runs[u], job.draft_groups);
+            }
+        }
+    }
+
+    if (ok && l2_list_split(job.groups)) {
+        job.version = std::max(job.version, L2_SPILL_VERSION_ROWS);
     }
 
     const llama_pos p_tail0 = (llama_pos) n_groups * gt;
@@ -8198,13 +8301,20 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     // [restore-slice] what the install will claim on each side. A window named with a zero hash holds no rows
     // and takes no cells; everything else in the record's span does, the tail past the last whole window
     // included - which is why the claim starts from the token count and only subtracts the empty windows
+    // A window in several ids is empty only when every one of them is
     const auto claim_of = [](const server_prompt_cache_state & st,
                              const std::vector<cache_group_id> & groups) -> size_t {
         size_t empty = 0;
-        for (const auto & g : groups) {
-            if (g.hash_hi == 0 && g.hash_lo == 0) {
-                empty += (size_t) std::max(0, g.key.n_window);
+        for (size_t i = 0; i < groups.size();) {
+            size_t j        = i;
+            bool   has_rows = false;
+            for (; j < groups.size() && groups[j].key.pos_lo == groups[i].key.pos_lo; ++j) {
+                has_rows |= groups[j].hash_hi != 0 || groups[j].hash_lo != 0;
             }
+            if (!has_rows) {
+                empty += (size_t) std::max(0, groups[i].key.n_window);
+            }
+            i = j;
         }
         const size_t n = (size_t) std::max(0, (int) st.prompt.n_tokens());
         return n > empty ? n - empty : 0;

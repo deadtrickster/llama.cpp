@@ -1480,6 +1480,12 @@ uint32_t llama_kv_cache::get_size() const {
 }
 
 
+llama_pos llama_kv_cache::cell_pos(uint32_t strm, uint32_t idx) const {
+    const auto & cells = v_cells[strm];
+
+    return idx < cells.size() && !cells.is_empty(idx) ? cells.pos_get(idx) : -1;
+}
+
 uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
 }
@@ -3850,23 +3856,12 @@ bool llama_kv_cache::state_partial_has_rows() const {
     return swa_type != LLAMA_SWA_TYPE_NONE;
 }
 
-void llama_kv_cache::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
-    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
-    if (other) {
-        return;
-    }
-
-    GGML_ASSERT(seq_id >= 0);
-    GGML_ASSERT(p0 <= p1);
-
-    io.write(&n_stream, sizeof(n_stream));
-
-    // the sections go out with this sequence's own stream first. A sequence's rows live in one stream
-    // (seq_to_stream, and with --kv-unified there is only one), and the reader installs whatever section it finds
-    // into the destination sequence's stream, not the one the blob names (state_read_span_sinfo). So the section
-    // index says which seat held the rows, and nothing else - and the disk tier hashes these bytes, so a
-    // conversation restored onto another seat rehashed every window of itself as new. Emitting the rows in the
-    // first section makes the bytes say what they hold.
+// the sequence's own stream first: a sequence's rows live in one stream (seq_to_stream, and with --kv-unified there
+// is only one), and the reader installs whatever section it finds into the destination sequence's stream, not the
+// one the blob names (state_read_span_sinfo). So the section index says which seat held the rows, and nothing else -
+// and the disk tier hashes these bytes, so a conversation restored onto another seat rehashed every window of itself
+// as new. Emitting the rows in the first section makes the bytes say what they hold.
+std::vector<uint32_t> llama_kv_cache::span_stream_order(llama_seq_id seq_id) const {
     std::vector<uint32_t> order;
     order.reserve(n_stream);
 
@@ -3879,66 +3874,117 @@ void llama_kv_cache::state_write_span(llama_io_write_i & io, llama_seq_id seq_id
         }
     }
 
-    for (const uint32_t s : order) {
-        const auto & cells = v_cells[s];
+    return order;
+}
 
-        // (position, cell) so the emit order can be the position order
-        std::vector<std::pair<llama_pos, uint32_t>> rows;
+// the rows of seq_id in stream s with position in [p0, p1), in span order: ascending position, ties in ascending
+// cell. Stable across a restore, which installs a span's rows into cells in the order the span lists them
+void llama_kv_cache::span_rows(uint32_t s, llama_seq_id seq_id, llama_pos p0, llama_pos p1,
+        std::vector<std::pair<llama_pos, uint32_t>> & rows) const {
+    const auto & cells = v_cells[s];
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
-                continue;
-            }
+    rows.clear();
 
-            const llama_pos pos = cells.pos_get(i);
-
-            if (pos < p0 || pos >= p1) {
-                continue;
-            }
-
-            // the rule state_write() applies, kept identical: a masked cell is not part of this sequence's state
-            if (llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(seq_id))) {
-                continue;
-            }
-
-            rows.emplace_back(pos, i);
-        }
-
-        // stable: a tie (a model with more than one row per position) keeps the cell order it arrived in instead
-        // of an introsort order, so the group round-trips even if it does not compare equal across seats
-        std::stable_sort(rows.begin(), rows.end(), [](const std::pair<llama_pos, uint32_t> & a, const std::pair<llama_pos, uint32_t> & b) {
-            return a.first < b.first;
-        });
-
-        const uint32_t cell_count = (uint32_t) rows.size();
-
-        io.write(&cell_count, sizeof(cell_count));
-
-        if (cell_count == 0) {
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
             continue;
         }
 
-        cell_ranges_t cr { s, {} };
+        const llama_pos pos = cells.pos_get(i);
 
-        for (size_t i = 0; i < rows.size();) {
-            size_t j = i + 1;
-
-            while (j < rows.size() && rows[j].second == rows[j - 1].second + 1) {
-                ++j;
-            }
-
-            cr.data.emplace_back(rows[i].second, rows[j - 1].second + 1);
-            i = j;
+        if (pos < p0 || pos >= p1) {
+            continue;
         }
 
-        state_write_meta(io, cr, seq_id);
-        state_write_data(io, cr);
+        // the rule state_write() applies, kept identical: a masked cell is not part of this sequence's state
+        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(seq_id))) {
+            continue;
+        }
+
+        rows.emplace_back(pos, i);
+    }
+
+    // the walk is in cell order, so sorting (pos, cell) is the stable sort on position. A pool seat's cells are
+    // usually in position order already, and a whole conversation is too many rows to sort for nothing
+    if (!std::is_sorted(rows.begin(), rows.end())) {
+        std::sort(rows.begin(), rows.end());
     }
 }
 
-// state_write_span for n windows with one walk of the cells per stream: rows are bucketed by window in cell order,
-// then each window is sorted and written as state_write_span would, so every io gets the same bytes
-void llama_kv_cache::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
+// rows [r0, r1) of each run's window, in its own framing: n_stream, then per stream a cell count and the cells
+void llama_kv_cache::state_write_span_rows(llama_io_write_i * const * ios, const llama_state_span_rows * spans, uint32_t n, llama_seq_id seq_id) const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return;
+    }
+
+    GGML_ASSERT(seq_id >= 0);
+
+    if (n == 0) {
+        return;
+    }
+
+    llama_pos lo = spans[0].p0;
+    llama_pos hi = spans[0].p1;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        GGML_ASSERT(spans[i].p0 <= spans[i].p1);
+        GGML_ASSERT(spans[i].r0 <= spans[i].r1);
+
+        lo = std::min(lo, spans[i].p0);
+        hi = std::max(hi, spans[i].p1);
+
+        ios[i]->write(&n_stream, sizeof(n_stream));
+    }
+
+    std::vector<std::pair<llama_pos, uint32_t>> rows;
+
+    for (const uint32_t s : span_stream_order(seq_id)) {
+        // one walk for every run: the rows of [lo, hi) once, each run a slice of them
+        span_rows(s, seq_id, lo, hi, rows);
+
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto & sp = spans[i];
+
+            const auto w0 = std::lower_bound(rows.begin(), rows.end(), std::make_pair(sp.p0, (uint32_t) 0));
+            const auto w1 = std::lower_bound(w0, rows.end(), std::make_pair(sp.p1, (uint32_t) 0));
+
+            const size_t n_win = (size_t) (w1 - w0);
+            const size_t i0    = std::min<size_t>(sp.r0, n_win);
+            const size_t i1    = std::min<size_t>(sp.r1, n_win);
+
+            const uint32_t cell_count = (uint32_t) (i1 - i0);
+
+            ios[i]->write(&cell_count, sizeof(cell_count));
+
+            if (cell_count == 0) {
+                continue;
+            }
+
+            // ranges coalesce only pool-contiguous runs, so a scattered sequence becomes several ranges of the right rows
+            cell_ranges_t cr { s, {} };
+
+            const auto r_beg = w0 + (std::ptrdiff_t) i0;
+            const auto r_end = w0 + (std::ptrdiff_t) i1;
+
+            for (auto it = r_beg; it != r_end;) {
+                auto jt = it + 1;
+
+                while (jt != r_end && jt->second == (jt - 1)->second + 1) {
+                    ++jt;
+                }
+
+                cr.data.emplace_back(it->second, (jt - 1)->second + 1);
+                it = jt;
+            }
+
+            state_write_meta(*ios[i], cr, seq_id);
+            state_write_data(*ios[i], cr);
+        }
+    }
+}
+
+void llama_kv_cache::state_span_n_rows(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -3947,32 +3993,15 @@ void llama_kv_cache::state_write_spans(llama_io_write_i * const * ios, uint32_t 
     GGML_ASSERT(seq_id >= 0);
     GGML_ASSERT(win > 0);
 
-    for (uint32_t w = 0; w < n; ++w) {
-        ios[w]->write(&n_stream, sizeof(n_stream));
-    }
-
-    std::vector<uint32_t> order;
-    order.reserve(n_stream);
-
-    const uint32_t strm_self = seq_to_stream[seq_id];
-    order.push_back(strm_self);
-
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        if (s != strm_self) {
-            order.push_back(s);
-        }
-    }
-
     const llama_pos p1 = p0 + (llama_pos) n * win;
 
-    std::vector<std::vector<std::pair<llama_pos, uint32_t>>> rows(n);
+    std::vector<uint32_t> per(n);
 
-    for (const uint32_t s : order) {
+    // a run slices one stream's list, so a window's count is its largest stream's
+    for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
 
-        for (auto & r : rows) {
-            r.clear();
-        }
+        std::fill(per.begin(), per.end(), 0);
 
         for (uint32_t i = 0; i < cells.size(); ++i) {
             if (cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
@@ -3989,39 +4018,11 @@ void llama_kv_cache::state_write_spans(llama_io_write_i * const * ios, uint32_t 
                 continue;
             }
 
-            rows[(pos - p0) / win].emplace_back(pos, i);
+            per[(pos - p0) / win]++;
         }
 
         for (uint32_t w = 0; w < n; ++w) {
-            auto & rw = rows[w];
-
-            std::stable_sort(rw.begin(), rw.end(), [](const std::pair<llama_pos, uint32_t> & a, const std::pair<llama_pos, uint32_t> & b) {
-                return a.first < b.first;
-            });
-
-            const uint32_t cell_count = (uint32_t) rw.size();
-
-            ios[w]->write(&cell_count, sizeof(cell_count));
-
-            if (cell_count == 0) {
-                continue;
-            }
-
-            cell_ranges_t cr { s, {} };
-
-            for (size_t i = 0; i < rw.size();) {
-                size_t j = i + 1;
-
-                while (j < rw.size() && rw[j].second == rw[j - 1].second + 1) {
-                    ++j;
-                }
-
-                cr.data.emplace_back(rw[i].second, rw[j - 1].second + 1);
-                i = j;
-            }
-
-            state_write_meta(*ios[w], cr, seq_id);
-            state_write_data(*ios[w], cr);
+            counts[w] = std::max(counts[w], per[w]);
         }
     }
 }

@@ -1283,14 +1283,14 @@ struct server_slot {
                 const bool media   = prompt.tokens.has_media();
 
                 wt_n_tokens = grouped
-                    ? (int) wt_groups.size() * prompt_cache.group_tokens
+                    ? l2_list_windows(wt_groups) * prompt_cache.group_tokens
                     : prompt.n_tokens();
 
                 // the windows the state arrived with were whole before the seat's first pass: they are the backlog
                 wt_n_whole = grouped ? wt_pos_of(prompt.tokens, prompt.n_tokens()) / prompt_cache.group_tokens : 0;
 
                 // the record this came from is the newest one there is. A media record is cut at its tip only
-                wt_n_recorded = grouped && !media ? (int) wt_groups.size() * prompt_cache.group_tokens : prompt.n_tokens();
+                wt_n_recorded = grouped && !media ? l2_list_windows(wt_groups) * prompt_cache.group_tokens : prompt.n_tokens();
             }
 
             // a load that installed nothing leaves the KV where it was, so the written point may only survive as
@@ -1317,12 +1317,9 @@ struct server_slot {
         // the group list is cut by position, the token cursors by token
         const int    p0_pos   = wt_pos_of(prompt.tokens, std::min(p0, (int) prompt.tokens.size()));
         const size_t n_groups = group_tokens > 0 ? (size_t) (p0_pos / group_tokens) : 0;
-        if (wt_groups.size() > n_groups) {
-            wt_groups.resize(n_groups);
-        }
-        if (wt_draft_groups.size() > n_groups) {
-            wt_draft_groups.resize(n_groups);
-        }
+        // a window may be several ids (media): the lists are cut at the first id of window n_groups
+        wt_groups.resize(l2_list_ids_for(wt_groups, (int) n_groups));
+        wt_draft_groups.resize(l2_list_ids_for(wt_draft_groups, (int) n_groups));
         wt_n_tokens = std::min(wt_n_tokens, group_tokens > 0 ? (int) n_groups * group_tokens : p0);
         wt_n_whole  = std::min(wt_n_whole, (int) n_groups);
         if (wt_n_recorded > p0) {
@@ -5075,7 +5072,7 @@ private:
         std::vector<cache_group_id> draft_in  = s.wt_draft_groups;
         {
             auto cover = prompt_cache->covered_by(prompt);
-            if (cover.groups.size() > groups_in.size()) {
+            if (l2_list_windows(cover.groups) > l2_list_windows(groups_in)) {
                 groups_in = std::move(cover.groups);
                 draft_in  = std::move(cover.draft_groups);
             }
@@ -10793,9 +10790,9 @@ private:
         // the two cursors describe one written point, so they have to agree: rows past the last boundary are not
         // a window and are not in the list, so the test is the floor, not equality. A list that drifted off the
         // cursor names another conversation's rows at these positions: drop it, at the cost of a re-extraction
-        if (grouped && slot.wt_groups.size() != (size_t) slot.wt_n_tokens / (size_t) prompt_cache->group_tokens) {
-            SLT_TRC(slot, "write-through cursor %d tokens does not match %zu group(s), forgetting the group list\n",
-                    slot.wt_n_tokens, slot.wt_groups.size());
+        if (grouped && l2_list_windows(slot.wt_groups) != slot.wt_n_tokens / prompt_cache->group_tokens) {
+            SLT_TRC(slot, "write-through cursor %d tokens does not match %d window(s), forgetting the group list\n",
+                    slot.wt_n_tokens, l2_list_windows(slot.wt_groups));
             slot.wt_groups.clear();
             slot.wt_draft_groups.clear();
         }
@@ -10923,7 +10920,7 @@ private:
 
         // a chunk covers fewer windows than the call asked for, so what was written is where the list ended up
         slot.wt_n_tokens = grouped
-            ? (int) slot.wt_groups.size() * prompt_cache->group_tokens
+            ? l2_list_windows(slot.wt_groups) * prompt_cache->group_tokens
             : n_snap;
         if (grouped) {
             // what this pass saw whole is the next pass's backlog; a pass that staged nothing keeps the old line,
@@ -11086,7 +11083,7 @@ private:
         auto & dgroups = s->slot != nullptr ? s->slot->wt_draft_groups : s->wt_draft_groups;
         int  & depth   = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
 
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear();
             dgroups.clear();
         }
@@ -11113,7 +11110,7 @@ private:
         }
         groups  = std::move(out);
         dgroups = std::move(out_draft);
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         recorded = rec.written ? rec.n_recorded : recorded;
         if (s->slot != nullptr) {
             s->slot->wt_n_whole = n_pos / gt;
@@ -11408,7 +11405,7 @@ private:
             return 0;
         }
 
-        return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - (int) groups.size());
+        return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - l2_list_windows(groups));
     }
 
     // [release] whether a sequence's record can be written here at all: with no disk tier, or for a conversation this
@@ -11476,7 +11473,7 @@ private:
 
         const int gt = prompt_cache->group_tokens;
         const int n  = seq_kv_tokens(s);
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear();
             dgroups.clear();
         }
@@ -11498,7 +11495,7 @@ private:
         }
         groups  = std::move(out);
         dgroups = std::move(out_draft);
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         if (rec.written) {
             recorded = rec.n_recorded;
         }
@@ -11594,7 +11591,7 @@ private:
             groups.clear();
             written = 0;
         }
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear(); // the two cursors describe one written point; a list that drifted off it names other rows
             (s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups).clear();
         }
@@ -11605,7 +11602,7 @@ private:
         // windows count positions; a media record is cut at the tip only, so its walk passes the held tokens
         const int n_whole       = wt_pos_of(prompt.tokens, n) / gt;
         const int n_snap        = media ? n : n_whole * gt;
-        const int remaining     = n_whole - (int) groups.size();
+        const int remaining     = n_whole - l2_list_windows(groups);
         if (remaining <= 0) {
             return false;
         }
@@ -11650,7 +11647,7 @@ private:
                 s.wt_n_recorded = rec.n_recorded;
             }
         }
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         if (s.slot != nullptr) {
             s.slot->wt_n_whole = n_whole;
         } else {

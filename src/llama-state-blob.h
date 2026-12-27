@@ -83,7 +83,10 @@ struct llama_state_blob {
     void add_opaque(size_t off, size_t end);
 
     // visit: called with each piece of the span in order instead of copying, when not null
-    size_t span(llama_pos p0, llama_pos p1, uint8_t * dst, size_t cap,
+    // rows [r0, r1) of each row section's list for [p0, p1), as llama_kv_cache::state_write_span_rows slices it
+    size_t span(llama_pos p0, llama_pos p1, uint32_t r0, uint32_t r1, uint8_t * dst, size_t cap,
                 void (*visit)(void * ud, const uint8_t * p, size_t n) = nullptr, void * ud = nullptr) const;
+    // the most rows any row section holds in [p0, p1)
+    uint32_t n_rows(llama_pos p0, llama_pos p1) const;
     size_t partial(uint8_t * dst, size_t cap) const;
 };
