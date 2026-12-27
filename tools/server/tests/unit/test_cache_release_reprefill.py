@@ -384,3 +384,59 @@ def test_an_eviction_covered_by_a_landed_record_writes_nothing(tmp_path):
     assert "purging slot 1" in after, "precondition: the deep conversation was not evicted"
     again = [l for l in after.splitlines() if re.search(rf"L2: wrote through\s+{n_rec} tokens", l)]
     assert not again, f"the eviction wrote the covered conversation's record again: {again}"
+
+
+def test_a_move_to_disk_does_not_stall_the_server_loop(tmp_path):
+    """The pool is full: one generation is suspended, and the other's next steps need its cells, so the suspended one
+    moves to disk. Every write takes 500 ms. The move is staged and completes when its record lands, and the server
+    loop keeps turning meanwhile: the /slots reads it answers are not left waiting for the write."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    # the fake device caps the elastic pool near 1024 cells for this model
+    env = {"LLAMA_SERVER_POOL_SELFTEST": "1.8:0", "LLAMA_SERVER_L2_WRITE_DELAY_MS": "500"}
+    server = deep_server(cache_dir, log, env=env, n_slots=2, n_predict=None, server_slots=True, debug=True)
+    server.start()
+
+    done = threading.Event()
+
+    def stream(prompt: str, n_predict: int, slot: int) -> None:
+        for _ in server.make_stream_request("POST", "/completion", data={
+                "prompt": prompt, "n_predict": n_predict, "ignore_eos": True, "stream": True,
+                "temperature": 0.0, "cache_prompt": True, "id_slot": slot}):
+            pass
+
+    def poll() -> None:
+        while not done.is_set():
+            server.make_request("GET", "/slots", timeout=30)
+            time.sleep(0.02)
+
+    # each fits the pool alone, both do not: one is suspended and then moved for the other one's steps
+    big = threading.Thread(target=stream, args=("Q. " + FOX * 25, 450, 0))
+    small = threading.Thread(target=stream, args=("Once upon a time", 700, 1))
+    poller = threading.Thread(target=poll)
+    try:
+        big.start()
+        poller.start()
+        time.sleep(0.3)
+        small.start()
+        small.join(timeout=180)
+        big.join(timeout=180)
+    finally:
+        done.set()
+        poller.join(timeout=60)
+        server.stop()
+
+    lines = open(log, errors="replace").read().splitlines()
+    first = next((i for i, l in enumerate(lines) if "suspending the largest running generation" in l), None)
+    last = max((i for i, l in enumerate(lines) if "[move]" in l), default=None)
+    assert first is not None and last is not None and last > first, \
+        "precondition: no generation was suspended and moved to disk"
+
+    # a /slots read the loop does not take within 25 ms is cancelled and answered from the last published state. Reads
+    # go out every ~45 ms, so a loop that stands still for ~100 ms cancels two of them in a row
+    cancelled = [l for l in lines[first:last + 1] if "stop: cancel task" in l]
+    assert len(cancelled) < 2, (
+        f"the server loop left {len(cancelled)} /slots reads unanswered while a suspended generation moved to disk: "
+        f"{cancelled[:3]}")

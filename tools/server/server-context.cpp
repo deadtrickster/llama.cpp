@@ -842,6 +842,17 @@ struct server_sequence {
     bool release_owed = false;
     bool release_free = false;
 
+    // [move] a move to disk staged while a seat was busy: the record of `move_n` tokens being written (its uid, once
+    // the record itself is staged), and the windows already staged before it. The cells stay until the record lands
+    uint64_t                    move_uid   = 0;
+    int                         move_n     = 0;
+    bool                        move_woken = false;   // its landing has asked the deferred tasks once
+    std::vector<cache_group_id> move_groups;
+    std::vector<cache_group_id> move_draft;
+
+    // [host-ram] a write-down staged while a seat was busy: the uid of its record, the bytes stay until it lands
+    uint64_t write_down_uid = 0;
+
     // OFFLOADED only: the whole KV state, target and draft. A shared buffer, so a flush can hand these bytes to the
     // prompt cache instead of copying them at the one moment a process holds the most of them
     common_state_buf data_tgt;
@@ -2830,6 +2841,8 @@ private:
     uint64_t n_release_waits = 0, n_release_abandoned = 0;
     // [release] forced evictions told "not now" for a busy seat, and the times a landed record asked the deferred again
     uint64_t n_release_not_now = 0, n_release_woken = 0;
+    // [move] moves and write-downs staged for a busy seat, and how many of them completed on their landing
+    uint64_t n_move_staged_waits = 0, n_move_staged = 0, n_write_down_staged = 0, n_write_down_landed = 0;
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int64_t t_last_abandon_ms     = 0; // [pool-suspend] the pass that frees copies nobody resumed
@@ -5205,10 +5218,146 @@ private:
     // the disk move when it is possible, the host copy otherwise
     // false: neither was possible now, and the sequence is still resident under its id
     bool seq_move_out(server_sequence & s) {
-        if (seq_move_to_disk(s)) {
+        // a busy seat must not wait for the write: the move is staged and completes on a later call once it landed,
+        // and until then the sequence keeps its cells and its id. A move already staged finishes the same way
+        if (seats_busy() || seq_move_staged_pending(s)) {
+            const int moved = seq_move_to_disk_staged(s);
+            if (moved != 0) {
+                return moved > 0;
+            }
+        } else if (seq_move_to_disk(s)) {
             return true;
         }
         return seq_offload(s);
+    }
+
+    static bool seq_move_staged_pending(const server_sequence & s) {
+        return s.move_uid != 0 || !s.move_groups.empty();
+    }
+
+    // [move] a staged move's record is on its way: its landing frees cells, so a full pool waits for it
+    bool seq_moves_in_flight() const {
+        return std::any_of(seqs.begin(), seqs.end(), [](const server_sequence & s) {
+            return s.mid_flight() && !s.seated() && !s.offloaded() && seq_move_staged_pending(s);
+        });
+    }
+
+    // [move] seq_move_to_disk without a wait: 1 moved, -1 staged or in flight (not now), 0 not possible here
+    int seq_move_to_disk_staged(server_sequence & s) {
+        GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
+
+        static const bool off = [] {
+            const char * v = std::getenv("LLAMA_SERVER_MOVE_TO_DISK");
+            return v != nullptr && std::atoi(v) == 0;
+        }();
+        if (off || prompt_cache == nullptr || ctx_tgt == nullptr || prompt_cache->disk_dir.empty() ||
+                !prompt_cache->groups_enabled(ctx_tgt) || !prompt_cache->forward_of(s.prompt).empty()) {
+            return 0;
+        }
+
+        const server_prompt & prompt = s.prompt;
+        const int n = (int) prompt.tokens.size();
+        if (n <= 0) {
+            return 0;
+        }
+
+        prompt_cache->poll_writes();
+
+        // a move staged for another length is stale: the sequence ran since
+        if (s.move_n != n) {
+            s.move_uid = 0;
+            s.move_n   = n;
+            s.move_groups.clear();
+            s.move_draft.clear();
+        }
+
+        if (s.move_uid != 0) {
+            const server_prompt_cache_state * st = nullptr;
+            for (const auto & e : prompt_cache->states) {
+                if (e.uid == s.move_uid) {
+                    st = &e;
+                    break;
+                }
+            }
+            if (st != nullptr && st->writing) {
+                return -1;   // its landing wakes the loop
+            }
+            if (st == nullptr || !st->spilled() || st->resident || (int) st->prompt.n_tokens() != n) {
+                SRV_INF("[move] sequence %d (task %d, %d tokens): its staged record did not land, staging again\n",
+                        s.seq_id, s.task->id, n);
+                s.move_uid = 0;
+                s.move_groups.clear();
+                s.move_draft.clear();
+            } else {
+                const uint64_t uid = s.move_uid;
+                const int64_t free_before = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
+                const int64_t free_dft_before = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+
+                seq_mem.seq_rm(s.seq_id, -1, -1);
+
+                const int64_t free_after = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
+                const int64_t free_dft_after = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+                s.n_cells_dft = free_dft_before >= 0 && free_dft_after > free_dft_before
+                        ? (size_t) (free_dft_after - free_dft_before) : 0;
+                s.cache_uid = uid;
+
+                SRV_INF("[move] sequence %d mid-flight (task %d, %d tokens, %lld cells) went to disk as record %llu once "
+                        "it landed, no host copy and no wait\n", s.seq_id, s.task->id, n,
+                        (long long) (free_after - free_before), (unsigned long long) uid);
+
+                s.move_uid = 0;
+                s.move_n   = 0;
+                s.move_groups.clear();
+                s.move_draft.clear();
+                s.seq_id = -1;
+                n_move_staged++;
+                return 1;
+            }
+        }
+
+        // a piece already staged lands before the next one is cut from where it ended
+        if (!s.move_groups.empty() && prompt_cache->writes_in_flight()) {
+            return -1;
+        }
+
+        std::vector<cache_group_id> groups_in = s.move_groups.empty() ? s.wt_groups       : s.move_groups;
+        std::vector<cache_group_id> draft_in  = s.move_groups.empty() ? s.wt_draft_groups : s.move_draft;
+        if (s.move_groups.empty()) {
+            auto cover = prompt_cache->covered_by(prompt);
+            if (cover.groups.size() > groups_in.size()) {
+                groups_in = std::move(cover.groups);
+                draft_in  = std::move(cover.draft_groups);
+            }
+        }
+
+        llama_context * dft = s.spec_off ? nullptr : ctx_dft;
+        std::vector<cache_group_id> groups_out;
+        std::vector<cache_group_id> draft_out;
+        server_prompt_cache::wt_record rec;
+
+        const size_t staged = prompt_cache->write_through_groups(prompt, n, groups_in, ctx_tgt, dft, s.seq_id, groups_out,
+                /*tail*/ true, 0, -1, draft_in, &draft_out, &rec, /*trigger*/ L2_WEAR_EVICT, prompt_cache->ckpt_tokens,
+                s.wt_ckpt_depth, /*chosen_ckpt*/ nullptr, /*split_tail*/ true);
+        if (staged == 0) {
+            // the permit or the arena is full of writes in flight: their landing is the retry
+            return prompt_cache->writes_in_flight() ? -1 : 0;
+        }
+        if (!rec.written) {
+            s.move_groups = std::move(groups_out);
+            s.move_draft  = std::move(draft_out);
+            return -1;
+        }
+
+        const server_prompt_cache_state & st = prompt_cache->states.back();
+        if ((int) st.prompt.n_tokens() != n || st.uid == 0) {
+            return 0;
+        }
+        s.move_uid   = st.uid;
+        s.move_woken = false;
+        n_move_staged_waits++;
+        SRV_INF("[move] sequence %d (task %d, %d tokens): a seat is busy, its record is staged and the move completes "
+                "when it lands\n", s.seq_id, s.task->id, n);
+        return -1;
     }
 
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
@@ -5282,6 +5431,9 @@ private:
         if (prompt_cache == nullptr || prompt_cache->disk_dir.empty() || s.data_tgt.empty()) {
             return 0;
         }
+        if (s.write_down_uid != 0) {
+            return seq_write_down_finish(s);   // 0 while its record is in flight
+        }
 
         // the entry shares these bytes instead of copying them: the write reads them once, and the sequence keeps its
         // own reference, so a write that does not land leaves the state where it was
@@ -5313,6 +5465,15 @@ private:
             return 0;
         }
 
+        // a busy seat must not wait for the write: the bytes stay with the sequence until the record lands
+        if (seats_busy()) {
+            s.write_down_uid = uid;
+            n_write_down_staged++;
+            SRV_INF("[host-ram] task %d's %.1f MiB suspended state is being written down: a seat is busy, the bytes go "
+                    "when the record lands\n", s.task->id, held / 1048576.0);
+            return 0;
+        }
+
         prompt_cache->wait_write(*cur);   // cur is dead after the release, and nothing below reads it
 
         bool landed = false;
@@ -5333,6 +5494,39 @@ private:
         s.data_tgt.shrink_to_fit();
         s.data_dft.clear();
         s.data_dft.shrink_to_fit();
+
+        SRV_WRN("[host-ram] wrote task %d's %.1f MiB suspended state down to a record of its own and gave the bytes back\n",
+                s.task->id, held / 1048576.0);
+
+        return held;
+    }
+
+    // [host-ram] a write-down staged for a busy seat: the bytes it held once its record landed, 0 while in flight or
+    // when it did not land (the sequence keeps its bytes)
+    size_t seq_write_down_finish(server_sequence & s) {
+        const uint64_t uid = s.write_down_uid;
+        const server_prompt_cache_state * st = nullptr;
+        for (const auto & e : prompt_cache->states) {
+            if (e.uid == uid) {
+                st = &e;
+                break;
+            }
+        }
+        if (st != nullptr && st->writing) {
+            return 0;
+        }
+        s.write_down_uid = 0;
+        if (st == nullptr || !st->spilled() || st->resident || !s.mid_flight() || !s.offloaded() || s.data_tgt.empty()) {
+            return 0;
+        }
+
+        const size_t held = s.data_tgt.size() + s.data_dft.size();
+        s.cache_uid = uid;
+        s.data_tgt.clear();
+        s.data_tgt.shrink_to_fit();
+        s.data_dft.clear();
+        s.data_dft.shrink_to_fit();
+        n_write_down_landed++;
 
         SRV_WRN("[host-ram] wrote task %d's %.1f MiB suspended state down to a record of its own and gave the bytes back\n",
                 s.task->id, held / 1048576.0);
@@ -7173,6 +7367,12 @@ private:
             if (pool_evict_resident(/*force*/ pass == 1, why, keep)) {
                 return true;
             }
+        }
+
+        // [move] a yielded generation's record is being written so its cells can go: the asker waits for that landing
+        // instead of a runner being moved for cells that are on their way
+        if (seq_moves_in_flight()) {
+            return false;
         }
 
         // [pool-admit] the rungs that move a computing slot. `quantum` keeps the order it always had: any running
@@ -11613,6 +11813,23 @@ private:
         const int64_t now  = ggml_time_ms();
         bool          wake = false;
 
+        // [move] staged moves and write-downs complete on their landing: a write-down gives its bytes back here, and a
+        // move's record that landed asks the deferred tasks again, whose next launch takes the cells
+        for (auto & s : seqs) {
+            if (s.write_down_uid != 0 && seq_write_down_finish(s) > 0) {
+                wake = true;
+            }
+            if (s.move_uid != 0 && !s.move_woken) {
+                for (const auto & e : prompt_cache->states) {
+                    if (e.uid == s.move_uid) {
+                        s.move_woken = !e.writing;
+                        wake         = wake || s.move_woken;
+                        break;
+                    }
+                }
+            }
+        }
+
         for (auto & s : seqs) {
             if (s.pieces_owed && !s.release_owed) {
                 // a split tip record: its seat or an idle pass continues it, and nobody waits for it
@@ -12639,10 +12856,13 @@ private:
                         (unsigned long long) n_install_lost, (unsigned long long) n_restore_arena_waits);
                 SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
                         "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
-                        "tier waits skipped for a busy seat: %llu\n",
+                        "tier waits skipped for a busy seat: %llu, moves staged %llu (completed %llu), write-downs staged "
+                        "%llu (landed %llu)\n",
                         (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned,
                         (unsigned long long) n_release_not_now, (unsigned long long) n_release_woken,
-                        (unsigned long long) (prompt_cache ? prompt_cache->n_room_wait_skipped : 0));
+                        (unsigned long long) (prompt_cache ? prompt_cache->n_room_wait_skipped : 0),
+                        (unsigned long long) n_move_staged_waits, (unsigned long long) n_move_staged,
+                        (unsigned long long) n_write_down_staged, (unsigned long long) n_write_down_landed);
                 {
                     size_t n_fr = 0, b_fr = 0;
                     common_state_buf_fresh_stats(n_fr, b_fr);
@@ -12728,6 +12948,11 @@ private:
 
             for (auto * sp : seq_mid_flight(/*resident_only*/ false)) {
                 server_sequence & s = *sp;
+
+                // [move] its record is being written so its cells can go: seated now it would only be suspended again
+                if (!s.offloaded() && seq_move_staged_pending(s)) {
+                    continue;
+                }
 
                 const bool     nobody_new = queue_tasks.queue_tasks_deferred_size() == 0;
                 const int64_t  waited_ms  = ggml_time_ms() - s.t_suspended_ms;
@@ -12937,7 +13162,7 @@ private:
         // is filling its spans - and the wait ends when it claims and the reservation goes. Failing the waiter
         // here would be the fix's own way of killing a seat that was only waiting out a sub-second install
         if (batch.size() == 0 && !(prompt_cache != nullptr && params_base.restore_install_slice_ms > 0 &&
-                                   prompt_cache->install_in_flight())) {
+                                   prompt_cache->install_in_flight()) && !seq_moves_in_flight()) {
             batch.slot_batched = nullptr; // set when the generating slots were collected, before admission refused them
 
             server_slot * stuck = nullptr;
