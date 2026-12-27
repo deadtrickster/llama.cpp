@@ -5,7 +5,7 @@
 //   fa:   one query of FLASH_ATTN_EXT among N queries, and over n_kv cells of which only the first L are visible,
 //         against N = 1 and n_kv = L
 // GGML_BATCH_INVARIANT=1 selects the invariant kernels. Exit 1 on a mismatch, 77 without the backend.
-// --bench prints us per graph at the mm shapes instead.
+// --bench prints us per graph at the mm and fa shapes instead.
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -329,6 +329,45 @@ static void bench_mm(ggml_type type, int K, int M) {
     }
 }
 
+// FA at decode and prefill shapes: N queries over n_kv cells, all visible
+static void bench_fa(int D, int H, int Hkv) {
+    for (int n_kv : { 4096, 32768 }) {
+        for (int N : { 1, 4, 64, 512 }) {
+            ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, N, H);
+            ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, N);
+            ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
+            if (!ggml_backend_supports_op(g_backend, out)) {
+                ggml_free(ctx);
+                return;
+            }
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, g_backend);
+            set_from_f32(q, rnd((size_t) D*N*H, 1, 1.0f));
+            set_from_f32(k, rnd((size_t) D*n_kv*Hkv, 2, 1.0f));
+            set_from_f32(v, rnd((size_t) D*n_kv*Hkv, 3, 1.0f));
+            std::vector<ggml_fp16_t> mv((size_t) n_kv*N, ggml_fp32_to_fp16(0.0f));
+            ggml_backend_tensor_set(m, mv.data(), 0, mv.size()*sizeof(ggml_fp16_t));
+            for (int i = 0; i < 3; ++i) {
+                ggml_backend_graph_compute(g_backend, gf);
+            }
+            const int iters = 20;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) {
+                ggml_backend_graph_compute(g_backend, gf);
+            }
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+            printf("bench fa D=%d H=%d/%d n_kv=%-6d N=%-4d %10.1f us  %8.1f tok/s-equiv\n", D, H, Hkv, n_kv, N, us, N*1e6/us);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     std::string dev_name;
     bool bench = false;
@@ -359,8 +398,14 @@ int main(int argc, char ** argv) {
     // DeepSeek V4.1 Flash: hidden 4096, attention output and shared expert shapes; the expert weights are Q2_K/IQ2/Q8_0
     const ggml_type mm_types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K, GGML_TYPE_Q6_K, GGML_TYPE_BF16, GGML_TYPE_F16 };
     if (bench) {
-        for (ggml_type t : mm_types) {
-            bench_mm(t, 4096, 4096);
+        if (only.empty() || only == "mm") {
+            for (ggml_type t : mm_types) {
+                bench_mm(t, 4096, 4096);
+            }
+        }
+        if (only.empty() || only == "fa") {
+            bench_fa(128, 8, 2);
+            bench_fa(512, 64, 1);
         }
         ggml_backend_free(g_backend);
         return 0;
