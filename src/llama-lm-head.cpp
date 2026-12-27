@@ -211,6 +211,10 @@ bool llama_lm_head_2stage_enabled() {
     return cfg().type_target != GGML_TYPE_COUNT;
 }
 
+bool llama_lm_head_2stage_draft_enabled() {
+    return cfg().type_draft != GGML_TYPE_COUNT;
+}
+
 ggml_tensor * llama_lm_head_2stage_build(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * head_w, ggml_tensor * cur,
         bool draft, bool allowed, int top_k) {
     const settings & s = cfg();

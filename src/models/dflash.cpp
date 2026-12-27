@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-lm-head.h"
 
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
@@ -668,9 +669,16 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur, bool head_2stage) {
     auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    // [lm-head-2stage] LLAMA_MTP_DRAFT_HEAD_2STAGE: a draft only proposes, so its shortlist head is always allowed;
+    // only for a plain head (no LoRA, scales or Hadamard-folded input)
+    ggml_tensor * two = nullptr;
+    if (head_2stage && llama_lm_head_2stage_draft_enabled() && loras->empty() && get_weight_scale(output) == nullptr &&
+            get_input_scale(output) == nullptr && build_hadamard_input(output, cur) == cur) {
+        two = llama_lm_head_2stage_build(ctx0, gf, output, cur, true, true);
+    }
+    cur = two != nullptr ? two : build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

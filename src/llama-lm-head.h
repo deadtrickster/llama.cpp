@@ -15,6 +15,9 @@
 
 bool llama_lm_head_2stage_enabled();
 
+// LLAMA_MTP_DRAFT_HEAD_2STAGE is set: a draft graph may build the two-stage head
+bool llama_lm_head_2stage_draft_enabled();
+
 // the logits of head_w*cur through the two-stage head, or nullptr when it does not apply (off, too many rows, a
 // shape the shortlist cannot split). draft: the MTP draft head's settings. tag names the check tensor.
 // top_k: how many of a row's largest logits the guard must keep exact (1 for greedy)

@@ -549,7 +549,7 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
 
     ggml_tensor * cur = build_layers(inp_tokens);
 
-    build_logits(cur);
+    build_logits(cur, true);
 
     // bias the draft logits with the Markov head
     if (!hparams.dspark_f_rnn) {
