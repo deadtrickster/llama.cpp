@@ -5,7 +5,7 @@
 //   fa:   one query of FLASH_ATTN_EXT among N queries, and over n_kv cells of which only the first L are visible,
 //         against N = 1 and n_kv = L
 // GGML_BATCH_INVARIANT=1 selects the invariant kernels. Exit 1 on a mismatch, 77 without the backend.
-// --bench prints us per graph at the mm and fa shapes instead.
+// --bench prints us per graph at the mm and fa shapes instead; --bench-m M sets the weight rows (default 4096).
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -372,9 +372,12 @@ int main(int argc, char ** argv) {
     std::string dev_name;
     bool bench = false;
     std::string only;
+    int bench_m = 4096;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--bench")) {
             bench = true;
+        } else if (!strcmp(argv[i], "--bench-m") && i + 1 < argc) {
+            bench_m = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--only") && i + 1 < argc) {
             only = argv[++i];
         } else {
@@ -400,7 +403,7 @@ int main(int argc, char ** argv) {
     if (bench) {
         if (only.empty() || only == "mm") {
             for (ggml_type t : mm_types) {
-                bench_mm(t, 4096, 4096);
+                bench_mm(t, 4096, bench_m);
             }
         }
         if (only.empty() || only == "fa") {
