@@ -5674,6 +5674,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET"));
     add_opt(common_arg(
+        {"--reasoning-budget-low", "--thinking-budget-low"}, "N",
+        "token budget for thinking of a request with reasoning effort 'minimal' or 'low' and no budget of its own,\n"
+        "-1 to use --reasoning-budget (default: -1)",
+        [](common_params & params, int value) {
+            if (value < -1) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_low = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THINK_BUDGET_LOW"));
+    add_opt(common_arg(
+        {"--reasoning-budget-medium", "--thinking-budget-medium"}, "N",
+        "token budget for thinking of a request with reasoning effort 'medium' and no budget of its own,\n"
+        "-1 to use --reasoning-budget (default: -1)",
+        [](common_params & params, int value) {
+            if (value < -1) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_medium = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THINK_BUDGET_MEDIUM"));
+    add_opt(common_arg(
         {"--reasoning-budget-message"}, "MESSAGE",
         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
         [](common_params & params, const std::string & value) {

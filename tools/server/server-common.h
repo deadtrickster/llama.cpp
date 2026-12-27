@@ -443,10 +443,15 @@ struct server_chat_params {
     bool tool_none_strip = false;     // tool_choice=none drops tool-call blocks from the reply (--tool-none-strip)
     bool tool_none_reminder = false;  // tool_choice=none adds a no-call latest_reminder (--tool-none-reminder)
     bool prompt_hints = false;
+    int  reasoning_budget_low    = -1; // effort minimal/low without a request budget (--reasoning-budget-low)
+    int  reasoning_budget_medium = -1; // effort medium without a request budget (--reasoning-budget-medium)
 };
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
+
+// the reasoning budget of a request that sets none, from its reasoning_effort kwarg
+int server_effort_budget(const server_chat_params & opt, const std::map<std::string, std::string> & kwargs);
 
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(

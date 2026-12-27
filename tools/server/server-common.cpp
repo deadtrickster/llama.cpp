@@ -1870,6 +1870,26 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
 }
 
 // used by /chat/completions endpoint
+// the server budget of a request without one: its effort's (asked, or --reasoning-effort), else --reasoning-budget.
+// The effort is read before the dialect maps it to the template's levels
+int server_effort_budget(const server_chat_params & opt, const std::map<std::string, std::string> & kwargs) {
+    const auto it = kwargs.find("reasoning_effort");
+    if (it != kwargs.end() && (opt.reasoning_budget_low >= 0 || opt.reasoning_budget_medium >= 0)) {
+        const json value = json::parse_no_throw(it->second);
+        if (value.is_string()) {
+            std::string effort = value.get<std::string>();
+            std::transform(effort.begin(), effort.end(), effort.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            if ((effort == "minimal" || effort == "low") && opt.reasoning_budget_low >= 0) {
+                return opt.reasoning_budget_low;
+            }
+            if (effort == "medium" && opt.reasoning_budget_medium >= 0) {
+                return opt.reasoning_budget_medium;
+            }
+        }
+    }
+    return opt.reasoning_budget;
+}
+
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
     json & body, /* openai api json semantics */
@@ -2078,7 +2098,7 @@ json oaicompat_chat_params_parse(
         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
                                json_value(body, "thinking_budget_tokens", -1));
         if (reasoning_budget == -1) {
-            reasoning_budget = opt.reasoning_budget;
+            reasoning_budget = server_effort_budget(opt, inputs.chat_template_kwargs);
         }
 
         if (!out_session.thinking_end_tags().empty()) {

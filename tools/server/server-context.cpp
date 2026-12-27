@@ -4380,6 +4380,8 @@ private:
             };
             chat_params.tool_none_strip = params_base.tool_none_strip;
             chat_params.tool_none_reminder = params_base.tool_none_reminder;
+            chat_params.reasoning_budget_low    = params_base.sampling.reasoning_budget_low;
+            chat_params.reasoning_budget_medium = params_base.sampling.reasoning_budget_medium;
             chat_params.prompt_hints    = params_base.prompt_hints;
 
             {
