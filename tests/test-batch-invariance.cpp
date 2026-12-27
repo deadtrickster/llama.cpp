@@ -1,5 +1,6 @@
 // Batch invariance: one row of an op must come out bit-identical however the work around it is batched.
 //   mm:   column pos of MUL_MAT(W, X) for X of N columns, against N = 1
+//   mmid: token N-1 of MUL_MAT_ID routed to fixed experts, against N = 1
 //   norm: row pos of RMS_NORM over N rows, against N = 1
 //   fa:   one query of FLASH_ATTN_EXT among N queries, and over n_kv cells of which only the first L are visible,
 //         against N = 1 and n_kv = L
@@ -139,6 +140,55 @@ static void test_mm(ggml_type type, int K, int M) {
             continue;
         }
         report("mm", shape, "N=" + std::to_string(N), cmp(col, ref.data(), M), M);
+    }
+}
+
+// MUL_MAT_ID: token N-1 is routed to the same experts every time; the other tokens spread over all experts, so the
+// tokens per expert grow with N
+static void test_mmid(ggml_type type, int K, int M, int E, int n_used) {
+    const std::vector<float> w = rnd((size_t) K*M*E, 6, 0.05f);
+    const std::vector<float> x = rnd(K, 7, 1.0f);
+    std::vector<float> ref;
+    const std::string shape = std::string(ggml_type_name(type)) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
+        " E=" + std::to_string(E) + "/" + std::to_string(n_used);
+    for (int N : batch_sizes) {
+        const int pos = N - 1;
+        build_fn build = [&](ggml_context * ctx) {
+            ggml_tensor * W = ggml_new_tensor_3d(ctx, type, K, M, E);
+            ggml_set_name(W, "w");
+            ggml_tensor * X = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, N);
+            ggml_set_name(X, "x");
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, N);
+            ggml_set_name(ids, "ids");
+            return ggml_mul_mat_id(ctx, W, X, ids);
+        };
+        if (!supported(build)) {
+            printf("mmid  %-28s unsupported\n", shape.c_str());
+            return;
+        }
+        std::vector<float> out = run(build, [&](ggml_context * ctx) {
+            set_from_f32(ggml_get_tensor(ctx, "w"), w);
+            std::vector<float> xs = rnd((size_t) K*N, 500 + N, 1.0f);
+            memcpy(xs.data() + (size_t) pos*K, x.data(), K*sizeof(float));
+            set_from_f32(ggml_get_tensor(ctx, "x"), xs);
+            std::mt19937 rng(600 + N);
+            std::vector<int32_t> ids((size_t) n_used*N);
+            for (int t = 0; t < N; ++t) {
+                // distinct experts per token: a random rotation of a fixed stride
+                const int base = t == pos ? 0 : (int) (rng() % E);
+                for (int u = 0; u < n_used; ++u) {
+                    ids[(size_t) t*n_used + u] = (base + u*(E/n_used) + (t == pos ? u : 0)) % E;
+                }
+            }
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), ids.data(), 0, ids.size()*sizeof(int32_t));
+        });
+        // dst: [M, n_used, N]
+        const float * col = out.data() + (size_t) pos*M*n_used;
+        if (N == 1) {
+            ref.assign(col, col + (size_t) M*n_used);
+            continue;
+        }
+        report("mmid", shape, "N=" + std::to_string(N), cmp(col, ref.data(), M*n_used), M*n_used);
     }
 }
 
@@ -322,6 +372,11 @@ int main(int argc, char ** argv) {
     if (only.empty() || only == "mm") {
         for (ggml_type t : mm_types) {
             test_mm(t, 4096, 2048);
+        }
+    }
+    if (only.empty() || only == "mmid") {
+        for (ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_Q8_0 }) {
+            test_mmid(t, 4096, 1024, 32, 4);
         }
     }
     if (only.empty() || only == "fa") {
