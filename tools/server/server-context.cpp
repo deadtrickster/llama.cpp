@@ -509,6 +509,53 @@ static llama_state_seq_flags state_flags(const common_params & params, llama_sta
 static std::atomic<int> g_actx_processing{0};
 static std::atomic<int> g_actx_deferred{0};
 static std::atomic<int> g_actx_installing{0};
+
+// [stall] progress age for /health and /metrics: the last decode or slot launch. Waiting work with no progress
+// for the bound means the server cannot serve, whatever the process looks like
+static std::atomic<int64_t> g_progress_ms{0};
+
+static void progress_mark() {
+    g_progress_ms.store(ggml_time_ms(), std::memory_order_relaxed);
+}
+
+static int64_t health_stall_ms() {
+    static const int64_t v = [] {
+        const char * e = std::getenv("LLAMA_SERVER_HEALTH_STALL_MS");
+        return e != nullptr ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 60000;
+    }();
+    return v;
+}
+
+struct server_stall {
+    bool    stalled   = false;
+    int64_t age_ms    = 0;
+    int     n_waiting = 0;   // deferred tasks plus requests waiting at the HTTP admission gate
+};
+
+static server_stall server_stall_now() {
+    server_stall st;
+    const int64_t t = g_progress_ms.load(std::memory_order_relaxed);
+    st.age_ms = t > 0 ? ggml_time_ms() - t : 0;
+
+    int n_in = 0, n_wait = 0;
+    size_t b_in = 0, b_wait = 0;
+    server_http_admit_stats(n_in, b_in, n_wait, b_wait);
+    st.n_waiting = g_actx_deferred.load() + n_wait;
+
+    st.stalled = health_stall_ms() > 0 && t > 0 && st.n_waiting > 0 && st.age_ms >= health_stall_ms();
+    return st;
+}
+
+static std::string server_stall_metrics() {
+    const server_stall st = server_stall_now();
+    return string_format(
+        "# HELP llamacpp:progress_age_seconds Time since the last decode or slot launch\n"
+        "# TYPE llamacpp:progress_age_seconds gauge\n"
+        "llamacpp:progress_age_seconds %.3f\n"
+        "# HELP llamacpp:stalled 1 when requests wait and nothing progressed for LLAMA_SERVER_HEALTH_STALL_MS\n"
+        "# TYPE llamacpp:stalled gauge\n"
+        "llamacpp:stalled %d\n", st.age_ms / 1000.0, st.stalled ? 1 : 0);
+}
 static thread_local int g_actx_task   = -1;
 static thread_local int g_actx_prompt = -1;
 
@@ -8563,6 +8610,7 @@ private:
         n_empty_consecutive = 0;
 
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
+        progress_mark();
         return true;
     }
 
@@ -11596,6 +11644,9 @@ private:
             g_actx_processing.store(n_proc);
             g_actx_deferred.store((int) queue_tasks.queue_tasks_deferred_size());
             g_actx_installing.store(prompt_cache && prompt_cache->install_in_flight() ? 1 : 0);
+            if (g_progress_ms.load(std::memory_order_relaxed) == 0) {
+                progress_mark();   // the loop is up: the age counts from here
+            }
         }
         pool_size_pub.store(pool_size());
         pool_cells_held_pub.store((uint32_t) pool_cells_held());
@@ -12382,6 +12433,7 @@ private:
                         }
 
                         metrics.add_decode(n_prompt, n_gen, (uint64_t) dt_us);
+                        progress_mark();
 
                         // [spec-ctrl] the verify's price by rows, a pure-decode view only, without the draft
                         if (n_prompt == 0 && n_gen > 0 && common_speculative_wants_cost(spec.get())) {
@@ -12634,6 +12686,7 @@ private:
                 if (decode(n_batch, 0)) {
                     const int64_t dt_us = ggml_time_us() - t_dec;
                     metrics.add_decode(0, (uint64_t) n_tokens, (uint64_t) dt_us);
+                    progress_mark();
                     if (rt_tr_on) {
                         server_rt_trace_view v;
                         v.n   = n_tokens;
@@ -16851,6 +16904,15 @@ void server_routes::init_routes() {
         bool ctx_server; // do NOT delete this line
         GGML_UNUSED(ctx_server);
 
+        // [stall] liveness is not enough: tonight's deadlock answered ok for an hour with 8 requests deferred
+        const server_stall st = server_stall_now();
+        if (st.stalled) {
+            res->error(format_error_response(string_format(
+                "stalled: %d requests waiting, no decode or slot launch for %.1f s",
+                st.n_waiting, st.age_ms / 1000.0), ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
+
         res->ok({{"status", "ok"}});
         return res;
     };
@@ -16870,7 +16932,7 @@ void server_routes::init_routes() {
             tmp.metrics = cached_metrics;
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = tmp.to_metrics();
+            res->data = tmp.to_metrics() + server_stall_metrics();
             // the gauges are averaged over the window between two scrapes
             cached_metrics.reset_bucket();
             should_reset_buckets = true;
@@ -16893,7 +16955,7 @@ void server_routes::init_routes() {
             res->headers["Process-Start-Time-Unix"] = std::to_string(tmp.metrics.t_start);
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = tmp.to_metrics();
+            res->data = tmp.to_metrics() + server_stall_metrics();
         };
 
         if (queue_tasks.is_sleeping()) {
@@ -16941,7 +17003,7 @@ void server_routes::init_routes() {
             res->headers["Process-Start-Time-Unix"] = std::to_string(res_task->metrics.t_start);
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = res_task->to_metrics();
+            res->data = res_task->to_metrics() + server_stall_metrics();
         }
 
         return res;
