@@ -5,8 +5,8 @@ import time
 import pytest
 from utils import *
 
-# Returning turns that re-prefilled under load: a tip record staged past --cache-tier-wt-stage-mib and refused by the
-# strict arena.
+# Returning turns that re-prefilled under load: a sequence handed over before it was on disk, a tip record staged
+# past --cache-tier-wt-stage-mib and refused by the strict arena.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -17,6 +17,8 @@ SYSTEM = "You are a careful assistant with a long and detailed set of instructio
 OTHER_SYSTEM = "Completely unrelated rules about gardening, soil, and the watering of tomatoes. " * 4
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
 SNOW = "Snow fell on the mountain pass and the road closed for the night before the trucks came. "
+
+WAITED = re.compile(r"tokens that are not on disk yet: the task waits while they are written")
 
 # small enough that a whole conversation's rows do not fit one stage, large enough for its pieces
 ARENA = {"LLAMA_STATE_BUF_ARENA_MIB": "16", "LLAMA_STATE_BUF_ARENA_STRICT": "1"}
@@ -84,6 +86,36 @@ def kill(server: ServerProcess) -> None:
     server.process.kill()
     server.process.wait()
     server.stop()
+
+
+def test_a_released_sequence_reaches_the_disk_before_its_cells_change_hands(tmp_path):
+    """A deep conversation leaves its only seat to a new one that shares its preamble. Nothing of it is on disk (no
+    reply-end write), and its save is over the stage cap: the new conversation waits while it is written in pieces,
+    and the first conversation's next turn restores instead of re-prefilling from the preamble."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = deep_server(cache_dir, log, "--cache-tier-write-at-reply-end", "off", env=ARENA)
+    server.start()
+    try:
+        first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX * 200}]
+        r = chat(server, first)
+        n_first = n_tokens(server, first)
+        # shares the preamble with the first and nothing past it: it takes the first's sequence
+        chat(server, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Another topic. " + SNOW}])
+        n_pre = n_tokens(server, [{"role": "system", "content": SYSTEM}])
+
+        again = first + [{"role": "assistant", "content": r["choices"][0]["message"]["content"]},
+                         {"role": "user", "content": "And then?"}]
+        out = chat(server, again)
+    finally:
+        server.stop()
+
+    text = open(log).read()
+    assert n_first > 3000, n_first
+    assert out["timings"]["cache_n"] >= n_first - 64, (out["timings"], n_first, n_pre)
+    assert WAITED.search(text), "the takeover did not wait for the released sequence"
 
 
 def test_a_tip_record_over_the_stage_cap_is_written_in_pieces(tmp_path):

@@ -822,6 +822,11 @@ struct server_sequence {
     bool    pieces_owed        = false;
     int64_t t_release_moved_ms = 0;   // when its pieces last staged something
 
+    // a conversation wants these cells and this one is not on disk yet: it is written in pieces, and the deferred
+    // launch is retried once its record has landed. `release_free`: a drain that made no progress gave up
+    bool release_owed = false;
+    bool release_free = false;
+
     // OFFLOADED only: the whole KV state, target and draft. A shared buffer, so a flush can hand these bytes to the
     // prompt cache instead of copying them at the one moment a process holds the most of them
     common_state_buf data_tgt;
@@ -2799,6 +2804,8 @@ private:
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
+    // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
+    uint64_t n_release_waits = 0, n_release_abandoned = 0;
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int64_t t_last_abandon_ms     = 0; // [pool-suspend] the pass that frees copies nobody resumed
@@ -8288,7 +8295,21 @@ private:
             const int64_t t_start = ggml_time_us();
 
             if (do_save) {
-                slot.prompt_save(*prompt_cache, /*must_save*/ true);
+                // the cells go to this task only once the conversation that holds them is kept somewhere. A save the
+                // tier cannot take now (arena, permit, a record over the stage cap) is "not now": the task waits for
+                // its seat while the sequence is written in pieces, and nothing is dropped
+                if (!slot.prompt_save(*prompt_cache, /*must_save*/ true) && !prompt_cache->contains(slot.prompt) &&
+                        slot.seq != nullptr && !slot.seq->release_free && seq_drain_possible(*slot.seq)) {
+                    server_sequence & owed = *slot.seq;
+                    if (!owed.release_owed) {
+                        owed.release_owed        = true;
+                        owed.t_release_moved_ms = ggml_time_ms();
+                        n_release_waits++;
+                        SLT_INF(slot, "sequence %d holds %d tokens that are not on disk yet: the task waits while they "
+                                "are written\n", owed.seq_id, slot.prompt.n_tokens());
+                    }
+                    return false;
+                }
             }
 
             // the peers are listed before the restore is priced: a record the other replica wrote since this one last looked is longer than anything indexed here, and pricing the stale pick refuses a restore that would have fitted
@@ -11449,29 +11470,63 @@ private:
     }
 
     // [release] the sequences owed the rest of a split record: a piece each per pass, until a record covers them. A
-    // drain that stages nothing for a minute stops
+    // drain that stages nothing for a minute stops. One a deferred launch waits for wakes the deferred tasks when done
     void prompt_release_drain() {
         if (!prompt_cache) {
             return;
         }
 
-        const int64_t now = ggml_time_ms();
+        const int64_t now  = ggml_time_ms();
+        bool          wake = false;
 
         for (auto & s : seqs) {
-            if (!s.pieces_owed) {
+            if (s.pieces_owed && !s.release_owed) {
+                // a split tip record: its seat or an idle pass continues it, and nobody waits for it
+                if (seq_running(s) || s.offloaded() || s.mid_flight() || seq_installing(s) || !seq_drain_possible(s) ||
+                        seq_drain_done(s)) {
+                    s.pieces_owed        = false;
+                    s.t_release_moved_ms = 0;
+                } else if (seq_drain_step(s) || s.t_release_moved_ms == 0) {
+                    s.t_release_moved_ms = now;
+                } else if (now - s.t_release_moved_ms > 60000) {
+                    SRV_WRN("[release] sequence %d: nothing of its record could be staged for 60 s, its pieces stop\n",
+                            s.seq_id);
+                    s.pieces_owed        = false;
+                    s.t_release_moved_ms = 0;
+                }
                 continue;
             }
-            if (seq_running(s) || s.offloaded() || s.mid_flight() || seq_installing(s) || !seq_drain_possible(s) ||
-                    seq_drain_done(s)) {
-                s.pieces_owed        = false;
-                s.t_release_moved_ms = 0;
-            } else if (seq_drain_step(s) || s.t_release_moved_ms == 0) {
+            if (!s.release_owed) {
+                continue;
+            }
+
+            const char * why       = nullptr;
+            bool         abandoned = false;
+            if (seq_running(s) || s.offloaded() || s.mid_flight() || seq_installing(s) || !seq_drain_possible(s)) {
+                why = "it is no longer waiting to be written";
+            } else if (seq_drain_done(s)) {
+                why = "a record covers it";
+            } else if (seq_drain_step(s)) {
                 s.t_release_moved_ms = now;
             } else if (now - s.t_release_moved_ms > 60000) {
-                SRV_WRN("[release] sequence %d: nothing of its record could be staged for 60 s, its pieces stop\n",
-                        s.seq_id);
-                s.pieces_owed        = false;
-                s.t_release_moved_ms = 0;
+                why       = "nothing could be staged for 60 s, the cells are let go";
+                abandoned = true;
+                n_release_abandoned++;
+            }
+
+            if (why != nullptr) {
+                SRV_INF("[release] sequence %d (%d tokens): %s, the deferred tasks are asked again\n", s.seq_id,
+                        seq_prompt(s).n_tokens(), why);
+                s.release_owed = false;
+                s.pieces_owed  = false;
+                s.release_free = abandoned;
+                wake           = true;
+            }
+        }
+
+        if (wake) {
+            for (size_t i = std::max<size_t>(1, queue_tasks.n_deferred()); i > 0; --i) {
+                queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
         }
     }
@@ -11480,7 +11535,7 @@ public:
     // [release] a drain keeps the loop turning on a quiet server: a refused piece has no landing to wake it
     bool release_drain_due() const {
         for (const auto & s : seqs) {
-            if (s.pieces_owed) {
+            if (s.release_owed || s.pieces_owed) {
                 return true;
             }
         }
@@ -12431,6 +12486,8 @@ private:
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
                         (unsigned long long) n_install_lost);
+                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu\n",
+                        (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned);
                 {
                     size_t n_fr = 0, b_fr = 0;
                     common_state_buf_fresh_stats(n_fr, b_fr);
