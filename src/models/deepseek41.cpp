@@ -16,6 +16,24 @@
 
 static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
 
+// GGML_BATCH_INVARIANT_SELECTORS=1: the nodes that feed a discrete choice (router logits and MoE top-k, indexer
+// projections, scores and top-k, the output head) are flagged so the backends reduce them in a batch-independent
+// order; the rest of the graph keeps its fast kernels. Their input, the residual stream, still varies with the batch.
+static ggml_tensor * dsv41_sel(ggml_tensor * t) {
+    static const bool on = [] {
+        const char * v = getenv("GGML_BATCH_INVARIANT_SELECTORS");
+        const bool r = v != nullptr && atoi(v) != 0;
+        if (r) {
+            LLAMA_LOG_INFO("%s: GGML_BATCH_INVARIANT_SELECTORS: router, indexer and output nodes are batch invariant\n", __func__);
+        }
+        return r;
+    }();
+    if (on && t) {
+        t->flags |= GGML_TENSOR_FLAG_BATCH_INVARIANT;
+    }
+    return t;
+}
+
 static bool dsv41_env_on(const char * name) {
     const char * v = getenv(name);
     return !v || atoi(v) != 0;
@@ -743,7 +761,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         return ggml_rope_set_offset(t, n_nope);
     };
 
-    ggml_tensor * qr = build_norm(build_lora_mm(layer.wq_a, cur), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * qr = build_norm(dsv41_sel(build_lora_mm(layer.wq_a, cur)), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "qr_norm", il);
 
     ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr), n_embd_head, n_head, nt);
@@ -764,8 +782,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         GGML_ASSERT(hparams.dsv41_kv_src[il] >= 0 && (int64_t) comp_state->get_ratio() == ratio);
 
         if (hparams.dsv41_kv_src[il] == il && ci.state_pos) {
-            ggml_tensor * state_kv    = build_lora_mm(layer.attn_comp_wkv, cur);
-            ggml_tensor * state_score = ratio > 1 ? build_lora_mm(layer.attn_comp_wgate, cur) : ggml_fill(ctx0, state_kv, 0.0f);
+            ggml_tensor * state_kv    = dsv41_sel(build_lora_mm(layer.attn_comp_wkv, cur));
+            ggml_tensor * state_score = ratio > 1 ? dsv41_sel(build_lora_mm(layer.attn_comp_wgate, cur)) : ggml_fill(ctx0, state_kv, 0.0f);
 
             ggml_tensor * restored_kv    = comp_state->get_kv_all(ctx0, il);
             ggml_tensor * restored_score = comp_state->get_score_all(ctx0, il);
@@ -787,13 +805,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 v = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, v, n_embd_head, ratio, n_blocks), 1, 0, 2, 3));
                 s = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, s, n_embd_head, ratio, n_blocks), 1, 0, 2, 3));
 
-                ggml_tensor * comp = ggml_sum_rows(ctx0, ggml_mul(ctx0, v, ggml_soft_max(ctx0, s)));
+                ggml_tensor * comp = dsv41_sel(ggml_sum_rows(ctx0, ggml_mul(ctx0, v, ggml_soft_max(ctx0, s))));
                 comp = ggml_cont(ctx0, ggml_permute(ctx0, comp, 1, 0, 2, 3));
                 comp = build_norm(comp, layer.attn_comp_norm, nullptr, LLM_NORM_RMS, il);
                 cb(comp, "comp_latent", il);
 
                 // index K from the RoPE-free latent; a latent stands for the first token of its group
-                ggml_tensor * ik = build_norm(build_lora_mm(layer.indexer_attn_k, comp), layer.indexer_k_norm, nullptr, LLM_NORM_RMS, il);
+                ggml_tensor * ik = build_norm(dsv41_sel(build_lora_mm(layer.indexer_attn_k, comp)), layer.indexer_k_norm, nullptr, LLM_NORM_RMS, il);
                 ik = rope(ik, ci.state_write_pos, n_idx_embd - n_embd_head_rope);
                 comp = rope(comp, ci.state_write_pos, n_embd_head_nope);
 
@@ -849,11 +867,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 ik = ggml_cont(ctx0, ik);
             }
 
-            ggml_tensor * iq = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr), n_idx_embd, n_idx_head, nt);
+            ggml_tensor * iq = ggml_reshape_3d(ctx0, dsv41_sel(build_lora_mm(layer.indexer_attn_q_b, qr)), n_idx_embd, n_idx_head, nt);
             iq = gap_a(rope(iq, inp_pos, n_idx_embd - n_embd_head_rope));
             iq = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nt_a/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[2]*(nt_a/n_stream), 0);
 
-            ggml_tensor * iw = gap_a(ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur), 1.0f/sqrtf(float(n_idx_embd*n_idx_head))));
+            ggml_tensor * iw = gap_a(ggml_scale(ctx0, dsv41_sel(build_lora_mm(layer.indexer_proj, cur)), 1.0f/sqrtf(float(n_idx_embd*n_idx_head))));
             iw = ggml_view_4d(ctx0, iw, iw->ne[0], nt_a/n_stream, 1, n_stream, iw->nb[1], iw->nb[1]*(nt_a/n_stream), iw->nb[1]*(nt_a/n_stream), 0);
 
             // chunk queries so the [n_ih, tokens, n_comp] scores stay near 2^26 elements (at most 64 chunks); the fused indexer runs as one chunk
@@ -935,7 +953,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
                 ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, 1, iq->nb[1], iq->nb[2], iq->nb[2]*nc, c.s*iq->nb[3] + c.t0*iq->nb[2]);
                 ggml_tensor * iks = ggml_view_4d(ctx0, ik, ik->ne[0], ik->ne[1], ik->ne[2], 1, ik->nb[1], ik->nb[2], ik->nb[3], c.s*ik->nb[3]);
-                ggml_tensor * score = ggml_lightning_indexer(ctx0, sh(iqc, 2), iks, sh(rows(iw), 1), sh(input_rows(kq_mask_c, c), 1));
+                ggml_tensor * score = dsv41_sel(ggml_lightning_indexer(ctx0, sh(iqc, 2), iks, sh(rows(iw), 1), sh(input_rows(kq_mask_c, c), 1)));
                 cb(score, "idx_score", il);
 
                 if (pick_blk) {
@@ -946,7 +964,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
                     bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, 1), sh(input_rows(cand_pin, c), 1));
                     cb(bmax, "cand_block_score", il);
-                    parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
+                    parts_sel.push_back(dsv41_sel(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk))));
                     if (shard) {
                         put(z_sel, parts_sel.back(), c, last_sel);
                     }
@@ -975,7 +993,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     }
                 }
 
-                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+                parts_top_k.push_back(dsv41_sel(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k))));
                 if (shard) {
                     put(z_top_k, parts_top_k.back(), c, last_top_k);
                 }
@@ -992,13 +1010,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 };
                 ggml_tensor * score = nullptr;
                 if (fused_idx) {
-                    score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_c);
+                    score = dsv41_sel(ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_c));
                 } else {
                     ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
 
-                    ggml_tensor * kq = ggml_mul_mat(ctx0, ik_p, ggml_permute(ctx0, iqc, 0, 2, 1, 3));
+                    ggml_tensor * kq = dsv41_sel(ggml_mul_mat(ctx0, ik_p, ggml_permute(ctx0, iqc, 0, 2, 1, 3)));
                     kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
-                    score = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), rows(iw)));
+                    score = dsv41_sel(ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), rows(iw))));
                     ggml_tensor * mask  = rows(kq_mask_c);
                     score = ggml_add(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)),
                             mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
@@ -1014,7 +1032,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
                     bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
                     cb(bmax, "cand_block_score", il);
-                    parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
+                    parts_sel.push_back(dsv41_sel(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk))));
                 } else if (use_blk) {
                     // own scores, restricted to the source's candidate blocks: 0 inside them, -inf elsewhere
                     ggml_tensor * bsel = ggml_cont(ctx0, rows(cand_sel));
@@ -1040,7 +1058,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     }
                 }
 
-                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+                parts_top_k.push_back(dsv41_sel(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k))));
             }
 
             const auto join = [&](std::vector<ggml_tensor *> v) {
@@ -1606,7 +1624,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
+        ggml_tensor * logits = dsv41_sel(build_lora_mm(layer.ffn_gate_inp, cur));
         cb(logits, "ffn_moe_logits", il);
 
         // image (embedding) tokens use the vision router bias, as DeepSeek-V4
@@ -1659,7 +1677,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(cur, "result_norm", -1);
         res->t_embd = cur;
 
-        cur = build_lora_mm(model.output, cur);
+        cur = dsv41_sel(build_lora_mm(model.output, cur));
         cb(cur, "result_output", -1);
         res->t_logits = cur;
     }
