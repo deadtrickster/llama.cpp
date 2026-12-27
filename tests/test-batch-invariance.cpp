@@ -231,7 +231,6 @@ static std::vector<float> run_fa(int D, int H, int Hkv, int N, int n_kv, int L) 
         ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, N);
         ggml_set_name(m, "m");
         ggml_tensor * r = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(r, GGML_PREC_F32);
         return r;
     }, [&](ggml_context * ctx) {
         // q: [D, N, H]; the target query is column N-1 of every head
