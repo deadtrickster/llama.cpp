@@ -568,6 +568,16 @@ static std::string server_stall_metrics(server_queue & queue_tasks) {
     size_t b_in = 0, b_wait = 0;
     server_http_admit_stats(n_in, b_in, n_wait, b_wait);
     queue_tasks.wait_metrics(out, n_wait);
+    uint64_t n_copies = 0, b_copies = 0;
+    server_media_copy_stats(n_copies, b_copies);
+    out += string_format(
+        "# HELP llamacpp:media_chunk_copies_total Media chunks deep-copied by prompts\n"
+        "# TYPE llamacpp:media_chunk_copies_total counter\n"
+        "llamacpp:media_chunk_copies_total %llu\n"
+        "# HELP llamacpp:media_chunk_copy_bytes_total Image/audio bytes those copies carried\n"
+        "# TYPE llamacpp:media_chunk_copy_bytes_total counter\n"
+        "llamacpp:media_chunk_copy_bytes_total %llu\n",
+        (unsigned long long) n_copies, (unsigned long long) b_copies);
     return out;
 }
 static thread_local int g_actx_task   = -1;
