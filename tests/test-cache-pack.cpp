@@ -1681,7 +1681,7 @@ static void test_buf_pool(const std::string & dir) {
 //
 static void drain_into(cache_pack_store & store, const std::vector<cache_group_id> & ids,
                        const std::vector<std::vector<uint8_t>> & expect, size_t ring, cache_buf_pool * pool,
-                       bool no_wait, size_t ring_bytes, size_t & n_out, std::string & why) {
+                       bool no_wait, size_t ring_bytes, size_t & n_out, std::string & why, bool poll = false) {
     cache_pack_store::stream s;
 
     n_out = 0;
@@ -1695,6 +1695,17 @@ static void drain_into(cache_pack_store & store, const std::vector<cache_group_i
     for (;;) {
         size_t           i = 0;
         cache_group_view buf;
+
+        // as a sliced install asks: never next() before the group is ready, with the previous group still held
+        if (poll) {
+            const int64_t t0 = test_now_us();
+            while (!s.wait_ready(200)) {
+                if (test_now_us() - t0 > 10 * 1000 * 1000) {
+                    why = "the next group never became ready";
+                    return;
+                }
+            }
+        }
 
         if (!s.next(i, buf, why)) {
             break;
@@ -1774,6 +1785,11 @@ static void test_ring_bytes(const std::string & dir) {
         CHECK(why.empty() && n_out == N, "a one-byte ring handed out %zu of %zu: %s", n_out, N, why.c_str());
         CHECK(pool.stats().peak_out <= c_big, "a one-byte ring held %zu bytes at once, one group is %zu",
               pool.stats().peak_out, c_big);
+
+        // and a caller that waits for readiness before taking the next group: asking gives the held group back
+        drain_into(store, ids, expect, 8, &pool, false, 1, n_out, why, /*poll =*/ true);
+
+        CHECK(why.empty() && n_out == N, "a polled one-byte ring handed out %zu of %zu: %s", n_out, N, why.c_str());
     }
 
     // the readers' cap holds two groups and the ring would take eight: the slots' kept buffers go back to the pool

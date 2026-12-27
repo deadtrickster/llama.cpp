@@ -387,7 +387,8 @@ public:
         void cancel();
 
         // [shard] whether next() would return without waiting: the group is read, the read failed, or it is over.
-        // A sliced install over the network asks this so the loop never waits on the wire
+        // A sliced install over the network asks this so the loop never waits on the wire. Asking gives back the
+        // group the caller holds, as next() would: a group past the ring is admitted only once that one is back
         bool ready();
         // the same, waiting up to `us` for it: a loop with nothing else to do sleeps here instead of spinning
         bool wait_ready(int64_t us);

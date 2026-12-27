@@ -2504,6 +2504,8 @@ int64_t cache_pack_store::stream::wall_us() const {
 }
 
 bool cache_pack_store::stream::ready() {
+    release_held(); // the caller is done with the group it holds: the next one may need its bytes
+
     if (!started_ || turn_ >= want_.size()) {
         return true;
     }
@@ -2514,6 +2516,8 @@ bool cache_pack_store::stream::ready() {
 }
 
 bool cache_pack_store::stream::wait_ready(int64_t us) {
+    release_held(); // the caller is done with the group it holds: the next one may need its bytes
+
     if (!started_ || turn_ >= want_.size()) {
         return true;
     }

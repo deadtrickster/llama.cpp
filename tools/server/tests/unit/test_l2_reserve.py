@@ -100,7 +100,10 @@ def write_then_restore(tmp_path, env: dict | None = None) -> tuple[dict, float, 
         t0 = time.time()
         body = complete(sp, HEAD + TAIL)
         took = time.time() - t0
-        time.sleep(0.6)   # one more [mem] line after the install
+        # the [mem] line is written from the loop while it has work: a short unrelated request after the install
+        time.sleep(0.3)
+        sp.make_request("POST", "/completion", data={"prompt": "Once upon a time", "n_predict": 48,
+                                                     "temperature": 0.0, "cache_prompt": False})
     finally:
         sp.stop()
 
