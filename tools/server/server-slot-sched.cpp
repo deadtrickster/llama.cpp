@@ -8,6 +8,7 @@
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
+#define XXH_STATIC_LINKING_ONLY // XXH64_state_t on the stack: a section read in pieces is hashed as it lands
 #include "hash/xxhash/xxhash.h" // the record sections' checksums, the same hash the row groups are named by
 
 #include <algorithm>
@@ -2166,6 +2167,159 @@ static bool l2_read_section_units(std::istream & f, const std::string & path, co
     // says the write landed, and the bytes against the manifest's copy says this is the section meant to be
     // here. A record that fails either one holds somebody else's KV. Hashed whole: the handle is opaque here
     if (with_crc && crc != l2_crc(v.data(), n)) {
+        SRV_WRN(" - L2: %s section of %s does not match its checksum (%llu bytes)\n", name, path.c_str(),
+                (unsigned long long) n);
+        return false;
+    }
+
+    if (sec != nullptr && crc != sec->crc) {
+        SRV_WRN(" - L2: %s section of %s is not the one its manifest names\n", name, path.c_str());
+        return false;
+    }
+
+    return true;
+}
+
+// [l2-arena] one piece of a section read in pieces: where its bytes land, or nullptr for bytes that are read only to be
+// hashed (a state this restore does not keep)
+struct l2_piece {
+    uint8_t * dst;
+    size_t    n;
+};
+
+// the same read as l2_read_section_units(), but the section lands in the callers' buffers piece by piece instead of
+// one buffer of the whole section: the checkpoint section of a record with inline states is several states of
+// ~125 MiB, and each one goes straight into its own arena buffer. Bytes past the pieces, and pieces without a
+// destination, pass through a fixed per-thread scratch so the checksum still covers the whole section
+static bool l2_read_section_pieces(std::istream & f, const std::string & path, const char * name,
+        const l2_section_ref * sec, const std::vector<l2_piece> & pieces, size_t unit_bytes,
+        const std::function<void(const std::function<void()> &)> & run, bool with_crc,
+        const l2_direct_read * direct, uint64_t & n_section) {
+    static constexpr size_t SCRATCH = 4u << 20;
+    thread_local std::unique_ptr<uint8_t[]> scratch;
+
+    uint64_t n = 0;
+    if (!f.read(reinterpret_cast<char *>(&n), sizeof(n))) {
+        SRV_WRN(" - L2: truncated %s section in %s\n", name, path.c_str());
+        return false;
+    }
+    n_section = n;
+
+    if (sec != nullptr && n != sec->len) {
+        SRV_WRN(" - L2: %s section of %s is %llu bytes, the manifest says %llu\n", name, path.c_str(),
+                (unsigned long long) n, (unsigned long long) sec->len);
+        return false;
+    }
+
+    if (!l2_length_fits(f, n, path, name)) {
+        return false;
+    }
+
+    uint64_t want = 0;
+    for (const auto & p : pieces) {
+        want += p.n;
+    }
+    if (want > n) {
+        SRV_WRN(" - L2: truncated %s section in %s: %llu bytes, the header names %llu\n", name, path.c_str(),
+                (unsigned long long) n, (unsigned long long) want);
+        return false;
+    }
+
+    const uint64_t payload_off = (uint64_t) f.tellg();
+    const uint64_t direct_max  = direct != nullptr ? (direct->size & ~(uint64_t) (cache_pack_store::ALIGN - 1)) : 0;
+
+    XXH64_state_t h;
+    XXH64_reset(&h, 0);
+
+    // one stretch of the section into `dst`, at `off` bytes past the payload start
+    const auto read_at = [&](uint8_t * dst, uint64_t off, size_t len) {
+        bool        ok = false;
+        std::string why;
+
+        if (direct != nullptr) {
+            const uint64_t from       = payload_off + off;
+            const size_t   direct_len = from >= direct_max ? 0 : (size_t) std::min<uint64_t>(len, direct_max - from);
+
+            if (direct_len > 0) {
+                run([&] { ok = cache_read_direct(direct->fd, direct->bounce, direct->bounce_n, dst, from, direct_len,
+                                                 direct->size, why); });
+                if (!ok) {
+                    SRV_WRN(" - L2: cannot read the %s section of %s (%llu of %llu bytes): %s\n", name, path.c_str(),
+                            (unsigned long long) off, (unsigned long long) n, why.c_str());
+                    return false;
+                }
+            }
+            if (direct_len < len) {
+                f.seekg((std::streamoff) (from + direct_len));
+                run([&] { ok = (bool) f.read(reinterpret_cast<char *>(dst) + direct_len,
+                                             (std::streamsize) (len - direct_len)); });
+                if (!ok) {
+                    SRV_WRN(" - L2: truncated %s section in %s (%llu of %llu bytes)\n", name, path.c_str(),
+                            (unsigned long long) (off + direct_len), (unsigned long long) n);
+                    return false;
+                }
+            }
+        } else {
+            run([&] { ok = (bool) f.read(reinterpret_cast<char *>(dst), (std::streamsize) len); });
+            if (!ok) {
+                SRV_WRN(" - L2: truncated %s section in %s (%llu of %llu bytes)\n", name, path.c_str(),
+                        (unsigned long long) off, (unsigned long long) n);
+                return false;
+            }
+        }
+
+        XXH64_update(&h, dst, len);
+
+        return true;
+    };
+
+    uint64_t off = 0;
+
+    // a piece with a destination lands in it unit by unit; a piece without one, and the section's remainder, go
+    // through the scratch so they are hashed and dropped
+    const auto take = [&](uint8_t * dst, uint64_t len) {
+        const size_t unit = dst != nullptr ? (unit_bytes > 0 ? unit_bytes : (size_t) len)
+                                           : std::min<size_t>(SCRATCH, unit_bytes > 0 ? unit_bytes : SCRATCH);
+        for (uint64_t k = 0; k < len;) {
+            const size_t step = (size_t) std::min<uint64_t>(unit, len - k);
+            uint8_t *    to   = dst;
+            if (to != nullptr) {
+                to += k;
+            } else {
+                if (!scratch) {
+                    scratch.reset(new uint8_t[SCRATCH]);
+                }
+                to = scratch.get();
+            }
+            if (!read_at(to, off, step)) {
+                return false;
+            }
+            off += step;
+            k   += step;
+        }
+        return true;
+    };
+
+    for (const auto & p : pieces) {
+        if (!take(p.dst, p.n)) {
+            return false;
+        }
+    }
+    if (!take(nullptr, n - off)) {
+        return false;
+    }
+
+    if (direct != nullptr) {
+        f.seekg((std::streamoff) (payload_off + n));
+    }
+
+    uint64_t crc = 0;
+    if (with_crc && !f.read(reinterpret_cast<char *>(&crc), sizeof(crc))) {
+        SRV_WRN(" - L2: truncated %s section in %s: no checksum\n", name, path.c_str());
+        return false;
+    }
+
+    if (with_crc && crc != XXH64_digest(&h)) {
         SRV_WRN(" - L2: %s section of %s does not match its checksum (%llu bytes)\n", name, path.c_str(),
                 (unsigned long long) n);
         return false;
@@ -6950,16 +7104,10 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
     size_t ckpt_restored = 0;
 
     if (version >= 4 && !walked) {
-        std::vector<char> blob;
-        if (!block(L2_SECTION_CKPT, "checkpoint", blob)) {
-            SRV_WRN(" - L2: truncated checkpoint states in %s\n", meta.spill_path.c_str());
-            if (corrupt) {
-                *corrupt = true;
-            }
-            return false;
-        }
-
-        size_t off = 0;
+        // [l2-arena] the inline states land in their own arena buffers as the section is read: no buffer of the
+        // whole section. Each piece is a state in header order; one this restore does not keep is only hashed
+        std::vector<l2_piece>                                  pieces;
+        std::vector<std::shared_ptr<common_prompt_checkpoint>> got_inline;
 
         // a checkpoint the record's header names, with room for the state it says is coming
         const auto new_ckpt = [](const auto & m, uint64_t n) {
@@ -7060,7 +7208,7 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
                 const bool named_i = i < meta.spilled_ckpt_named.size()
                     && (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0);
                 if (!named_i) {
-                    off += n; // the inline blob is walked by offset
+                    pieces.push_back(l2_piece{ nullptr, (size_t) n }); // read past, hashed, not kept
                 }
                 continue;
             }
@@ -7091,23 +7239,16 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
                     [&](const auto & c) { return c->n_tokens == m.n_tokens; });
             if (have) {
                 if (!named) {
-                    off += n; // the inline blob is walked by offset, so skipping a state still moves past it
+                    pieces.push_back(l2_piece{ nullptr, (size_t) n }); // the section is walked in order
                 }
                 continue;
             }
 
             if (!named) {
-                if (off + n > blob.size()) {
-                    SRV_WRN(" - L2: truncated checkpoint state %zu of %s\n", i, meta.spill_path.c_str());
-                    return false;
-                }
-
+                // the arena buffer first: a full arena throws "not now" before any of the section is read
                 auto ck = new_ckpt(m, n);
-                std::memcpy(ck->data_tgt.data(), blob.data() + off, n);
-                off += n;
-
-                insert_ckpt(std::move(ck));
-                ckpt_restored++;
+                pieces.push_back(l2_piece{ ck->data_tgt.data(), (size_t) n });
+                got_inline.push_back(std::move(ck));
                 continue;
             }
 
@@ -7116,6 +7257,39 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
             want.push_back(meta.spilled_ckpt_named[i]);
             dsts.push_back(cache_group_dst{ ck->data_tgt.data(), (size_t) n, ck->data_tgt.capacity() });
             got.push_back(std::move(ck));
+        }
+
+        {
+            const l2_section_ref * sec = nullptr;
+
+            if (sectioned) {
+                sec = l2_find_section(sections, L2_SECTION_CKPT);
+
+                if (sec == nullptr) {
+                    SRV_WRN(" - L2: the manifest of %s names no checkpoint section\n", meta.spill_path.c_str());
+                    return false;
+                }
+
+                f.seekg((std::streamoff) sec->offset);
+            }
+
+            uint64_t n_section = 0;
+
+            if (!l2_read_section_pieces(f, meta.spill_path, "checkpoint", sec, pieces, unit_bytes, run, sectioned,
+                                        direct.active() ? &direct : nullptr, n_section)) {
+                SRV_WRN(" - L2: truncated checkpoint states in %s\n", meta.spill_path.c_str());
+                if (corrupt) {
+                    *corrupt = true;
+                }
+                return false;
+            }
+
+            bytes_read += n_section;
+
+            for (auto & ck : got_inline) {
+                insert_ckpt(std::move(ck));
+                ckpt_restored++;
+            }
         }
 
         if (!want.empty()) {
