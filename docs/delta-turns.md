@@ -129,6 +129,9 @@ it at compaction with a short tail.
 - A cancelled extension (the client closes the connection, or the server stops it) gets no id: an id becomes
   usable only when its prompt is in the cache. The lineage stays at its last complete extension; send the next
   extension on that id.
+- One id may be continued more than once (after a swap the live chain and the shadow both go on from it, even
+  concurrently). Records are immutable: each continuation gets its own new id, the continued id stays usable,
+  and each branch reuses the shared prefix from whichever tier holds it and prefills only its own tail.
 - Several lineages under one `X-Session-Id` coexist: ids are independent. The old lineage needs no pin and no
   delete; it ages out through the normal cache eviction and record LRU, and a delta on it then answers `409`.
 - At compaction, send the short tail as a delta on the shadow's id with the request's normal `max_tokens` and
