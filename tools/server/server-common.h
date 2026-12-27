@@ -197,6 +197,9 @@ private: // disallow accessing these members directly, risking out-of-sync
     // note(2): for M-RoPE, an image can occupy different number of pos; do not assume 1-to-1 mapping tokens <-> pos
     llama_tokens tokens;
 
+    // [salt] a request's cache_salt: no prefix is shared with tokens of another salt, 0 = none
+    uint64_t salt_ = 0;
+
     // for ex. with input of 5 text tokens and 2 images (each image occupies 3 tokens and 2 pos):
     //      [0] [1] [2] [3] [4] [img0] [img0] [img0] [img1] [img1] [img1]
     // idx  0   1   2   3   4   5      6      7      8      9      10
@@ -280,6 +283,9 @@ public:
     void set_token(llama_pos pos, llama_token id);
 
     size_t size() const { return tokens.size(); }
+
+    uint64_t salt() const { return salt_; }
+    void set_salt(uint64_t salt) { salt_ = salt; }
 
     bool empty() const { return tokens.empty(); }
 

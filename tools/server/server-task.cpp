@@ -518,6 +518,18 @@ std::vector<unsigned char> completion_token_output::str_to_bytes(const std::stri
 // server_task_result_cmpl_final
 //
 json server_task_result_cmpl_final::to_json() {
+    json res = to_json_any();
+    if (!prompt_logprobs.is_null()) {
+        if (res.is_object()) {
+            res["prompt_logprobs"] = prompt_logprobs;
+        } else if (res.is_array() && !res.empty() && res.back().is_object()) {
+            res.back()["prompt_logprobs"] = prompt_logprobs;
+        }
+    }
+    return res;
+}
+
+json server_task_result_cmpl_final::to_json_any() {
     GGML_ASSERT(is_updated && "update() must be called before to_json()");
     switch (res_type) {
         case TASK_RESPONSE_TYPE_NONE:

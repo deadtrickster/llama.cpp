@@ -439,6 +439,7 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
 namespace {
 
 constexpr uint32_t SERVER_TOKENS_STATE_VERSION = 1;
+constexpr uint32_t SERVER_TOKENS_STATE_SALT    = 0x544c4153; // "SALT": a trailer an older reader refuses
 
 uint32_t server_tokens_state_u32(size_t value) {
     if (value > std::numeric_limits<uint32_t>::max()) {
@@ -782,6 +783,11 @@ std::vector<char> server_tokens::serialize() const {
         writer.write_media_chunk(item.second.get());
     }
 
+    if (salt_ != 0) {
+        writer.write(SERVER_TOKENS_STATE_SALT);
+        writer.write(salt_);
+    }
+
     return writer.take();
 }
 
@@ -821,6 +827,13 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
             throw std::runtime_error("Cannot load media chunk from server tokens state");
         }
         result.map_idx_to_media[start_idx] = std::move(chunk);
+    }
+
+    if (reader.remaining() >= sizeof(uint32_t) + sizeof(uint64_t)) {
+        if (reader.read<uint32_t>() != SERVER_TOKENS_STATE_SALT) {
+            throw std::runtime_error("Trailing data in server tokens state");
+        }
+        result.salt_ = reader.read<uint64_t>();
     }
 
     if (reader.remaining() >= sizeof(llama_token)) {
@@ -902,6 +915,10 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
 }
 
 size_t server_tokens::get_common_prefix(const server_tokens & b) const {
+    if (salt_ != b.salt_) {
+        return 0;
+    }
+
     const size_t max_idx = std::min(tokens.size(), b.tokens.size());
 
     if (!has_mtmd) {
@@ -969,6 +986,12 @@ server_tokens::prompt_hash server_tokens::get_hash() const {
         const uint64_t fields[]   = { idx, mtmd_input_chunk_get_n_tokens(chunk.get()), id.size() };
         append(fields, sizeof(fields));
         append(id.data(), id.size());
+    }
+
+    // unsalted prompts hash as they always did, so their records keep their names
+    if (salt_ != 0) {
+        append(&SERVER_TOKENS_STATE_SALT, sizeof(SERVER_TOKENS_STATE_SALT));
+        append(&salt_, sizeof(salt_));
     }
 
     return hash_sha256(buf.data(), buf.size());
@@ -1189,6 +1212,7 @@ server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
+    res.salt_    = salt_;
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;

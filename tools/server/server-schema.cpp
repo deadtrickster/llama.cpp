@@ -2,6 +2,9 @@
 #include "llama.h"
 
 #include "json-schema-to-grammar.h"
+#include "hash/hash.h"
+
+#include <cstring>
 
 #include <unordered_set>
 
@@ -331,6 +334,36 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_handler([&](field_eval_context &, const json & data) {
             data.at("echo").get<bool>();
         }));
+
+    // [salt] off: the field is not read, as before
+    if (params_base.cache_salt) {
+        add((new field_json("cache_salt"))
+            ->set_desc("A string that keys the cached state of this prompt: no prefix is shared with a prompt of another salt or of none")
+            ->set_handler([&](field_eval_context & ctx, const json & data) {
+                const json & v = data.at("cache_salt");
+                if (v.is_null()) {
+                    return;
+                }
+                if (!v.is_string()) {
+                    throw std::invalid_argument("cache_salt must be a string");
+                }
+                const std::string salt = v.get<std::string>();
+                if (salt.empty()) {
+                    return;
+                }
+                const auto h = hash_sha256(salt.data(), salt.size());
+                uint64_t key = 0;
+                std::memcpy(&key, h.data(), sizeof(key));
+                ctx.params.cache_salt = key != 0 ? key : 1;
+            }));
+    }
+
+    // [prompt-logprobs] off: the field is not read, as before
+    if (params_base.prompt_logprobs_rows > 0) {
+        add((new field_num("prompt_logprobs", params.prompt_logprobs))
+            ->set_hard_limits(-1, 20)
+            ->set_desc("Return the log-probability of each prompt token this request computes (the last --prompt-logprobs-rows of them) and N alternatives; -1 = none"));
+    }
 
     //
     // Token-level fields (require vocab)
