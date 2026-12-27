@@ -36,6 +36,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
+#include "hash/hash.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -3432,6 +3433,168 @@ private:
         return tag + "-" + hex;
     }
 
+    // [boot-digest] the logits of fixed decode windows, hashed: 1..16 rows in one sequence, 2..16 over two and
+    // 17..32 over four, as verify rounds read them. Runs before any task, on sequences it empties again
+    void boot_digest(int32_t repeats) {
+        constexpr int32_t n_prefix = 64;
+        constexpr int32_t n_rows   = 16;
+
+        const int32_t n_seq = std::min<int32_t>(4, (int32_t) llama_n_seq_max(ctx_tgt));
+        llama_memory_t mem  = llama_get_memory(ctx_tgt);
+        if (mem == nullptr) {
+            SRV_WRN("%s", "boot digest: the context has no memory, skipped\n");
+            return;
+        }
+        for (int32_t s = 0; s < n_seq; s++) {
+            if (llama_memory_seq_pos_max(mem, s) >= 0) {
+                SRV_WRN("boot digest: sequence %d is not empty, skipped\n", s);
+                return;
+            }
+        }
+
+        static const char * text =
+            "The river turns west below the mill, and the old road follows it as far as the ferry. In winter the "
+            "keeper hangs a lantern on the gate, and the climbers who come down from the high path at noon stop "
+            "there to count the boats. Nobody remembers who built the bridge, only that it was rebuilt three times "
+            "after the spring floods, each time a little higher than before. 1, 2, 3, 5, 8, 13, 21, 34, 55, 89.";
+        llama_tokens toks = common_tokenize(vocab, text, false, false);
+        if (toks.empty()) {
+            SRV_WRN("%s", "boot digest: the text tokenized to nothing, skipped\n");
+            return;
+        }
+        const size_t n_text = toks.size();
+        while (toks.size() < (size_t) (n_prefix + 4 * 7 + n_rows * 2 + 4 * 5)) {
+            toks.insert(toks.end(), toks.begin(), toks.begin() + n_text);
+        }
+
+        struct digest_case {
+            int32_t rows[4] = { 0, 0, 0, 0 };
+        };
+        std::vector<digest_case> cases;
+        for (int32_t r = 1; r <= n_rows; r++) {
+            cases.push_back({ { r, 0, 0, 0 } });
+        }
+        if (n_seq >= 2) {
+            for (int32_t t = 2; t <= n_rows; t++) {
+                cases.push_back({ { t / 2, t - t / 2, 0, 0 } });
+            }
+        }
+        if (n_seq >= 4) {
+            for (int32_t t = n_rows + 1; t <= std::min<int32_t>(2 * n_rows, (int32_t) llama_n_batch(ctx_tgt)); t++) {
+                cases.push_back({ { t / 4, (t + 1) / 4, (t + 2) / 4, (t + 3) / 4 } });
+            }
+        }
+
+        const int32_t n_chunk = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx_tgt));
+        const auto prefill = [&](int32_t s) {
+            for (int32_t i0 = 0; i0 < n_prefix; i0 += n_chunk) {
+                common_batch b(ctx_tgt);
+                for (int32_t i = i0; i < std::min(n_prefix, i0 + n_chunk); i++) {
+                    b.add(toks[s * 7 + i], i, s, i == n_prefix - 1);
+                }
+                if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto clear = [&]() {
+            for (int32_t s = 0; s < n_seq; s++) {
+                llama_memory_seq_rm(mem, s, -1, -1);
+            }
+        };
+
+        for (int32_t s = 0; s < n_seq; s++) {
+            if (!prefill(s)) {
+                SRV_ERR("boot digest: the prefix of sequence %d failed to decode, skipped\n", s);
+                clear();
+                return;
+            }
+        }
+
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        std::vector<server_tokens::prompt_hash> first(cases.size());
+        std::vector<int32_t> differ(cases.size(), 0);
+        std::vector<uint8_t> row_digests;
+
+        for (int32_t rep = 0; rep < repeats; rep++) {
+            for (size_t ci = 0; ci < cases.size(); ci++) {
+                const auto & c = cases[ci];
+                // the last rows of each sequence give logits, as many as a verify round reads out of it
+                common_batch b(ctx_tgt);
+                int32_t n_out_left = std::max<int32_t>(1, params_base.n_outputs_max);
+                for (int32_t s = 0; s < 4; s++) {
+                    const int32_t n_out = std::min({ c.rows[s], std::max<int32_t>(1, params_base.n_outputs_max_per_seq), n_out_left });
+                    n_out_left -= n_out;
+                    for (int32_t j = 0; j < c.rows[s]; j++) {
+                        b.add(toks[n_prefix + s * 5 + j], n_prefix + j, s, j >= c.rows[s] - n_out);
+                    }
+                }
+                if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                    SRV_ERR("boot digest: window %d+%d+%d+%d failed to decode, stopped\n", c.rows[0], c.rows[1], c.rows[2], c.rows[3]);
+                    clear();
+                    return;
+                }
+                row_digests.clear();
+                for (int32_t i = 0; i < b.size(); i++) {
+                    if (!b.tokens[i].output) {
+                        continue;
+                    }
+                    const float * logits = llama_get_logits_ith(ctx_tgt, i);
+                    if (logits == nullptr) {
+                        SRV_ERR("%s", "boot digest: no logits for a window row, stopped\n");
+                        clear();
+                        return;
+                    }
+                    const auto d = hash_sha256(logits, (size_t) n_vocab * sizeof(float));
+                    row_digests.insert(row_digests.end(), d.begin(), d.end());
+                }
+                const auto d = hash_sha256(row_digests.data(), row_digests.size());
+                if (rep == 0) {
+                    first[ci] = d;
+                } else if (d != first[ci]) {
+                    differ[ci]++;
+                }
+                // a memory that cannot cut its tail (a recurrent state) is rebuilt from the prefix
+                for (int32_t s = 0; s < 4; s++) {
+                    if (c.rows[s] > 0 && !llama_memory_seq_rm(mem, s, n_prefix, -1)) {
+                        llama_memory_seq_rm(mem, s, -1, -1);
+                        if (!prefill(s)) {
+                            SRV_ERR("boot digest: the prefix of sequence %d failed to decode, stopped\n", s);
+                            clear();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        clear();
+
+        const auto hex = [](const server_tokens::prompt_hash & h, size_t n) {
+            std::string out;
+            for (size_t i = 0; i < n; i++) {
+                out += string_format("%02x", h[i]);
+            }
+            return out;
+        };
+        std::vector<uint8_t> all;
+        int32_t n_differ = 0;
+        for (size_t ci = 0; ci < cases.size(); ci++) {
+            const auto & c = cases[ci];
+            SRV_INF("boot digest: rows %d+%d+%d+%d logits %s repeats %d differ %d\n", c.rows[0], c.rows[1], c.rows[2],
+                    c.rows[3], hex(first[ci], first[ci].size()).c_str(), repeats, differ[ci]);
+            all.insert(all.end(), first[ci].begin(), first[ci].end());
+            n_differ += differ[ci];
+        }
+        const auto text_d = hash_sha256(toks.data(), toks.size() * sizeof(llama_token));
+        SRV_INF("boot digest: all %s over %d windows of %zu cases, text %s\n",
+                hex(hash_sha256(all.data(), all.size()), 32).c_str(), repeats * (int32_t) cases.size(), cases.size(),
+                hex(text_d, 8).c_str());
+        if (n_differ > 0) {
+            SRV_ERR("boot digest: %d repeats gave other bits than their first run: this build does not repeat itself\n", n_differ);
+        }
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -4302,6 +4465,10 @@ private:
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step, params_base.checkpoint_grid);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
+        }
+
+        if (params_base.boot_digest > 0 && !is_resume) {
+            boot_digest(params_base.boot_digest);
         }
 
         // propagate new defaults back to caller
