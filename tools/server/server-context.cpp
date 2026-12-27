@@ -7175,6 +7175,10 @@ private:
             s.move_mark = {};
             return true;
         }
+        // [move] staged: not a refusal, its landing completes it
+        if (seq_move_staged_pending(s)) {
+            return false;
+        }
         s.move_mark = pool_mark_now(seq_suspend_cost(s));
         n_pool_move_refused++;
         return false;
@@ -13722,9 +13726,13 @@ private:
             for (auto * sp : seq_mid_flight(/*resident_only*/ false)) {
                 server_sequence & s = *sp;
 
-                // [move] its record is being written so its cells can go: seated now it would only be suspended again
+                // [move] its record is being written so its cells can go: seated now it would only be suspended again.
+                // Once the record landed the move completes here, so a staged sequence never waits for pressure that
+                // has gone; one the move no longer applies to resumes where it is
                 if (!s.offloaded() && seq_move_staged_pending(s)) {
-                    continue;
+                    if (seq_move_to_disk_staged(s) < 0) {
+                        continue;
+                    }
                 }
 
                 // [backfill] a later arrival that left the pool does not come back while the head it overran still
