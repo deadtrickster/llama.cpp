@@ -550,7 +550,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
 
     ggml_cuda_set_device(p->devices[0]);
-    if (cudaMemset(p->arrival.dev, 0, arrival_bytes) != cudaSuccess) {
+    // the ring is read by kernels on non-blocking streams, which do not wait for the legacy stream's memset
+    if (cudaMemset(p->arrival.dev, 0, arrival_bytes) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         GGML_LOG_ERROR("%s: cudaMemset for arrival ring failed (%zu bytes)\n",
                        __func__, arrival_bytes);
         ggml_cuda_ar_pipeline_free(p);
