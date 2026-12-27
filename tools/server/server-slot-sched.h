@@ -1280,13 +1280,13 @@ struct server_prompt_cache {
     void begin_group_read(const server_prompt_cache_state & state, const std::vector<cache_group_id> & ids,
             cache_pack_store::stream & out, bool reserve = false);
 
-    // [l2-reserve] one ring's buffers made when the store opens, sized from LLAMA_SERVER_L2_RING and
-    // LLAMA_SERVER_L2_RESERVE_SLOT_MIB, outside the shared pool's cap. Only install_groups() reads through it: it
-    // runs on the loop thread and blocks it, so it may not wait on buffers other installs hold, and it never runs
-    // twice at once (asserted)
+    // [l2-reserve] one buffer of LLAMA_SERVER_L2_RESERVE_MIB made when the store opens, outside the shared pool's
+    // cap. Only install_groups() reads through it, one group at a time: it runs on the loop thread and blocks it, so
+    // it may not wait on buffers other installs hold, and it never runs twice at once (asserted)
     std::unique_ptr<cache_buf_pool> reserve_pool;
     bool                            reserve_busy = false;
     std::atomic<uint64_t>           reserve_uses{0};
+    std::atomic<uint64_t>           n_reserve_oversize{0}; // blocking installs rolled back: a group past the reserve
     size_t                          reserve_slot = 0;
 
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.

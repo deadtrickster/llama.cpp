@@ -1557,7 +1557,8 @@ static void test_buf_pool(const std::string & dir) {
 
         const uint64_t warm = pool.stats().n_alloc;
 
-        CHECK(warm > 0 && warm <= ring + 1, "the first stream allocated %llu buffers for a ring of %zu",
+        // a slot per ring place, and one more for the short last group: a slot trades its buffer on a size-class change
+        CHECK(warm > 0 && warm <= ring + 2, "the first stream allocated %llu buffers for a ring of %zu",
               (unsigned long long) warm, ring);
 
         for (int pass = 0; pass < 4; ++pass) {
@@ -1673,6 +1674,176 @@ static void test_buf_pool(const std::string & dir) {
 }
 
 //
+// [l2-ring] the ring is bounded in bytes, not groups: a stream holds at most its ring's bytes plus the one group the
+// caller waits for, a group larger than the ring is read alone, a stream under a full cap gives back what its free
+// slots kept instead of waiting on itself, and a one-buffer reserve reads one group at a time and refuses a group
+// larger than its buffer
+//
+static void drain_into(cache_pack_store & store, const std::vector<cache_group_id> & ids,
+                       const std::vector<std::vector<uint8_t>> & expect, size_t ring, cache_buf_pool * pool,
+                       bool no_wait, size_t ring_bytes, size_t & n_out, std::string & why) {
+    cache_pack_store::stream s;
+
+    n_out = 0;
+    why.clear();
+
+    if (!s.begin(store, ids, ring, pool, no_wait, ring_bytes)) {
+        why = "the stream did not start";
+        return;
+    }
+
+    for (;;) {
+        size_t           i = 0;
+        cache_group_view buf;
+
+        if (!s.next(i, buf, why)) {
+            break;
+        }
+
+        const bool same = i == n_out && i < expect.size() && buf.size() == expect[i].size() &&
+                          memcmp(buf.data(), expect[i].data(), buf.size()) == 0;
+
+        CHECK(same, "group %zu (turn %zu) is not the bytes that were written", i, n_out);
+        n_out++;
+    }
+}
+
+static void test_ring_bytes(const std::string & dir) {
+    SECTION("the restore ring is bounded in bytes");
+
+    cache_pack_store store(dir, MODEL, WINDOW);
+
+    std::string err;
+
+    if (!store.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    const size_t N     = 16;
+    const size_t GROUP = 70000;
+    const size_t BIG   = 300000;
+
+    std::vector<cache_group_id>       ids;
+    std::vector<std::vector<uint8_t>> expect;
+
+    for (size_t i = 0; i < N; ++i) {
+        // one group past the ring and past the reserve, as an image window written before rows were capped
+        const auto payload = make_payload((llama_pos) i * WINDOW, 31, i == N / 2 ? BIG : GROUP);
+
+        cache_group_append res;
+
+        if (!store.append(make_key((llama_pos) i * WINDOW), payload.data(), payload.size(), res, err)) {
+            CHECK(false, "append %zu: %s", i, err.c_str());
+            return;
+        }
+
+        ids.push_back(res.id);
+        expect.push_back(payload);
+    }
+
+    const size_t c_group = cache_buf_pool::size_class(GROUP);
+    const size_t c_big   = cache_buf_pool::size_class(BIG);
+
+    // bytes in flight: a ring of 8 places but the bytes of two groups
+    {
+        cache_buf_pool pool(64u << 20);
+        pool.set_max_out_bytes(0);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, ids, expect, 8, &pool, false, 2 * c_group, n_out, why);
+
+        CHECK(why.empty() && n_out == N, "a byte-bounded stream handed out %zu of %zu: %s", n_out, N, why.c_str());
+        CHECK(pool.stats().peak_out <= 2 * c_group + c_big,
+              "a stream with a ring of %zu bytes held %zu at once", 2 * c_group, pool.stats().peak_out);
+        CHECK(pool.stats().bytes_out == 0, "a finished stream holds %zu bytes", pool.stats().bytes_out);
+    }
+
+    // a ring smaller than every group: each is read alone, and none is kept past it
+    {
+        cache_buf_pool pool(64u << 20);
+        pool.set_max_out_bytes(0);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, ids, expect, 8, &pool, false, 1, n_out, why);
+
+        CHECK(why.empty() && n_out == N, "a one-byte ring handed out %zu of %zu: %s", n_out, N, why.c_str());
+        CHECK(pool.stats().peak_out <= c_big, "a one-byte ring held %zu bytes at once, one group is %zu",
+              pool.stats().peak_out, c_big);
+    }
+
+    // the readers' cap holds two groups and the ring would take eight: the slots' kept buffers go back to the pool
+    // when a later group is told not-now, so the stream finishes instead of waiting on its own bytes
+    {
+        cache_buf_pool pool(64u << 20);
+        pool.set_max_out_bytes(c_big + c_group);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        const int64_t t0 = test_now_us();
+
+        drain_into(store, ids, expect, 8, &pool, false, 64u << 20, n_out, why);
+
+        CHECK(why.empty() && n_out == N, "a stream under a two-group cap handed out %zu of %zu: %s", n_out, N,
+              why.c_str());
+        CHECK(test_now_us() - t0 < 10 * 1000 * 1000, "a stream under a two-group cap took %lld ms",
+              (long long) ((test_now_us() - t0) / 1000));
+        CHECK(pool.stats().peak_out <= c_big + c_group, "the cap of %zu was passed: %zu", c_big + c_group,
+              pool.stats().peak_out);
+    }
+
+    // a group larger than the whole cap fails the stream; waiting could never make room for it
+    {
+        cache_buf_pool pool(64u << 20);
+        pool.set_max_out_bytes(c_group);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, ids, expect, 8, &pool, false, 64u << 20, n_out, why);
+
+        CHECK(n_out == N / 2, "a stream stopped at the group past the cap after %zu groups, expected %zu", n_out, N / 2);
+        CHECK(why.find("larger than the readers' cap") != std::string::npos, "the failure did not name the cap: %s",
+              why.c_str());
+        CHECK(pool.stats().bytes_out == 0, "a failed stream holds %zu bytes", pool.stats().bytes_out);
+    }
+
+    // the reserve: one buffer made up front, nothing allocated later, one group at a time
+    {
+        std::vector<cache_group_id>       small_ids(ids.begin(), ids.begin() + N / 2);
+        std::vector<std::vector<uint8_t>> small_expect(expect.begin(), expect.begin() + N / 2);
+
+        cache_buf_pool reserve(1, c_group);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, small_ids, small_expect, 8, &reserve, true, reserve.max_idle_bytes(), n_out, why);
+
+        CHECK(why.empty() && n_out == N / 2, "the reserve handed out %zu of %zu: %s", n_out, N / 2, why.c_str());
+        CHECK(reserve.stats().n_alloc == 1, "the reserve allocated %llu buffers, made 1",
+              (unsigned long long) reserve.stats().n_alloc);
+
+        // and a group larger than its buffer is refused at that group, nothing allocated for it
+        drain_into(store, ids, expect, 8, &reserve, true, reserve.max_idle_bytes(), n_out, why);
+
+        CHECK(n_out == N / 2, "the reserve stopped after %zu groups, expected %zu", n_out, N / 2);
+        CHECK(why.find("reserve has no buffer") != std::string::npos, "the refusal did not name the reserve: %s",
+              why.c_str());
+        CHECK(reserve.stats().n_alloc == 1 && reserve.stats().bytes_out == 0,
+              "the reserve allocated %llu or kept %zu bytes out", (unsigned long long) reserve.stats().n_alloc,
+              reserve.stats().bytes_out);
+    }
+
+    printf("\n");
+}
+
+//
 // a group a write has promised and not landed yet is not missing. The checkpoint selection asks this before it names
 // a state or writes it again, and asking exists() there wrote a state a second time and left one the store was about
 // to hold out of the record's list
@@ -1734,6 +1905,7 @@ int main(void) {
     { test_dir d("stream");  test_dir e("stream-b"); test_read_stream(d.str(), e.str()); }
     { test_dir d("pinned");  test_exists_or_pinned(d.str()); }
     { test_dir d("bufpool"); test_buf_pool(d.str()); }
+    { test_dir d("ringbytes"); test_ring_bytes(d.str()); }
     { test_read_direct_range(); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);

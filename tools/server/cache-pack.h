@@ -112,9 +112,14 @@ public:
     // the process's pool, capped by LLAMA_SERVER_L2_BUF_POOL_MIB. Never destroyed: a store may free into it at exit
     static cache_buf_pool & shared();
 
+    // [l2-ring] the bytes one restore ring may hold in flight (LLAMA_SERVER_L2_RING_MIB, default 64). The readers'
+    // cap is a whole number of these (LLAMA_SERVER_L2_RINGS, default 8) unless LLAMA_SERVER_L2_BUF_OUT_MIB names it
+    static size_t ring_bytes();
+
     // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed, or "not
-    // now" (`*not_now` set) when a fresh allocation would take the bytes readers hold past LLAMA_SERVER_L2_BUF_OUT_MIB:
-    // the caller waits, yields or skips, nothing is allocated past the cap. An idle buffer is reused either way
+    // now" (`*not_now` set) when a fresh allocation would take the bytes readers hold past the readers' cap: the
+    // caller waits, yields or skips, nothing is allocated past the cap. An idle buffer is reused either way. A
+    // request larger than the whole cap is a failure, not "not now": no give_back could ever make room for it
     uint8_t * acquire(size_t cap, size_t & got, bool * not_now = nullptr);
     // wait up to `ms` for a give_back; false when none came
     bool      wait_give_back(int64_t ms);
@@ -138,6 +143,9 @@ public:
     counters stats() const;
     size_t   max_idle_bytes() const { return max_idle_; }
     size_t   max_out_bytes() const { return max_out_; }
+    bool     fixed() const { return fixed_; }
+    // the readers' cap in bytes, 0 = none: for tests, which cannot set it per pool through the environment
+    void     set_max_out_bytes(size_t n) { std::lock_guard<std::mutex> lk(mtx_); max_out_ = n; }
 
 private:
     struct item {
@@ -359,12 +367,15 @@ public:
         stream(const stream &) = delete;
         stream & operator=(const stream &) = delete;
 
-        // start reading `ids` out of `store`, `ring` groups in flight. False when there is nothing to read: no ids,
-        // or every one of them names no rows. The store must outlive the stream
+        // start reading `ids` out of `store`: at most `ring` groups and `ring_bytes` of buffers in flight (0: the
+        // pool's ring_bytes()), and always the group the caller waits for, however large. False when there is
+        // nothing to read: no ids, or every one of them names no rows. The store must outlive the stream
         // `pool`: where the ring takes its buffers instead of the store's. `no_wait`: a slot told not-now fails the
         // stream instead of waiting for a buffer to come back (a caller that holds the loop cannot wait on others)
+        // Buffers are taken in group order, so a stream waiting for its first group's buffer holds none: a stream
+        // takes memory only once its first group fits, and cannot wait on its own later groups
         bool begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring,
-                   cache_buf_pool * pool = nullptr, bool no_wait = false);
+                   cache_buf_pool * pool = nullptr, bool no_wait = false, size_t ring_bytes = 0);
 
         // the next group in the order the ids were given: `i` is its index among them. False when the stream is
         // finished or failed, and then `err` says which. The bytes stay the stream's: `buf` is valid until the next
@@ -382,11 +393,14 @@ public:
 
         size_t n_devices() const { return n_dev_; }
         bool   started()   const { return started_; }
+        // the largest group this stream reads, in bytes as read (ALIGN rounded)
+        size_t max_group_bytes() const { return max_group_; }
 
     private:
         struct slot {
             cache_group_bytes buf;
-            int                state = 0; // 0 free, 1 being read, 2 ready
+            size_t            bytes = 0; // buf.capacity(), kept under mtx_ for the ring's byte count
+            int               state = 0; // 0 free, 1 being read, 2 ready
         };
 
         struct job {
@@ -400,12 +414,18 @@ public:
         void release_held();
         // every slot's buffer back to the pool, once no worker can touch them
         void drop_bufs();
+        // whether a buffer of `cap` serves a group of `need` without a size-class change
+        bool buf_fits(size_t cap, size_t need) const;
+        // under mtx_: the buffers free slots kept for later groups go back to the pool. A slot told not-now
+        // calls this first, so a stream never waits on bytes it holds itself
+        size_t drop_kept_locked(size_t except);
 
         cache_buf_pool *           pool_ = nullptr;
         bool                       no_wait_ = false;
         bool                       held_      = false;
         size_t                     held_slot_ = 0;
         std::vector<located_group> want_;
+        std::vector<size_t>        need_; // per group: the bytes its read asks for (ALIGN rounded)
         std::vector<job>           jobs_;
         std::vector<slot>          slots_;
         std::vector<std::thread>   threads_;
@@ -414,6 +434,10 @@ public:
         std::string                err_;
         size_t                     turn_      = 0; // the next group the caller takes
         size_t                     delivered_ = 0; // how many the caller has taken back: what frees a slot
+        size_t                     admitted_  = 0; // the next group allowed to take a buffer: they go in order
+        size_t                     ring_bytes_ = 0;
+        size_t                     held_bytes_ = 0; // what the slots' buffers hold, under mtx_
+        size_t                     max_group_ = 0;
         size_t                     n_dev_     = 0;
         size_t                     n_jobs_    = 0;
         bool                       started_   = false;

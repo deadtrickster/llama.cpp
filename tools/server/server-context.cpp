@@ -12562,10 +12562,11 @@ private:
                 const auto bp = cache_buf_pool::shared().stats();
                 if (prompt_cache && prompt_cache->reserve_pool) {
                     const auto rp = prompt_cache->reserve_pool->stats();
-                    SRV_INF("[mem] l2 reserve ring: %zu MiB, %zu MiB in use, %llu blocking installs, %llu not now\n",
+                    SRV_INF("[mem] l2 reserve: %zu MiB, %zu MiB in use, %llu blocking installs, %llu not now, %llu groups past it\n",
                             prompt_cache->reserve_pool->max_idle_bytes() >> 20, rp.bytes_out >> 20,
                             (unsigned long long) prompt_cache->reserve_uses.load(std::memory_order_relaxed),
-                            (unsigned long long) rp.n_not_now);
+                            (unsigned long long) rp.n_not_now,
+                            (unsigned long long) prompt_cache->n_reserve_oversize.load(std::memory_order_relaxed));
                 }
                 if (bp.n_alloc > 0) {
                     SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB (peak %zu of a %zu MiB cap, %llu not now) | allocs %llu, reuses %llu, frees %llu\n",

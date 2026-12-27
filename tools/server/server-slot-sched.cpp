@@ -4256,19 +4256,20 @@ bool server_prompt_cache::open_packs(std::string & err) {
 
     SRV_INF(" - L2: %s\n", packs->summary().c_str());
 
-    // [l2-reserve] the ring the blocking installs read through, made now and never grown
+    // [l2-reserve] the buffer the blocking installs read through, one group at a time, made now and never grown.
+    // Its size is one whole row group of the grouped format, so a larger group is the only thing it refuses
     {
-        size_t ring = 8;
-        if (const char * env = std::getenv("LLAMA_SERVER_L2_RING")) {
-            ring = (size_t) std::max(1, std::atoi(env));
+        size_t mib = 8;
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_RESERVE_MIB")) {
+            mib = (size_t) std::max(1, std::atoi(env));
         }
-        size_t slot_mib = 16;
-        if (const char * env = std::getenv("LLAMA_SERVER_L2_RESERVE_SLOT_MIB")) {
-            slot_mib = (size_t) std::max(1, std::atoi(env));
+        reserve_slot = mib << 20;
+        // test hook: in bytes, so a test model's groups can be larger than the reserve
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_RESERVE_BYTES"); env != nullptr && *env != '\0') {
+            reserve_slot = (size_t) std::max(1LL, std::atoll(env));
         }
-        reserve_slot = slot_mib << 20;
-        reserve_pool = std::make_unique<cache_buf_pool>(ring, reserve_slot);
-        SRV_INF(" - L2: reserve ring for the blocking installs: %zu buffers of %zu MiB\n", ring, slot_mib);
+        reserve_pool = std::make_unique<cache_buf_pool>(1, reserve_slot);
+        SRV_INF(" - L2: reserve for the blocking installs: one buffer of %zu KiB\n", reserve_pool->max_idle_bytes() >> 10);
     }
 
     return true;
@@ -7173,7 +7174,7 @@ void server_prompt_cache::begin_group_read(const server_prompt_cache_state & sta
     }
 
     if (reserve && reserve_pool != nullptr) {
-        out.begin(*rows, ids, ring, reserve_pool.get(), /*no_wait =*/ true);
+        out.begin(*rows, ids, ring, reserve_pool.get(), /*no_wait =*/ true, reserve_pool->max_idle_bytes());
         return;
     }
 
@@ -7806,6 +7807,23 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         pre = nullptr;
         pre_own = std::make_unique<cache_pack_store::stream>();
         begin_group_read(*it, it->groups, *pre_own, /*reserve =*/ true);
+        if (reserve_pool != nullptr && pre_own->started() &&
+                pre_own->max_group_bytes() > reserve_pool->max_idle_bytes()) {
+            // TODO(l2-group-rows): groups written before rows were capped per group can be larger than the
+            // reserve; the blocking path rolls them back and the prompt is processed in full. Record: hands-off
+            // fleet/windows/2026-12-24/results-darwin-leti-gate.md, section "Second owner: L2 restore read buffers"
+            SRV_WRN(" - L2: cannot restore %d tokens on the blocking path: a row group of %zu MiB is larger than "
+                    "the %zu MiB reserve - the prompt will be processed in full\n",
+                    (int) it->prompt.n_tokens(), pre_own->max_group_bytes() >> 20,
+                    reserve_pool->max_idle_bytes() >> 20);
+            pre_own->cancel();
+            n_reserve_oversize.fetch_add(1, std::memory_order_relaxed);
+            llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+            if (ctx_dft != nullptr) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            }
+            return false;
+        }
         if (pre_own->started()) {
             pre = pre_own.get();
         }
