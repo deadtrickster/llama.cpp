@@ -11,11 +11,14 @@
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1302,6 +1305,181 @@ struct case_attn_chunk : ctx_test {
     }
 };
 
+// LLAMA_DSV4_IDX_CAND_ONLY=1: byte-equal logits below and past the depth where candidates leave blocks out, over
+// streams, a short stream (-inf picks), gap ubatches, chunks and the index shard. Needs 256 candidate rows and top-k
+// 64 (see tests/CMakeLists.txt). Sets the variables, so run it on its own.
+struct case_idx_cand_only : ctx_test {
+    const char * name() const override { return "idx_cand_only"; }
+
+    const char * description() const override {
+        return "DeepSeek V4.1 candidate-only indexer scores: byte-equal logits, fewer scored rows";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    struct env_scope {
+        const char * name;
+        env_scope(const char * name, const char * v) : name(name) { if (v) { setenv(name, v, 1); } else { unsetenv(name); } }
+        ~env_scope() { unsetenv(name); }
+    };
+
+    struct counts {
+        int64_t full = 0; // indexer nodes over every compressed row
+        int64_t cand = 0; // indexer nodes over the candidate rows
+    };
+    using layer_counts = std::map<std::string, counts>; // by node name, one per layer
+
+    // counts evaluated indexer nodes per layer; asks for no data, so the splits stay as without a callback
+    static bool count_scores(ggml_tensor * t, bool ask, void * user_data) {
+        if (ask && t->op == GGML_OP_LIGHTNING_INDEXER) {
+            counts & c = (*(layer_counts *) user_data)[t->name];
+            ++(t->src[4] ? c.cand : c.full);
+        }
+        return !ask;
+    }
+
+    struct shape {
+        const char * label;
+        uint32_t     n_seq_max;
+        uint32_t     n_ubatch;
+        const char * gap_split;
+        const char * attn_chunk;
+        const char * shard;
+        bool         short_seq; // the second sequence sees fewer rows than top-k: its picks include -inf rows
+    };
+
+    // prefill each sequence in ubatches (the first ones below the threshold), then verify-like steps of 3 rows
+    static bool run_shape(model_run & mr, const shape & sh, bool on, bool count, std::vector<float> & logits, layer_counts & n) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        env_scope e_on("LLAMA_DSV4_IDX_CAND_ONLY", on ? "1" : "0");
+        env_scope e_gap("LLAMA_DSV4_GAP_SPLIT", sh.gap_split);
+        env_scope e_chunk("LLAMA_DSV4_ATTN_CHUNK", sh.attn_chunk);
+        env_scope e_shard("LLAMA_DSV4_INDEX_TP_SHARD", sh.shard);
+
+        common_params p = mr.params;
+        p.cb_eval           = count ? count_scores : nullptr;
+        p.cb_eval_user_data = count ? &n : nullptr;
+
+        ctx_opts opts;
+        opts.n_ctx     = 1024*sh.n_seq_max;
+        opts.n_batch   = 4096;
+        opts.n_ubatch  = sh.n_ubatch;
+        opts.n_seq_max = sh.n_seq_max;
+        opts.fill      = mr.fill;
+
+        auto ctx = make_ctx(mr.model, p, opts);
+        if (!ctx) {
+            return false;
+        }
+
+        const auto collect = [&](int32_t n_out) {
+            for (int32_t j = 0; j < n_out; ++j) {
+                const float * l = llama_get_logits_ith(ctx.get(), j);
+                if (!l) {
+                    return false;
+                }
+                logits.insert(logits.end(), l, l + n_vocab);
+            }
+            return true;
+        };
+
+        std::vector<llama_pos> pos(sh.n_seq_max);
+        {
+            common_batch batch(ctx.get());
+            for (llama_seq_id s = 0; s < (llama_seq_id) sh.n_seq_max; ++s) {
+                for (; pos[s] < (sh.short_seq && s == 1 ? 20 : 600 + 40*s); ++pos[s]) {
+                    batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                }
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !collect(batch.size())) {
+                return false;
+            }
+        }
+
+        // with a gap split the middle sequence idles: the running ids have a hole
+        std::vector<llama_seq_id> run_ids;
+        for (llama_seq_id s = 0; s < (llama_seq_id) sh.n_seq_max; ++s) {
+            if (!(sh.gap_split && sh.n_seq_max > 2 && s == 1)) {
+                run_ids.push_back(s);
+            }
+        }
+        for (int step = 0; step < 4; ++step) {
+            common_batch batch(ctx.get());
+            for (const llama_seq_id s : run_ids) {
+                for (int i = 0; i < 3; ++i, ++pos[s]) {
+                    batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                }
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !collect(batch.size())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    case_result run(model_run & mr) const override {
+        const shape shapes[] = {
+            { "one stream",    1,  64, nullptr, nullptr, nullptr, false },
+            { "two streams",   2,  64, nullptr, nullptr, nullptr, false },
+            { "short stream",  2,  64, nullptr, nullptr, nullptr, true  },
+            { "gap ubatches",  4, 128, "16",    nullptr, nullptr, false },
+            { "query chunks",  2, 128, nullptr, "16",    nullptr, false },
+            { "index shard",   2, 128, nullptr, "16",    "8",     false },
+        };
+        // -inf picks equal only where top-k keeps the lowest column of a tie: the CPU (also behind RPC), not the short
+        // rows of CUDA's bitonic route
+        bool gpu = false;
+        for (const char * reg : { "CUDA", "ROCm", "MUSA" }) {
+            gpu |= mr.params.n_gpu_layers != 0 && ggml_backend_reg_by_name(reg) != nullptr;
+        }
+        for (const auto & sh : shapes) {
+            if (sh.short_seq && gpu) {
+                TLOG_INF("%s: %s: skipped on a GPU\n", __func__, sh.label);
+                continue;
+            }
+            std::vector<float> logits[4];
+            layer_counts n[4];
+            for (int arm = 0; arm < 4; ++arm) {
+                CTX_REQUIRE(run_shape(mr, sh, arm & 1, arm & 2, logits[arm], n[arm]), std::string("decode failed: ") + sh.label);
+            }
+            // a consumer layer scores the candidate rows past the threshold and every row below it
+            int64_t n_cand_off = 0;
+            int n_cand_layers  = 0;
+            int n_both_layers  = 0;
+            std::string per_layer;
+            for (const auto & [name, c] : n[3]) {
+                const counts off = n[2].count(name) ? n[2].at(name) : counts();
+                n_cand_off    += off.cand;
+                n_cand_layers += c.cand > 0;
+                n_both_layers += c.cand > 0 && c.full > 0 && c.full + c.cand == off.full;
+                per_layer += " " + name + " " + std::to_string(off.full) + "/" + std::to_string(c.full) + "+" + std::to_string(c.cand);
+            }
+            TLOG_INF("%s: %s: %zu logits, indexer nodes off/on full+cand:%s\n", __func__, sh.label, logits[0].size(),
+                    per_layer.c_str());
+            int bad_arm = 0;
+            for (int arm = 1; arm < 4; ++arm) {
+                CTX_REQUIRE(logits[arm].size() == logits[0].size(), std::string("different logit counts: ") + sh.label);
+                if (std::memcmp(logits[arm].data(), logits[0].data(), logits[0].size()*sizeof(float)) != 0) {
+                    const logits_diff diff = compare_logits(logits[0].data(), logits[arm].data(), logits[0].size());
+                    TLOG_ERR("%s: %s, arm %d (cand-only %d, counted %d): max diff %g, nmse %g\n", __func__, sh.label, arm,
+                            arm & 1, (arm & 2) != 0, diff.diff_max, diff.nmse());
+                    bad_arm = bad_arm ? bad_arm : arm;
+                }
+            }
+            CTX_REQUIRE(bad_arm == 0, std::string("candidate-only scores changed the logits: ") + sh.label + ", arm " + std::to_string(bad_arm));
+            CTX_REQUIRE(n_cand_off == 0, std::string("candidate scores with the flag off: ") + sh.label);
+            CTX_REQUIRE(n_cand_layers > 0, std::string("candidate-only scores never ran: ") + sh.label);
+            CTX_REQUIRE(n_both_layers == n_cand_layers, std::string("no ubatch below the threshold: ") + sh.label);
+        }
+
+        return case_result::pass();
+    }
+};
+
 // the row store's round trip: read a position window's rows, write them into a sequence that already holds other
 // rows, generate, compare. A span carries no recurrent state (a hybrid needs its PARTIAL_ONLY state alongside),
 // arrival order must not matter, and a window's bytes must not depend on how the pool placed the rows.
@@ -1618,6 +1796,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_skipped_rows>());
     cases.push_back(std::make_unique<case_attn_chunk>());
     cases.push_back(std::make_unique<case_seq_gap>());
+    cases.push_back(std::make_unique<case_idx_cand_only>());
     cases.push_back(std::make_unique<case_keep_per_seq>());
     cases.push_back(std::make_unique<case_engram_ahead>());
 

@@ -13,6 +13,7 @@
 // ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
 // LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
 // LLAMA_DSV4_GATHER_ROWS: most query rows per stream for the gather path (default 32, 0 = one row per stream or one stream)
+// LLAMA_DSV4_IDX_CAND_ONLY=1: layers after the candidate source score only the candidate rows (default off)
 
 static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
 
@@ -869,6 +870,35 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             const int64_t n_blk    = pick_blk || use_blk ? (n_comp + bs - 1)/bs : 0;
             GGML_ASSERT(!pick_blk || cand_pin->ne[0] == n_blk);
             GGML_ASSERT(!use_blk  || cand_n_comp == n_comp);
+            const int64_t k_idx    = std::min<int64_t>(n_comp, hparams.indexer_top_k);
+
+            // [idx-cand-only] score the candidate blocks' rows alone, then top-k over them: the rows are listed in
+            // ascending order and top-k keeps the lowest column of a tie, so the picks are the masked full-depth ones.
+            // Only past the depth where the candidates are every block: CUDA's short top-k rows have no such tie rule
+            const bool cand_only = idx_cand_only && use_blk && fused_idx && cand_sel->ne[0] < n_blk &&
+                k_idx <= cand_sel->ne[0]*bs && (bs & (bs - 1)) == 0 && n_comp + bs < (INT64_C(1) << 24);
+            if (cand_only && !cand_blk) {
+                const int64_t k_b = cand_sel->ne[0];
+                const int64_t n_r = cand_sel->ne[1]*cand_sel->ne[2]*cand_sel->ne[3];
+                ggml_tensor * blk = ggml_reshape_2d(ctx0, ggml_is_contiguous(cand_sel) ? cand_sel : ggml_cont(ctx0, cand_sel), k_b, n_r);
+                ggml_tensor * ord = ggml_argsort(ctx0, ggml_cast(ctx0, blk, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+                cand_blk = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, blk, 1, k_b, n_r), ord);
+                cand_blk = ggml_reshape_4d(ctx0, cand_blk, k_b, cand_sel->ne[1], 1, cand_sel->ne[3]);
+                cb(cand_blk, "cand_blk_sorted", il);
+            }
+            // positions in the candidate rows -> compressed rows: block cand_blk[p/bs], row p%bs in it (exact in F32)
+            const auto cand_map = [&](ggml_tensor * pos) {
+                const int64_t kk  = pos->ne[0];
+                const int64_t n_r = pos->ne[1]*pos->ne[2]*pos->ne[3];
+                ggml_tensor * pf  = pos->type == GGML_TYPE_F32 ? pos : ggml_cast(ctx0, pos, GGML_TYPE_F32);
+                ggml_tensor * bi  = ggml_floor(ctx0, ggml_scale(ctx0, pf, 1.0f/(float) bs));
+                ggml_tensor * off = ggml_sub(ctx0, pf, ggml_scale(ctx0, bi, (float) bs));
+                ggml_tensor * b   = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cand_blk, 1, cand_blk->ne[0], n_r),
+                        ggml_reshape_2d(ctx0, ggml_cast(ctx0, bi, GGML_TYPE_I32), kk, n_r));
+                ggml_tensor * row = ggml_add(ctx0, ggml_scale(ctx0, ggml_cast(ctx0, b, GGML_TYPE_F32), (float) bs),
+                        ggml_reshape_3d(ctx0, off, 1, kk, n_r));
+                return ggml_reshape_4d(ctx0, ggml_cast(ctx0, row, GGML_TYPE_I32), kk, pos->ne[1], 1, pos->ne[3]);
+            };
 
             ggml_tensor * ik_p = fused_idx ? nullptr : ggml_permute(ctx0, ik, 0, 2, 1, 3);
             std::vector<ggml_tensor *> parts_top_k;
@@ -884,7 +914,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 const char * v = getenv("LLAMA_DSV4_SHARD_SINGLE");
                 return v != nullptr && atoi(v) != 0;
             }();
-            const bool shard = index_tp_shard > 0 && !chunks.empty() && (!use_blk || n_blk*bs == n_comp) && !is_input(kq_mask_c) &&
+            const bool shard = index_tp_shard > 0 && !chunks.empty() && (!use_blk || cand_only || n_blk*bs == n_comp) && !is_input(kq_mask_c) &&
                 (!shard_single || n_stream == 1) &&
                 std::all_of(chunks.begin(), chunks.end(), [&](const attn_chunk_t & c) { return c.nc >= index_tp_shard; });
             const auto sh = [&](ggml_tensor * t, int axis) {
@@ -905,7 +935,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 const auto zeros = [&](int64_t ne0) {
                     return ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, ne0, n_tok, 1, n_stream), 0.0f);
                 };
-                z_top_k = zeros(std::min<int64_t>(n_comp, hparams.indexer_top_k));
+                z_top_k = zeros(k_idx);
                 cb(z_top_k, "idx_top_k_gather", il);
                 if (pick_blk) {
                     z_sel = zeros(std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk));
@@ -935,7 +965,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
                 ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, 1, iq->nb[1], iq->nb[2], iq->nb[2]*nc, c.s*iq->nb[3] + c.t0*iq->nb[2]);
                 ggml_tensor * iks = ggml_view_4d(ctx0, ik, ik->ne[0], ik->ne[1], ik->ne[2], 1, ik->nb[1], ik->nb[2], ik->nb[3], c.s*ik->nb[3]);
-                ggml_tensor * score = ggml_lightning_indexer(ctx0, sh(iqc, 2), iks, sh(rows(iw), 1), sh(input_rows(kq_mask_c, c), 1));
+                ggml_tensor * score = cand_only ?
+                    ggml_lightning_indexer_ids(ctx0, sh(iqc, 2), iks, sh(rows(iw), 1), sh(input_rows(kq_mask_c, c), 1), sh(rows(cand_blk), 1), (int) bs) :
+                    ggml_lightning_indexer(ctx0, sh(iqc, 2), iks, sh(rows(iw), 1), sh(input_rows(kq_mask_c, c), 1));
                 cb(score, "idx_score", il);
 
                 if (pick_blk) {
@@ -950,7 +982,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     if (shard) {
                         put(z_sel, parts_sel.back(), c, last_sel);
                     }
-                } else if (use_blk) {
+                } else if (use_blk && !cand_only) {
                     ggml_tensor * bsel = sh(rows(cand_sel), 1);
                     const int64_t k_b = bsel->ne[0];
                     ggml_tensor * zeros = shard ? sh(filled(k_b, nc, 0.0f), 1) : filled(1, k_b*nc, 0.0f);
@@ -975,7 +1007,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     }
                 }
 
-                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+                parts_top_k.push_back(ggml_top_k(ctx0, score, k_idx));
                 if (shard) {
                     put(z_top_k, parts_top_k.back(), c, last_top_k);
                 }
@@ -992,7 +1024,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 };
                 ggml_tensor * score = nullptr;
                 if (fused_idx) {
-                    score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_c);
+                    score = cand_only ? ggml_lightning_indexer_ids(ctx0, iq, ik, iw, kq_mask_c, cand_blk, (int) bs) :
+                        ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_c);
                 } else {
                     ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
 
@@ -1015,7 +1048,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
                     cb(bmax, "cand_block_score", il);
                     parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
-                } else if (use_blk) {
+                } else if (use_blk && !cand_only) {
                     // own scores, restricted to the source's candidate blocks: 0 inside them, -inf elsewhere
                     ggml_tensor * bsel = ggml_cont(ctx0, rows(cand_sel));
                     const int64_t k_b = bsel->ne[0];
@@ -1040,7 +1073,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     }
                 }
 
-                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+                parts_top_k.push_back(ggml_top_k(ctx0, score, k_idx));
             }
 
             const auto join = [&](std::vector<ggml_tensor *> v) {
@@ -1079,8 +1112,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 // compute it here: else the scores of this layer stay allocated until the first consumer layer
                 ggml_build_forward_expand(gf, cand_sel);
             }
-            top_k = shard ? ggml_cast(ctx0, ggml_meta_gather(ctx0, z_top_k, last_top_k), GGML_TYPE_I32) :
-                ggml_cont(ctx0, chunks.empty() ? join(parts_top_k) : join_chunks(parts_top_k));
+            if (cand_only) {
+                top_k = cand_map(shard ? ggml_meta_gather(ctx0, z_top_k, last_top_k) :
+                    ggml_cont(ctx0, chunks.empty() ? join(parts_top_k) : join_chunks(parts_top_k)));
+            } else {
+                top_k = shard ? ggml_cast(ctx0, ggml_meta_gather(ctx0, z_top_k, last_top_k), GGML_TYPE_I32) :
+                    ggml_cont(ctx0, chunks.empty() ? join(parts_top_k) : join_chunks(parts_top_k));
+            }
             cb(top_k, "idx_top_k", il);
             topk_of[il] = top_k;
             if (!chunks.empty()) {
@@ -1342,6 +1380,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     if (const char * v = getenv("LLAMA_DSV4_INDEX_TP_SHARD")) {
         const int64_t n = atoll(v);
         index_tp_shard = n <= 0 ? 0 : n == 1 ? 32 : n;
+    }
+    if (const char * v = getenv("LLAMA_DSV4_IDX_CAND_ONLY")) {
+        idx_cand_only = atoi(v) != 0;
     }
 
     topk_of.assign(n_layer, nullptr);
