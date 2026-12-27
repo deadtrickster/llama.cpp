@@ -3901,6 +3901,12 @@ private:
             }
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
+            prompt_cache->seats_busy = [this]() {
+                return std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
+                    return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_DONE_PROMPT ||
+                           s.state == SLOT_STATE_GENERATING;
+                });
+            };
             // the pool: the directories this replica writes, --slot-save-path first. The parser gives slot_save_path
             // a trailing separator and a --cache-tier-dir may name the same directory without one, so they are compared
             // as directories and not as strings: as strings the first directory was in the pool twice - two devices

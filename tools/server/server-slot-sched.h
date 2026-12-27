@@ -1195,6 +1195,9 @@ struct server_prompt_cache {
     // freed: the caller is over the limit with no way down
     bool make_room(size_t need);
 
+    // true while a seat is prefilling or generating: make_room does not wait for a write then, the wait would stall it
+    std::function<bool()> seats_busy;
+
     // `state` is on disk now: the disk-only index entries that are earlier snapshots of the same conversation
     // (a prefix of it, no RAM) have served their purpose and their files go. called once a write has landed,
     // never before - between a longer snapshot's save into RAM and its mirror, the older file is the only

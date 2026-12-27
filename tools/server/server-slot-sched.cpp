@@ -3254,10 +3254,10 @@ bool server_prompt_cache::make_room(size_t need) {
             continue;
         }
 
-        // the cheapest thing still moving: an entry whose record is mid-write. Landing it costs only the wait,
-        // and it turns that entry into shed_recorded's candidate; refusing while the writer is one file away
-        // is what made the tier report itself full against bytes it was already saving
-        if (!waited) {
+        // the cheapest thing still moving: an entry whose record is mid-write. Landing it costs only the wait, and it
+        // turns that entry into shed_recorded's candidate. Only while no seat is prefilling or generating: this runs on
+        // the server thread, and the wait would stall every one of them for the length of the write
+        if (!waited && !(seats_busy && seats_busy())) {
             server_prompt_cache_state * inflight = nullptr;
             for (auto & st : states) {
                 if (st.resident && st.writing &&
