@@ -1016,7 +1016,8 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        // Batch invariant: one block per output tile over the whole KV range, no split whose points follow ntiles_dst and n_kv.
+        const bool use_stream_k = !ggml_cuda_batch_invariant() && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
@@ -1046,6 +1047,10 @@ void launch_fattn(
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:
         parallel_blocks = std::min(parallel_blocks, ntiles_KV);
+        if (ggml_cuda_batch_invariant()) {
+            // the search below picks the split from ntiles_dst and n_kv
+            parallel_blocks = 1;
+        }
 
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.

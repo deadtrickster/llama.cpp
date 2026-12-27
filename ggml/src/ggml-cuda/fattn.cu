@@ -973,6 +973,10 @@ void ggml_cuda_flash_attn_ext_compact_mask_chunked(
 
 #ifdef GGML_USE_HIP
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
+    // Batch invariant: the gather moves the KV tile boundaries with the batch and n_kv, keep the dense kernel.
+    if (ggml_cuda_batch_invariant()) {
+        return false;
+    }
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
@@ -1268,6 +1272,10 @@ static bool ggml_cuda_hip_sparse_fa(const int cc) {
 #endif // GGML_USE_HIP
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
+    // Batch invariant: the gather moves the KV tile boundaries with the batch and n_kv, keep the dense kernel.
+    if (ggml_cuda_batch_invariant()) {
+        return false;
+    }
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
     return false;
@@ -1316,6 +1324,22 @@ template <int DKQ, int DV, int ncols2, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * Q = dst->src[0];
+
+    // Batch invariant: one Q tile width whatever Q->ne[1]; the width sets nbatch_fa and with it the softmax rescale points.
+    if (ggml_cuda_batch_invariant()) {
+        if constexpr (ncols2 <= 8) {
+            if (turing_mma_available(cc)) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2, type_K, type_V>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (ncols2 <= 16) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
+            return;
+        }
+        ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2, type_K, type_V>(ctx, dst);
+        return;
+    }
 
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
@@ -1805,7 +1829,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_impl(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -2094,6 +2118,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
     return tile_kernel;
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel_impl(device, dst);
+    if (!ggml_cuda_batch_invariant() || (kernel != BEST_FATTN_KERNEL_VEC && kernel != BEST_FATTN_KERNEL_TILE)) {
+        return kernel;
+    }
+    // Batch invariant: the MMA kernel for every Q->ne[1]; the vec and tile kernels sum in other orders.
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * V = dst->src[2];
+    const int D = int(Q->ne[0]);
+    const bool mma_ok = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && dst->src[5] == nullptr && V->ne[0] == D &&
+        (D == 64 || D == 80 || D == 96 || D == 112 || D == 128 || D == 256 || D == 512);
+    return mma_ok ? BEST_FATTN_KERNEL_MMA_F16 : kernel;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
