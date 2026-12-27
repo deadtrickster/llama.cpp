@@ -276,3 +276,54 @@ def test_a_forced_eviction_over_the_stage_cap_keeps_the_conversation_and_the_cad
         f"the generating seat stood still {max(gaps) * 1000:.0f} ms while the evicted record was written "
         f"(budget {STEP_BUDGET_S * 1000:.0f} ms, {len(gaps)} steps)")
     assert NOT_NOW.search(text), "the eviction did not meet a busy seat with its record unwritten: nothing is proven"
+
+
+def arena_held_turn(tmp_path, **kw) -> tuple[dict, int, str]:
+    """A returning conversation's record is on disk, and the state arena has no room to read it while another
+    conversation's write is in flight (LLAMA_SERVER_L2_READ_ARENA_HELD makes a write in flight hold it)"""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    env = {"LLAMA_SERVER_L2_READ_ARENA_HELD": "1", "LLAMA_SERVER_L2_WRITE_DELAY_MS": "1500"}
+    server = deep_server(cache_dir, log, env=env, seq_max=1, **kw)   # one id: the other conversation evicts the first
+    server.start()
+
+    def writes_settled() -> None:
+        deadline = time.time() + 30
+        while time.time() < deadline and any(f.endswith(".tmp") for f in os.listdir(cache_dir)):
+            time.sleep(0.05)
+
+    try:
+        first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX * 15}]
+        r = chat(server, first)
+        n_first = n_tokens(server, first)
+        writes_settled()
+
+        # another conversation takes the only seat; its reply-end record is still being written when the first returns
+        chat(server, [{"role": "system", "content": OTHER_SYSTEM}, {"role": "user", "content": "Another topic. " + SNOW}])
+
+        again = first + [{"role": "assistant", "content": r["choices"][0]["message"]["content"]},
+                         {"role": "user", "content": "And then?"}]
+        out = chat(server, again)
+    finally:
+        server.stop()
+
+    text = open(log).read()
+    assert "no room in the state arena for this restore now" in text, \
+        "precondition: the read never met a full arena, nothing is proven"
+    return out, n_first, text
+
+
+def test_a_restore_without_arena_room_waits_instead_of_prefilling(tmp_path):
+    """The turn waits for the landing that gives the arena back, and restores."""
+    out, n_first, _ = arena_held_turn(tmp_path)
+    assert out["timings"]["cache_n"] >= n_first - 64, (
+        f"the turn prefilled instead of waiting for arena room: {out['timings']}, conversation {n_first} tokens")
+
+
+def test_a_restore_without_arena_room_prefills_when_the_wait_runs_out(tmp_path):
+    """The restore wait's bound still holds: past it the turn prefills, and says so."""
+    out, _, text = arena_held_turn(tmp_path, pool_restore_wait_ms=300)
+    assert "the state arena had no room for the record" in text, "the bound passed without the fallback saying so"
+    assert out["timings"]["cache_n"] < 64, f"the turn restored although the arena never had room: {out['timings']}"

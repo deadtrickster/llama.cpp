@@ -2825,6 +2825,7 @@ private:
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
+    uint64_t n_restore_arena_waits = 0;   // [arena] restores that waited for room in the state arena
     // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
     uint64_t n_release_waits = 0, n_release_abandoned = 0;
     // [release] forced evictions told "not now" for a busy seat, and the times a landed record asked the deferred again
@@ -7420,7 +7421,9 @@ private:
     static constexpr int64_t pool_restore_wait_max_ms = 15000;
 
     // [restore-wait] free cells when the loop last looked, so a growth retries the launches waiting for cells
-    size_t restore_wait_free_seen = 0;
+    size_t   restore_wait_free_seen   = 0;
+    size_t   restore_wait_arena_seen  = 0;   // [arena] state arena bytes in use when the loop last looked
+    uint64_t restore_wait_landed_seen = 0;   // [arena] writes landed when the loop last looked
 
     // [restore-wait] what an admitted restore keeps free past its record and tail: a decode margin, at most an
     // eighth of the pool, so a small pool is not asked for more than it has
@@ -8448,6 +8451,29 @@ private:
                         slot.prompt_clear();
                     }
                 }
+            }
+
+            // [arena] the record found no room in the state arena: the task waits for a landing or a release to give
+            // room back, bounded by the restore wait from the first refusal. Only past the bound does it prefill
+            if (load_now && !not_ready && prompt_cache->load_arena_refused && params_base.pool_restore_wait_ms > 0) {
+                const int64_t now = ggml_time_ms();
+                if (task.arena_wait_started_ms == 0) {
+                    task.arena_wait_started_ms = now;
+                    n_restore_arena_waits++;
+                    SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
+                            "to %d ms\n", params_base.pool_restore_wait_ms);
+                }
+                const int64_t deadline = task.arena_wait_started_ms + params_base.pool_restore_wait_ms;
+                if (now < deadline) {
+                    task.restore_wait_deadline_ms = deadline;
+                    task.restore_wait_started_ms  = task.arena_wait_started_ms;
+                    prompt_cache->update();
+                    return false;
+                }
+                n_restore_timeouts++;
+                task.restore_wait_deadline_ms = 0;
+                SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms: prefilling now\n",
+                        (long long) (now - task.arena_wait_started_ms));
             }
 
             prompt_cache->update();
@@ -12365,6 +12391,17 @@ private:
             }
             restore_wait_free_seen = n_free;
         }
+        // [arena] and so is state arena room: a landing or a release gives it back
+        if (prompt_cache) {
+            size_t ar_size = 0, ar_used = 0, ar_fb = 0;
+            common_state_buf_arena_stats(ar_size, ar_used, ar_fb);
+            const uint64_t landed = prompt_cache->n_writes_landed;
+            if ((ar_used < restore_wait_arena_seen || landed != restore_wait_landed_seen) && queue_tasks.has_restore_waits()) {
+                queue_tasks.pop_restore_waits();
+            }
+            restore_wait_arena_seen  = ar_used;
+            restore_wait_landed_seen = landed;
+        }
         spec_round_lap(__LINE__);
 
 #ifdef DEBUG_TIMINGS
@@ -12589,9 +12626,10 @@ private:
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
-                SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost\n",
+                SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
+                        "%llu waited for state arena room\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
-                        (unsigned long long) n_install_lost);
+                        (unsigned long long) n_install_lost, (unsigned long long) n_restore_arena_waits);
                 SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
                         "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
                         "tier waits skipped for a busy seat: %llu\n",

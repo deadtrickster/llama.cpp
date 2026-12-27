@@ -1276,6 +1276,10 @@ struct server_prompt_cache {
 
     // the same read from the metadata, so a fetch job can do it without the entry
     bool unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt = nullptr);
+
+    // [arena] the last load() read nothing because the state arena had no room: the launch waits for room instead
+    bool load_arena_refused = false;
+    uint64_t n_writes_landed = 0;   // write results applied: each can give state arena room back
     bool unspill_meta_inner(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt);
 
     // a row-group read in flight: the groups are read and verified on other threads while this thread reads the
