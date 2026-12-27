@@ -1341,6 +1341,33 @@ static bool check_causal_attn_toggle(
     return ok;
 }
 
+// the layer inputs a DSpark draft reads from the target; under a tensor split they are gathered from the ranks
+static std::vector<float> get_layer_inp(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens,
+        const std::vector<uint32_t> & lids) {
+    const uint32_t n_embd   = llama_model_n_embd(model);
+    const uint32_t n_tokens = tokens.size();
+    llama_memory_clear(llama_get_memory(lctx), true);
+    for (uint32_t lid : lids) {
+        llama_set_embeddings_layer_inp(lctx, lid, true);
+    }
+    common_batch batch(lctx);
+    for (uint32_t pos = 0; pos < n_tokens; pos++) {
+        batch.add(tokens[pos], pos, 0, true);
+    }
+    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+    std::vector<float> ret;
+    ret.reserve(lids.size()*n_tokens*n_embd);
+    for (uint32_t lid : lids) {
+        const float * li = llama_get_embeddings_layer_inp(lctx, lid);
+        ret.insert(ret.end(), li, li + (size_t) n_tokens*n_embd);
+        llama_set_embeddings_layer_inp(lctx, lid, false);
+    }
+    llama_memory_clear(llama_get_memory(lctx), true);
+    return ret;
+}
+
 // speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
 // the logits of the token must match a decode without drafts
 static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
@@ -1808,6 +1835,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             }
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
+            std::vector<float> layer_inp_cpu;
+            // Engram layers 1 and 3 and the last layer
+            const std::vector<uint32_t> layer_inp_ids = arch == LLM_ARCH_DEEPSEEK41 ? std::vector<uint32_t>{1, 3, 6} : std::vector<uint32_t>{};
             for (device_config & dc : dev_configs) {
                 if (dc.experts && (!moe || !host_experts_test(arch))) {
                     continue;
@@ -1852,6 +1882,20 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (nmse_val > nmse_max) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+
+                        if (!layer_inp_ids.empty()) {
+                            if (layer_inp_cpu.empty()) {
+                                layer_inp_cpu = get_layer_inp(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, layer_inp_ids);
+                            }
+                            const std::vector<float> layer_inp_dev = get_layer_inp(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, layer_inp_ids);
+                            const double nmse_inp = nmse(layer_inp_cpu, layer_inp_dev);
+                            if (!(nmse_inp <= nmse_max)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (layer inp)";
+                                }
+                                test_ok = false;
+                            }
                         }
 
                         // chunked decode matches a single batch only with causal attention over a memory
