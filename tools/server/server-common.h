@@ -758,6 +758,10 @@ struct server_metrics {
     uint64_t n_spec_round_fb_budget  = 0;
     uint64_t n_spec_round_fb_other   = 0;
 
+    // decode steps (a single sample or a verify round) whose first row the device picked; with a lazy grammar
+    // this says the request flag survived the grammar
+    uint64_t n_backend_steps = 0;
+
     // sliced restores dropped because their task went away, a client's cancel not counted; each one released the
     // seat it was filling
     uint64_t n_restore_dropped = 0;

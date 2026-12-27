@@ -351,6 +351,7 @@ class ServerProcess:
     media_allow_private_urls: bool = False
     allow_unauthenticated_tools: bool = False
     backend_sampling: bool = False
+    backend_sampling_lazy: bool = False  # --backend-sampling-lazy: keep the device chain beside a lazy grammar
     gcp_compat: bool = False
     server_tools: str | None = None
     server_tools_runtime: str | None = None
@@ -814,6 +815,8 @@ class ServerProcess:
             server_args.extend(["--mcp-servers-json", self.mcp_servers_json])
         if self.backend_sampling:
             server_args.append("--backend_sampling")
+        if self.backend_sampling_lazy:
+            server_args.append("--backend-sampling-lazy")
         if self.gcp_compat:
             env["AIP_MODE"] = "PREDICTION"
             env["AIP_HTTP_PORT"] = str(self.server_port)

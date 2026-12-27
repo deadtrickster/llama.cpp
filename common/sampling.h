@@ -128,6 +128,12 @@ enum common_sampler_backend_fallback common_sampler_backend_veto(const struct co
 // such a mask is the bug it always was.
 void common_sampler_set_backend_masks_lazy(struct common_sampler * gsmpl, bool value);
 
+// a grammar or a reasoning budget sits in this sampler, masking now or not
+bool common_sampler_has_masks(const struct common_sampler * gsmpl);
+
+// the device pick at idx was made without a mask that is on now; a verify loop ends its round before reading it
+bool common_sampler_backend_pick_stale(const struct common_sampler * gsmpl, struct llama_context * ctx, int idx);
+
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 

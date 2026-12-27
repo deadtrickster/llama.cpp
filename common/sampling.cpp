@@ -434,13 +434,20 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
+    // a lazy gbnf grammar awaiting its trigger and a budget that is not forcing mask nothing, so the device chain
+    // picks what the host chain would; the server unbinds it before the decode that needs a mask. Reasoning
+    // control can force the budget between a decode and its sample, so it stays on the host
+    const bool lazy_ok = params.backend_sampling_lazy &&
+        (!grmr    || llama_sampler_grammar_awaiting_trigger(grmr)) &&
+        (!rbudget || !params.reasoning_control);
+
+    if (grmr && params.backend_sampling && !lazy_ok) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
         params.backend_sampling = false;
     }
 
-    if (rbudget && params.backend_sampling) {
+    if (rbudget && params.backend_sampling && !lazy_ok) {
         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
 
         params.backend_sampling = false;
@@ -503,6 +510,18 @@ static bool common_sampler_masks_now(const struct common_sampler * gsmpl) {
         return true;
     }
     return false;
+}
+
+// a device pick at idx was made without the mask that is on now: the round has to end before it is read
+bool common_sampler_backend_pick_stale(const struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
+    if (!gsmpl || (!gsmpl->grmr && !gsmpl->rbudget)) {
+        return false;
+    }
+    return common_sampler_masks_now(gsmpl) && llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL;
+}
+
+bool common_sampler_has_masks(const struct common_sampler * gsmpl) {
+    return gsmpl && (gsmpl->grmr || gsmpl->rbudget);
 }
 
 void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {
@@ -772,7 +791,9 @@ void common_sampler_sample_and_accept_n_into(struct common_sampler * gsmpl, stru
 
         // do not accept draft tokens after an EOG - they are not output but would stay in the context
         // on replay the last token is from the target and can be EOG, so a trailing EOG is still accepted
-        if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
+        // and a lazy binding ends the round at the row whose accept turned a mask on
+        if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())
+                || common_sampler_backend_pick_stale(gsmpl, ctx, idxs[i + 1])) {
             break;
         }
     }
@@ -983,6 +1004,12 @@ void common_sampler_sample_and_accept_n_rejection_into(struct common_sampler * g
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
             result.push_back(draft[i]);
+
+            // the next row's device pick never saw the mask this accept turned on: the accepted draft token ends
+            // the round as its last token
+            if (common_sampler_backend_pick_stale(gsmpl, ctx, idxs[i + 1])) {
+                return;
+            }
             continue;
         }
 

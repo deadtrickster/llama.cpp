@@ -252,6 +252,9 @@ static std::vector<llama_token> server_sample_and_accept_synth(
             const bool is_replay_target = is_replay && i + 1 == draft.size();
             common_sampler_accept(smpl, draft[i], is_replay_target);
             result.push_back(draft[i]);
+            if (common_sampler_backend_pick_stale(smpl, ctx, idxs[i + 1])) {
+                return result;
+            }
             continue;
         }
 
@@ -1092,7 +1095,8 @@ struct server_slot {
 
     // [--spec-device-round-lazy] the round was bound under the lazy rule: the chain is offloaded although the
     // sampler carries a lazy grammar or a budget. spec_round_bound tracks that binding, because the mask can
-    // turn on mid-request and the bound chain must be gone before the decode that would need it
+    // turn on mid-request and the bound chain must be gone before the decode that would need it. The request's
+    // own --backend-sampling-lazy binding beside a mask is tracked the same way
     bool        spec_device_round_lazy = false;
     bool        spec_round_bound = false;
     std::string admit;                 // how this conversation reached the seat, for the heal line
@@ -1589,10 +1593,16 @@ struct server_slot {
     // The same decision sampler_bind() makes at launch, for a decode inside the task: the round's own verdict,
     // nothing masking right now, and the request did not ask for the backend itself (that binding is not ours)
     bool spec_round_bound_wanted(const server_task & t) const {
-        if (!spec_device_round_lazy || !smpl || !t.need_sampling()) {
+        if (!smpl || !t.need_sampling()) {
             return false;
         }
+        // the request's own binding is ours to drop and restore only beside a lazy mask; the sampler's init
+        // cleared the flag for every mask the lazy rule does not cover
         if (t.params.sampling.backend_sampling) {
+            if (!common_sampler_has_masks(smpl.get())) {
+                return false;
+            }
+        } else if (!spec_device_round_lazy) {
             return false;
         }
         if (t.type == SERVER_TASK_TYPE_TTS) {
@@ -1634,6 +1644,12 @@ struct server_slot {
             // that mask never saw. Under the lazy rule only a mask that is on right now vetoes
             use_backend_sampling |= spec_device_round && common_sampler_backend_sampling(smpl.get(), spec_device_round_lazy);
 
+            // the request's flag survived init beside a lazy mask: bind only while that mask is off
+            const bool lazy_request = t.params.sampling.backend_sampling && common_sampler_has_masks(smpl.get());
+            if (lazy_request) {
+                use_backend_sampling = !spec_is_replay && common_sampler_backend_sampling(smpl.get(), true);
+            }
+
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
 
@@ -1646,7 +1662,7 @@ struct server_slot {
                 // the round's binding, not the request's own flag: only then does a grammar or a budget sit
                 // in this sampler beside the picks, and common_sampler_sample has to read the state as one
                 // that knows why (it answers with the host chain whenever a mask is on)
-                spec_round_bound = spec_device_round_lazy && !t.params.sampling.backend_sampling;
+                spec_round_bound = lazy_request || (spec_device_round_lazy && !t.params.sampling.backend_sampling);
                 common_sampler_set_backend_masks_lazy(smpl.get(), spec_round_bound);
             }
         }
@@ -1825,9 +1841,12 @@ struct server_slot {
         if (spec_round_bound && !common_sampler_backend_sampling(smpl.get(), true)) {
             llama_set_sampler(ctx_tgt, seq_id, nullptr);
             spec_round_bound = false;
-        } else if (!spec_round_bound && task && spec_round_bound_wanted(*task)) {
+            SLT_DBG(*this, "%s", "lazy binding: a mask turned on, sampling on the host\n");
+        } else if (!spec_round_bound && !spec_is_replay && task && spec_round_bound_wanted(*task)) {
             // and the round comes back: a mask that ends (a budget done forcing, a grammar finished with its
-            // segment) leaves nothing masking, so the next decode's verdict is the device's again
+            // segment) leaves nothing masking, so the next decode's verdict is the device's again. Not for a
+            // replay: the sampler was restored to the round's start, and the replay re-accepts the tokens that
+            // turned the mask on before its last row is sampled
             round_bind();
         }
 
@@ -15995,6 +16014,9 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
+                if (llama_get_sampled_token_ith(slot.ctx_tgt, tok_idx) != LLAMA_TOKEN_NULL) {
+                    metrics.n_backend_steps++;
+                }
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
@@ -16104,6 +16126,10 @@ private:
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+
+                if (llama_get_sampled_token_ith(slot.ctx_tgt, spec_i_batch[0]) != LLAMA_TOKEN_NULL) {
+                    metrics.n_backend_steps++;
+                }
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
                 // drafters that fill no distribution fall back here
@@ -16157,6 +16183,14 @@ private:
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft.swap(accepted);
+
+                        // the replay ends in the state this round's accepts reached; if a mask is on there, the
+                        // replay's last row must come from the host, and the restore below hides the mask from
+                        // the check in handle_last_sampled_token
+                        if (slot.spec_round_bound && !common_sampler_backend_sampling(slot.smpl.get(), true)) {
+                            llama_set_sampler(slot.ctx_tgt, slot.seq_id, nullptr);
+                            slot.spec_round_bound = false;
+                        }
 
                         const auto & ckpt = slot.spec_ckpt;
 

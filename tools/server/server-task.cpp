@@ -2002,6 +2002,10 @@ std::string server_task_result_metrics::to_metrics() {
             "Speculative: rounds that asked for the device verdict and fell back to the host chain",
             (double) metrics.n_spec_round_fallback
         }, {
+            "backend_sampled_steps_total",
+            "Decode steps (one sample or one verify round) whose first row the device sampled",
+            (double) metrics.n_backend_steps
+        }, {
             "spec_rounds_fallback_grammar_total",
             "Speculative: fallback rounds declined by a grammar mask (trigger seen, or its state cannot be read)",
             (double) metrics.n_spec_round_fb_grammar

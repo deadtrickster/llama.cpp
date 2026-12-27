@@ -156,6 +156,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-j, --json-schema SCHEMA` | JSON schema to constrain generations (https://json-schema.org/), e.g. `{"type": "object"}` for any JSON object |
 | `-jf, --json-schema-file FILE` | File containing a JSON schema to constrain generations (https://json-schema.org/), e.g. `{"type": "object"}` for any JSON object |
 | `-bs, --backend-sampling` | enable backend sampling (experimental) (default: disabled)<br/>(env: LLAMA_ARG_BACKEND_SAMPLING) |
+| `--backend-sampling-lazy, --no-backend-sampling-lazy` | keep --backend-sampling for requests carrying a lazy grammar or a reasoning budget (default: disabled). Until the grammar sees its trigger and while the budget is not forcing, nothing masks and the device picks; the reply is sampled on the host from the token that turns a mask on. A non-lazy grammar, an llguidance grammar and reasoning control stay on the host<br/>(env: LLAMA_ARG_BACKEND_SAMPLING_LAZY) |
 
 
 ### Server-specific params

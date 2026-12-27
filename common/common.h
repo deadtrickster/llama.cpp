@@ -314,6 +314,10 @@ struct common_params_sampling {
 
     bool backend_sampling = false;
 
+    // keep backend sampling beside a lazy grammar or a reasoning budget: the chain stays on the device while
+    // neither masks, and the server drops it for the rest of the reply when one turns on
+    bool backend_sampling_lazy = false;
+
     // print the parameters into a string
     std::string print() const;
 };

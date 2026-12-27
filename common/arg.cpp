@@ -3867,6 +3867,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(
+        {"--backend-sampling-lazy"},
+        {"--no-backend-sampling-lazy"},
+        string_format("keep --backend-sampling for requests carrying a lazy grammar or a reasoning budget (default: %s). "
+            "Until the grammar sees its trigger and while the budget is not forcing, nothing masks and the device "
+            "picks; the reply is sampled on the host from the token that turns a mask on. A non-lazy grammar, an "
+            "llguidance grammar and reasoning control stay on the host",
+            params.sampling.backend_sampling_lazy ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling_lazy = value;
+        }
+    ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING_LAZY"));
+    add_opt(common_arg(
         {"--pooling"}, "{none,mean,cls,last,rank}",
         "pooling type for embeddings, use model default if unspecified",
         [](common_params & params, const std::string & value) {
