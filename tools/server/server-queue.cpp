@@ -267,6 +267,10 @@ size_t server_queue::n_deferred_interactive() {
     for (const auto & t : queue_tasks_deferred) {
         n += t.priority == 0 || (seat_priority_max_passes > 0 && t.n_seat_passed >= seat_priority_max_passes);
     }
+    // popped for a seat and not yet handed one: a completed read moves its task here before the loop serves it
+    for (const auto & t : queue_tasks) {
+        n += t.priority == 0 && (t.type == SERVER_TASK_TYPE_COMPLETION || t.type == SERVER_TASK_TYPE_INFILL);
+    }
     return n;
 }
 

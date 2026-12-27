@@ -82,7 +82,8 @@ public:
     bool seat_priority            = false;
     int  seat_priority_max_passes = 16;
 
-    // [seat-priority] deferred tasks of the interactive class, aged batch ones included
+    // [seat-priority] interactive work waiting for a seat: deferred tasks of the interactive class (aged batch ones
+    // included) and interactive completions queued but not yet served
     size_t n_deferred_interactive();
 
     // [mover] is the record this task is waiting for read yet? Set by the server, asked while a seat is handed
