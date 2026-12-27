@@ -3903,7 +3903,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
+        // LLAMA_STATE_WAIT_DEVICE=1: our queue on the buffer's GPU waits for the event instead of the host, so the source
+        // context's next batch is queued while its last one still writes the rows; every read of them goes through that queue
+        static const bool wait_device = getenv("LLAMA_STATE_WAIT_DEVICE") != nullptr && atoi(getenv("LLAMA_STATE_WAIT_DEVICE")) != 0;
+        if (state_src->ev_h_nextn_written_recorded && wait_device && state_backend != nullptr &&
+                ggml_backend_dev_type(state_src->h_nextn_dev_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+        } else if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
         } else {
             state_src->synchronize();

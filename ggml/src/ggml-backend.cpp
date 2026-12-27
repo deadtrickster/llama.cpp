@@ -2588,6 +2588,29 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    // GGML_SCHED_ASYNC_DEV_COPY=1: a device-to-device copy into a GPU split backend that copies asynchronously is queued
+    // without waiting on the host: its cpy_tensor_async orders the copy after the work queued on the destination (CUDA)
+    static const bool async_dev_copy = [] {
+        const char * v = getenv("GGML_SCHED_ASYNC_DEV_COPY");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    if (async_dev_copy && split_backend->iface.cpy_tensor_async != NULL && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+            !ggml_backend_sched_is_host_weight(input) && !ggml_backend_sched_backend_is_host(input_backend) &&
+            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ggml_backend_t src_backend = input_backend;
+        struct ggml_tensor * src = input;
+        if (ggml_backend_is_meta(src_backend) && !ggml_backend_is_meta(split_backend)) {
+            struct ggml_tensor * simple = ggml_backend_meta_mirrored_tensor(input, 0);
+            if (simple != NULL) {
+                src_backend = ggml_backend_meta_simple_backend(src_backend, 0);
+                src         = simple;
+            }
+        }
+        if (!ggml_backend_is_meta(src_backend) && split_backend->iface.cpy_tensor_async(src_backend, split_backend, src, input_cpy)) {
+            return false;
+        }
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
