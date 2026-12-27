@@ -96,6 +96,16 @@ static void l2_aligned_free(uint8_t * p) {
 
 cache_buf_pool::cache_buf_pool(size_t max_idle_bytes) : max_idle_(max_idle_bytes) {
     idle_.reserve(256); // the list itself must not be what allocates in steady state
+
+    // [l2-ring] what readers may hold at once: a few restore rings, never a whole record per restore
+    size_t mib = 1024;
+    if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_OUT_MIB"); env != nullptr && *env != '\0') {
+        mib = (size_t) std::max(0LL, std::atoll(env));
+    }
+    max_out_ = mib << 20;
+    if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_OUT_WAIT_MS"); env != nullptr && *env != '\0') {
+        out_wait_ms_ = std::max(0LL, std::atoll(env));
+    }
 }
 
 cache_buf_pool::~cache_buf_pool() {
@@ -160,6 +170,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
             c_.n_idle--;
             c_.bytes_idle -= it.cap;
             c_.bytes_out  += it.cap;
+            c_.peak_out    = std::max(c_.peak_out, c_.bytes_out);
             c_.n_reuse++;
 
             got = it.cap;
@@ -169,7 +180,20 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
     }
 
     const size_t want = size_class(cap);
-    uint8_t *    p    = l2_aligned_alloc(want);
+
+    if (max_out_ > 0) {
+        std::unique_lock<std::mutex> lk(mtx_);
+
+        if (c_.bytes_out + want > max_out_) {
+            c_.n_waited++;
+            if (!cv_out_.wait_for(lk, std::chrono::milliseconds(out_wait_ms_),
+                                  [&] { return c_.bytes_out + want <= max_out_; })) {
+                c_.n_over++;
+            }
+        }
+    }
+
+    uint8_t * p = l2_aligned_alloc(want);
 
     if (p == nullptr) {
         return nullptr;
@@ -180,6 +204,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
 
         c_.n_alloc++;
         c_.bytes_out += want;
+        c_.peak_out = std::max(c_.peak_out, c_.bytes_out);
     }
 
     got = want;
@@ -197,6 +222,7 @@ void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
 
         c_.bytes_out -= std::min(c_.bytes_out, cap);
     }
+    cv_out_.notify_all();
 
     // the oldest idle buffers make room, one free at a time and none under the lock
     for (;;) {

@@ -109,7 +109,10 @@ public:
     // the process's pool, capped by LLAMA_SERVER_L2_BUF_POOL_MIB. Never destroyed: a store may free into it at exit
     static cache_buf_pool & shared();
 
-    // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed
+    // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed.
+    // A fresh allocation that would take the bytes out past LLAMA_SERVER_L2_BUF_OUT_MIB waits for readers to give
+    // buffers back, up to LLAMA_SERVER_L2_BUF_OUT_WAIT_MS, and is then made and counted: a wait without an end could
+    // stall a restore whose installer holds the loop while other streams hold the rest
     uint8_t * acquire(size_t cap, size_t & got);
     void      give_back(uint8_t * p, size_t cap);
 
@@ -124,10 +127,14 @@ public:
         size_t   n_idle     = 0;
         size_t   bytes_idle = 0;
         size_t   bytes_out  = 0; // held by readers now
+        size_t   peak_out   = 0; // the most ever held by readers at once
+        uint64_t n_waited   = 0; // fresh allocations that waited for the out cap
+        uint64_t n_over     = 0; // fresh allocations made past the out cap after the wait
     };
 
     counters stats() const;
     size_t   max_idle_bytes() const { return max_idle_; }
+    size_t   max_out_bytes() const { return max_out_; }
 
 private:
     struct item {
@@ -135,10 +142,13 @@ private:
         size_t    cap;
     };
 
-    mutable std::mutex mtx_;
-    std::vector<item>  idle_; // oldest first: an over-cap give_back frees from the front
-    const size_t       max_idle_;
-    counters           c_;
+    mutable std::mutex      mtx_;
+    std::condition_variable cv_out_; // a give_back that brings the bytes out under the cap
+    std::vector<item>       idle_; // oldest first: an over-cap give_back frees from the front
+    const size_t            max_idle_;
+    size_t                  max_out_ = 0; // 0 = no cap
+    int64_t                 out_wait_ms_ = 1000;
+    counters                c_;
 };
 
 // the bytes of one group on their way out of a pack, aligned to ALIGN so a direct read can land in them: the
