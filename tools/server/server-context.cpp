@@ -175,6 +175,90 @@ static void read_priority(const std::map<std::string, std::string> & headers, co
 }
 
 
+// [expert-tap] distinct experts a MoE layer reads, by the rows of the window. Every buffer is sized here: the
+// callback runs once per layer per decode and allocates nothing
+struct server_expert_tap {
+    static constexpr int32_t MAX_ROWS   = 64;
+    static constexpr int32_t MAX_LAYERS = 256;
+    static constexpr int32_t MAX_EXPERT = 4096;
+    static constexpr int32_t MAX_USED   = 64;
+
+    std::vector<double>   sum;   // [rows][layer] distinct experts summed over windows
+    std::vector<int64_t>  cnt;   // [rows][layer] windows
+    std::vector<int32_t>  ids;   // one window's picks
+    std::vector<uint64_t> seen;  // expert bitset
+    int64_t n_skipped = 0;       // layers whose picks did not fit the buffers
+
+    server_expert_tap() :
+        sum((size_t) (MAX_ROWS + 1) * MAX_LAYERS, 0.0),
+        cnt((size_t) (MAX_ROWS + 1) * MAX_LAYERS, 0),
+        ids((size_t) MAX_ROWS * MAX_USED),
+        seen(MAX_EXPERT / 64) {}
+
+    static bool cb(ggml_tensor * t, bool ask, void * user_data) {
+        if (std::strncmp(t->name, "ffn_moe_topk-", 13) != 0 || t->type != GGML_TYPE_I32) {
+            return false;
+        }
+        const int64_t n_used = t->ne[0];
+        const int64_t n_rows = ggml_nrows(t);
+        if (ask) {
+            return n_rows <= MAX_ROWS;
+        }
+        auto * tap = (server_expert_tap *) user_data;
+        const int il = std::atoi(t->name + 13);
+        if (n_rows > MAX_ROWS || n_used > MAX_USED || il < 0 || il >= MAX_LAYERS || t->nb[0] != sizeof(int32_t)) {
+            tap->n_skipped++;
+            return true;
+        }
+        for (int64_t r = 0; r < n_rows; r++) {
+            ggml_backend_tensor_get(t, tap->ids.data() + r * n_used, r * t->nb[1], n_used * sizeof(int32_t));
+        }
+        std::fill(tap->seen.begin(), tap->seen.end(), 0);
+        int32_t n_distinct = 0;
+        for (int64_t i = 0; i < n_rows * n_used; i++) {
+            const int32_t e = tap->ids[i];
+            if (e < 0 || e >= MAX_EXPERT) {
+                continue;
+            }
+            const uint64_t bit = 1ull << (e % 64);
+            if (!(tap->seen[e / 64] & bit)) {
+                tap->seen[e / 64] |= bit;
+                n_distinct++;
+            }
+        }
+        const size_t k = (size_t) n_rows * MAX_LAYERS + il;
+        tap->sum[k] += n_distinct;
+        tap->cnt[k] += 1;
+        return true;
+    }
+
+    void log() const {
+        for (int32_t r = 1; r <= MAX_ROWS; r++) {
+            double  s = 0.0, lo = INFINITY, hi = 0.0;
+            int64_t n = 0, n_layers = 0;
+            for (int32_t il = 0; il < MAX_LAYERS; il++) {
+                const size_t k = (size_t) r * MAX_LAYERS + il;
+                if (cnt[k] == 0) {
+                    continue;
+                }
+                const double m = sum[k] / cnt[k];
+                s += sum[k];
+                n += cnt[k];
+                lo = std::min(lo, m);
+                hi = std::max(hi, m);
+                n_layers++;
+            }
+            if (n > 0) {
+                SRV_INF("expert tap: rows %2d: %" PRId64 " layer windows over %" PRId64 " layers, distinct experts a layer mean %.2f (layer means %.2f-%.2f)\n",
+                        r, n, n_layers, s / n, lo, hi);
+            }
+        }
+        if (n_skipped > 0) {
+            SRV_WRN("expert tap: %" PRId64 " layer windows did not fit the tap and were skipped\n", n_skipped);
+        }
+    }
+};
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -2617,6 +2701,10 @@ private:
     common_params params_base;
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
+    // [expert-tap] declared before llama_init: the context reads it until the context is freed
+    std::unique_ptr<server_expert_tap> expert_tap;
+    int64_t n_expert_tap_decodes = 0;
+
     common_init_result_ptr llama_init;
 
     llama_context * ctx_tgt = nullptr;
@@ -3719,7 +3807,21 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        // [expert-tap] the target context only: the draft contexts are made from params_base further down
+        if (params_base.expert_tap > 0) {
+            if (!expert_tap) {
+                expert_tap = std::make_unique<server_expert_tap>();
+            }
+            params_base.cb_eval           = server_expert_tap::cb;
+            params_base.cb_eval_user_data = expert_tap.get();
+        }
+
         llama_init = common_init_from_params(params_base);
+
+        if (params_base.expert_tap > 0) {
+            params_base.cb_eval           = nullptr;
+            params_base.cb_eval_user_data = nullptr;
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -16176,6 +16278,10 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        if (expert_tap && ++n_expert_tap_decodes % params_base.expert_tap == 0) {
+            expert_tap->log();
+        }
+
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
