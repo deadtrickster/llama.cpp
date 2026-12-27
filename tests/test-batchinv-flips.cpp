@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -34,6 +35,7 @@ using sel_map = std::map<std::string, std::map<int, std::vector<int32_t>>>;
 
 struct capture {
     int     pos0 = 0;
+    int     n    = 0; // tokens of the current ubatch
     sel_map sel;
 };
 
@@ -50,6 +52,10 @@ bool cb_eval(struct ggml_tensor * t, bool ask, void * ud) {
         return true;
     }
     auto * cap = (capture *) ud;
+    // layers after the output pruning see only the output rows: their rows are not positions
+    if (t->ne[1] != cap->n) {
+        return true;
+    }
     GGML_ASSERT(t->type == GGML_TYPE_I32);
     GGML_ASSERT(t->buffer && ggml_backend_buffer_is_host(t->buffer));
     // [k, rows, 1, streams]: one sequence, so one stream and the rows are positions in order
@@ -89,6 +95,7 @@ run_result run(llama_context * lctx, const std::vector<llama_token> & tokens, co
             batch.add(tokens[pos + i], pos + i, 0, pos + i >= n_prompt - 1);
         }
         cap.pos0 = pos;
+        cap.n    = n;
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             fprintf(stderr, "llama_process failed at pos %d n %d\n", pos, n);
             exit(1);
@@ -192,6 +199,7 @@ int main(int argc, char ** argv) {
                 batch.add(tokens[pos + i], pos + i, 0, pos + i == n_prompt - 1);
             }
             cap.pos0 = pos;
+            cap.n    = n;
             GGML_ASSERT(llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
             pos += n;
         }
@@ -205,6 +213,7 @@ int main(int argc, char ** argv) {
             batch.clear();
             batch.add(t, n_prompt + g, 0, true);
             cap.pos0 = n_prompt + g;
+            cap.n    = 1;
             GGML_ASSERT(llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
         }
     }
@@ -230,29 +239,35 @@ int main(int argc, char ** argv) {
                 if (pos < min_pos) {
                     continue;
                 }
-                const std::vector<int32_t> * other = nullptr;
-                if (it != x.sel.end()) {
-                    const auto jt = it->second.find(pos);
-                    other = jt == it->second.end() ? nullptr : &jt->second;
+                if (it == x.sel.end()) {
+                    continue;
                 }
-                const bool flip = other == nullptr || *other != ids;
+                const auto jt = it->second.find(pos);
+                if (jt == it->second.end()) {
+                    continue; // a pruned layer in one of the two runs
+                }
+                const bool flip = jt->second != ids;
                 (router ? router_n : idx_n)++;
                 (router ? router_flip : idx_flip) += flip;
             }
         }
-        int argmax_flip = 0, exact = 0;
+        int argmax_flip = 0, exact = 0, first_inexact = -1;
         double maxdiff = 0.0;
         for (size_t p = 0; p < ref.logits.size(); ++p) {
             const auto & a = ref.logits[p];
             const auto & b = x.logits[p];
             argmax_flip += argmax(a) != argmax(b);
-            exact += memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+            const bool eq = memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+            exact += eq;
+            if (!eq && first_inexact < 0) {
+                first_inexact = n_prompt - 1 + (int) p;
+            }
             for (size_t v = 0; v < a.size(); ++v) {
                 maxdiff = std::max(maxdiff, (double) std::fabs(a[v] - b[v]));
             }
         }
-        printf("%-8s router flips %5ld/%-6ld indexer flips %5ld/%-6ld | logits rows %4zu exact %4d argmax flips %3d max|dlogit| %.3g\n",
-               label, router_flip, router_n, idx_flip, idx_n, ref.logits.size(), exact, argmax_flip, maxdiff);
+        printf("%-8s router flips %5ld/%-6ld indexer flips %5ld/%-6ld | logits rows %4zu exact %4d argmax flips %3d max|dlogit| %.3g first inexact pos %d\n",
+               label, router_flip, router_n, idx_flip, idx_n, ref.logits.size(), exact, argmax_flip, maxdiff, first_inexact);
         return std::make_pair(router_flip + idx_flip, argmax_flip);
     };
 
@@ -264,10 +279,34 @@ int main(int argc, char ** argv) {
     long sel_flips = 0, tok_flips = 0;
     for (int r = 0; r < trials; ++r) {
         std::vector<int> cuts;
-        for (int pos = 0; pos < n_total;) {
+        if (const char * fixed = getenv("FLIPS_TRIAL_CUTS")) {
+            // comma-separated sizes, the rest one token per call
+            int pos = 0;
+            for (const char * c = fixed; *c; ) {
+                const int n = atoi(c);
+                cuts.push_back(n);
+                pos += n;
+                c = strchr(c, ',');
+                if (!c) {
+                    break;
+                }
+                ++c;
+            }
+            for (; pos < n_total; ++pos) {
+                cuts.push_back(1);
+            }
+        }
+        for (int pos = std::accumulate(cuts.begin(), cuts.end(), 0); pos < n_total;) {
             const int n = std::min<int>(1 + (int) (rng() % ub), n_total - pos);
             cuts.push_back(n);
             pos += n;
+        }
+        if (getenv("FLIPS_CUTS")) {
+            printf("cuts %d:", r);
+            for (int pos = 0, i = 0; i < (int) cuts.size(); pos += cuts[i++]) {
+                printf(" %d+%d", pos, cuts[i]);
+            }
+            printf("\n");
         }
         const run_result x = run(lctx, feed, cuts, n_prompt, n_vocab, cap);
         char label[32];
