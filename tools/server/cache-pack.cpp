@@ -2190,8 +2190,9 @@ void cache_pack_store::stream::release_held() {
 
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        const bool keep = pool_->max_idle_bytes() > 0 && next < want_.size() && buf_fits(sl.bytes, need_[next]) &&
-                          held_bytes_ <= ring_bytes_;
+        // a fixed pool (the reserve) has one buffer: the next group takes it, so keeping it is a not-now every group
+        const bool keep = pool_->max_idle_bytes() > 0 && !pool_->fixed() && next < want_.size() &&
+                          buf_fits(sl.bytes, need_[next]) && held_bytes_ <= ring_bytes_;
         if (!keep) {
             sl.buf.release();
             held_bytes_ -= std::min(held_bytes_, sl.bytes);

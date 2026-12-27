@@ -1845,6 +1845,8 @@ static void test_ring_bytes(const std::string & dir) {
         CHECK(why.empty() && n_out == N / 2, "the reserve handed out %zu of %zu: %s", n_out, N / 2, why.c_str());
         CHECK(reserve.stats().n_alloc == 1, "the reserve allocated %llu buffers, made 1",
               (unsigned long long) reserve.stats().n_alloc);
+        CHECK(reserve.stats().n_not_now == 0, "reading one group at a time, the reserve said not-now %llu times",
+              (unsigned long long) reserve.stats().n_not_now);
 
         // and a group larger than its buffer is refused at that group, nothing allocated for it
         drain_into(store, ids, expect, 8, &reserve, true, reserve.max_idle_bytes(), n_out, why);
