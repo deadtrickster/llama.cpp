@@ -30,9 +30,12 @@ struct fattn_bias_indexed {
     int64_t n_keys;
     int64_t query_stride;
     uint3   gqa_ratio; // fastdiv values, the mma kernel wraps the padded Q heads of a K/V head with them
+    // Not a bias parameter: rides along because every kernel takes this struct. Batch invariant: the mma kernel
+    // splits each tile's K/V range into chunks of kb_split K/V blocks from block 0, 0 = stream-k.
+    int32_t kb_split;
 
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, gqa_ratio};
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, gqa_ratio, kb_split};
     }
 
     __device__ float add_bin(float mask, int query, int bin) const {
@@ -960,7 +963,8 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    // Batch invariant: no mask scan, so every block of a fixed K/V split writes its partial (skipped tiles are exact zeros anyway).
+    const bool scan_mask = !ggml_cuda_batch_invariant() && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -995,6 +999,7 @@ void launch_fattn(
     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
+    int32_t kb_split = 0;
     if (stream_k) {
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
@@ -1016,12 +1021,24 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        // Batch invariant: one block per output tile over the whole KV range, no split whose points follow ntiles_dst and n_kv.
+        // Batch invariant: no split whose points follow ntiles_dst and n_kv. On NVIDIA (MMA kernel) each tile's K/V range
+        // is cut into chunks of a fixed number of cells counted from cell 0, combined in chunk order by the uniform fixup;
+        // a longer, masked cache view only appends chunks that add exact zeros. Elsewhere one block per tile.
         const bool use_stream_k = !ggml_cuda_batch_invariant() && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
         blocks_num.z = 1;
+
+        if (ggml_cuda_batch_invariant() && GGML_CUDA_CC_IS_NVIDIA(cc) && !use_sparse) {
+            static const int split_cells = getenv("GGML_BATCH_INVARIANT_FA_SPLIT") ? atoi(getenv("GGML_BATCH_INVARIANT_FA_SPLIT")) : 1024;
+            const int split_kb = std::max(1, split_cells / nbatch_fa);
+            const int nsplit   = (ntiles_KV + split_kb - 1) / split_kb;
+            if (split_cells > 0 && nsplit > 1) {
+                kb_split     = split_kb;
+                blocks_num.x = ntiles_dst * nsplit;
+            }
+        }
 
         if(use_stream_k) {
             const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
@@ -1132,7 +1149,8 @@ void launch_fattn(
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
                            bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
-                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
+                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0),
+                           kb_split}
     );
     CUDA_CHECK(cudaGetLastError());
 

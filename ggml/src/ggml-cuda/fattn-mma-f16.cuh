@@ -2058,8 +2058,19 @@ static __global__ void flash_attn_ext_f16(
     }
 
     // kbc == k block continuous, current index in continuous ijk space.
-    int       kbc      = int64_t(blockIdx.x + 0)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
-    const int kbc_stop = int64_t(blockIdx.x + 1)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
+    int kbc;
+    int kbc_stop;
+    if (bias.kb_split > 0) {
+        // Batch invariant: chunk s of tile t covers K/V blocks [s*kb_split, (s+1)*kb_split), see launch_fattn.
+        const int nsplit = (iter_k + bias.kb_split - 1) / bias.kb_split;
+        const int tile   = blockIdx.x / nsplit;
+        const int split  = blockIdx.x % nsplit;
+        kbc      = tile*iter_k + split*bias.kb_split;
+        kbc_stop = tile*iter_k + min((split + 1)*bias.kb_split, iter_k);
+    } else {
+        kbc      = int64_t(blockIdx.x + 0)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
+        kbc_stop = int64_t(blockIdx.x + 1)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
+    }
 
     // If the seams of 2 CUDA blocks fall within an output tile their results need to be combined.
     // For this we need to track both the block that starts the tile (needs_fixup) and the block that finishes the tile (is_fixup).
@@ -2071,7 +2082,8 @@ static __global__ void flash_attn_ext_f16(
 
     // Rotate the K/V block order: kbc uses K/V block (kbc - kbc_tile) % iter_k instead of kbc % iter_k, kbc_tile is the start of the CUDA block that started the tile.
     // Then concurrent CUDA blocks use the same K/V blocks and can share them in L2. Only with multi-stage loading, else they all wait for the same K/V data.
-    constexpr bool rotate = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
+    // Not with a fixed split: the rotation start follows the stream-k block layout.
+    const bool rotate = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1 && bias.kb_split == 0;
     const int kbc0     = kbc;
     int       kbc_tile = kbc;
     if (rotate && kb0_start != 0) {
