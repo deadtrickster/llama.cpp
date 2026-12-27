@@ -206,3 +206,27 @@ def test_ingest_full_path_counts_spans_without_tokenizing_prefixes():
     assert stats["verify_fail"] == 0, stats
     assert stats["span_direct"] == 0, stats
     assert stats["span_tokenized"] < len(body) // 100, stats
+
+
+# heap calls of the full path through the counting shim (tools/server/bench/alloc-count.c, ALLOC_COUNT_LIB): the
+# tokenizer reuses its word buffers and bigram queue, so what is left does not scale with the prompt's tokens
+ALLOC_COUNT_LIB = os.environ.get("ALLOC_COUNT_LIB", "")
+
+
+def test_ingest_full_path_heap_calls_per_token():
+    if not ALLOC_COUNT_LIB or not os.path.exists(ALLOC_COUNT_LIB):
+        pytest.skip("ALLOC_COUNT_LIB not set")
+    s = _vocab_server(ingest=True, verify=False, ring_mib=8)
+    s.env["LD_PRELOAD"] = ALLOC_COUNT_LIB
+    s.start()
+    try:
+        body = _body(_long_conversation())
+        st, res = _post(s, "/v1/chat/completions/input_tokens", body, "heap")
+        assert st == 200, res
+        n_tokens = res["input_tokens"] if isinstance(res, dict) and "input_tokens" in res else None
+        stats = _stats(s)
+    finally:
+        s.stop()
+    assert n_tokens, res
+    assert stats["full"] == 1 and stats["last_allocs"] > 0, stats
+    assert stats["last_allocs"] < 3 * n_tokens, (stats["last_allocs"], n_tokens)

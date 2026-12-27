@@ -133,3 +133,8 @@ private:
 
 // apply the regexes in order, each one splits the pieces of the previous one
 std::vector<std::string> llama_vocab_regex_split(const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode = true);
+
+// the same words written into one buffer: word i is buf[ends[i-1], ends[i]). Reuses the capacity of buf and ends, so a
+// caller that keeps them allocates per call and not per word
+void llama_vocab_regex_split_into(const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode,
+                                  std::string & buf, std::vector<size_t> & ends);

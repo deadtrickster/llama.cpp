@@ -855,3 +855,39 @@ std::vector<std::string> llama_vocab_regex_split(const std::string & text, const
 
     return bpe_words;
 }
+
+void llama_vocab_regex_split_into(const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode,
+                                  std::string & buf, std::vector<size_t> & ends) {
+    buf.clear();
+    ends.clear();
+    if (text.empty()) {
+        return;
+    }
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    std::vector<size_t> bpe_offsets = { cpts.size() };
+    for (const auto & regex : regexes) {
+        bpe_offsets = regex.split(cpts, bpe_offsets);
+    }
+
+    std::string u8;
+    size_t start = 0;
+    for (const size_t offset : bpe_offsets) {
+        for (size_t i = start; i < start + offset; ++i) {
+            if (!byte_encode) {
+                unicode_cpt_to_utf8(cpts[i], buf);
+                continue;
+            }
+            // each byte of the code point's UTF-8, as byte_encode_words() maps it; a code point fits the small buffer
+            u8.clear();
+            unicode_cpt_to_utf8(cpts[i], u8);
+            const size_t n = u8.size();
+            for (size_t k = 0; k < n; ++k) {
+                buf += unicode_byte_to_utf8((uint8_t) u8[k]);
+            }
+        }
+        ends.push_back(buf.size());
+        start += offset;
+    }
+}
