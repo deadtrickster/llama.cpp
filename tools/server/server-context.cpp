@@ -7862,7 +7862,8 @@ private:
         if (victim && pool_move_victim(*victim, parking, n_more, why, may_drop && victim != asker)) {
             return true;
         }
-        if (!may_drop) {
+        // [move] the victim's record is staged (or the asker itself left): the landing is the room, nothing else moves
+        if (!may_drop || seq_moves_in_flight() || (asker != nullptr && !asker->is_processing())) {
             return false;
         }
 
