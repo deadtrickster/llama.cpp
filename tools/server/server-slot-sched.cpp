@@ -5097,6 +5097,29 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
 // what the records on disk already hold of this conversation, longest first: a release that finds one writes only
 // what is past it, and nothing at all when it reaches the prompt's tip. Only a record a restore can read counts -
 // one whose file is there, whose rows the store still holds, and which was written for this same conversation
+bool server_prompt_cache::record_holds(const server_prompt & prompt) const {
+    const size_t n = prompt.tokens.size();
+
+    for (const auto & state : states) {
+        // the same records covered_by() counts
+        if (state.dropped || state.resident || state.writing || state.broken || state.from_peer || state.salvaged ||
+                !state.spilled() || state.spill_bytes == 0 || state.prompt.tokens.size() != n || n == 0) {
+            continue;
+        }
+        if (!are_lora_equal(state.prompt.lora, prompt.lora) || state.prompt.tokens.get_common_prefix(prompt.tokens) != n) {
+            continue;
+        }
+        const bool all = std::all_of(prompt.checkpoints.begin(), prompt.checkpoints.end(), [&](const auto & c) {
+            return l2_ckpt_is_carried(state, c->n_tokens);
+        });
+        if (all) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_prompt & prompt,
         const server_prompt_cache_state * exclude) const {
     l2_cover best;

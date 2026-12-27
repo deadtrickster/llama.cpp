@@ -4733,7 +4733,14 @@ private:
                 // a forced eviction loses the conversation unless the save lands, so it waits for its pieces - on an
                 // idle server. With a seat busy the pieces go on the passes that follow and the caller waits for them
                 const bool wait_pieces = force && !seats_busy();
-                const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
+                // [wear] a landed record already holds these tokens and every state the sequence has: an eviction
+                // would only write the same record again
+                const bool held = prompt_cache->groups_enabled(ctx_tgt) && prompt_cache->record_holds(prompt);
+                if (held && !prompt_cache->adopt_disk_copy(prompt, seq_wt_written(s))) {
+                    SRV_INF("%s %d: a record holds all %zu tokens and their states, the eviction writes nothing\n",
+                            where, which, nt);
+                }
+                const bool saved = held || prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
                                                       seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force,
                                                       prompt_cache->ckpt_tokens, 0, wait_pieces);
                 if (saved) {
