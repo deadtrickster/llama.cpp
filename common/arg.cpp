@@ -2242,6 +2242,47 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PREFILL_PRIORITY_MAX_PASSES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--seat-priority"},
+        {"--no-seat-priority"},
+        string_format(
+            "[seat-priority] seats go to interactive requests first. A freed seat is handed to a waiting request\n"
+            "whose X-Llama-Priority header (or \"priority\" body field) does not say batch before a batch one,\n"
+            "and an interactive request that finds every seat busy takes one from the batch prefill with the most\n"
+            "prompt left: that prefill is moved out of the pool at a ubatch boundary and resumes where it stopped.\n"
+            "Generations are never taken. A move the host arena or disk tier cannot take now is not made, and the\n"
+            "interactive request waits. Turns --prefill-priority on, which orders capped passes (--prefill-chunk)\n"
+            "(default: %s)",
+            params.seat_priority ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.seat_priority = value;
+        }
+    ).set_env("LLAMA_ARG_SEAT_PRIORITY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--seat-priority-max-passes"}, "N",
+        string_format(
+            "[seat-priority] seat handovers a waiting batch request may be passed over for interactive ones before\n"
+            "it goes first for one, then ages again (default: %d, 0 = no aging)", params.seat_priority_max_passes),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--seat-priority-max-passes must be >= 0");
+            }
+            params.seat_priority_max_passes = value;
+        }
+    ).set_env("LLAMA_ARG_SEAT_PRIORITY_MAX_PASSES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--seat-priority-max-parks"}, "N",
+        string_format(
+            "[seat-priority] how many times one batch prefill may give its seat to an interactive request; past it\n"
+            "the prefill keeps its seat to the end (default: %d, 0 = never park, only the queue order applies)",
+            params.seat_priority_max_parks),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--seat-priority-max-parks must be >= 0");
+            }
+            params.seat_priority_max_parks = value;
+        }
+    ).set_env("LLAMA_ARG_SEAT_PRIORITY_MAX_PARKS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--decode-per-prefill-interactive"}, "N",
         string_format(
             "[priority] decode-only batches between two prefill batches while a batch prompt holds the pass and\n"

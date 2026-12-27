@@ -150,6 +150,18 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
                 return t.fetch_key == 0 || !fetch_ready || fetch_ready(t.fetch_key);
             };
 
+            // [seat-priority] the class comes before everything else: an aged batch task (0), interactive (1),
+            // batch (2). Without --seat-priority every task is class 0 and the order is what it was
+            const auto seat_class = [&](const server_task & t) {
+                if (!seat_priority) {
+                    return 0;
+                }
+                if (t.priority == 0) {
+                    return 1;
+                }
+                return seat_priority_max_passes > 0 && t.n_seat_passed >= seat_priority_max_passes ? 0 : 2;
+            };
+
             // asked once per task, outside the comparison, so a ranking function that is not free cannot
             // make this quadratic
             std::vector<std::pair<int, int>> priced;   // (lane, rank), parallel to the list
@@ -171,6 +183,7 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
             }
 
             if (ranking) {
+                int     best_cls  = INT32_MAX;
                 int     best_lane = INT32_MAX;
                 int     best_rank = INT32_MAX;
                 int64_t best_seq  = INT64_MAX;
@@ -178,10 +191,15 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it, ++i) {
                     const int lane = priced[i].first;
                     const int rank = priced[i].second;
+                    if (lane == INT32_MAX) {
+                        continue;
+                    }
+                    const int cls = seat_class(*it);
                     // an aged tie is broken by the arrival sequence, not by where the task sits in the list: a
                     // re-deferred task goes to the back, so list order would let it jump a task that waited longer
-                    if (lane < best_lane || (lane == best_lane && (rank < best_rank ||
-                            (rank == best_rank && it->defer_seq < best_seq)))) {
+                    if (cls < best_cls || (cls == best_cls && (lane < best_lane || (lane == best_lane &&
+                            (rank < best_rank || (rank == best_rank && it->defer_seq < best_seq)))))) {
+                        best_cls  = cls;
                         best_lane = lane;
                         best_rank = rank;
                         best_seq  = it->defer_seq;
@@ -189,13 +207,36 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
                     }
                 }
             } else {
-                // arrival order, and nothing else: the oldest by its first defer
+                // arrival order inside a class: the oldest by its first defer
+                int     best_cls = INT32_MAX;
                 int64_t best_seq = INT64_MAX;
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-                    if (ready(*it) && it->defer_seq < best_seq) {
+                    if (!ready(*it)) {
+                        continue;
+                    }
+                    const int cls = seat_class(*it);
+                    if (cls < best_cls || (cls == best_cls && it->defer_seq < best_seq)) {
+                        best_cls = cls;
                         best_seq = it->defer_seq;
                         pick     = it;
                     }
+                }
+            }
+
+            // [seat-priority] a handover to an interactive task passes every waiting batch one over once; an aged
+            // batch task that wins starts aging again
+            if (seat_priority && pick != queue_tasks_deferred.end()) {
+                const int cls_pick = seat_class(*pick);
+                if (cls_pick == 1) {
+                    for (auto & t : queue_tasks_deferred) {
+                        if (&t != &*pick && seat_class(t) == 2 && ready(t)) {
+                            t.n_seat_passed++;
+                        }
+                    }
+                } else if (cls_pick == 0 && pick->priority != 0) {
+                    QUE_INF("[seat-priority] batch task %d goes first after %d handovers to interactive tasks\n",
+                            pick->id, pick->n_seat_passed);
+                    pick->n_seat_passed = 0;
                 }
             }
         }
@@ -218,6 +259,15 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
 
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
+}
+
+size_t server_queue::n_deferred_interactive() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    size_t n = 0;
+    for (const auto & t : queue_tasks_deferred) {
+        n += t.priority == 0 || (seat_priority_max_passes > 0 && t.n_seat_passed >= seat_priority_max_passes);
+    }
+    return n;
 }
 
 size_t server_queue::pop_restore_waits() {

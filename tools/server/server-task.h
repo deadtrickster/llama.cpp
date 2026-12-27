@@ -300,6 +300,11 @@ struct server_task {
     // demotion loses anything, and only --prefill-priority reads this at all
     int     priority       = 0;
 
+    // [seat-priority] seat handovers that went to an interactive task while this batch one waited, and how many
+    // times this batch prefill gave its seat to one (see --seat-priority)
+    int     n_seat_passed  = 0;
+    mutable int n_seat_parks = 0;   // scheduler bookkeeping on a task the seat holds as const
+
     // [rt-trace] when the request arrived, and the salted hash of its X-Session-Id (empty: none)
     int64_t     t_arrive_us = 0;
 
