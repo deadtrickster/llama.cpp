@@ -245,6 +245,26 @@ static bool dspark_draft_dtoh() {
 // the draft sampler's top-k in common/speculative.cpp
 static constexpr int64_t DSPARK_DTOH_TOP_K = 10;
 
+// [conf, top-k ids, top-k logits] per row of logits [n_vocab, n_tok] into h_nextn; drops the logits output
+static void dspark_dtoh_pack(llm_graph_context & g, ggml_tensor * logits, ggml_tensor * conf) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t n_vocab = logits->ne[0];
+    const int64_t n_tok   = logits->ne[1];
+    const int64_t n_embd  = g.hparams.n_embd;
+    const int64_t k       = std::min(DSPARK_DTOH_TOP_K, n_vocab);
+    GGML_ASSERT(1 + 2*k <= n_embd);
+    ggml_tensor * ids  = ggml_top_k(ctx0, logits, k); // [k, n_tok]
+    ggml_tensor * vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, logits, 1, n_vocab, n_tok), ids), k, n_tok);
+    if (conf == nullptr) {
+        conf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tok), 1.0f);
+    }
+    ggml_tensor * row = ggml_concat(ctx0, ggml_concat(ctx0, conf, ggml_cast(ctx0, ids, GGML_TYPE_F32), 0), vals, 0);
+    row = ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
+    g.res->t_h_nextn = row;
+    g.res->t_logits  = nullptr;
+    ggml_build_forward_expand(g.gf, row);
+}
+
 // true when every draft row of the ubatch draws at 1/temp 0, i.e. argmax (the anchor rows hold f_rnn)
 static bool dspark_draws_greedy(const llama_ubatch & ubatch, int64_t n_embd_state) {
     const int64_t n_blocks = ubatch.n_seqs_unq;
@@ -313,6 +333,10 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     // runtime tokens per block in this ubatch (anchor + drafted positions), bounded by training block_size
     const int64_t block_drafts = n_tok / n_blocks;
     if (block_drafts > block_size) {
+        // no Markov bias here, but a draft-dtoh host still reads packed rows: pack the plain logits
+        if (!rnn_state && dspark_draft_dtoh()) {
+            dspark_dtoh_pack(g, base, nullptr);
+        }
         return;
     }
 
@@ -520,19 +544,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     }
 
     if (!rnn_state && dspark_draft_dtoh()) {
-        // the backend top-k sampler's candidates and logits, row by row, beside the confidence
-        const int64_t k = std::min(DSPARK_DTOH_TOP_K, n_vocab);
-        GGML_ASSERT(1 + 2*k <= n_embd);
-        ggml_tensor * ids  = ggml_top_k(ctx0, out, k); // [k, n_tok]
-        ggml_tensor * vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, out, 1, n_vocab, n_tok), ids), k, n_tok);
-        if (conf == nullptr) {
-            conf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tok), 1.0f);
-        }
-        ggml_tensor * row = ggml_concat(ctx0, ggml_concat(ctx0, conf, ggml_cast(ctx0, ids, GGML_TYPE_F32), 0), vals, 0);
-        row = ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
-        res->t_h_nextn = row;
-        res->t_logits  = nullptr;
-        ggml_build_forward_expand(g.gf, row);
+        dspark_dtoh_pack(g, out, conf);
         return;
     }
 

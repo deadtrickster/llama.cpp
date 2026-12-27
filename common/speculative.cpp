@@ -1848,6 +1848,11 @@ public:
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
             const float * conf = params.p_min > 0.0f || draft_dtoh ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            if (draft_dtoh && conf == nullptr) {
+                // the graph did not pack its rows: sample the logits on the host from here on
+                LOG_WRN("%s: DSpark draft returned no packed rows, LLAMA_DSPARK_DRAFT_DTOH falls back to host sampling\n", __func__);
+                draft_dtoh = false;
+            }
             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                 const int32_t idx = beg + i;
 
