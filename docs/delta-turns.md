@@ -66,6 +66,8 @@ what it sent.
 - Headers, on every `200` answer of a server running `--delta-turns`, full or delta, sent before
   the stream starts: `x-llama-delta-hit: seat|ram|disk|peer|full` and `x-llama-delta-host-ms`.
   They do not carry the new state; use the body.
+- `delta_hit` - the same value again, on the stream's usage chunk (`stream_options.include_usage`) and beside
+  `delta_state` in a non-streamed body, for a client that reads the hit at the end.
 
 - `GET /v1/delta/{response_id}` returns `{"response_id", "tier", "age_s", "n_tokens", "depth"}`
   without touching the state, so a client can price the next turn before sending it. Unknown ids
