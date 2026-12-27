@@ -1597,6 +1597,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
     bool has_markov_context = false;
     size_t ctx_rows = 0;
+
+    // [draft-dtoh] LLAMA_DSPARK_DRAFT_DTOH=1: the graph returns each row's top-k ids and logits beside the confidence
+    // in h_nextn (src/models/dspark.cpp), one copy in place of a backend sampler's per-row reads and syncs
+    bool draft_dtoh = false;
+    static constexpr int32_t DTOH_TOP_K = 10;
     std::vector<float>     ctx_embd;
     std::vector<llama_pos> ctx_pos;
 
@@ -1640,15 +1645,23 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
         }
 
+        {
+            const char * e = getenv("LLAMA_DSPARK_DRAFT_DTOH");
+            draft_dtoh = !has_markov_context && e != nullptr && atoi(e) != 0;
+        }
+
         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
                 sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
+        if (draft_dtoh) {
+            LOG_INF("%s: - draft results in one h_nextn copy (LLAMA_DSPARK_DRAFT_DTOH)\n", __func__);
+        }
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
         // the markov context head returns its draft tokens in h_nextn, so its block logits are not sampled
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ !has_markov_context,
+            /* .backend_sampling = */ !has_markov_context && !draft_dtoh,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
@@ -1834,15 +1847,26 @@ public:
             }
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            const float * conf = params.p_min > 0.0f || draft_dtoh ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                 const int32_t idx = beg + i;
 
-                if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+                if (params.p_min > 0.0f && conf[(size_t) idx * n_embd_dec] < params.p_min) {
                     break;
                 }
 
-                common_sampler_sample(smpl, ctx_dft, idx, true);
+                if (draft_dtoh) {
+                    // row: [conf, ids[k], logits[k]], k = min(DTOH_TOP_K, n_vocab)
+                    const float * row = conf + (size_t) idx * n_embd_dec;
+                    const int32_t k   = std::min(DTOH_TOP_K, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft))));
+                    llama_token_data cand[DTOH_TOP_K];
+                    for (int32_t j = 0; j < k; ++j) {
+                        cand[j] = { (llama_token) row[1 + j], row[1 + k + j], 0.0f };
+                    }
+                    common_sampler_sample_candidates(smpl, cand, k);
+                } else {
+                    common_sampler_sample(smpl, ctx_dft, idx, true);
+                }
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
