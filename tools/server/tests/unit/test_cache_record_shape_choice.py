@@ -656,7 +656,8 @@ def test_the_default_tier_writes_grouped_records_and_no_write_through(tmp_path):
     server.start()
     try:
         complete(server, PROMPT_A)
-        text = wait_for_log(log, "records grouped")
+        # the reply goes out before the seat's write is logged: wait for the release, which comes after it
+        text = wait_for_log(log, "stop processing")
     finally:
         server.stop()
 

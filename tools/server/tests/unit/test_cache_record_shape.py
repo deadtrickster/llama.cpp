@@ -368,8 +368,11 @@ def run_cadence(cache_dir: str, log: str, record_tokens: int, prompt: str) -> st
     server.start()
 
     try:
-        complete(server, prompt)
-        text = settle(server, log, lambda t: len(records(t)) >= 1)
+        timings = complete(server, prompt)
+        # the records land after the reply: wait for the one at the prompt's last cadence boundary
+        n = timings["prompt_n"] + timings.get("cache_n", 0)
+        cadence = record_tokens if record_tokens > 0 else WT_TOKENS
+        text = settle(server, log, lambda t: last_record_at_least(t, n // cadence * cadence))
     finally:
         server.stop()
 
