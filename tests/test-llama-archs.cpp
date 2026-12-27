@@ -1187,6 +1187,10 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     ctx_params.n_threads_batch = 4;
     if (!encode) {
         ctx_params.n_ubatch = 64;
+        // LLAMA_ARCHS_UBATCH=<n>: another ubatch size, to compare the logits of two partitions of one batch
+        if (const char * ub = getenv("LLAMA_ARCHS_UBATCH")) {
+            ctx_params.n_ubatch = (uint32_t) atoi(ub);
+        }
     }
     if (moe_cache_size > 0) {
         // the MoE cache is only used for small ubatches
