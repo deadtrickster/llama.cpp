@@ -977,6 +977,7 @@ struct common_params {
     // that shares only the preamble (a compaction, a new thread on the same prompt) resumes there instead of
     // re-prefilling it. Off: no such checkpoint, and the grid/min-step placement alone
     bool cache_pin_preamble = true;
+    bool cache_salt         = false; // [salt] a request's cache_salt keys its cached state
     // [cache-ladder] whether the pressure rung that sheds RAM leaves the entry its MTP draft state. The draft is not
     // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
     // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM

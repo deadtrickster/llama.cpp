@@ -3186,6 +3186,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_PIN_PREAMBLE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-salt"},
+        {"--no-cache-salt"},
+        string_format("[salt] take a request's `cache_salt`: its prompt shares no prefix - seat, prompt cache or disk "
+            "record - with a prompt of another salt or of none (default: %s). Off, the field is ignored",
+            params.cache_salt ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_salt = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_SALT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--state-buf-pool-max-mib"}, "N",
         string_format("[state-buf-pool] freed state-buffer slabs, kept mapped and mlocked for reuse, above N MiB are "
             "unmapped back to the OS on the server's periodic pass. 0 = off, the pool keeps up to "

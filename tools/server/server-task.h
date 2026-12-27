@@ -108,6 +108,9 @@ struct task_params {
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
 
+    // [salt] the request's cache_salt hashed, 0 = none. Read only with --cache-salt
+    uint64_t cache_salt = 0;
+
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
 

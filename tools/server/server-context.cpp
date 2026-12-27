@@ -8179,7 +8179,9 @@ private:
                 task.params.message_spans.lead_ends.push_back((int32_t) shift(at));
             }
 
+            const uint64_t salt = task.tokens.salt();
             task.tokens = server_tokens(r.tokens, task.tokens.has_mtmd);
+            task.tokens.set_salt(salt);
         };
 
         take(slot.prompt.tokens);
@@ -14001,7 +14003,8 @@ private:
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
                                     !slot.prompt.tokens.has_media() &&
-                                    !slot.shares_cells;
+                                    !slot.shares_cells &&
+                                    slot.prompt.tokens.salt() == input_tokens.salt();
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
                                     SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
@@ -14445,6 +14448,12 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+
+                        // [salt] every reuse path compares through get_common_prefix(), which is 0 across salts
+                        if (slot.prompt.tokens.salt() != input_tokens.salt()) {
+                            GGML_ASSERT(n_past == 0);
+                            slot.prompt.tokens.set_salt(input_tokens.salt());
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -17016,6 +17025,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             if (spans != nullptr) {
                 task.params.message_spans = *spans;
             }
+            task.tokens.set_salt(task.params.cache_salt);
 
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
