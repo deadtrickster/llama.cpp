@@ -15,6 +15,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-backfill.h"
 #include "server-rt-trace.h"
 #include "server-loop-guard.h"
 #include "cache-vfs.h"
@@ -1500,6 +1501,11 @@ struct server_slot {
     // from an offload, so the copy it just cost is paid for by the turn before it is taken twice. 0 = not floored.
     int64_t n_gen_floor = 0;
 
+    // [backfill] this task launched ahead of the head waiting for cells (its task id), and why it was allowed
+    int              backfill_head = -1;
+    int              backfill_lane = 1;
+    backfill_verdict backfill_kind = BACKFILL_NO;
+
     // [prefill-fair] the ms at which this prompt last had a chunk in a capped pass. 0 = never, so a prompt that
     // just arrived is served before one that has been passing the pass around. Reset with the seat.
     int64_t t_last_chunk_ms = 0;
@@ -1544,6 +1550,9 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         bal = {};
+
+        backfill_head = -1;
+        backfill_kind = BACKFILL_NO;
 
         spec_is_replay = false;
         prefill_resumed = false;
@@ -2810,8 +2819,22 @@ private:
     uint64_t n_pool_no_id        = 0;   // a launch found no sequence id
     uint64_t no_id_release_seen  = 0;
     bool     batch_live          = false;   // `batch` is being built this pass, not the last one decoded
-    uint64_t n_hol_waits         = 0;   // [hol] launches held behind a launch waiting for pool cells
+    uint64_t n_hol_waits         = 0;   // [backfill] later arrivals held: they would have delayed the head
     uint64_t hol_release_seen    = 0;
+
+    // [backfill] measured rates the reservation is predicted from, and the per-class backfill record
+    backfill_rate  bf_gen_tps;       // tokens per second of one generating sequence
+    backfill_rate  bf_prompt_tps;    // prompt tokens per second of a batch
+    backfill_rate  bf_move_bps;      // bytes per second of a move to disk
+    backfill_rate  bf_move_bpc;      // bytes a move writes per cell
+    backfill_class bf_classes[3];
+    uint64_t       n_bf_parked       = 0;   // backfills the head moved out at its reservation
+    size_t         restore_need_seen = 0;   // the last restore's total need, for the task that waits for it
+    int            restore_asker_id  = -1;  // the task launching a restore now
+
+    backfill_class & bf_class_of(int lane) {
+        return bf_classes[std::clamp(lane, 0, 2)];
+    }
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -5142,6 +5165,7 @@ private:
 
         llama_context * dft = s.spec_off ? nullptr : ctx_dft;
 
+        const int64_t t_move0_us = ggml_time_us();
         prompt_cache->poll_writes();
 
         // continue from the longest list the disk holds for this prompt: a seat restored from another record has an
@@ -5228,6 +5252,12 @@ private:
                 ? (size_t) (free_dft_after - free_dft_before) : 0;
 
         s.cache_uid = uid;
+
+        if (t_move0_us > 0 && n_cells_tgt > 0) {
+            const double dt_s = (ggml_time_us() - t_move0_us) / 1e6;
+            bf_move_bps.add(staged / std::max(dt_s, 1e-3));
+            bf_move_bpc.add((double) staged / n_cells_tgt);
+        }
 
         SRV_INF("[move] sequence %d mid-flight (task %d, %d tokens, %zu cells) went to disk as record %llu "
                 "(%.1f MiB staged), no host copy\n", s.seq_id, s.task->id, n, n_cells_tgt, (unsigned long long) uid,
@@ -6682,6 +6712,10 @@ private:
             if (slot.stats.n_gen > 0) {
                 metrics_on_prediction(slot);
             }
+            // [backfill] a backfill that finished on its own did not overrun
+            if (slot.backfill_head >= 0) {
+                bf_class_of(slot.backfill_lane).finished_in_time();
+            }
             if (rt_trace) {
                 rt_trace_req(slot, "end");
             }
@@ -7754,6 +7788,125 @@ private:
     // suspended with a copy (rung 3). The seat's own cells count as room: a re-seated conversation's state
     // replaces what the slot holds. `need_more` says how many cells are still missing, 0 when it fits.
     // false: it does not fit and the ladder cannot make it fit; nothing was evicted or copied for it then
+    // [backfill] the rates a reservation is predicted from, one decode at a time
+    void bf_note_decode(uint64_t n_prompt, uint64_t n_gen, int64_t dt_us) {
+        if (dt_us <= 0) {
+            return;
+        }
+        const double dt_s = dt_us / 1e6;
+        int n_seq = 0;
+        for (const auto & s : slots) {
+            n_seq += s.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
+        if (n_gen > 0 && n_seq > 0) {
+            bf_gen_tps.add((double) n_gen / n_seq / dt_s);
+        }
+        if (n_prompt > 0) {
+            bf_prompt_tps.add((double) n_prompt / dt_s);
+        }
+    }
+
+    // [backfill] a backfill the restore launching now may take its cells from: launched after it, not for spare
+    // cells, and in a state the move handles
+    bool bf_borrower(const server_slot & s) const {
+        return restore_asker_id >= 0 && s.backfill_head >= 0 && s.backfill_kind != BACKFILL_SPARE && s.task &&
+               s.task->id > restore_asker_id && s.bound() &&
+               (s.state == SLOT_STATE_GENERATING || s.state == SLOT_STATE_PROCESSING_PROMPT ||
+                s.state == SLOT_STATE_DONE_PROMPT || s.state == SLOT_STATE_STARTED);
+    }
+
+    // [backfill] the head's reservation came due and later arrivals hold the cells: the largest one is moved out
+    // (to disk, or dropped for a re-prefill), and its class is charged an overrun. Only when what they hold covers
+    // the shortfall, since moving them for a head that still cannot launch only hurts them
+    bool pool_take_backfills(size_t n_more, const char * why) {
+        size_t borrowed = 0;
+        server_slot * victim = nullptr;
+        for (auto & s : slots) {
+            if (!bf_borrower(s)) {
+                continue;
+            }
+            borrowed += s.prompt.n_tokens();
+            if (victim == nullptr || s.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                victim = &s;
+            }
+        }
+        if (victim == nullptr || borrowed < n_more) {
+            return false;
+        }
+
+        const int  id_task = victim->task->id;
+        const int  lane    = victim->backfill_lane;
+        const bool parking = victim->state != SLOT_STATE_GENERATING;
+        victim->backfill_head = -1;
+        bf_class_of(lane).overran();
+        n_bf_parked++;
+        SLT_WRN(*victim, "[backfill] task %d overran the reservation of task %d: it leaves the pool (overrun share "
+                "of its class %.2f)\n", id_task, restore_asker_id, bf_class_of(lane).share());
+        SRV_DBG("%s", "__TEST_TAG_BACKFILL_PARKED__\n");
+        return pool_move_victim(*victim, parking, n_more, why, /*may_drop*/ true);
+    }
+
+    // [backfill] may `task`, arriving behind the head waiting for cells, launch now? EASY: it fits in cells the head
+    // never needs, it is predicted done before the head's reservation, or moving it out then is cheap
+    backfill_verdict backfill_check(const server_task & task, const server_queue::cell_head_info & head) {
+        size_t borrowed = 0;
+        std::vector<backfill_holder> holders;
+        for (const auto & s : slots) {
+            if (!s.is_processing() || !s.task || !s.bound()) {
+                continue;
+            }
+            if (s.backfill_head >= 0 && s.backfill_kind != BACKFILL_SPARE) {
+                borrowed += s.prompt.n_tokens();   // moved out at the reservation if they are still there
+                continue;
+            }
+            const double gen = bf_gen_tps.set ? bf_gen_tps.value : 0.0;
+            const double pp  = bf_prompt_tps.set ? bf_prompt_tps.value : 0.0;
+            double finish = BACKFILL_NEVER;
+            const int32_t left = s.n_remaining();
+            if (left >= 0 && gen > 0.0) {
+                finish = left / gen;
+                if (s.state != SLOT_STATE_GENERATING && s.state != SLOT_STATE_PREEMPTED) {
+                    const int32_t prompt_left = std::max(0, s.task->n_tokens() - s.prompt.n_tokens());
+                    finish = pp > 0.0 ? finish + prompt_left / pp : BACKFILL_NEVER;
+                }
+            }
+            holders.push_back({ finish, (size_t) s.prompt.n_tokens() });
+        }
+        // finished conversations are the restore's first rung: their cells are the head's already
+        size_t evictable = 0;
+        for (const auto * e : seq_evictable(SEQ_NEED_CELLS)) {
+            evictable += seq_prompt(*e).tokens.size();
+        }
+        const backfill_forecast f = backfill_forecast_of(pool_cells_free() + borrowed + evictable, head.need, holders);
+
+        int32_t budget = task.params.n_predict > 0 ? task.params.n_predict : params_base.n_predict;
+        if (budget <= 0) {
+            budget = (int32_t) n_ctx_slot();
+        }
+        backfill_candidate c;
+        c.cells    = (size_t) task.n_tokens() + (size_t) budget + 1;
+        c.finish_s = bf_gen_tps.set && bf_prompt_tps.set
+            ? task.n_tokens() / bf_prompt_tps.value + budget / bf_gen_tps.value : BACKFILL_NEVER;
+        c.move_s   = bf_move_bps.set && bf_move_bpc.set ? c.cells * bf_move_bpc.value / bf_move_bps.value : BACKFILL_NEVER;
+
+        static const int64_t aging_ms = [] {
+            const char * v = std::getenv("LLAMA_SERVER_BACKFILL_AGING_MS");
+            return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 120000;
+        }();
+        static const double move_budget_s = [] {
+            const char * v = std::getenv("LLAMA_SERVER_BACKFILL_MOVE_MS");
+            return (v != nullptr ? std::max(0.0, std::atof(v)) : 1000.0) / 1000.0;
+        }();
+        const bool aged = head.started_ms > 0 && ggml_time_ms() - head.started_ms >= aging_ms;
+
+        const backfill_verdict v = backfill_decide(c, f, bf_class_of(task.lane).share(), move_budget_s, aged);
+        SRV_DBG("[backfill] task %d behind task %d: %s (cells %zu, finish %.2f s, move %.2f s; reservation %.2f s, "
+                "spare %zu)\n", task.id, head.id, backfill_verdict_str(v), c.cells, c.finish_s, c.move_s,
+                f.reserve_s, f.spare);
+        SRV_DBG("%s", v == BACKFILL_NO ? "__TEST_TAG_BACKFILL_NO__\n" : "__TEST_TAG_BACKFILL_YES__\n");
+        return v;
+    }
+
     bool pool_room_for(server_slot & slot, const std::function<size_t()> & need_more, size_t n_tokens, const char * why) {
         size_t n_more = need_more();
         if (n_more == 0) {
@@ -7792,6 +7945,14 @@ private:
                 if (n_more == 0) {
                     return true;
                 }
+            }
+        }
+
+        // [backfill] the cells later arrivals borrowed ahead of this restore come back first, when they are enough
+        while (n_more > 0 && pool_take_backfills(n_more, why)) {
+            n_more = need_more();
+            if (n_more == 0) {
+                return true;
             }
         }
 
@@ -7902,6 +8063,7 @@ private:
             const size_t tail = tokens_new.size() > cur->prompt.tokens.size() ? tokens_new.size() - cur->prompt.tokens.size() : 0;
             const size_t need = cur->prompt.tokens.size() + tail + restore_margin();
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
+            restore_need_seen = need;
             return need > have ? need - have : 0;
         };
 
@@ -8789,9 +8951,13 @@ private:
             if (load_now) {
                 int64_t restore_wait_ms         = task.restore_wait_deadline_ms;
                 int64_t restore_wait_started_ms = task.restore_wait_started_ms;
+                restore_need_seen = 0;
+                restore_asker_id  = task.id;
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms);
+                restore_asker_id  = -1;
                 task.restore_wait_deadline_ms = restore_wait_ms;
                 task.restore_wait_started_ms  = restore_wait_started_ms;
+                task.restore_wait_need        = restore_need_seen;
                 if (load_now && params_base.kv_unified) {
                     // [pool] what a retry may install into: the cells free right now plus this seat's own bound cells,
                     // which the install frees before it writes. The room check priced the entry find() picks; the record
@@ -10475,24 +10641,31 @@ private:
                         break;
                     }
 
-                    // [hol] a launch waiting for pool cells is the head of the line: a later arrival that does not
-                    // outrank it waits behind it instead of taking the cells it waits for
+                    // [backfill] a launch waiting for pool cells holds a reservation. A later arrival of no better class
+                    // runs now only if it does not delay it (backfill_check); else it waits, and asks again on events
+                    backfill_verdict bf_verdict = BACKFILL_NO;
+                    int              bf_head    = -1;
                     if (!resuming && params_base.kv_unified &&
-                            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
-                            queue_tasks.cell_waiter_ahead(task, [this](const server_task & t) { return admission_rank(t); })) {
-                        if (n_hol_waits++ == 0 || n_slot_release != hol_release_seen) {
-                            hol_release_seen = n_slot_release;
-                            SRV_INF("[hol] task %d waits behind a launch waiting for pool cells (%llu so far)\n",
-                                    task.id, (unsigned long long) n_hol_waits);
+                            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)) {
+                        const auto head = queue_tasks.cell_head();
+                        if (head.set && task.id > head.id && std::max(0, task.lane) >= head.lane) {
+                            bf_verdict = backfill_check(task, head);
+                            if (bf_verdict == BACKFILL_NO) {
+                                if (n_hol_waits++ == 0 || n_slot_release != hol_release_seen) {
+                                    hol_release_seen = n_slot_release;
+                                    SRV_INF("[backfill] task %d waits: it would delay task %d, waiting for pool cells "
+                                            "(%llu held so far)\n", task.id, head.id, (unsigned long long) n_hol_waits);
+                                }
+                                // its own wait for cells ran out behind the head: it prefills when its turn comes,
+                                // and an expired bound left armed would pop it on every pass
+                                if (task.restore_wait_deadline_ms != 0 && ggml_time_ms() >= task.restore_wait_deadline_ms) {
+                                    task.restore_wait_deadline_ms = 0;
+                                }
+                                defer_task(std::move(task));
+                                break;
+                            }
+                            bf_head = head.id;
                         }
-                        SRV_DBG("%s", "__TEST_TAG_HOL_WAIT__\n");
-                        // its own wait for cells ran out behind the head: it prefills when its turn comes, and an
-                        // expired bound left armed would pop it on every pass
-                        if (task.restore_wait_deadline_ms != 0 && ggml_time_ms() >= task.restore_wait_deadline_ms) {
-                            task.restore_wait_deadline_ms = 0;
-                        }
-                        defer_task(std::move(task));
-                        break;
                     }
                     const bool was_cell_waiter = task.restore_wait_deadline_ms != 0;
 
@@ -10579,6 +10752,14 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
+                    }
+
+                    // [backfill] mark a backfill so the head can take its cells back at its reservation
+                    if (bf_head >= 0 && slot->task) {
+                        slot->backfill_head = bf_head;
+                        slot->backfill_lane = std::max(0, slot->task->lane);
+                        slot->backfill_kind = bf_verdict;
+                        bf_class_of(slot->backfill_lane).n_backfilled++;
                     }
 
                     // [hol] the head of the line launched: the launches waiting behind it ask again
@@ -13013,11 +13194,13 @@ private:
                         (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned);
                 SRV_INF("[mem] full pool: moves refused %llu, retries waiting for a change %llu, victims kept their seat "
                         "%llu, dropped for a re-prefill %llu prefills + %llu generations, launches without an id %llu, "
-                        "launches held behind a waiting head %llu\n",
+                        "backfills %llu (held %llu, moved out at the reservation %llu)\n",
                         (unsigned long long) n_pool_move_refused, (unsigned long long) n_pool_move_waited,
                         (unsigned long long) n_pool_kept, (unsigned long long) n_pool_drop_prefill,
                         (unsigned long long) n_pool_drop_gen, (unsigned long long) n_pool_no_id,
-                        (unsigned long long) n_hol_waits);
+                        (unsigned long long) (bf_classes[0].n_backfilled + bf_classes[1].n_backfilled +
+                                              bf_classes[2].n_backfilled),
+                        (unsigned long long) n_hol_waits, (unsigned long long) n_bf_parked);
                 {
                     size_t n_fr = 0, b_fr = 0;
                     common_state_buf_fresh_stats(n_fr, b_fr);
@@ -13397,6 +13580,7 @@ private:
                         }
 
                         metrics.add_decode(n_prompt, n_gen, (uint64_t) dt_us);
+                        bf_note_decode(n_prompt, n_gen, dt_us);
                         progress_mark();
 
                         // [spec-ctrl] the verify's price by rows, a pure-decode view only, without the draft
@@ -13653,6 +13837,7 @@ private:
                 if (decode(n_batch, 0)) {
                     const int64_t dt_us = ggml_time_us() - t_dec;
                     metrics.add_decode(0, (uint64_t) n_tokens, (uint64_t) dt_us);
+                    bf_note_decode(0, (uint64_t) n_tokens, dt_us);
                     progress_mark();
                     if (rt_tr_on) {
                         server_rt_trace_view v;

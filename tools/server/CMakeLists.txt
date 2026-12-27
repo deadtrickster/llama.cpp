@@ -35,6 +35,8 @@ add_library(${TARGET} STATIC
     server-slot-sched.h
     server-rt-sched.cpp
     server-rt-sched.h
+    server-backfill.cpp
+    server-backfill.h
     server-rt-trace.cpp
     server-rt-trace.h
     server-loop-guard.h

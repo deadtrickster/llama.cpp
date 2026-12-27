@@ -140,9 +140,15 @@ public:
     // Returns how many. A launch still short is deferred again with its bound unchanged
     size_t pop_restore_waits();
 
-    // [hol] a launch waiting for pool cells is the head of the line: is there one that arrived before `t` and that
-    // `t` does not outrank (class, then state, as pop_deferred_task orders them)? Then `t` waits behind it
-    bool cell_waiter_ahead(const server_task & t, const std::function<int(const server_task &)> & rank_fn);
+    // [backfill] the launch waiting for pool cells that holds the reservation: the best class, then the earliest
+    struct cell_head_info {
+        bool    set        = false;
+        int     id         = -1;
+        int     lane       = 1;
+        size_t  need       = 0;
+        int64_t started_ms = 0;
+    };
+    cell_head_info cell_head();
 
     // [hol] every deferred task goes back in line to ask again: a head of the line left
     size_t pop_all_deferred();
