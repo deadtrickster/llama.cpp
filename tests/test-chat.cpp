@@ -1172,6 +1172,7 @@ struct peg_test_case {
     bool                         is_partial            = false;
     bool                         expect_reconstruction = false;
     bool                         expect_grammar        = false;
+    bool                         grammar_rejects       = false; // the parser takes input the grammar never lets the model write
     std::vector<std::string>     expect_rules;
 };
 
@@ -1508,7 +1509,11 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
             auto full_tokens = fake_tokenize(specials, gen_prompt);
             full_tokens.insert(full_tokens.end(), input_tokens.begin(), input_tokens.end());
             auto result = match_string_detailed(fake_tokens_from(full_tokens, constrain_from), grammar.get());
-            if (!result.success) {
+            if (tc.grammar_rejects) {
+                if (result.success) {
+                    throw std::runtime_error("expected the grammar to reject the input, but it matched:\n\n>>> Input: " + tc.input);
+                }
+            } else if (!result.success) {
                 std::string error_msg;
                 if (result.incomplete) {
                     error_msg =
@@ -1716,6 +1721,11 @@ class peg_test_builder {
 
     peg_test_builder & expect_grammar() {
         tc_.expect_grammar = true;
+        return *this;
+    }
+
+    peg_test_builder & expect_grammar_reject() {
+        tc_.grammar_rejects = true;
         return *this;
     }
 
@@ -2502,6 +2512,47 @@ static void test_dsml_value_markup(Tester & tst, const std::string & sp) {
         .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
         .tools({ get_time_tool })
         .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
+        .run();
+
+    // string="false" text that is not JSON is a string; the grammar never lets the model write it
+    tst.test(calls_open + "\n" + invoke_open + "special_function\">\n" + param("arg1", " string=\"false\"", "256M") + invoke_close + "\n" + calls_close)
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .tools({ special_function_tool })
+        .expect_tool_calls({ { "special_function", R"({"arg1": "256M"})", {} } })
+        .expect_grammar_reject()
+        .run();
+    tst.test(calls_open + "\n" + invoke_open + "get_time\">\n" + param("city", " string=\"false\"", "Tokyo") + invoke_close + "\n" + calls_close)
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .tools({ get_time_tool })
+        .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
+        .expect_grammar_reject()
+        .run();
+    tst.test(calls_open + "\n" + invoke_open + "get_time\">\n" + param("city", " string=\"false\"", "\"Tokyo\"") + invoke_close + "\n" + calls_close)
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .tools({ get_time_tool })
+        .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
+        .expect_grammar_reject()
+        .run();
+    // the second call of a parallel block still parses after a fallback value in the first
+    tst.test(calls_open + "\n" + invoke_open + "special_function\">\n" + param("arg1", " string=\"false\"", "plain text") + invoke_close + "\n" +
+             invoke_open + "get_weather\">\n" + param("city", " string=\"true\"", "Paris") + invoke_close + "\n" + calls_close)
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .parallel_tool_calls(true)
+        .tools({ special_function_tool, get_weather_tool })
+        .expect_tool_calls({ { "special_function", R"({"arg1": "plain text"})", {} },
+                             { "get_weather", R"({"city": "Paris"})", {} } })
+        .expect_grammar_reject()
+        .run();
+    // no string= attribute: a number-like prefix that turns into text
+    tst.test(calls_open + "\n" + invoke_open + "special_function\">\n" + param("arg1", "", "256M") + invoke_close + "\n" + calls_close)
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .tools({ special_function_tool })
+        .expect_tool_calls({ { "special_function", R"({"arg1": "256M"})", {} } })
         .run();
 
     // a nested value in the first of two parallel calls

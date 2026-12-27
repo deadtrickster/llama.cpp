@@ -246,9 +246,20 @@ common_chat_params deepseek_dialect::init(
                         return p.tool_arg_open(p.literal(PARAM_START + " name=\"") + p.tool_arg_name(p.literal(param.name)) +
                                                p.literal(flag));
                     };
-                    auto arg = p.tool_arg(is_string ?
-                        (open("\" string=\"true\">") | open("\">")) + string_value :
-                        (open("\" string=\"false\">") + json_value) | (open("\">") + (json_value | string_value)));
+                    // string="false" text that is not JSON is taken as a string (V4.1 writes 256M there). The
+                    // grammar keeps only the forms it allowed before, so the fallback is parse-only. A JSON value
+                    // that may still turn into text streams whole, or "256" would go out before "256M"
+                    const std::string arg_name = "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index);
+                    auto typed_text = open("\" string=\"false\">") + string_value;
+                    common_peg_parser arg_body = p.eps();
+                    if (is_string) {
+                        auto strict = p.rule(arg_name + "-text", (open("\" string=\"true\">") | open("\">")) + string_value);
+                        arg_body = p.gbnf(strict | (open("\" string=\"false\">") + p.atomic(json_value)) | typed_text, arg_name + "-text");
+                    } else {
+                        auto strict = p.rule(arg_name + "-typed", open("\" string=\"false\">") + p.atomic(json_value));
+                        arg_body = p.gbnf(strict | typed_text, arg_name + "-typed") | (open("\">") + (p.atomic(json_value) | string_value));
+                    }
+                    auto arg = p.tool_arg(arg_body);
 
                     auto named_arg = p.rule("tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index), arg);
                     if (param.required) {
