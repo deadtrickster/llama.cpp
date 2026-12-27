@@ -1777,9 +1777,10 @@ static void test_ring_bytes(const std::string & dir) {
     }
 
     // the readers' cap holds two groups and the ring would take eight: the slots' kept buffers go back to the pool
-    // when a later group is told not-now, so the stream finishes instead of waiting on its own bytes
+    // when a later group is told not-now, so the stream finishes instead of waiting on its own bytes. The cap bounds
+    // fresh allocations; an idle buffer is reused past it, so what the pool holds is at most cap + idle cap
     {
-        cache_buf_pool pool(64u << 20);
+        cache_buf_pool pool(c_group);
         pool.set_max_out_bytes(c_big + c_group);
 
         size_t      n_out = 0;
@@ -1793,8 +1794,8 @@ static void test_ring_bytes(const std::string & dir) {
               why.c_str());
         CHECK(test_now_us() - t0 < 10 * 1000 * 1000, "a stream under a two-group cap took %lld ms",
               (long long) ((test_now_us() - t0) / 1000));
-        CHECK(pool.stats().peak_out <= c_big + c_group, "the cap of %zu was passed: %zu", c_big + c_group,
-              pool.stats().peak_out);
+        CHECK(pool.stats().peak_out <= c_big + 2 * c_group, "the cap of %zu and idle %zu were passed: %zu",
+              c_big + c_group, c_group, pool.stats().peak_out);
     }
 
     // a group larger than the whole cap fails the stream; waiting could never make room for it

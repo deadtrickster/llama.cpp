@@ -118,7 +118,8 @@ public:
 
     // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed, or "not
     // now" (`*not_now` set) when a fresh allocation would take the bytes readers hold past the readers' cap: the
-    // caller waits, yields or skips, nothing is allocated past the cap. An idle buffer is reused either way. A
+    // caller waits, yields or skips, nothing is allocated past the cap. An idle buffer is reused either way, so what
+    // the pool holds is at most the readers' cap plus the idle cap. A
     // request larger than the whole cap is a failure, not "not now": no give_back could ever make room for it
     uint8_t * acquire(size_t cap, size_t & got, bool * not_now = nullptr);
     // wait up to `ms` for a give_back; false when none came
