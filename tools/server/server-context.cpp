@@ -7513,6 +7513,26 @@ private:
             }
         }
 
+        // [backfill] a backfill runs on borrowed cells: work that was there before it gets them back first
+        if (asker == nullptr || asker->backfill_head < 0) {
+            server_slot * bf = nullptr;
+            for (auto & s : slots) {
+                if (&s == asker || &s == keep || s.backfill_head < 0 || s.backfill_kind == BACKFILL_SPARE || !s.task ||
+                        !s.bound() || !(s.state == SLOT_STATE_GENERATING || pool_parkable(s, keep, asker))) {
+                    continue;
+                }
+                if (bf == nullptr || s.prompt.n_tokens() > bf->prompt.n_tokens()) {
+                    bf = &s;
+                }
+            }
+            if (bf != nullptr) {
+                SLT_WRN(*bf, "[backfill] task %d overran: %s takes its cells back\n", bf->task->id, why);
+                if (pool_move_victim(*bf, bf->state != SLOT_STATE_GENERATING, n_more, why, /*may_drop*/ true)) {
+                    return true;
+                }
+            }
+        }
+
         // [pool-admit] the rungs that move a computing slot. `quantum` keeps the order it always had: any running
         // generation, the asker included, largest first, then a parked prefill. `wait` takes no runner for another
         // job's room at all - it parks a prefill, and only then moves the asker itself, which cannot help but is
@@ -7692,6 +7712,10 @@ private:
         batch_anchor_moved(slot);
 
         const int64_t t_seated = slot.t_seated_us;
+        const bool    bf_out   = slot.backfill_head >= 0 && slot.backfill_kind != BACKFILL_SPARE;
+        const int     bf_head  = slot.backfill_head;
+        const int     bf_lane  = slot.backfill_lane;
+        const auto    bf_kind  = slot.backfill_kind;
         const int     n_kv     = slot.prompt.n_tokens();
         const int     n_prompt = slot.task->n_tokens();
         const int     n_gen    = (int) slot.stats.n_gen;
@@ -7706,7 +7730,10 @@ private:
         if (!out) {
             // [pool-drop] nothing took it out of the pool: it runs on, and the asker waits for a release
             slot.seat_acquire(*s, /*undo*/ true);
-            slot.t_seated_us = t_seated;
+            slot.t_seated_us   = t_seated;
+            slot.backfill_head = bf_head;
+            slot.backfill_lane = bf_lane;
+            slot.backfill_kind = bf_kind;
             n_pool_kept++;
             SLT_WRN(slot, "cannot leave the pool now: it keeps its seat (%s) and %s waits\n",
                     parking ? "a prefill" : "a generation", why);
@@ -7716,6 +7743,14 @@ private:
             SLT_INF(slot, "parked at %d of %d prompt tokens (sequence %d left the pool)\n", n_kv, n_prompt, id_seq);
         } else {
             SLT_INF(slot, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
+        }
+        // [backfill] a backfill that had to leave overran: its class's windows shrink
+        if (bf_out) {
+            bf_class_of(bf_lane).overran();
+            n_bf_parked++;
+            SRV_INF("[backfill] an overrun backfill left the pool (overrun share of its class %.2f)\n",
+                    bf_class_of(bf_lane).share());
+            SRV_DBG("%s", "__TEST_TAG_BACKFILL_PARKED__\n");
         }
         slot.callback_on_release(slot.id);
 
@@ -7834,15 +7869,9 @@ private:
             return false;
         }
 
-        const int  id_task = victim->task->id;
-        const int  lane    = victim->backfill_lane;
         const bool parking = victim->state != SLOT_STATE_GENERATING;
-        victim->backfill_head = -1;
-        bf_class_of(lane).overran();
-        n_bf_parked++;
-        SLT_WRN(*victim, "[backfill] task %d overran the reservation of task %d: it leaves the pool (overrun share "
-                "of its class %.2f)\n", id_task, restore_asker_id, bf_class_of(lane).share());
-        SRV_DBG("%s", "__TEST_TAG_BACKFILL_PARKED__\n");
+        SLT_WRN(*victim, "[backfill] task %d overran the reservation of task %d: it leaves the pool\n",
+                victim->task->id, restore_asker_id);
         return pool_move_victim(*victim, parking, n_more, why, /*may_drop*/ true);
     }
 
@@ -7888,6 +7917,12 @@ private:
         c.finish_s = bf_gen_tps.set && bf_prompt_tps.set
             ? task.n_tokens() / bf_prompt_tps.value + budget / bf_gen_tps.value : BACKFILL_NEVER;
         c.move_s   = bf_move_bps.set && bf_move_bpc.set ? c.cells * bf_move_bpc.value / bf_move_bps.value : BACKFILL_NEVER;
+        // test only: an optimistic predictor, so a backfill overruns and the head has to move it out
+        static const double optimism = [] {
+            const char * v = std::getenv("LLAMA_SERVER_TEST_BACKFILL_OPTIMISM");
+            return v != nullptr ? std::max(1.0, std::atof(v)) : 1.0;
+        }();
+        c.finish_s /= optimism;
 
         static const int64_t aging_ms = [] {
             const char * v = std::getenv("LLAMA_SERVER_BACKFILL_AGING_MS");

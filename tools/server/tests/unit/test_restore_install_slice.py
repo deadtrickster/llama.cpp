@@ -957,6 +957,34 @@ def test_a_long_arrival_that_would_delay_the_restore_waits(tmp_path):
         f"the restore started {1000.0 * (launched - released):.0f} ms after its cells were released")
 
 
+def test_a_backfill_that_overruns_is_moved_out_at_the_reservation(tmp_path):
+    """The predictor is made optimistic (a test hook), so the long arrival is backfilled and is still running when the
+    restore's cells come back: it leaves the pool then, and the restore starts within a step plus that move"""
+    cache = cache_dir_of(tmp_path, "overrun")
+    rec, probe = write_record(tmp_path, cache)
+
+    log_r = str(tmp_path / "read.log")
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off")
+    server.env["LLAMA_SERVER_TEST_BACKFILL_OPTIMISM"] = "100"
+    server.start()
+    try:
+        gen = tok(server, GEN_UNIT * 120)[:RESERVE_CTX - len(rec) - 64 - WAIT_GEN_N]
+        late = [tok(server, "A long one. " + HOL_LATE_UNIT * 30)[:600]]
+        recs = run_backfill_case(tmp_path, server, log_r, gen, probe, late, 2000)
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+    assert "__TEST_TAG_BACKFILL_YES__" in text, "precondition: the long arrival was not backfilled"
+    assert "__TEST_TAG_BACKFILL_PARKED__" in text, "the overrunning backfill was not moved out:\n" + l2_lines(text)
+    launched, released, _ = head_launch(text)
+    assert released is not None
+    assert (launched - released) * 1000.0 <= HOL_LAND_MS + 2000.0, (
+        f"the restore started {1000.0 * (launched - released):.0f} ms after its cells were released")
+
+
 def test_a_head_whose_peer_dies_is_not_delayed_by_backfill(tmp_path):
     """The record the waiting restore was priced against is on a peer, and the peer dies while it waits. The wait asks
     again; the later arrivals backfill and the restore still lands within a step of its cells being free"""
