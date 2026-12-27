@@ -38,6 +38,16 @@
 
 #include "ggml-common.h"
 
+// GGML_BATCH_INVARIANT=1: every row is reduced in an order that does not depend on the batch around it
+// (number of src1 columns, tokens per expert, n_kv). Slower; see fleet designs/batch-invariant.md.
+static inline bool ggml_cuda_batch_invariant() {
+    static const bool on = [] {
+        const char * env = getenv("GGML_BATCH_INVARIANT");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
 
