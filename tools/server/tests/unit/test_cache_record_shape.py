@@ -273,6 +273,64 @@ def test_an_inline_record_still_loads(tmp_path):
         f"the inline checkpoint states did not come back with the entry: {[l for l in text2.splitlines() if 'checkpoint' in l][-4:]}"
 
 
+def test_an_inline_record_restores_into_a_strict_arena(tmp_path):
+    """[l2-arena] The inline states of a v7 record land in their own arena buffers as the section is read, in small
+    units, with the arena strict: the record restores, its states come back, and the answers match a server that
+    never had a cache. A second request that leaves the record below its tip skips states, which are read past."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "inline.log")
+    server = record_server(cache_dir, log)
+    server.env["LLAMA_SERVER_L2_RECORD_VERSION"] = "7"
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        text = settle(server, log, lambda t: last_record_at_least(t, 2 * MIN_STEP))
+    finally:
+        server.stop()
+
+    recs = [r for r in records(text) if r[0] >= MIN_STEP]
+    assert recs and sum(r[4] for r in recs) > 0, f"precondition: the pinned layout did not put the states inline: {recs}"
+
+    cont = PROMPT_A + "And then the fox went home. "
+    early = PROMPT_A[: len(PROMPT_A) // 2] + "A different ending. "
+
+    def answers(sp: ServerProcess) -> list:
+        out = []
+        for p in (cont, early):
+            res = sp.make_request("POST", "/completion", data={"prompt": p, "n_predict": 8, "cache_prompt": True,
+                                                              "temperature": 0.0, "top_k": 1})
+            assert res.status_code == 200, res.body
+            out.append((res.body["content"], res.body["timings"]["cache_n"]))
+        return out
+
+    server = record_server(cache_dir, str(tmp_path / "restart.log"))
+    server.env.update({"LLAMA_STATE_BUF_ARENA_MIB": "16", "LLAMA_STATE_BUF_ARENA_STRICT": "1",
+                       "LLAMA_SERVER_RESTORE_UNIT_BYTES": "4096"})
+    server.start()
+    try:
+        got = answers(server)
+        text2 = read_log(server.log_path)
+    finally:
+        server.stop()
+
+    assert got[0][1] > 0, f"the inline record did not restore: {[l for l in text2.splitlines() if 'L2:' in l][-4:]}"
+    assert RESTORED_CKPT.search(text2), \
+        f"the inline states did not come back: {[l for l in text2.splitlines() if 'checkpoint' in l][-4:]}"
+    assert "does not match its checksum" not in text2 and "truncated checkpoint" not in text2
+
+    cold_dir = str(tmp_path / "cold")
+    os.makedirs(cold_dir)
+    server = record_server(cold_dir, str(tmp_path / "cold.log"))
+    server.start()
+    try:
+        ref = answers(server)
+    finally:
+        server.stop()
+
+    assert [a for a, _ in got] == [a for a, _ in ref], (got, ref)
+
+
 # the draft's rows as their own groups: how many of its window list the store wrote for the first time, and their MiB
 DRAFT_GROUPS = re.compile(r"\+ (\d+) of (\d+) draft row groups new, ([0-9.]+) MiB written")
 
