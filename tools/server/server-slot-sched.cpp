@@ -1274,6 +1274,7 @@ static bool l2_prefix_at(const server_prompt & prompt, int n_tokens, server_prom
     out.deep_reuse = prompt.deep_reuse;
     out.owner      = prompt.owner;
     out.delta      = prompt.delta;
+    out.sessions   = prompt.sessions;
 
     return true;
 }
@@ -2209,7 +2210,7 @@ size_t server_prompt_cache::disk_size() const {
 
 // a cache file's key, "<tag>-<16 hex>", or "" for a name that is not one of ours
 static std::string l2_file_key(const std::string & name) {
-    static const char * kinds[] = { "l2p-", "pkp-", "pkc-", "preamble-", "lock-" };
+    static const char * kinds[] = { "l2p-", "pkp-", "pkc-", "preamble-", "sessions-", "lock-" };
 
     for (const char * k : kinds) {
         const size_t n = strlen(k);
@@ -2630,7 +2631,8 @@ void server_prompt_cache::hold_row_trail(server_prompt_cache_state & state, cons
     state.wt_trail = std::move(held);
 }
 
-std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it,
+                                                                          bool defer_unlink) {
     if (it->loading) {
         // a caller is inside this entry, waiting for its write or installing it. Dropping it here frees what that
         // caller holds - the restore that picked a write-through entry whose own write had not landed yet. Marked
@@ -2654,13 +2656,28 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
                 shared = true;
                 break;
             }
+            // [session-release] a deferred unlink runs after the writer's current job, which may be landing these
+            // same tokens under this same name
+            if (defer_unlink && &other != &*it && other.writing && !other.spilled() &&
+                    other.prompt.tokens.size() == it->prompt.tokens.size() &&
+                    other.prompt.tokens.get_common_prefix(it->prompt.tokens) == it->prompt.tokens.size()) {
+                shared = true;
+                break;
+            }
         }
 
         SRV_INF(" - L2: dropping the file of %d tokens with the entry%s: %s\n",
                 (int) it->prompt.tokens.size(), shared ? " (kept: another entry names it)" : "",
                 it->spill_path.c_str());
 
-        if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
+        if (!shared && defer_unlink) {
+            // the writer thread removes it between its jobs, ahead of any write queued after this
+            {
+                std::lock_guard<std::mutex> lk(l2_mtx);
+                side_unlink.push_back(it->spill_path);
+            }
+            side_kick();
+        } else if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
             // the bytes leave this replica's budget either way, so a file that would not go is a record nothing
             // accounts for and nothing will ever read: say so, or the directory grows silently
             std::error_code ec;
@@ -4232,6 +4249,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     state.writing     = true;
     state.uid         = uid_next++;
     state.t_last_used = ggml_time_us();
+    state.sessions    = state.prompt.sessions;
 
     // the entry keeps the resume points the file carries as metadata and none of their bytes: it is born
     // non-resident, so no picker can ever evict it, and a tier of these counted copies nothing could free. A copy of
@@ -4973,6 +4991,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     state.writing     = true;
     state.uid         = uid_next++;
     state.t_last_used = ggml_time_us();
+    state.sessions    = state.prompt.sessions;
 
     // the rows are in the packs and the checkpoint states in the file or the store it names, so the entry is an
     // index of them: metadata for the resume points it offers, no copy of their bytes (see write_through)
@@ -5575,16 +5594,27 @@ static void l2_write_record_body(std::ostream & f, server_prompt_cache::l2_write
 void server_prompt_cache::l2_worker() {
     for (;;) {
         std::shared_ptr<l2_write_job> job;
+        bool side = false;
         {
             std::unique_lock<std::mutex> lk(l2_mtx);
-            l2_cv.wait(lk, [&] { return l2_stop || !l2_queue.empty(); });
-            if (l2_queue.empty()) {
-                lk.unlock();
-                punch_pending_now();
-                return; // stopping, nothing left
+            l2_cv.wait(lk, [&] { return l2_stop || !l2_queue.empty() || side_pending(); });
+            side = side_pending();
+            if (!side) {
+                if (l2_queue.empty()) {
+                    lk.unlock();
+                    punch_pending_now();
+                    return; // stopping, nothing left
+                }
+                job = std::move(l2_queue.front());
+                l2_queue.pop_front();
             }
-            job = std::move(l2_queue.front());
-            l2_queue.pop_front();
+        }
+
+        // [session-release] before the next job: a record of a released session is unlinked before a write queued
+        // after the release can land under the same name
+        if (side) {
+            side_drain();
+            continue;
         }
 
         l2_wear_batch = job->batch;
@@ -6148,6 +6178,7 @@ void server_prompt_cache::poll_writes() {
             continue;
         }
         state.spill_path  = job->path;
+        log_sessions(state, '+', state.sessions);
         state.prompt.t_unsaved_ms = 0; // [ram-first] the disk holds this entry whole now
         state.tip_adoptable = state.tip_adoptable || job->tip_adoptable;
         state.spill_bytes = job->bytes + job->ckpt.size(); // the file's whole payload
@@ -6329,6 +6360,14 @@ void server_prompt_cache::poll_writes() {
 
         if (it->preamble) {
             save_preamble_list();
+        }
+    }
+
+    for (const auto & r : releasing) {
+        const auto res = release_session(r.first, r.second);
+        if (res.ram_entries + res.disk_records > 0) {
+            SRV_INF(" - L2: session %s: %d RAM entr%s and %d record(s) that landed after its release are dropped\n",
+                    r.first.c_str(), res.ram_entries, res.ram_entries == 1 ? "y" : "ies", res.disk_records);
         }
     }
 }
@@ -6542,6 +6581,9 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
             hold_row_trail(state, l2_trail_within(it->groups, cover));
             hold_row_trail(state, l2_trail_within(it->draft_groups, cover));
         }
+
+        // [session-release] the successor holds these conversations now
+        entry_add_sessions(state, it->sessions);
 
         it = erase(it);
     }
@@ -7222,6 +7264,10 @@ enum l2_install_stage {
 // never saved to the cache and is never evicted
 struct server_prompt_cache::l2_install_job {
     uint64_t      key     = 0;   // 0 = not a live job: install_groups() runs one of these on the stack
+
+    // [session-release] the session of the launch that started it, for a commit on a later pass
+    std::string   session;
+    bool          session_set = false;
     llama_seq_id  seq_id  = -1;
     llama_context * ctx     = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -7733,6 +7779,8 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         // the next new conversation needs the same state: the seat takes a copy and the entry stays resident
         prompt = it->prompt.clone();
         it->t_last_used = ggml_time_us();
+        // [session-release] the reader shares it now; one the launch did not name is "*", which nothing releases
+        entry_add_sessions(*it, { session_next_set && !session_next.empty() ? session_next : std::string("*") });
         return;
     }
 
@@ -8122,6 +8170,8 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     auto job = std::make_unique<l2_install_job>();
 
     job->key        = install_key_bit | ++install_seq;
+    job->session     = session_next;
+    job->session_set = session_next_set;
     job->it         = it;
     job->ctx        = ctx;
     job->ctx_dft    = ctx_dft;
@@ -8397,7 +8447,15 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
         // the hold goes first: committing may erase the entry, and a flag inside it cannot be cleared afterwards
         job.it->loading = false;
 
-        commit_installed_entry(job.it, prompt);
+        {
+            const std::string prev_session     = session_next;
+            const bool        prev_session_set = session_next_set;
+            session_next     = job.session;
+            session_next_set = job.session_set;
+            commit_installed_entry(job.it, prompt);
+            session_next     = prev_session;
+            session_next_set = prev_session_set;
+        }
 
         install_live.erase(install_live.begin() + i);
 
@@ -9441,6 +9499,7 @@ void server_prompt_cache::index_disk() {
     }
 
     load_preamble_list();
+    load_sessions_log();
 }
 
 // adopt a peer's record into the index, as the scan at startup would have: the header names the tokens and the groups, and the entry holds those and the peer's path. Nothing is read past the header, and nothing is written
@@ -9764,6 +9823,22 @@ server_prompt_cache::~server_prompt_cache() {
 #endif
 }
 
+// [session-release] a save skipped because an entry already holds the prompt leaves the conversation in that entry
+void server_prompt_cache::absorb_sessions(const server_prompt & prompt) {
+    if (prompt.sessions.empty()) {
+        return;
+    }
+    for (auto & state : states) {
+        if (state.dropped || !state.resident || state.writing) {
+            continue;
+        }
+        if (state.prompt.tokens.get_common_prefix(prompt.tokens) == (int) prompt.tokens.size() &&
+                are_lora_equal(state.prompt.lora, prompt.lora)) {
+            entry_add_sessions(state, prompt.sessions);
+        }
+    }
+}
+
 bool server_prompt_cache::contains(const server_prompt & prompt) const {
     for (const auto & state : states) {
         // a disk-only index entry does not hold the state in RAM: a save is still worth it; one being
@@ -9798,6 +9873,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // conversation that holds the same tokens serves them only through a checkpoint it may lose
     if (!preamble && contains(prompt)) {
         SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+        absorb_sessions(prompt);
         return nullptr;
     }
 
@@ -9825,8 +9901,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
+    std::vector<std::string> sessions = prompt.sessions;
     if (!preamble) {
-        supersede_contained(prompt);
+        supersede_contained(prompt, &sessions);
     }
 
     if (limit_size > 0) {
@@ -9906,6 +9983,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.back().prompt.batch        = prompt.batch;
     states.back().prompt.t_unsaved_ms = prompt.t_unsaved_ms > 0 ? prompt.t_unsaved_ms : ggml_time_ms();
     states.back().prompt.delta        = prompt.delta;
+    states.back().sessions            = std::move(sessions);
 
     if (preamble) {
         states.back().preamble = true;
@@ -9936,18 +10014,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-bool server_prompt_cache::has_preamble(const server_tokens & tokens) {
+bool server_prompt_cache::has_preamble(const server_tokens & tokens, const std::vector<std::string> * sessions) {
     for (auto & st : states) {
         if (st.preamble && !st.dropped && !st.broken && st.prompt.tokens.size() == tokens.size()
                 && st.prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
             st.t_last_used = ggml_time_us();
+            entry_add_sessions(st, sessions != nullptr && !sessions->empty() ? *sessions
+                                                                            : std::vector<std::string> { "*" });
             return true;
         }
     }
     return false;
 }
 
-void server_prompt_cache::supersede_contained(const server_prompt & prompt) {
+void server_prompt_cache::supersede_contained(const server_prompt & prompt, std::vector<std::string> * sessions_out) {
     for (auto it = states.begin(); it != states.end();) {
         // a preamble entry is the head every conversation of a client shares: a longer one never replaces it
         if (it->preamble) {
@@ -9958,6 +10038,9 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt) {
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            if (sessions_out != nullptr) {
+                server_sessions_union(*sessions_out, it->sessions);
+            }
             if (it->writing && !it->spilled()) {
                 // the write is still running and there is no file yet: this entry is the only thing that will ever
                 // name the one on its way, and the row groups its writer thread appends are named by nothing else.
@@ -10001,10 +10084,12 @@ server_prompt_cache_state * server_prompt_cache::adopt(const server_prompt & pro
     // the entry alloc() would refuse, from bytes that are already mapped: the caller keeps its own reference, so
     // nothing here depends on the write that follows landing
     if (contains(prompt)) {
+        absorb_sessions(prompt);
         return nullptr;
     }
 
-    supersede_contained(prompt);
+    std::vector<std::string> sessions = prompt.sessions;
+    supersede_contained(prompt, &sessions);
 
     states.push_back({
         /*.prompt =*/ {
@@ -10031,6 +10116,8 @@ server_prompt_cache_state * server_prompt_cache::adopt(const server_prompt & pro
         /*.spilled_checkpoints =*/ {},
         /*.spilled_ckpt_bytes  =*/ {},
     });
+
+    states.back().sessions = std::move(sessions);
 
     return &states.back();
 }
@@ -11734,6 +11821,295 @@ void server_prompt_cache::poll_release() {
             break;
         }
     }
+}
+
+// [session-release] the writer's side work: what the server thread must not wait on. Called between jobs only
+void server_prompt_cache::side_drain() {
+    std::vector<std::string> unlinks;
+    std::vector<std::string> lines;
+    bool punch = false;
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        unlinks.swap(side_unlink);
+        lines.swap(side_log);
+        punch      = side_punch;
+        side_punch = false;
+    }
+
+    for (const auto & path : unlinks) {
+        if (!unlink_own(path, "released with its session")) {
+            std::error_code ec;
+            if (std::filesystem::exists(path, ec)) {
+                SRV_WRN(" - L2: the record of a released session could not be removed: %s\n", path.c_str());
+            }
+        }
+    }
+
+    if (!lines.empty()) {
+        const std::string path = sessions_log_path();
+        std::ofstream f(path, std::ios::app | std::ios::binary);
+        for (const auto & line : lines) {
+            f.write(line.data(), (std::streamsize) line.size());
+        }
+        f.flush();
+        if (!f) {
+            SRV_WRN(" - L2: could not append to %s: the sessions of %zu change(s) are not on disk\n", path.c_str(),
+                    lines.size());
+        }
+    }
+
+    if (punch) {
+        for (auto * store : { packs.get(), packs_ckpt.get() }) {
+            if (store == nullptr) {
+                continue;
+            }
+            std::string err;
+            const size_t got = store->reclaim(err);
+            if (!err.empty()) {
+                SRV_WRN(" - L2: reclaiming after a session release: %s\n", err.c_str());
+            }
+            if (got > 0) {
+                SRV_INF(" - L2: punched %.3f MiB a released session's records named (%s)\n", got / (1024.0 * 1024.0),
+                        store->summary().c_str());
+            }
+        }
+    }
+}
+
+void server_prompt_cache::side_kick() {
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        if (!side_pending()) {
+            return;
+        }
+        if (!l2_thread.joinable()) {
+            l2_thread = std::thread([this] { l2_worker(); });
+        }
+    }
+    l2_cv.notify_all();
+}
+
+std::string server_prompt_cache::sessions_log_path() const {
+    return disk_dir.empty() ? std::string() : disk_dir + "/sessions-" + model_key + ".log";
+}
+
+// an id goes into the log as one field: a name the format cannot carry is no session at all
+static bool l2_session_loggable(const std::string & id) {
+    if (id.empty() || id.size() > 256) {
+        return false;
+    }
+    for (unsigned char c : id) {
+        if (c <= 0x20 || c == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void server_prompt_cache::log_sessions(const server_prompt_cache_state & state, char op, const std::vector<std::string> & ids) {
+    if (disk_dir.empty() || !state.spilled() || state.from_peer) {
+        return;
+    }
+
+    const std::string name = std::filesystem::path(state.spill_path).filename().string();
+    std::vector<std::string> lines;
+
+    if (op == '0') {
+        lines.push_back(std::string("0\t") + name + "\n");
+    } else {
+        for (const auto & id : ids) {
+            if (l2_session_loggable(id)) {
+                lines.push_back(std::string(1, op) + "\t" + name + "\t" + id + "\n");
+            }
+        }
+    }
+
+    if (lines.empty()) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        side_log.insert(side_log.end(), lines.begin(), lines.end());
+    }
+    side_kick();
+}
+
+void server_prompt_cache::entry_add_sessions(server_prompt_cache_state & state, const std::vector<std::string> & add) {
+    std::vector<std::string> added;
+    for (const auto & id : add) {
+        if (!id.empty() && std::find(state.sessions.begin(), state.sessions.end(), id) == state.sessions.end()) {
+            state.sessions.push_back(id);
+            added.push_back(id);
+        }
+    }
+    if (!added.empty()) {
+        log_sessions(state, '+', added);
+    }
+}
+
+// replayed in order, then written back as one "+" line per session of a record that is still here: a crash between
+// a record and its line leaves the record untagged, which keeps it
+void server_prompt_cache::load_sessions_log() {
+    const std::string path = sessions_log_path();
+    if (path.empty()) {
+        return;
+    }
+
+    std::map<std::string, std::vector<std::string>> by_name;
+    {
+        std::ifstream f(path);
+        for (std::string line; std::getline(f, line);) {
+            if (line.size() < 3 || line[1] != '\t') {
+                continue;
+            }
+            const char        op   = line[0];
+            const size_t      tab  = line.find('\t', 2);
+            const std::string name = line.substr(2, tab == std::string::npos ? std::string::npos : tab - 2);
+            const std::string id   = tab == std::string::npos ? std::string() : line.substr(tab + 1);
+            auto & ids = by_name[name];
+            if (op == '0') {
+                ids.clear();
+            } else if (op == '+' && !id.empty()) {
+                server_sessions_union(ids, { id });
+            } else if (op == '-') {
+                ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+            }
+        }
+    }
+
+    std::string body;
+    int n = 0;
+    for (auto & st : states) {
+        if (st.from_peer || !st.spilled()) {
+            continue;
+        }
+        const std::string name = std::filesystem::path(st.spill_path).filename().string();
+        auto it = by_name.find(name);
+        if (it == by_name.end() || it->second.empty()) {
+            continue;
+        }
+        server_sessions_union(st.sessions, it->second);
+        for (const auto & id : st.sessions) {
+            body += "+\t" + name + "\t" + id + "\n";
+        }
+        n++;
+    }
+
+    if (by_name.empty() && body.empty()) {
+        return;
+    }
+
+    std::string err;
+    if (!l2_write_durable(path, /*direct*/ false, err, [&](std::ostream & f) {
+            return (bool) f.write(body.data(), (std::streamsize) body.size());
+        })) {
+        SRV_WRN(" - L2: could not compact %s: %s\n", path.c_str(), err.c_str());
+    }
+
+    SRV_INF(" - L2: %d record(s) name their sessions, from %s\n", n, path.c_str());
+}
+
+bool server_prompt_cache::session_busy(const std::string & id) const {
+    for (const auto & st : states) {
+        if (!st.from_peer && (st.writing || st.loading) &&
+                std::find(st.sessions.begin(), st.sessions.end(), id) != st.sessions.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+server_prompt_cache::session_release_result server_prompt_cache::release_session(const std::string & id, bool keep_preamble) {
+    session_release_result res;
+
+    if (id.empty() || id == "*") {
+        return res;
+    }
+
+    auto reclaimable = [&]() {
+        return (packs ? packs->bytes_reclaimable() : 0) + (packs_ckpt ? packs_ckpt->bytes_reclaimable() : 0);
+    };
+
+    const size_t reclaimable_before = reclaimable();
+    bool unref = false;
+
+    for (auto it = states.begin(); it != states.end();) {
+        auto & st = *it;
+        auto   f  = std::find(st.sessions.begin(), st.sessions.end(), id);
+
+        if (st.from_peer || st.dropped || f == st.sessions.end() || (st.preamble && keep_preamble)) {
+            ++it;
+            continue;
+        }
+
+        if (st.writing || st.loading) {
+            // a write lands or a read ends first; the caller comes back for it
+            res.busy = true;
+            ++it;
+            continue;
+        }
+
+        st.sessions.erase(f);
+
+        if (!st.sessions.empty()) {
+            // another session holds this conversation too: it stays, without this one
+            if (st.preamble) {
+                SRV_INF(" - L2: session %s released; the preamble entry of %d tokens stays for %zu other reader(s)%s\n",
+                        id.c_str(), st.prompt.n_tokens(), st.sessions.size(),
+                        std::find(st.sessions.begin(), st.sessions.end(), "*") != st.sessions.end() ? ", one unnamed" : "");
+            }
+            log_sessions(st, '-', { id });
+            ++it;
+            continue;
+        }
+
+        // a record is named by its tokens: another entry naming the file, or writing the same tokens to it now,
+        // keeps it
+        bool shared = false;
+        if (st.spilled()) {
+            for (const auto & other : states) {
+                if (&other == &st) {
+                    continue;
+                }
+                if (other.spill_path == st.spill_path ||
+                        (other.writing && !other.spilled() && other.prompt.tokens.size() == st.prompt.tokens.size() &&
+                         other.prompt.tokens.get_common_prefix(st.prompt.tokens) == st.prompt.tokens.size())) {
+                    shared = true;
+                    break;
+                }
+            }
+        }
+
+        if (st.resident) {
+            res.ram_entries++;
+        }
+        res.bytes += st.size();
+        if (st.spilled() && !shared) {
+            res.disk_records++;
+            res.bytes += st.spill_bytes;
+            log_sessions(st, '0', {});
+        }
+        unref = unref || !st.groups.empty() || !st.draft_groups.empty() || !st.ckpt_groups.empty() ||
+                !st.ckpt_trail.empty() || !st.wt_trail.empty();
+
+        SRV_INF(" - L2: session %s released: %d tokens%s%s\n", id.c_str(), st.prompt.n_tokens(),
+                st.resident ? ", RAM" : "", st.spilled() && !shared ? ", record" : "");
+
+        it = erase(it, /*defer_unlink*/ true);
+    }
+
+    if (unref) {
+        const size_t reclaimable_after = reclaimable();
+        res.bytes += reclaimable_after > reclaimable_before ? reclaimable_after - reclaimable_before : 0;
+        {
+            std::lock_guard<std::mutex> lk(l2_mtx);
+            side_punch = true;
+        }
+        side_kick();
+    }
+
+    return res;
 }
 
 int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {

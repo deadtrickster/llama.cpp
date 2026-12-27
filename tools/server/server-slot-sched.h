@@ -80,6 +80,9 @@ struct server_prompt {
 
     // [delta] the record of the response that left the conversation here, shared by every copy of this state
     std::shared_ptr<server_delta_link> delta;
+    // [session-release] the X-Session-Id values whose conversation this state is. Empty: no session named it,
+    // and DELETE /v1/sessions never touches it
+    std::vector<std::string> sessions;
 
     void clear() {
         tokens.clear();
@@ -89,6 +92,7 @@ struct server_prompt {
         n_system = -1;
         last_user_pos = -1;
         delta.reset();
+        sessions.clear();
     }
 
     int n_tokens() const {
@@ -110,6 +114,7 @@ struct server_prompt {
             n_system,
             last_user_pos,
             delta,
+            sessions,
         };
     }
 
@@ -122,6 +127,18 @@ struct server_prompt {
 
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
 };
+
+// [session-release] add the sessions of `src` that `dst` lacks. An empty name is no session
+inline bool server_sessions_union(std::vector<std::string> & dst, const std::vector<std::string> & src) {
+    bool added = false;
+    for (const auto & id : src) {
+        if (!id.empty() && std::find(dst.begin(), dst.end(), id) == dst.end()) {
+            dst.push_back(id);
+            added = true;
+        }
+    }
+    return added;
+}
 
 struct server_prompt_data {
     common_state_buf main;
@@ -240,6 +257,10 @@ struct server_prompt_cache_state {
     // pack store still held, so the file names more groups than the entry does and its tail section is not part
     // of this conversation. Read-path only - the next save writes a record with a manifest.
     bool salvaged = false;
+
+    // [session-release] the sessions this entry holds a conversation for, set where the entry is made and kept when
+    // its prompt is cut to a stub. "*" stands for a reader the cache could not name, and is never released
+    std::vector<std::string> sessions;
 
     // how long the last read of this record took, set by unspill_into() and read by the install that follows it:
     // the restore's log line prices its phases, and the record's own read is one of them
@@ -1461,8 +1482,51 @@ struct server_prompt_cache {
     // come back marked spilled(): tokens resident for prefix matching, bulk on disk until a hit pays
     void index_disk();
 
-    // erase an entry and its spill file, if any
-    std::list<server_prompt_cache_state>::iterator erase(std::list<server_prompt_cache_state>::iterator it);
+    // erase an entry and its spill file, if any. defer_unlink: the writer thread removes the file (side_drain)
+    std::list<server_prompt_cache_state>::iterator erase(std::list<server_prompt_cache_state>::iterator it,
+                                                         bool defer_unlink = false);
+
+    // [session-release] what DELETE /v1/sessions/<id> took from this tier. busy: an entry of the session is being
+    // written or read, and is left for a later pass
+    struct session_release_result {
+        int    ram_entries  = 0;
+        int    disk_records = 0;
+        size_t bytes        = 0;
+        bool   busy         = false;
+    };
+
+    // drop the session from every entry that names it; an entry no other session names goes, and so does its record.
+    // Row groups and checkpoint states are unreferenced, never removed here: the writer's punch takes the ones no
+    // record names any more. keep_preamble: preamble entries are left alone
+    session_release_result release_session(const std::string & id, bool keep_preamble);
+
+    // an entry of the session is being written or read
+    bool session_busy(const std::string & id) const;
+
+    // union `add` into the entry's sessions and log what is new for an entry that has a record
+    void entry_add_sessions(server_prompt_cache_state & state, const std::vector<std::string> & add);
+
+    // sessions released while a write of theirs was in flight: what lands for them is dropped in poll_writes(),
+    // before a restore can pick it. Kept by the server until the release is done
+    std::vector<std::pair<std::string, bool>> releasing;
+
+    // the session of the request being launched, for a preamble restore to record its reader. "" = unknown
+    std::string session_next;
+    bool        session_next_set = false;
+
+    // the sessions log beside the records: "+ name id", "- name id", "0 name" lines, appended by the writer thread
+    // and compacted by index_disk(). A record format change for this would orphan every record already on disk
+    std::string sessions_log_path() const;
+    void        load_sessions_log();
+    void        log_sessions(const server_prompt_cache_state & state, char op, const std::vector<std::string> & ids);
+
+    // file work the server thread hands the writer: unlinks, log lines, a punch. Drained between jobs
+    std::vector<std::string> side_unlink;
+    std::vector<std::string> side_log;
+    bool                     side_punch = false;
+    bool side_pending() const { return !side_unlink.empty() || !side_log.empty() || side_punch; } // under l2_mtx
+    void side_drain();
+    void side_kick();
 
     size_t size() const;
 
@@ -1496,6 +1560,8 @@ struct server_prompt_cache {
     // true when some entry already holds `prompt` in full - the test alloc() uses to skip a save, exposed
     // so a caller can tell "already cached" (fine) from "refused for size" (a conversation about to be lost)
     bool contains(const server_prompt & prompt) const;
+    // [session-release] the save contains() turned away: the entries holding the prompt take its sessions
+    void absorb_sessions(const server_prompt & prompt);
 
     // refuse_when_full: false when the caller cannot keep the conversation otherwise (a flush, a forced
     // eviction), where an entry over the pending bound is better than one the tier never saw
@@ -1503,7 +1569,8 @@ struct server_prompt_cache {
                                       bool refuse_when_full = true, bool preamble = false);
 
     // [preamble] an entry flagged preamble already holds exactly these tokens. Touches it, so the newest stays
-    bool has_preamble(const server_tokens & tokens);
+    // `sessions`: the conversation that reached the same head, recorded as a reader of it
+    bool has_preamble(const server_tokens & tokens, const std::vector<std::string> * sessions = nullptr);
 
     // [preamble] the flag lives in a list beside the records, read by index_disk(): a record format change for one
     // bit would orphan every record already on disk
@@ -1522,7 +1589,7 @@ struct server_prompt_cache {
 
     // retire the entries `prompt` covers in full: erased, or kept as disk-only index entries while their file is the
     // only copy. The loop alloc() runs before it takes a new state, and adopt() with it
-    void supersede_contained(const server_prompt & prompt);
+    void supersede_contained(const server_prompt & prompt, std::vector<std::string> * sessions_out = nullptr);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`

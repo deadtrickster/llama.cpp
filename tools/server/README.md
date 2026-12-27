@@ -1400,6 +1400,28 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 }
 ```
 
+### DELETE `/v1/sessions/{id}`: Release everything a session holds
+
+`{id}` is the `X-Session-Id` the session's requests carried. The client says the session is done for good, and the
+server drops its KV cells, its prompt-cache entries in RAM, its records on disk and its delta-turns lineage instead
+of leaving them to eviction. `?keep=preamble` leaves the preamble entries (the shared system/tools state) warm.
+
+Always `200`, idempotent, and an unknown id answers zeros:
+
+```json
+{"seats": 1, "ram_entries": 1, "disk_records": 2, "lineage": 2, "bytes_freed": 8388608, "deferred": false, "cells": 2004}
+```
+
+- A turn of the session in flight is not cut: the answer says `deferred: true` and the release runs when the turn
+  ends. A record still being written is dropped when it lands.
+- An entry or record that another session also holds stays, without this session. A preamble entry stays while
+  any other session that read it is not released; one read by a request without `X-Session-Id` is never released.
+- Row groups and checkpoint states are unreferenced, not deleted: the writer thread punches the ones no record
+  names any more. `bytes_freed` counts the RAM of the entries, the record files and those groups.
+- `lineage` counts delta-turns records and the ingest state kept for the next turn. A delta on a released
+  response id answers `409 resend_full` with reason `unknown_id`.
+- Records written before the server tracked sessions name none, and are never released this way.
+
 ### GET `/lora-adapters`: Get list of all LoRA adapters
 
 This endpoint returns the loaded LoRA adapters. You can add adapters using `--lora` when starting the server, for example: `--lora my_adapter_1.gguf --lora my_adapter_2.gguf ...`

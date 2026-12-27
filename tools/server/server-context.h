@@ -139,6 +139,7 @@ struct server_routes {
     server_http_context::handler_t post_control;
     server_http_context::handler_t post_cache_probe;
     server_http_context::handler_t get_delta_state;
+    server_http_context::handler_t delete_session; // [session-release] DELETE /v1/sessions/:id
     server_http_context::handler_t post_responses_oai;
     server_http_context::handler_t post_responses_tok_oai;
     server_http_context::handler_t post_transcriptions_oai;
@@ -191,6 +192,7 @@ private:
     json delta_probe(const server_http_req & req, server_tokens tokens);
     // the record of a response id, from whichever tier holds its state (seat, RAM, disk, peer); nullptr when none does
     std::shared_ptr<server_delta_record> delta_lookup(const server_http_req & req, const std::string & id) const;
+    std::unique_ptr<server_res_generator> handle_session_release(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
