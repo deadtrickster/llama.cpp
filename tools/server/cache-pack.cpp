@@ -1,4 +1,5 @@
 #include "cache-pack.h"
+#include "common.h"
 
 #include "log.h"
 #include "cache-vfs.h"
@@ -462,6 +463,14 @@ struct l2_group_dst {
 // a DONTNEED per group behind them. A destination that cannot take the padded direct read is filled through a
 // bounce and copied once; a filesystem without O_DIRECT gets the buffered read of exactly the payload, which
 // lands in the destination with no copy of ours
+static std::atomic<uint64_t> g_l2_bounce_reads{0};
+static std::atomic<uint64_t> g_l2_bounce_bytes{0};
+
+void cache_pack_store::bounce_stats(uint64_t & n_reads, uint64_t & bytes) {
+    n_reads = g_l2_bounce_reads.load(std::memory_order_relaxed);
+    bytes   = g_l2_bounce_bytes.load(std::memory_order_relaxed);
+}
+
 static bool l2_read_group_into(int fd, bool direct, const std::string & path, uint64_t offset, size_t n,
                                const l2_group_dst & dst, std::string & why) {
     if (cache_vfs_remote(path)) {
@@ -481,6 +490,11 @@ static bool l2_read_group_into(int fd, bool direct, const std::string & path, ui
                 return true;
             }
         } else if (dst.ptr != nullptr && dst.cap >= n) {
+            // [l2-arena] a heap buffer outside every cap: arena destinations are granule-rounded and never get here
+            GGML_ASSERT(!common_state_buf_in_arena(dst.ptr) && "an arena destination took the bounce read");
+            g_l2_bounce_reads.fetch_add(1, std::memory_order_relaxed);
+            g_l2_bounce_bytes.fetch_add(padded, std::memory_order_relaxed);
+
             cache_group_bytes bounce;
 
             if (bounce.reserve(padded) && l2_pread(fd, bounce.data(), padded, offset)) {

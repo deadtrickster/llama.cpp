@@ -1803,6 +1803,8 @@ size_t common_state_buf_pool_release(size_t keep_bytes);
 void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 // the fixed state arena (LLAMA_STATE_BUF_ARENA_MIB): its size, the bytes in use, and requests it could not place
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
+// whether `p` lies inside the state arena's mapping (false with no arena)
+bool common_state_buf_in_arena(const void * p);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

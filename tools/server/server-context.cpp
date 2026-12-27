@@ -12565,6 +12565,14 @@ private:
                             (unsigned long long) rp.n_not_now,
                             (unsigned long long) prompt_cache->n_reserve_oversize.load(std::memory_order_relaxed));
                 }
+                {
+                    uint64_t nb = 0, bb = 0;
+                    cache_pack_store::bounce_stats(nb, bb);
+                    if (nb > 0) {
+                        SRV_INF("[mem] l2 bounce reads (heap, non-arena destinations): %llu, %.1f MiB\n",
+                                (unsigned long long) nb, bb / (1024.0 * 1024.0));
+                    }
+                }
                 if (bp.n_alloc > 0) {
                     SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB (peak %zu of a %zu MiB cap, %llu not now) | allocs %llu, reuses %llu, frees %llu\n",
                             bp.bytes_idle >> 20, bp.n_idle, cache_buf_pool::shared().max_idle_bytes() >> 20,

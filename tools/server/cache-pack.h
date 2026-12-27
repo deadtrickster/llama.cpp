@@ -671,6 +671,8 @@ private:
     // take a device out of placement for a while: what it already holds is still readable, nothing new goes there
     void dir_refused(int d, const std::string & why);
     static int64_t now_us();
+    // [l2-arena] group reads that went through a heap bounce (a destination that cannot take the padded read)
+    static void bounce_stats(uint64_t & n_reads, uint64_t & bytes);
     // the next sequence number unused in a directory
     uint64_t next_seq_in(size_t d) const;
 
