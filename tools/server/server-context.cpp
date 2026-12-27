@@ -16817,7 +16817,35 @@ struct server_queue_feed {
     int     depth     = 0;
     int64_t done      = -1;      // the last restore progress sent
     int64_t t_sent_ms = 0;
+    int64_t t_restore_ms  = 0;   // when this request's restore was first seen, and how far it was then
+    int64_t done_restore0 = 0;
 };
+
+// [queue-pos] tokens a restore moves per ms, measured over every restore a stream watched: the ETA of a restore that
+// has not moved yet. 0 until one has been measured
+static std::atomic<double> g_restore_tok_per_ms{0.0};
+
+// the restore line: position and depth stay with it (0 = out of the queue, being restored), and the progress carries
+// an ETA from this restore's own rate, or from the measured one until it has one. eta -1: nothing measured yet
+static void sse_restore_progress(std::string & out, server_queue_feed & qf, int depth, int64_t done, int64_t total) {
+    const int64_t now = ggml_time_ms();
+    if (qf.t_restore_ms == 0) {
+        qf.t_restore_ms  = now;
+        qf.done_restore0 = done;
+    }
+    double rate = 0.0;
+    const int64_t dt = now - qf.t_restore_ms;
+    if (dt > 0 && done > qf.done_restore0) {
+        rate = (double) (done - qf.done_restore0) / (double) dt;
+        const double prev = g_restore_tok_per_ms.load(std::memory_order_relaxed);
+        g_restore_tok_per_ms.store(prev > 0.0 ? 0.8 * prev + 0.2 * rate : rate, std::memory_order_relaxed);
+    } else {
+        rate = g_restore_tok_per_ms.load(std::memory_order_relaxed);
+    }
+    const long long eta = rate > 0.0 ? (long long) ((double) std::max<int64_t>(0, total - done) / rate) : -1;
+    sse_comment(out, ": queued 0/%d\n\n", depth);
+    sse_comment(out, ": progress restore %lld/%lld tokens eta_ms %lld\n\n", (long long) done, (long long) total, eta);
+}
 
 // generator-like API for HTTP response generation
 // may have bypass_sleep = true if the task does not use ctx_server
@@ -17157,9 +17185,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
             if (qf.watch->phase.load(std::memory_order_acquire) == SERVER_TASK_PHASE_RESTORING) {
                 qf.done = qf.watch->done.load(std::memory_order_relaxed);
+                const int64_t total = qf.watch->total.load(std::memory_order_relaxed);
                 sse_comment(res->data, ": restoring %s %lld/%lld tokens\n\n",
                             server_task_watch::tier_name(qf.watch->tier.load(std::memory_order_relaxed)),
-                            (long long) qf.done, (long long) qf.watch->total.load(std::memory_order_relaxed));
+                            (long long) qf.done, (long long) total);
+                sse_restore_progress(res->data, qf, qf.depth, qf.done, total);
             }
             qf.t_sent_ms = ggml_time_ms();
             SRV_DBG("[queue-pos] tasks queued at %d/%d: headers sent before the seat\n", qf.pos, qf.depth);
@@ -17256,10 +17286,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             const int64_t done = qf.watch->done.load(std::memory_order_relaxed);
                             if (done != qf.done || (due && output.empty())) {
                                 qf.done = done;
+                                const int64_t total = qf.watch->total.load(std::memory_order_relaxed);
                                 sse_comment(output, ": restoring %s %lld/%lld tokens\n\n",
                                             server_task_watch::tier_name(qf.watch->tier.load(std::memory_order_relaxed)),
-                                            (long long) done,
-                                            (long long) qf.watch->total.load(std::memory_order_relaxed));
+                                            (long long) done, (long long) total);
+                                sse_restore_progress(output, qf, depth, done, total);
                             }
                         }
                         if (due && output.empty() && qf.pos > 0) {

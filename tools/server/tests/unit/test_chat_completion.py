@@ -653,6 +653,14 @@ def test_return_progress(n_batch, batch_count, reuse_cache):
             assert cur_progress["total"] == last_progress["total"]
             assert cur_progress["cache"] == last_progress["cache"]
             assert cur_progress["processed"] > last_progress["processed"]
+        # [queue-pos] an ETA once the prefill has computed a token, from its own rate
+        computed = cur_progress["processed"] - cur_progress["cache"]
+        if computed > 0 and cur_progress["time_ms"] > 0:
+            assert cur_progress["eta_ms"] >= 0, cur_progress
+            if cur_progress["processed"] == cur_progress["total"]:
+                assert cur_progress["eta_ms"] == 0, cur_progress
+        else:
+            assert cur_progress["eta_ms"] == -1, cur_progress
         total_batch_count += 1
         last_progress = cur_progress
 
