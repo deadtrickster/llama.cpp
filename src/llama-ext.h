@@ -275,6 +275,24 @@ LLAMA_API size_t llama_state_seq_get_data_span(struct llama_context * ctx, uint8
 // holds sizes[i] bytes; false when any window does not come out at exactly that size
 LLAMA_API bool llama_state_seq_get_spans(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, size_t * sizes, uint8_t * const * dsts);
 
+// a run of one window's rows: of the cells of seq_id with position in [p0, p1), in span order (position, then
+// cell), rows [r0, r1) of each row cache's own list. r0 = 0, r1 = UINT32_MAX is the whole window, byte for byte the
+// span above. The runs [k*m, (k+1)*m) of a window installed in any order hold what the whole window holds
+struct llama_state_span_rows {
+    llama_pos p0;
+    llama_pos p1;
+    uint32_t  r0;
+    uint32_t  r1;
+};
+
+// the rows of each window [p0 + i*win, p0 + (i+1)*win) into counts[i]: the most any row cache of the model holds
+LLAMA_API bool llama_state_seq_get_span_n_rows(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts);
+
+// n row runs at once with one walk of the cells, as llama_state_seq_get_spans: dsts == nullptr fills sizes,
+// otherwise run i is written to dsts[i], which holds sizes[i] bytes; false when any run comes out another size
+LLAMA_API bool llama_state_seq_get_spans_rows(struct llama_context * ctx, llama_seq_id seq_id,
+                                              const struct llama_state_span_rows * spans, uint32_t n, size_t * sizes, uint8_t * const * dsts);
+
 // add the rows of a span written by the call above to seq_id, leaving the rows it already holds in place.
 // returns the bytes consumed, 0 on error; on error only this span's rows are rolled back, the conversation stays
 LLAMA_API size_t llama_state_seq_set_data_span(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
@@ -293,6 +311,14 @@ LLAMA_API size_t llama_state_blob_get_data_span(const struct llama_state_blob * 
 // the same bytes in order, as the pieces they lie in: a caller can hash a window without copying it
 LLAMA_API size_t llama_state_blob_visit_span(const struct llama_state_blob * blob, llama_pos p0, llama_pos p1,
                                              void (*visit)(void * ud, const uint8_t * p, size_t n), void * ud);
+
+// the row calls above over a blob: the most rows any row section holds in [p0, p1), and rows [r0, r1) of it
+LLAMA_API uint32_t llama_state_blob_n_rows(const struct llama_state_blob * blob, llama_pos p0, llama_pos p1);
+LLAMA_API size_t   llama_state_blob_get_size_span_rows(const struct llama_state_blob * blob, llama_pos p0, llama_pos p1, uint32_t r0, uint32_t r1);
+LLAMA_API size_t   llama_state_blob_get_data_span_rows(const struct llama_state_blob * blob, uint8_t * dst, size_t size,
+                                                       llama_pos p0, llama_pos p1, uint32_t r0, uint32_t r1);
+LLAMA_API size_t   llama_state_blob_visit_span_rows(const struct llama_state_blob * blob, llama_pos p0, llama_pos p1, uint32_t r0, uint32_t r1,
+                                                    void (*visit)(void * ud, const uint8_t * p, size_t n), void * ud);
 
 // the highest position of a row in the blob, -1 when it holds none: a state with media has more tokens than positions
 LLAMA_API llama_pos llama_state_blob_pos_max(const struct llama_state_blob * blob);

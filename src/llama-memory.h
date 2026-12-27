@@ -20,6 +20,7 @@ class llama_io_write_i;
 class llama_io_read_i;
 
 struct llama_state_blob;
+struct llama_state_span_rows;
 struct llama_state_blob_cursor;
 
 struct llama_memory_params {
@@ -301,22 +302,34 @@ struct llama_memory_i {
     // True by default, which costs the caller the optimisation and never the answer.
     virtual bool state_partial_has_rows() const { return true; }
 
-    virtual void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
-        GGML_UNUSED(io);
+    // n row runs (see llama_state_span_rows), run i into ios[i], with one walk of the cells. Every row cache slices
+    // its own row list of the run's window, so each part of a run holds at most r1 - r0 rows
+    virtual void state_write_span_rows(llama_io_write_i * const * ios, const llama_state_span_rows * spans, uint32_t n, llama_seq_id seq_id) const {
+        GGML_UNUSED(ios);
+        GGML_UNUSED(spans);
+        GGML_UNUSED(n);
         GGML_UNUSED(seq_id);
-        GGML_UNUSED(p0);
-        GGML_UNUSED(p1);
 
         GGML_ABORT("%s: state spans are not supported by this memory backend", __func__);
     }
 
-    // n consecutive windows [p0 + i*win, p0 + (i+1)*win), window i into ios[i], each byte for byte what
-    // state_write_span writes for it. A wrapper forwards to its parts so each part walks its cells once
-    virtual void state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
-        for (uint32_t i = 0; i < n; ++i) {
-            state_write_span(*ios[i], seq_id, p0 + (llama_pos) i * win, p0 + (llama_pos) (i + 1) * win);
-        }
+    // rows of seq_id in each window [p0 + i*win, p0 + (i+1)*win): counts[i] is raised to this memory's count,
+    // so a wrapper's answer is the max over its row parts. The caller zeroes counts
+    virtual void state_span_n_rows(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts) const {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(p0);
+        GGML_UNUSED(win);
+        GGML_UNUSED(n);
+        GGML_UNUSED(counts);
+
+        GGML_ABORT("%s: state spans are not supported by this memory backend", __func__);
     }
+
+    // the whole window [p0, p1): rows [0, UINT32_MAX)
+    void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
+    // n consecutive whole windows [p0 + i*win, p0 + (i+1)*win), window i into ios[i]
+    void state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const;
 
     // [wear] walk this memory's section of a whole single-sequence blob in state_write() order, recording where the
     // rows are, so a window of a state that left its seat can be written as a span. false: not walkable

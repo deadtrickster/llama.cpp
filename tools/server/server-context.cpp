@@ -1310,14 +1310,14 @@ struct server_slot {
                 const bool media   = prompt.tokens.has_media();
 
                 wt_n_tokens = grouped
-                    ? (int) wt_groups.size() * prompt_cache.group_tokens
+                    ? l2_list_windows(wt_groups) * prompt_cache.group_tokens
                     : prompt.n_tokens();
 
                 // the windows the state arrived with were whole before the seat's first pass: they are the backlog
                 wt_n_whole = grouped ? wt_pos_of(prompt.tokens, prompt.n_tokens()) / prompt_cache.group_tokens : 0;
 
                 // the record this came from is the newest one there is. A media record is cut at its tip only
-                wt_n_recorded = grouped && !media ? (int) wt_groups.size() * prompt_cache.group_tokens : prompt.n_tokens();
+                wt_n_recorded = grouped && !media ? l2_list_windows(wt_groups) * prompt_cache.group_tokens : prompt.n_tokens();
             }
 
             // a load that installed nothing leaves the KV where it was, so the written point may only survive as
@@ -1344,12 +1344,9 @@ struct server_slot {
         // the group list is cut by position, the token cursors by token
         const int    p0_pos   = wt_pos_of(prompt.tokens, std::min(p0, (int) prompt.tokens.size()));
         const size_t n_groups = group_tokens > 0 ? (size_t) (p0_pos / group_tokens) : 0;
-        if (wt_groups.size() > n_groups) {
-            wt_groups.resize(n_groups);
-        }
-        if (wt_draft_groups.size() > n_groups) {
-            wt_draft_groups.resize(n_groups);
-        }
+        // a window may be several ids (media): the lists are cut at the first id of window n_groups
+        wt_groups.resize(l2_list_ids_for(wt_groups, (int) n_groups));
+        wt_draft_groups.resize(l2_list_ids_for(wt_draft_groups, (int) n_groups));
         wt_n_tokens = std::min(wt_n_tokens, group_tokens > 0 ? (int) n_groups * group_tokens : p0);
         wt_n_whole  = std::min(wt_n_whole, (int) n_groups);
         if (wt_n_recorded > p0) {
@@ -2781,6 +2778,7 @@ private:
     // that used to walk `slots` and miss what was not in one: flush, sleep, shutdown, cancel, abort,
     // metrics, eviction. A std::list because seats point into it.
     std::list<server_sequence> seqs;
+    uint64_t n_move_media_declined = 0; // media sequences the disk move declined: they stayed resident, never copied
 
     // seq_rm/seq_cp on both contexts for records that have no seat
     common_memory seq_mem;
@@ -5131,8 +5129,8 @@ private:
                     s.prompt.owner.c_str());
             s.prompt.owner.clear();
         }
-        // a prompt with media is written like any other: its record is cut at the tip, where tokens and positions
-        // are both known, and windowed by position
+        // a conversation with media takes this rung too: its record is cut at the tip, the windows count positions
+        // and an image window is written as groups of at most a window of rows
         const server_prompt & prompt = s.prompt;
         const int n = (int) prompt.tokens.size();
         if (n <= 0) {
@@ -5149,7 +5147,7 @@ private:
         std::vector<cache_group_id> draft_in  = s.wt_draft_groups;
         {
             auto cover = prompt_cache->covered_by(prompt);
-            if (cover.groups.size() > groups_in.size()) {
+            if (l2_list_windows(cover.groups) > l2_list_windows(groups_in)) {
                 groups_in = std::move(cover.groups);
                 draft_in  = std::move(cover.draft_groups);
             }
@@ -5255,6 +5253,14 @@ private:
     bool seq_move_out(server_sequence & s) {
         if (seq_move_to_disk(s)) {
             return true;
+        }
+        // a whole-sequence host copy is never the path for a conversation with media: it stays resident under its
+        // id and the caller waits, as for a full arena
+        if (seq_prompt(s).tokens.has_media()) {
+            n_move_media_declined++;
+            SRV_WRN("[move] sequence %d (task %d) has media and did not go to disk now: it stays resident\n",
+                    s.seq_id, s.task != nullptr ? s.task->id : -1);
+            return false;
         }
         return seq_offload(s);
     }
@@ -5422,6 +5428,9 @@ private:
             // "invalid seq_id-agnostic kv cell", then 1090 failed restores of the same 68777192 bytes), so the
             // resume takes the row-group install a cached prompt's restore takes and the conversation comes back
             if (st.main_is_partial || !st.groups.empty()) {
+                // TODO(l2-yield): this resume blocks the loop for the whole install, so install_groups() reads through
+                // the reserve ring; make it yield like the sliced restore. Record: hands-off
+                // fleet/windows/2026-12-24/results-darwin-leti-gate.md, "Second owner: L2 restore read buffers"
                 if (!prompt_cache->install_groups(it, ctx_tgt, ctx_dft, id, nullptr)) {
                     SRV_WRN("[host-ram] task %d's record would not install from its %zu row groups under sequence %d\n",
                             s.task->id, st.groups.size(), id);
@@ -11236,9 +11245,9 @@ private:
         // the two cursors describe one written point, so they have to agree: rows past the last boundary are not
         // a window and are not in the list, so the test is the floor, not equality. A list that drifted off the
         // cursor names another conversation's rows at these positions: drop it, at the cost of a re-extraction
-        if (grouped && slot.wt_groups.size() != (size_t) slot.wt_n_tokens / (size_t) prompt_cache->group_tokens) {
-            SLT_TRC(slot, "write-through cursor %d tokens does not match %zu group(s), forgetting the group list\n",
-                    slot.wt_n_tokens, slot.wt_groups.size());
+        if (grouped && l2_list_windows(slot.wt_groups) != slot.wt_n_tokens / prompt_cache->group_tokens) {
+            SLT_TRC(slot, "write-through cursor %d tokens does not match %d window(s), forgetting the group list\n",
+                    slot.wt_n_tokens, l2_list_windows(slot.wt_groups));
             slot.wt_groups.clear();
             slot.wt_draft_groups.clear();
         }
@@ -11366,7 +11375,7 @@ private:
 
         // a chunk covers fewer windows than the call asked for, so what was written is where the list ended up
         slot.wt_n_tokens = grouped
-            ? (int) slot.wt_groups.size() * prompt_cache->group_tokens
+            ? l2_list_windows(slot.wt_groups) * prompt_cache->group_tokens
             : n_snap;
         if (grouped) {
             // what this pass saw whole is the next pass's backlog; a pass that staged nothing keeps the old line,
@@ -11529,7 +11538,7 @@ private:
         auto & dgroups = s->slot != nullptr ? s->slot->wt_draft_groups : s->wt_draft_groups;
         int  & depth   = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
 
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear();
             dgroups.clear();
         }
@@ -11556,7 +11565,7 @@ private:
         }
         groups  = std::move(out);
         dgroups = std::move(out_draft);
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         recorded = rec.written ? rec.n_recorded : recorded;
         if (s->slot != nullptr) {
             s->slot->wt_n_whole = n_pos / gt;
@@ -11851,7 +11860,7 @@ private:
             return 0;
         }
 
-        return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - (int) groups.size());
+        return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - l2_list_windows(groups));
     }
 
     // [release] whether a sequence's record can be written here at all: with no disk tier, or for a conversation this
@@ -11919,7 +11928,7 @@ private:
 
         const int gt = prompt_cache->group_tokens;
         const int n  = seq_kv_tokens(s);
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear();
             dgroups.clear();
         }
@@ -11941,7 +11950,7 @@ private:
         }
         groups  = std::move(out);
         dgroups = std::move(out_draft);
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         if (rec.written) {
             recorded = rec.n_recorded;
         }
@@ -12037,7 +12046,7 @@ private:
             groups.clear();
             written = 0;
         }
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear(); // the two cursors describe one written point; a list that drifted off it names other rows
             (s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups).clear();
         }
@@ -12048,7 +12057,7 @@ private:
         // windows count positions; a media record is cut at the tip only, so its walk passes the held tokens
         const int n_whole       = wt_pos_of(prompt.tokens, n) / gt;
         const int n_snap        = media ? n : n_whole * gt;
-        const int remaining     = n_whole - (int) groups.size();
+        const int remaining     = n_whole - l2_list_windows(groups);
         if (remaining <= 0) {
             return false;
         }
@@ -12093,7 +12102,7 @@ private:
                 s.wt_n_recorded = rec.n_recorded;
             }
         }
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         if (s.slot != nullptr) {
             s.slot->wt_n_whole = n_whole;
         } else {
@@ -13022,16 +13031,38 @@ private:
                                 n_in, b_in / (1024.0 * 1024.0), n_wait, b_wait / (1024.0 * 1024.0));
                     }
                 }
+                if (n_move_media_declined > 0) {
+                    SRV_INF("[mem] media sequences the disk move declined (kept resident, no host copy): %llu\n",
+                            (unsigned long long) n_move_media_declined);
+                }
                 if (metrics.n_restore_dropped > 0) {
                     SRV_INF("[mem] restores dropped for a gone task: %llu, each released its seat\n",
                             (unsigned long long) metrics.n_restore_dropped);
                 }
                 // restore read buffers: allocs should stop growing once the first restores have run
                 const auto bp = cache_buf_pool::shared().stats();
+                if (prompt_cache && prompt_cache->reserve_pool) {
+                    const auto rp = prompt_cache->reserve_pool->stats();
+                    SRV_INF("[mem] l2 reserve: %zu MiB, %zu MiB in use, %llu blocking installs, %llu not now, %llu groups past it\n",
+                            prompt_cache->reserve_pool->max_idle_bytes() >> 20, rp.bytes_out >> 20,
+                            (unsigned long long) prompt_cache->reserve_uses.load(std::memory_order_relaxed),
+                            (unsigned long long) rp.n_not_now,
+                            (unsigned long long) prompt_cache->n_reserve_oversize.load(std::memory_order_relaxed));
+                }
+                {
+                    uint64_t nb = 0, bb = 0;
+                    cache_pack_store::bounce_stats(nb, bb);
+                    if (nb > 0) {
+                        SRV_INF("[mem] l2 bounce reads (heap, non-arena destinations): %llu, %.1f MiB\n",
+                                (unsigned long long) nb, bb / (1024.0 * 1024.0));
+                    }
+                }
                 if (bp.n_alloc > 0) {
-                    SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB | allocs %llu, reuses %llu, frees %llu\n",
+                    SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB (peak %zu of a %zu MiB cap, %llu not now) | allocs %llu, reuses %llu, frees %llu\n",
                             bp.bytes_idle >> 20, bp.n_idle, cache_buf_pool::shared().max_idle_bytes() >> 20,
-                            bp.bytes_out >> 20, (unsigned long long) bp.n_alloc, (unsigned long long) bp.n_reuse,
+                            bp.bytes_out >> 20, bp.peak_out >> 20, cache_buf_pool::shared().max_out_bytes() >> 20,
+                            (unsigned long long) bp.n_not_now,
+                            (unsigned long long) bp.n_alloc, (unsigned long long) bp.n_reuse,
                             (unsigned long long) bp.n_free);
                 }
             }

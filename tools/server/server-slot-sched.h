@@ -326,6 +326,37 @@ bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_
 llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype,
         llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE);
 
+// a record's row-group list is in window order, window 0 first. A window is one id, or a run of ids sharing its key
+// when its positions hold more rows than the window has positions (media): each id is then at most that many rows.
+// The window of an id is key.pos_lo / key.n_window
+
+// the windows a list covers
+inline int l2_list_windows(const std::vector<cache_group_id> & ids) {
+    if (ids.empty() || ids.back().key.n_window <= 0) {
+        return 0;
+    }
+    return ids.back().key.pos_lo / ids.back().key.n_window + 1;
+}
+
+// how many leading ids cover the first n windows
+inline size_t l2_list_ids_for(const std::vector<cache_group_id> & ids, int n_windows) {
+    size_t i = 0;
+    while (i < ids.size() && ids[i].key.n_window > 0 && ids[i].key.pos_lo / ids[i].key.n_window < n_windows) {
+        i++;
+    }
+    return i;
+}
+
+// whether a window of the list is named by more than one id
+inline bool l2_list_split(const std::vector<cache_group_id> & ids) {
+    for (size_t i = 1; i < ids.size(); ++i) {
+        if (ids[i].key.pos_lo == ids[i - 1].key.pos_lo) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // [ram-first] the class of the write the current thread is doing, read by wear_add()
 inline thread_local bool l2_wear_batch = false;
 
@@ -1278,7 +1309,16 @@ struct server_prompt_cache {
 
     // the same read for any list of a record's groups - the draft's rows are their own list in the same store
     void begin_group_read(const server_prompt_cache_state & state, const std::vector<cache_group_id> & ids,
-            cache_pack_store::stream & out);
+            cache_pack_store::stream & out, bool reserve = false);
+
+    // [l2-reserve] one buffer of LLAMA_SERVER_L2_RESERVE_MIB made when the store opens, outside the shared pool's
+    // cap. Only install_groups() reads through it, one group at a time: it runs on the loop thread and blocks it, so
+    // it may not wait on buffers other installs hold, and it never runs twice at once (asserted)
+    std::unique_ptr<cache_buf_pool> reserve_pool;
+    bool                            reserve_busy = false;
+    std::atomic<uint64_t>           reserve_uses{0};
+    std::atomic<uint64_t>           n_reserve_oversize{0}; // blocking installs rolled back: a group past the reserve
+    size_t                          reserve_slot = 0;
 
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
     // The sequence is emptied first - neither a partial nor a span clears what is there, and a whole-state

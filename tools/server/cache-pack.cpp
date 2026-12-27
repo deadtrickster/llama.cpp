@@ -1,4 +1,5 @@
 #include "cache-pack.h"
+#include "common.h"
 
 #include "log.h"
 #include "cache-vfs.h"
@@ -96,6 +97,38 @@ static void l2_aligned_free(uint8_t * p) {
 
 cache_buf_pool::cache_buf_pool(size_t max_idle_bytes) : max_idle_(max_idle_bytes) {
     idle_.reserve(256); // the list itself must not be what allocates in steady state
+
+    // [l2-ring] what readers may hold at once: a whole number of restore rings, never a whole record per restore
+    size_t rings = 8;
+    if (const char * env = std::getenv("LLAMA_SERVER_L2_RINGS"); env != nullptr && *env != '\0') {
+        rings = (size_t) std::max(1LL, std::atoll(env));
+    }
+    max_out_ = rings * ring_bytes();
+    if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_OUT_MIB"); env != nullptr && *env != '\0') {
+        max_out_ = (size_t) std::max(0LL, std::atoll(env)) << 20;
+    }
+    // test hook: the cap in bytes, small enough to fill with a test model's groups
+    if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_OUT_BYTES"); env != nullptr && *env != '\0') {
+        max_out_ = (size_t) std::max(0LL, std::atoll(env));
+    }
+}
+
+cache_buf_pool::cache_buf_pool(size_t n, size_t cap) : max_idle_(n * size_class(cap)) {
+    const size_t want = size_class(cap);
+    idle_.reserve(n);
+    for (size_t k = 0; k < n; ++k) {
+        uint8_t * p = l2_aligned_alloc(want);
+        if (p == nullptr) {
+            break;
+        }
+        idle_.push_back(item{ p, want });
+        c_.n_alloc++;
+        c_.n_idle++;
+        c_.bytes_idle += want;
+    }
+    // nothing past what was made: a fresh allocation is always "not now"
+    max_out_ = 1;
+    fixed_   = true;
 }
 
 cache_buf_pool::~cache_buf_pool() {
@@ -120,6 +153,22 @@ cache_buf_pool & cache_buf_pool::shared() {
     return *pool;
 }
 
+size_t cache_buf_pool::ring_bytes() {
+    static const size_t bytes = [] {
+        size_t mib = 64;
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_RING_MIB"); env != nullptr && *env != '\0') {
+            mib = (size_t) std::max(1LL, std::atoll(env));
+        }
+        // test hook: in bytes, so a test model's groups can be larger than the ring
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_RING_BYTES"); env != nullptr && *env != '\0') {
+            return (size_t) std::max(1LL, std::atoll(env));
+        }
+        return mib << 20;
+    }();
+
+    return bytes;
+}
+
 size_t cache_buf_pool::size_class(size_t n) {
     const size_t a = (size_t) cache_pack_store::align_up(n);
 
@@ -133,8 +182,11 @@ size_t cache_buf_pool::size_class(size_t n) {
     return (a + step - 1) / step * step;
 }
 
-uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
+uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
     got = 0;
+    if (not_now != nullptr) {
+        *not_now = false;
+    }
 
     if (cap == 0) {
         return nullptr;
@@ -148,7 +200,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
         for (size_t k = 0; k < idle_.size(); ++k) {
             const size_t c = idle_[k].cap;
 
-            if (c >= cap && c - cap <= cap / 8 && (best == idle_.size() || c < idle_[best].cap)) {
+            if (c >= cap && (fixed_ || c - cap <= cap / 8) && (best == idle_.size() || c < idle_[best].cap)) {
                 best = k;
             }
         }
@@ -160,6 +212,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
             c_.n_idle--;
             c_.bytes_idle -= it.cap;
             c_.bytes_out  += it.cap;
+            c_.peak_out    = std::max(c_.peak_out, c_.bytes_out);
             c_.n_reuse++;
 
             got = it.cap;
@@ -169,7 +222,31 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
     }
 
     const size_t want = size_class(cap);
-    uint8_t *    p    = l2_aligned_alloc(want);
+
+    if (max_out_ > 0 && !fixed_ && want > max_out_) {
+        return nullptr; // larger than the whole cap: waiting would never end
+    }
+
+    if (max_out_ > 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+
+        if (fixed_ || c_.bytes_out + want > max_out_) {
+            c_.n_not_now++;
+            if (not_now != nullptr) {
+                *not_now = true;
+            }
+            return nullptr;
+        }
+        // claimed under the lock, so two readers cannot both pass the cap
+        c_.bytes_out += want;
+    }
+
+    uint8_t * p = l2_aligned_alloc(want);
+
+    if (p == nullptr && max_out_ > 0) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        c_.bytes_out -= std::min(c_.bytes_out, want);
+    }
 
     if (p == nullptr) {
         return nullptr;
@@ -179,7 +256,10 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got) {
         std::lock_guard<std::mutex> lk(mtx_);
 
         c_.n_alloc++;
-        c_.bytes_out += want;
+        if (max_out_ == 0) {
+            c_.bytes_out += want;
+        }
+        c_.peak_out = std::max(c_.peak_out, c_.bytes_out);
     }
 
     got = want;
@@ -197,6 +277,7 @@ void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
 
         c_.bytes_out -= std::min(c_.bytes_out, cap);
     }
+    cv_out_.notify_all();
 
     // the oldest idle buffers make room, one free at a time and none under the lock
     for (;;) {
@@ -235,13 +316,19 @@ void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
     }
 }
 
+bool cache_buf_pool::wait_give_back(int64_t ms) {
+    std::unique_lock<std::mutex> lk(mtx_);
+    const size_t out = c_.bytes_out;
+    return cv_out_.wait_for(lk, std::chrono::milliseconds(ms), [&] { return c_.bytes_out < out; });
+}
+
 cache_buf_pool::counters cache_buf_pool::stats() const {
     std::lock_guard<std::mutex> lk(mtx_);
 
     return c_;
 }
 
-bool cache_group_bytes::reserve(size_t cap, cache_buf_pool * pool) {
+bool cache_group_bytes::reserve(size_t cap, cache_buf_pool * pool, bool * not_now) {
     release();
 
     if (cap == 0) {
@@ -251,7 +338,7 @@ bool cache_group_bytes::reserve(size_t cap, cache_buf_pool * pool) {
     if (pool != nullptr) {
         size_t got = 0;
 
-        ptr_ = pool->acquire(cap, got);
+        ptr_ = pool->acquire(cap, got, not_now);
 
         if (ptr_ == nullptr) {
             return false;
@@ -376,6 +463,14 @@ struct l2_group_dst {
 // a DONTNEED per group behind them. A destination that cannot take the padded direct read is filled through a
 // bounce and copied once; a filesystem without O_DIRECT gets the buffered read of exactly the payload, which
 // lands in the destination with no copy of ours
+static std::atomic<uint64_t> g_l2_bounce_reads{0};
+static std::atomic<uint64_t> g_l2_bounce_bytes{0};
+
+void cache_pack_store::bounce_stats(uint64_t & n_reads, uint64_t & bytes) {
+    n_reads = g_l2_bounce_reads.load(std::memory_order_relaxed);
+    bytes   = g_l2_bounce_bytes.load(std::memory_order_relaxed);
+}
+
 static bool l2_read_group_into(int fd, bool direct, const std::string & path, uint64_t offset, size_t n,
                                const l2_group_dst & dst, std::string & why) {
     if (cache_vfs_remote(path)) {
@@ -395,6 +490,11 @@ static bool l2_read_group_into(int fd, bool direct, const std::string & path, ui
                 return true;
             }
         } else if (dst.ptr != nullptr && dst.cap >= n) {
+            // [l2-arena] a heap buffer outside every cap: arena destinations are granule-rounded and never get here
+            GGML_ASSERT(!common_state_buf_in_arena(dst.ptr) && "an arena destination took the bounce read");
+            g_l2_bounce_reads.fetch_add(1, std::memory_order_relaxed);
+            g_l2_bounce_bytes.fetch_add(padded, std::memory_order_relaxed);
+
             cache_group_bytes bounce;
 
             if (bounce.reserve(padded) && l2_pread(fd, bounce.data(), padded, offset)) {
@@ -1969,9 +2069,13 @@ size_t cache_pack_store::read_many_impl(const std::vector<cache_group_id> & ids,
                     l2_group_dst d;
 
                     if (owned != nullptr) {
-                        if (!(*owned)[l.i].reserve((size_t) cache_pack_store::align_up(l.size), buf_pool_)) {
-                            errs[slot] = "cannot allocate " + std::to_string(cache_pack_store::align_up(l.size))
-                                       + " bytes for a group of " + l.path;
+                        bool not_now = false;
+                        if (!(*owned)[l.i].reserve((size_t) cache_pack_store::align_up(l.size), buf_pool_, &not_now)) {
+                            // [l2-ring] at the readers' cap this one-call read stops: the caller rolls back and
+                            // prefills (or, for a draft, goes without), nothing is allocated past the cap
+                            errs[slot] = not_now ? "the L2 read buffers are at their cap (LLAMA_SERVER_L2_BUF_OUT_MIB)"
+                                                 : "cannot allocate " + std::to_string(cache_pack_store::align_up(l.size))
+                                                   + " bytes for a group of " + l.path;
                             break;
                         }
 
@@ -2093,9 +2197,22 @@ void cache_pack_store::stream::release_held() {
 
     held_ = false;
 
+    // the slot keeps its buffer only for a next group of the same size class, and only while the ring's bytes hold
+    // it: a small group never sits in a large buffer, and a group read alone past the ring is not kept
+    slot &       sl   = slots_[held_slot_];
+    const size_t next = delivered_ + slots_.size();
+
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        slots_[held_slot_].state = 0;
+        // a fixed pool (the reserve) has one buffer: the next group takes it, so keeping it is a not-now every group
+        const bool keep = pool_->max_idle_bytes() > 0 && !pool_->fixed() && next < want_.size() &&
+                          buf_fits(sl.bytes, need_[next]) && held_bytes_ <= ring_bytes_;
+        if (!keep) {
+            sl.buf.release();
+            held_bytes_ -= std::min(held_bytes_, sl.bytes);
+            sl.bytes = 0;
+        }
+        sl.state = 0;
         delivered_++; // the slot is free now, which is what lets the group `ring` places ahead be read
     }
     cv_.notify_all();
@@ -2104,18 +2221,50 @@ void cache_pack_store::stream::release_held() {
 void cache_pack_store::stream::drop_bufs() {
     for (auto & sl : slots_) {
         sl.buf.release();
+        sl.bytes = 0;
         sl.state = 0;
     }
+    held_bytes_ = 0;
 }
 
-bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring) {
+bool cache_pack_store::stream::buf_fits(size_t cap, size_t need) const {
+    return cap >= need && (pool_->fixed() || cap - need <= need / 8);
+}
+
+size_t cache_pack_store::stream::drop_kept_locked(size_t except) {
+    size_t freed = 0;
+
+    for (size_t k = 0; k < slots_.size(); ++k) {
+        slot & sl = slots_[k];
+
+        if (k == except || sl.state != 0 || sl.bytes == 0) {
+            continue;
+        }
+
+        sl.buf.release();
+        freed += sl.bytes;
+        held_bytes_ -= std::min(held_bytes_, sl.bytes);
+        sl.bytes = 0;
+    }
+
+    return freed;
+}
+
+bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring,
+                                     cache_buf_pool * pool, bool no_wait, size_t ring_bytes) {
     cancel();
 
     want_.clear();
+    need_.clear();
     jobs_.clear();
     err_.clear();
-    turn_      = 0;
-    delivered_ = 0;
+    too_big_    = false;
+    turn_       = 0;
+    delivered_  = 0;
+    admitted_   = 0;
+    held_bytes_ = 0;
+    max_group_  = 0;
+    ring_bytes_ = ring_bytes > 0 ? ring_bytes : cache_buf_pool::ring_bytes();
     failed_    = false;
     fail_turn_ = SIZE_MAX;
     stop_      = false;
@@ -2124,7 +2273,8 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     began_us_  = cache_pack_store::now_us();
     done_us_   = 0;
 
-    pool_ = store.buf_pool();
+    pool_    = pool != nullptr ? pool : store.buf_pool();
+    no_wait_ = no_wait;
 
     if (!store.locate(ids, want_, err_)) {
         failed_ = true;
@@ -2133,6 +2283,19 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
 
     if (want_.empty()) {
         return false; // every window this record names held no rows
+    }
+
+    need_.reserve(want_.size());
+    for (const auto & l : want_) {
+        need_.push_back((size_t) cache_pack_store::align_up(l.size));
+        max_group_ = std::max(max_group_, need_.back());
+    }
+
+    // a fixed pool (the reserve) can never serve a group larger than its buffers: refuse before any worker starts
+    if (pool_->fixed() && max_group_ > pool_->max_idle_bytes()) {
+        too_big_ = true;
+        err_     = "a group of " + std::to_string(max_group_ >> 20) + " MiB is larger than the reserve";
+        return false;
     }
 
     // one slot more than the ring: the caller holds the group it is installing in its slot, and the read stays
@@ -2210,10 +2373,15 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                     {
                         std::unique_lock<std::mutex> lk(mtx_);
 
-                        // a slot is the read's to fill only once the caller has taken the group that held it: the
-                        // group at `turn` may start when fewer than `ring` groups between it and the caller are
-                        // still out, which is what bounds the read to the ring however many groups there are
-                        cv_.wait(lk, [&] { return stop_ || turn < delivered_ + slots_.size(); });
+                        // a slot is the read's to fill only once the caller has taken the group that held it, and
+                        // groups take buffers in order within the ring's bytes. The group the caller waits for is
+                        // always let in, so a group larger than the ring is read alone
+                        cv_.wait(lk, [&] {
+                            return stop_ || (turn == admitted_ && turn < delivered_ + slots_.size() &&
+                                             (turn == delivered_ ||
+                                              held_bytes_ - std::min(held_bytes_, slots_[s].bytes) + need_[turn] <=
+                                                  ring_bytes_));
+                        });
 
                         if (stop_) {
                             break;
@@ -2231,15 +2399,69 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                     const int64_t t_disk = cache_pack_store::now_us();
                     const size_t  need   = (size_t) cache_pack_store::align_up(l.size);
 
-                    // a slot keeps its buffer from group to group and trades it in only for a bigger one. A pool
-                    // capped at 0 is the unpooled path: a fresh buffer per group
-                    if (pool_->max_idle_bytes() == 0) {
+                    // a slot keeps its buffer from group to group of one size class and trades it in on a change.
+                    // A pool capped at 0 is the unpooled path: a fresh buffer per group
+                    if (pool_->max_idle_bytes() == 0 || !buf_fits(buf.capacity(), need)) {
                         buf.release();
+
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        held_bytes_ -= std::min(held_bytes_, slots_[s].bytes);
+                        slots_[s].bytes = 0;
                     }
 
-                    if (buf.capacity() >= need || buf.reserve(need, pool_)) {
+                    bool have    = buf.capacity() >= need;
+                    bool stopped = false;
+                    while (!have) {
+                        bool not_now = false;
+                        have = buf.reserve(need, pool_, &not_now);
+                        if (have) {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            slots_[s].bytes  = buf.capacity();
+                            held_bytes_     += buf.capacity();
+                            break;
+                        }
+                        if (!not_now) {
+                            break;
+                        }
+                        // [l2-ring] the readers' cap: what this stream's free slots kept goes back first, then the
+                        // slot waits for other readers. Its installer sees the turn not ready and yields the loop
+                        {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            if (stop_) {
+                                stopped = true;
+                                break;
+                            }
+                            if (drop_kept_locked(s) > 0) {
+                                continue;
+                            }
+                        }
+                        if (no_wait_) {
+                            break;
+                        }
+                        pool_->wait_give_back(20);
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        admitted_ = turn + 1; // the next group may take its buffer now
+                    }
+                    cv_.notify_all();
+
+                    if (stopped) {
+                        break;
+                    }
+
+                    if (have) {
                         ok = l2_read_group_into(fd, direct, l.path, l.offset, l.size,
                                                 l2_group_dst{ buf.data(), buf.capacity() }, why);
+                    } else if (pool_->max_out_bytes() > 0 && !pool_->fixed() &&
+                               cache_buf_pool::size_class(need) > pool_->max_out_bytes()) {
+                        why = "a group of " + std::to_string(need >> 20) + " MiB in " + l.path +
+                              " is larger than the readers' cap of " + std::to_string(pool_->max_out_bytes() >> 20) +
+                              " MiB";
+                    } else if (no_wait_) {
+                        why = "the reserve has no buffer a group of " + std::to_string(need >> 20) + " MiB in " +
+                              l.path + " fits";
                     } else {
                         why = "cannot allocate room for a group of " + l.path;
                     }
@@ -2305,6 +2527,8 @@ int64_t cache_pack_store::stream::wall_us() const {
 }
 
 bool cache_pack_store::stream::ready() {
+    release_held(); // the caller is done with the group it holds: the next one may need its bytes
+
     if (!started_ || turn_ >= want_.size()) {
         return true;
     }
@@ -2315,6 +2539,8 @@ bool cache_pack_store::stream::ready() {
 }
 
 bool cache_pack_store::stream::wait_ready(int64_t us) {
+    release_held(); // the caller is done with the group it holds: the next one may need its bytes
+
     if (!started_ || turn_ >= want_.size()) {
         return true;
     }

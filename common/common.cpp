@@ -3639,6 +3639,12 @@ void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallb
     n_fallback = p.arena.n_fallback;
 }
 
+bool common_state_buf_in_arena(const void * p) {
+    auto & pl = pool();
+    std::lock_guard<std::mutex> lk(pl.mtx);
+    return pl.arena.contains(static_cast<const uint8_t *>(p));
+}
+
 void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes) {
     auto & p = pool();
     std::lock_guard<std::mutex> lk(p.mtx);
