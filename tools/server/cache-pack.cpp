@@ -2244,6 +2244,7 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     need_.clear();
     jobs_.clear();
     err_.clear();
+    too_big_    = false;
     turn_       = 0;
     delivered_  = 0;
     admitted_   = 0;
@@ -2274,6 +2275,13 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     for (const auto & l : want_) {
         need_.push_back((size_t) cache_pack_store::align_up(l.size));
         max_group_ = std::max(max_group_, need_.back());
+    }
+
+    // a fixed pool (the reserve) can never serve a group larger than its buffers: refuse before any worker starts
+    if (pool_->fixed() && max_group_ > pool_->max_idle_bytes()) {
+        too_big_ = true;
+        err_     = "a group of " + std::to_string(max_group_ >> 20) + " MiB is larger than the reserve";
+        return false;
     }
 
     // one slot more than the ring: the caller holds the group it is installing in its slot, and the read stays

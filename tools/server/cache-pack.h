@@ -397,6 +397,8 @@ public:
         bool   started()   const { return started_; }
         // the largest group this stream reads, in bytes as read (ALIGN rounded)
         size_t max_group_bytes() const { return max_group_; }
+        // begin() refused: the pool is fixed and a group is larger than its buffers. Nothing was read or asked for
+        bool   too_big() const { return too_big_; }
 
     private:
         struct slot {
@@ -440,6 +442,7 @@ public:
         size_t                     ring_bytes_ = 0;
         size_t                     held_bytes_ = 0; // what the slots' buffers hold, under mtx_
         size_t                     max_group_ = 0;
+        bool                       too_big_   = false;
         size_t                     n_dev_     = 0;
         size_t                     n_jobs_    = 0;
         bool                       started_   = false;

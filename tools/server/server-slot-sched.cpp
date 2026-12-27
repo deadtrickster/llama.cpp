@@ -7498,6 +7498,8 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                 begin_group_read(*job.it, job.it->draft_groups, *s, job.reserve);
                 if (s->started()) {
                     job.rows_dft = std::move(s);
+                } else if (s->too_big()) {
+                    draft_rollback("a group of draft rows is larger than the reserve");
                 }
             }
             while (job.draft_ok && job.next_dft < job.it->draft_groups.size()) {
@@ -7807,8 +7809,7 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         pre = nullptr;
         pre_own = std::make_unique<cache_pack_store::stream>();
         begin_group_read(*it, it->groups, *pre_own, /*reserve =*/ true);
-        if (reserve_pool != nullptr && pre_own->started() &&
-                pre_own->max_group_bytes() > reserve_pool->max_idle_bytes()) {
+        if (pre_own->too_big()) {
             // TODO(l2-group-rows): groups written before rows were capped per group can be larger than the
             // reserve; the blocking path rolls them back and the prompt is processed in full. Record: hands-off
             // fleet/windows/2026-12-24/results-darwin-leti-gate.md, section "Second owner: L2 restore read buffers"
