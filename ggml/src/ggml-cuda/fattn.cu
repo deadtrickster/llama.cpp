@@ -1326,18 +1326,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const ggml_tensor * Q = dst->src[0];
 
     // Batch invariant: one Q tile width whatever Q->ne[1]; the width sets nbatch_fa and with it the softmax rescale points.
+    // The widest one: a narrow tile re-reads K/V once per few queries, a wide one only wastes MMA columns in decode.
     if (ggml_cuda_batch_invariant()) {
-        if constexpr (ncols2 <= 8) {
-            if (turing_mma_available(cc)) {
-                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2, type_K, type_V>(ctx, dst);
-                return;
-            }
-        }
-        if constexpr (ncols2 <= 16) {
-            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
+        if ((GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
+                (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
-        ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2, type_K, type_V>(ctx, dst);
+        ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
         return;
     }
 
