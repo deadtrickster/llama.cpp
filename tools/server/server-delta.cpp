@@ -266,6 +266,22 @@ bool server_delta_has_media(const json & messages) {
     return false;
 }
 
+json server_delta_media_to_markers(const json & messages, const std::string & marker) {
+    json out = messages;
+    for (auto & m : out) {
+        if (!m.is_object() || !m.contains("content") || !m.at("content").is_array()) {
+            continue;
+        }
+        for (auto & p : m["content"]) {
+            const std::string type = p.is_object() ? p.value("type", std::string()) : std::string();
+            if (type == "image_url" || type == "input_audio" || type == "input_video" || type == "video_url") {
+                p = json { { "type", "media_marker" }, { "text", marker } };
+            }
+        }
+    }
+    return out;
+}
+
 static std::string delta_role(const json & m) {
     return m.is_object() ? m.value("role", std::string()) : std::string();
 }

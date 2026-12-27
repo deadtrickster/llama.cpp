@@ -16980,6 +16980,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
+        if (delta != nullptr && delta->on_tokens && inputs.size() == 1) {
+            delta->on_tokens(inputs[0]);
+        }
+
         // [shard] --cache-tier-peer-fallback: a conversation this box took over when its owner did not take a forward.
         // The router reads the header and routes the next turn here
         if (!inputs.empty()) {
@@ -19422,17 +19426,32 @@ json server_routes::ingest_chat(const server_http_req & req, std::vector<raw_buf
 }
 
 // [delta] the depth each tier holds of a prompt: the cache probe, run on the loop like a request
-json server_routes::delta_probe(const server_http_req & req, const llama_tokens & tokens) {
+json server_routes::delta_probe(const server_http_req & req, server_tokens tokens) {
     auto res = create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id     = res->rd.get_new_id();
-    task.tokens = server_tokens(tokens, false);
+    task.cache_probe_media = tokens.has_media();
+    task.tokens = std::move(tokens);
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
     if (!result || result->is_error()) {
         return json();
     }
     return result->to_json();
+}
+
+// [delta] a record's prompt as the server tokenizes it: with its media chunks when it has any
+static server_tokens delta_record_tokens(const server_delta_record & rec, bool has_mtmd) {
+    return rec.media ? rec.media->clone() : server_tokens(*rec.tokens, has_mtmd);
+}
+
+// the token list of a prompt with media: LLAMA_TOKEN_NULL where a chunk sits, as server_tokens keeps it
+static llama_tokens delta_token_view(const server_tokens & t) {
+    llama_tokens out(t.size());
+    for (size_t i = 0; i < t.size(); i++) {
+        out[i] = t[i];
+    }
+    return out;
 }
 
 // tier name and depth of the deepest state a probe found; "gone" below `need`
@@ -19624,6 +19643,38 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     };
     double t_render_ms = 0.0, t_tokenize_ms = 0.0, t_probe_ms = 0.0;
 
+    // a prompt with media in its history is tokenized inside the completion path: the record takes its tokens there,
+    // with the chunks, and counts its seam from the end of the prompt, which is text. A delta on it keeps the prefix
+    // with the chunks and appends the tail as text
+    auto record_with_media = [&](std::shared_ptr<const json> messages) {
+        auto mtoks = std::make_shared<std::shared_ptr<const server_tokens>>();
+        dreq.on_tokens = [mtoks](const server_tokens & t) {
+            if (t.has_media()) {
+                *mtoks = std::make_shared<const server_tokens>(t.clone());
+            }
+        };
+        dreq.after_post = [&, mtoks, messages]() {
+            std::string why = "not_text_only";
+            server_delta_record_ptr rec;
+            if (*mtoks && messages && messages->is_array() && !messages->empty() && !server_delta_has_media(json::array({ messages->back() }))) {
+                const llama_tokens view = delta_token_view(**mtoks);
+                const json marked = server_delta_media_to_markers(*messages, session.media_marker());
+                rec = server_delta_record_full(vocab, session, server_delta_chat_prompt(session, params.chat_input_special),
+                                               params.chat_input_special, server_delta_select_window(marked),
+                                               messages->size(), view, nullptr, session.message_spans(), why);
+                if (rec) {
+                    rec->media = *mtoks;
+                    if (delta_verify()) {
+                        rec->history = *messages;
+                    }
+                }
+            } else if (*mtoks) {
+                why = "media_at_the_seam";
+            }
+            finish(rec, why);
+        };
+    };
+
     if (!is_delta && req.ingest != nullptr) {
         // [ingest] the byte-prefix path makes the tokens; the record takes its window from the body bytes and its
         // seam from the end of the prompt, the only part of a stub render the record reads
@@ -19653,6 +19704,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 finish(rec, why);
             };
             deferred = true;
+        } else if (text_only_server) {
+            json all = json::parse(std::string(raw));
+            record_with_media(std::make_shared<const json>(
+                    all.contains("messages") && all.at("messages").is_array() ? all.at("messages") : json::array()));
+            deferred = true;
         } else {
             next_why = "not_text_only";
         }
@@ -19679,6 +19735,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 }
                 finish(rec, why);
             };
+            deferred = true;
+        } else if (text_only_server) {
+            record_with_media(std::make_shared<const json>(messages));
             deferred = true;
         } else {
             next_why = "not_text_only";
@@ -19708,7 +19767,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         body2["messages"] = std::move(msgs);
 
         const int64_t t0 = ggml_time_us();
-        llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session, false, /* message_spans */ false);
+        // a record with media keeps its window with marker parts the server made, never ones from the request
+        llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session,
+                                                   /* allow_media_marker_parts */ prev->media != nullptr, /* message_spans */ false);
         if (server_delta_params_key(session.templates_inputs()) != prev->params_key) {
             return miss("params_changed", "tools, template kwargs or reasoning settings differ from the previous request");
         }
@@ -19720,7 +19781,43 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         t_render_ms   = (t1 - t0) / 1000.0 - comp.t_tokenize_ms;
         t_tokenize_ms = comp.t_tokenize_ms;
 
-        if (delta_verify() && !prev->history.is_null()) {
+        // the prompt the task runs: the record's prefix, with its media chunks when it has any, then the tail as text
+        server_tokens dtoks;
+        if (prev->media) {
+            dtoks = prev->media->clone();
+            dtoks.keep_first(prev->n_stable);
+            dtoks.insert(comp.tokens.data() + prev->n_stable, comp.tokens.size() - prev->n_stable);
+            if (comp.next) {
+                comp.next->media = std::make_shared<const server_tokens>(dtoks.clone());
+            }
+        } else {
+            dtoks = server_tokens(comp.tokens, ctx_server.mctx != nullptr);
+        }
+
+        if (delta_verify() && !prev->history.is_null() && prev->media) {
+            json body3 = body;
+            body3.erase("previous_response_id");
+            body3.erase("conversation_hash");
+            json hist = prev->history;
+            for (const auto & m : tail) {
+                hist.push_back(m);
+            }
+            body3["messages"] = hist;
+            std::vector<raw_buffer> files3;
+            common_chat_session     s3;
+            oaicompat_chat_params_parse(vocab, body3, meta->chat_params, files3, s3);
+            const server_tokens full = tokenize_chat_prompt(vocab, ctx_server.mctx, s3, files3, params.chat_input_special,
+                                                            ctx_server.init_opt);
+            const size_t same = full.get_common_prefix(dtoks);
+            if (same != full.size() || full.size() != dtoks.size()) {
+                SRV_WRN("[delta] verify: the delta prompt (%zu tokens) differs from the full render (%zu) at %zu\n",
+                        dtoks.size(), full.size(), same);
+                return miss("verify_mismatch", string_format("the delta prompt differs from the full render at token %zu", same));
+            }
+            if (comp.next) {
+                comp.next->history = std::move(hist);
+            }
+        } else if (delta_verify() && !prev->history.is_null()) {
             json body3 = body;
             body3.erase("previous_response_id");
             body3.erase("conversation_hash");
@@ -19748,7 +19845,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
 
         const int64_t tp0 = ggml_time_us();
-        const json probe = delta_probe(req, comp.tokens);
+        const json probe = delta_probe(req, dtoks.clone());
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
         const int need = delta_need(*prev);
         const auto [tier, depth] = delta_best_tier(probe, need);
@@ -19762,7 +19859,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 
         spans       = comp.spans;
         have_spans  = true;
-        tokens      = server_tokens(comp.tokens, ctx_server.mctx != nullptr);
+        tokens      = std::move(dtoks);
         have_tokens = true;
         next = comp.next;
         if (!next) {
@@ -19803,7 +19900,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const se
         res->data = safe_json_to_str({{ "response_id", id }, { "tier", "gone" }});
         return res;
     }
-    const json probe = delta_probe(req, *rec->tokens);
+    const json probe = delta_probe(req, delta_record_tokens(*rec, ctx_server.mctx != nullptr));
     const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec));
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();

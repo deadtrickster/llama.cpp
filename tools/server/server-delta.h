@@ -20,7 +20,10 @@ struct server_delta_record {
     std::string body_hash;   // sha256 hex of the request body through the last element of `messages`
     std::string params_key;  // everything but the messages that changes the render
 
-    std::shared_ptr<const llama_tokens> tokens; // the request's prompt tokens
+    std::shared_ptr<const llama_tokens> tokens; // the request's prompt tokens, LLAMA_TOKEN_NULL where media sits
+
+    // the same prompt with its media chunks, when it has any: a delta keeps its prefix and appends the tail as text
+    std::shared_ptr<const server_tokens> media;
 
     // the history's render without the generation prompt ends in the seam part: tokens before it, its text and mark,
     // and its own token count when it is a whole part of the prompt (-1 when the generation prompt cut it)
@@ -81,6 +84,10 @@ std::string server_delta_params_key(const common_chat_templates_inputs & in);
 
 // whether any message carries content other than text (media goes through mtmd, which the delta path does not)
 bool server_delta_has_media(const json & messages);
+
+// the messages with every media part replaced by the marker part the server renders for it: a window kept in a
+// record renders as text, and its media are the chunks the record's tokens already hold
+json server_delta_media_to_markers(const json & messages, const std::string & marker);
 
 struct server_delta_window {
     json   msgs   = json::array();
@@ -147,6 +154,8 @@ struct server_delta_req {
     std::shared_ptr<json> state; // delta_state of the final chunk; prefilled/reused are filled in from the result
     std::map<std::string, std::string> headers;
     std::function<void()> after_post; // runs once the prompt is queued
+    // runs with the prompt as it was tokenized, before it is queued: a prompt with media is only known here
+    std::function<void(const server_tokens &)> on_tokens;
     // runs with the final result, before it is sent: a cancelled request has none
     std::shared_ptr<std::function<void()>> on_final = std::make_shared<std::function<void()>>();
 };
