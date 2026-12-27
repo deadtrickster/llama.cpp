@@ -175,6 +175,9 @@ struct server_respell {
     int added        = 0;  // tokens the prompt gained (+) or lost (-)
 };
 
+// [media-store] media chunks deep-copied by server_tokens since start, and the image/audio bytes they carried
+void server_media_copy_stats(uint64_t & n, uint64_t & bytes);
+
 /**
  * server_tokens is a helper to manage the input tokens and image for the server.
  * it is made this way to simplify the logic of KV cache management.

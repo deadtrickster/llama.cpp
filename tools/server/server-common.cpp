@@ -532,6 +532,23 @@ private:
 
 } // namespace
 
+// [media-store] media chunks deep-copied by server_tokens, with their image/audio bytes
+static std::atomic<uint64_t> g_media_copies{0};
+static std::atomic<uint64_t> g_media_copy_bytes{0};
+
+static mtmd_input_chunk * media_chunk_copy(const mtmd_input_chunk * chunk) {
+    g_media_copies.fetch_add(1, std::memory_order_relaxed);
+    if (!mtmd_input_chunk_is_placeholder(chunk)) {
+        g_media_copy_bytes.fetch_add(mtmd_input_chunk_get_payload_bytes(chunk), std::memory_order_relaxed);
+    }
+    return mtmd_input_chunk_copy(chunk);
+}
+
+void server_media_copy_stats(uint64_t & n, uint64_t & bytes) {
+    n     = g_media_copies.load(std::memory_order_relaxed);
+    bytes = g_media_copy_bytes.load(std::memory_order_relaxed);
+}
+
 server_tokens::server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd) : has_mtmd(has_mtmd) {
     for (size_t i = 0; i < mtmd_chunks.size(); ++i) {
         push_back(mtmd_chunks[i]);
@@ -703,7 +720,7 @@ void server_tokens::push_back(const mtmd_input_chunk * chunk) {
         for (size_t i = 0; i < n_tokens; ++i) {
             tokens.emplace_back(LLAMA_TOKEN_NULL);
         }
-        mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
+        mtmd::input_chunk_ptr new_chunk(media_chunk_copy(chunk));
         map_idx_to_media[start_idx] = std::move(new_chunk);
     } else if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         size_t n_tokens;
@@ -744,7 +761,7 @@ void server_tokens::push_back(server_tokens & tokens) {
         GGML_ASSERT(has_mtmd);
         for (auto it = tokens.map_idx_to_media.begin(); it != tokens.map_idx_to_media.end(); ) {
             auto * chunk = tokens.map_idx_to_media[it->first].get();
-            mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
+            mtmd::input_chunk_ptr new_chunk(media_chunk_copy(chunk));
             map_idx_to_media[start_idx + it->first] = std::move(new_chunk);
         }
     }
@@ -1192,7 +1209,7 @@ server_tokens server_tokens::clone() const {
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;
-        res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
+        res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(media_chunk_copy(chunk.get()));
     }
     return res;
 }

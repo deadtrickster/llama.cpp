@@ -5356,6 +5356,25 @@ mtmd_input_chunk * mtmd_input_chunk_copy(const mtmd_input_chunk * chunk) {
     return copy;
 }
 
+bool mtmd_input_chunk_is_placeholder(const mtmd_input_chunk * chunk) {
+    return chunk->is_placeholder();
+}
+
+size_t mtmd_input_chunk_get_payload_bytes(const mtmd_input_chunk * chunk) {
+    size_t n = 0;
+    if (chunk->tokens_image) {
+        for (const auto & e : chunk->tokens_image->batch_f32.entries) {
+            n += (size_t) e.nx() * (size_t) e.ny() * 3 * sizeof(float);
+        }
+    }
+    if (chunk->tokens_audio && !chunk->tokens_audio->is_placeholder()) {
+        for (const auto & e : chunk->tokens_audio->batch_f32.entries) {
+            n += (size_t) e.nx() * (size_t) e.ny() * sizeof(float);
+        }
+    }
+    return n;
+}
+
 void mtmd_input_chunk_free(mtmd_input_chunk * chunk) {
     if (chunk) {
         delete chunk;
