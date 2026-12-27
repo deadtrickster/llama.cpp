@@ -3252,7 +3252,71 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+static bool ggml_cuda_graph_degrade_on() {
+    static const bool on = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEGRADE");
+    return on;
+}
+
+// GGML_CUDA_GRAPH_FAULT=<first>[,<count>]: instantiations first .. first+count-1 of the process fail as out of memory
+// without being attempted, to test GGML_CUDA_GRAPH_DEGRADE
+static cudaError_t ggml_cuda_graph_instantiate_once(cudaGraphExec_t * exec, cudaGraph_t cuda_graph) {
+    static const std::pair<int64_t, int64_t> fault = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_FAULT");
+        long long first = 0, count = 1;
+        if (e != nullptr) {
+            sscanf(e, "%lld,%lld", &first, &count);
+        }
+        return std::make_pair((int64_t) first, (int64_t) count);
+    }();
+    static std::atomic<int64_t> n_calls{0};
+    if (fault.first > 0) {
+        const int64_t i = ++n_calls;
+        if (i >= fault.first && i < fault.first + fault.second) {
+            *exec = nullptr;
+            return cudaErrorMemoryAllocation;
+        }
+    }
+    return cudaGraphInstantiate(exec, cuda_graph, nullptr, nullptr, 0);
+}
+
+// with GGML_CUDA_GRAPH_DEGRADE a failure frees held graphs of other keys until the instantiation succeeds
+static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * ctx, ggml_cuda_graph_key key, cudaGraphExec_t * exec,
+        cudaGraph_t cuda_graph) {
+    if (!ggml_cuda_graph_degrade_on()) {
+        CUDA_CHECK(ggml_cuda_graph_instantiate_once(exec, cuda_graph));
+        return;
+    }
+    cudaError_t first_err = cudaSuccess;
+    ggml_graph_cache_spares<decltype(ctx->cuda_graphs)> * spares = ctx->cuda_graph_spares.get();
+    const int n_freed = ggml_graph_cache_instantiate_degrade(ctx->cuda_graphs, key, ctx->graph_retry, spares, [&] {
+        const cudaError_t err = ggml_cuda_graph_instantiate_once(exec, cuda_graph);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            *exec = nullptr;
+            first_err = first_err == cudaSuccess ? err : first_err;
+        }
+        return err == cudaSuccess;
+    });
+    if (first_err == cudaSuccess) {
+        return;
+    }
+    if (n_freed < 0) {
+        GGML_ABORT("[graph-degrade] device %d: graph instantiation failed (%s) with no held graph left to free",
+                ctx->device, cudaGetErrorString(first_err));
+    }
+    const ggml_graph_retry & r = ctx->graph_retry;
+    if (r.off) {
+        GGML_LOG_WARN("[graph-degrade] device %d: graph instantiation failed (%s), %d held graphs freed; %u in a row: "
+                "no new captures from here on\n", ctx->device, cudaGetErrorString(first_err), n_freed, r.failures);
+    } else {
+        GGML_LOG_WARN("[graph-degrade] device %d: graph instantiation failed (%s), %d held graphs freed; %u in a row: "
+                "new captures wait %llu computes\n", ctx->device, cudaGetErrorString(first_err), n_freed, r.failures,
+                (unsigned long long) (r.retry_at - r.tick));
+    }
+}
+
+static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * ctx, ggml_cuda_graph_key key,
+        ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -3260,7 +3324,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
             GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
         }
         CUDA_CHECK(cudaGraphExecDestroy(instance));
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        ggml_cuda_graph_instantiate(ctx, key, &instance.handle, cuda_graph);
         instance.clusters = std::move(clusters);
         return;
     }
@@ -3287,7 +3351,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        ggml_cuda_graph_instantiate(ctx, key, &instance.handle, cuda_graph);
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -3303,16 +3367,17 @@ static int ggml_cuda_graph_chunk_size() {
 }
 
 // end the capture of chunk `idx`, update or create its executable and launch it
-static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx,
+        ggml_cuda_graph_key graph_key) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        ggml_cuda_graph_update_executable(cuda_ctx, graph_key, graph->instances[idx], cuda_graph, cuda_ctx->device);
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        ggml_cuda_graph_instantiate(cuda_ctx, graph_key, &graph->instances[idx].handle, cuda_graph);
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -3615,7 +3680,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_lookahead_end(*cuda_ctx);
                     ggml_cuda_l2warm_end(*cuda_ctx);
-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++, graph_key);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     ggml_cuda_lookahead_begin(*cuda_ctx, cgraph, i);
                     ggml_cuda_l2warm_begin(*cuda_ctx, cgraph, i);
@@ -3854,7 +3919,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++, graph_key);
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
@@ -4062,6 +4127,22 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     if (ggml_cuda_node_timing_on()) {
         use_cuda_graph = false;
     }
+
+#ifdef USE_CUDA_GRAPH
+    // [graph-degrade] while captures wait, a graph that needs one runs eagerly. Its held chunks are dropped: its node
+    // properties now describe this graph, so they would replay on the next call
+    if (ggml_cuda_graph_degrade_on()) {
+        cuda_ctx->graph_retry.tick++;
+        if (use_cuda_graph && cuda_graph_update_required && !cuda_ctx->graph_retry.may_capture()) {
+            for (cudaGraphExec_t instance : graph->instances) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+            }
+            graph->instances.clear();
+            use_cuda_graph             = false;
+            cuda_graph_update_required = false;
+        }
+    }
+#endif // USE_CUDA_GRAPH
 
     // [lookahead] before the capture: building a plan may upload and sync
     ggml_cuda_lookahead_prepare(*cuda_ctx, cgraph, graph_key, !use_cuda_graph || cuda_graph_update_required);
