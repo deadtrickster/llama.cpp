@@ -1085,6 +1085,11 @@ static void run_handler(const server_http_context::handler_t & handler, const ht
     });
     request->ingest = slot;
     const uint64_t lease = slot != nullptr ? ingest_slot_lease(slot) : 0;
+    // [media-store] a request waiting for room for its media stops waiting when its client goes
+    struct closed_scope {
+        explicit closed_scope(const std::function<bool()> * fn) { server_media_set_closed(fn); }
+        ~closed_scope() { server_media_set_closed(nullptr); }
+    } closed(&req.is_connection_closed);
     response = handler(*request);
     // the handler is done with the ring and the conversation (it may have let them go already); the response
     // may stream on without them

@@ -5356,6 +5356,22 @@ mtmd_input_chunk * mtmd_input_chunk_copy(const mtmd_input_chunk * chunk) {
     return copy;
 }
 
+mtmd_input_chunk * mtmd_input_chunks_take(mtmd_input_chunks * chunks, size_t idx) {
+    if (idx >= chunks->entries.size()) {
+        return nullptr;
+    }
+    auto & src = chunks->entries[idx];
+    mtmd_input_chunk * out = new mtmd_input_chunk{
+        src.type,
+        std::move(src.tokens_text),
+        std::move(src.tokens_image),
+        std::move(src.tokens_audio),
+    };
+    src.type = MTMD_INPUT_CHUNK_TYPE_TEXT;
+    src.tokens_text.clear();
+    return out;
+}
+
 bool mtmd_input_chunk_is_placeholder(const mtmd_input_chunk * chunk) {
     return chunk->is_placeholder();
 }
@@ -5373,6 +5389,30 @@ size_t mtmd_input_chunk_get_payload_bytes(const mtmd_input_chunk * chunk) {
         }
     }
     return n;
+}
+
+mtmd_input_chunk * mtmd_input_chunk_graft(const mtmd_input_chunk * meta, mtmd_input_chunk * src) {
+    if (meta->type != MTMD_INPUT_CHUNK_TYPE_IMAGE || src->type != MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+            !meta->tokens_image || !src->tokens_image || src->tokens_image->is_placeholder() ||
+            meta->tokens_image->id != src->tokens_image->id) {
+        return nullptr;
+    }
+    auto & me = meta->tokens_image->batch_f32.entries;
+    auto & se = src->tokens_image->batch_f32.entries;
+    if (me.size() != se.size()) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < me.size(); i++) {
+        if (me[i].nx() != se[i].nx() || me[i].ny() != se[i].ny()) {
+            return nullptr;
+        }
+    }
+    mtmd_input_chunk * out = mtmd_input_chunk_copy(meta);
+    auto & oe = out->tokens_image->batch_f32.entries;
+    for (size_t i = 0; i < oe.size(); i++) {
+        oe[i].take_buf(se[i]);
+    }
+    return out;
 }
 
 void mtmd_input_chunk_free(mtmd_input_chunk * chunk) {

@@ -40,6 +40,14 @@ def png(seed: int, w: int = 256, h: int = 256) -> str:
 
 
 IMAGES = [png(i) for i in range(12)]
+_OWN: dict[int, str] = {}
+
+
+def own_image(i: int) -> str:
+    """images no other conversation has"""
+    if i not in _OWN:
+        _OWN[i] = png(1000 + i)
+    return _OWN[i]
 
 
 def metrics(server: ServerProcess) -> dict[str, float]:
@@ -72,11 +80,12 @@ def make_server(log: str, extra: list[str] | None = None, **kw) -> ServerProcess
     return sp
 
 
-def user_turn(conv: int, n_img: int) -> dict:
-    # conversations share some images and have some of their own
+def user_turn(conv: int, n_img: int, distinct: bool = False) -> dict:
+    # conversations share some images and have some of their own; `distinct`: none shared
     content = [{"type": "text", "text": f"Conversation {conv}. Look at these pictures."}]
     for k in range(n_img):
-        content.append({"type": "image_url", "image_url": {"url": IMAGES[(conv * 3 + k) % len(IMAGES)]}})
+        url = own_image(conv * 8 + k) if distinct else IMAGES[(conv * 3 + k) % len(IMAGES)]
+        content.append({"type": "image_url", "image_url": {"url": url}})
     content.append({"type": "text", "text": "What do they have in common?"})
     return {"role": "user", "content": content}
 
@@ -96,17 +105,17 @@ def answer(r: dict) -> dict:
     ch = r["choices"][0]
     tops = []
     for tok in (ch.get("logprobs") or {}).get("content") or []:
-        tops.append([(t["token"], round(t["logprob"], 4)) for t in tok["top_logprobs"]])
+        tops.append([[t["token"], round(t["logprob"], 4)] for t in tok["top_logprobs"]])
     return {"text": ch["message"]["content"], "top": tops}
 
 
-def run_conversations(server: ServerProcess, n_conv: int, n_img: int, turns: int = 2) -> list[str]:
+def run_conversations(server: ServerProcess, n_conv: int, n_img: int, turns: int = 2, distinct: bool = False) -> list[str]:
     errors: list[str] = []
     replies: dict[int, str] = {}
 
     def one(c: int):
         try:
-            msgs = [user_turn(c, n_img)]
+            msgs = [user_turn(c, n_img, distinct)]
             for t in range(turns):
                 r = chat(server, msgs)
                 reply = r["choices"][0]["message"]["content"]
@@ -157,7 +166,7 @@ def test_over_cap_requests_wait_and_complete(tmp_path):
     server = make_server(str(tmp_path / "server.log"), extra=["--media-store-mib", "24"])
     server.start()
     try:
-        run_conversations(server, N_CONV, n_img=4, turns=1)
+        run_conversations(server, N_CONV, n_img=4, turns=1, distinct=True)
         m = metrics(server)
     finally:
         server.stop()
@@ -199,12 +208,17 @@ def identity_requests(server: ServerProcess) -> dict:
     out["fresh"] = answer(r)
     a2 = a1 + [{"role": "assistant", "content": r["choices"][0]["message"]["content"]},
                {"role": "user", "content": "Describe the second one."}]
-    out["cached"] = answer(chat(server, a2, top=True))
+    r = chat(server, a2, top=True)
+    out["cached"] = answer(r)
+    out["_cached_n"] = r["timings"]["cache_n"]
     # one seat: another conversation takes it, then the first one comes back from the cache
     chat(server, [user_turn(2, 2)])
     a3 = a2 + [{"role": "assistant", "content": out["cached"]["text"]},
                {"role": "user", "content": "And the third?"}]
-    out["restored"] = answer(chat(server, a3, top=True))
+    r = chat(server, a3, top=True)
+    out["restored"] = answer(r)
+    # not compared: the proof that the arms ran what they name
+    out["n_cached"] = {"cached": out.pop("_cached_n", None), "restored": r["timings"]["cache_n"]}
     return out
 
 
@@ -259,6 +273,8 @@ def test_outputs_are_identical_with_and_without_the_store(tmp_path, arm):
     assert m.get("media_chunk_copies_total") == 0
     for k in ("fresh", "cached", "restored"):
         assert got[k] == ref[k], (k, got[k], ref[k])
+    # the second turn and the conversation that came back both start from the first turn's state
+    assert got["n_cached"]["cached"] > 0 and got["n_cached"]["restored"] > 0, got["n_cached"]
     if arm == "store-decoded-again":
         assert m["media_store_decodes_total"] > 3, "nothing was decoded again"
     expect = os.environ.get("MEDIA_STORE_EXPECT")
