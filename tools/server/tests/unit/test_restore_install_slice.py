@@ -828,6 +828,25 @@ HOL_LATE = 3              # later arrivals, each small enough to fit beside the 
 HOL_LATE_UNIT = "A short note about the harbour and the gulls that wait on the pier for the boats. "
 
 
+def launched_before_head(text: str, head_n: int) -> list:
+    """the tasks launched between the head's wait for cells and the head's own launch. The head is told apart by
+    what its seat held at release: its record and reply, against the later arrivals' few dozen tokens"""
+    lines = text.splitlines()
+    start = next(i for i, l in enumerate(lines) if "__TEST_TAG_POOL_RESTORE_WAIT__" in l)
+    held = {int(m.group(3)): int(re.search(r"n_tokens = (\d+)", l).group(1))
+            for l in lines for m in [RELEASE.match(l)] if m}
+    early = []
+    for l in lines[start:]:
+        m = LAUNCH.match(l)
+        if not m:
+            continue
+        task = int(m.group(3))
+        if abs(held.get(task, 0) - head_n) <= 32:
+            return early
+        early.append(task)
+    raise AssertionError("the head never launched")
+
+
 def test_later_arrivals_do_not_overtake_a_restore_waiting_for_cells(tmp_path):
     cache = cache_dir_of(tmp_path, "hol")
 
@@ -889,8 +908,87 @@ def test_later_arrivals_do_not_overtake_a_restore_waiting_for_cells(tmp_path):
     for k, r in recs.items():
         assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
     assert "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in text
-    head_first = recs["head"]["stamps"][0]
-    overtook = [k for k in recs if k.startswith("late") and recs[k]["stamps"][0] < head_first]
+    overtook = launched_before_head(text, len(probe) + 8)
     assert not overtook, (
-        f"{len(overtook)} of {HOL_LATE} later arrivals were served while the restore waited for cells: {overtook}\n"
+        f"{len(overtook)} later arrival(s) launched while the head waited for cells: tasks {overtook}\n"
+        + l2_lines(text))
+
+
+def test_a_head_whose_peer_dies_falls_back_and_is_not_overtaken(tmp_path):
+    """The record the waiting restore was priced against is on a peer, and the peer dies while it waits. The wait
+    asks again, finds the record gone, and the conversation is served from a prefill - still ahead of the requests
+    that arrived after it"""
+    owner_dir = cache_dir_of(tmp_path, "owner")
+    reader_dir = cache_dir_of(tmp_path, "reader")
+
+    server = make_reserve_server(owner_dir, str(tmp_path / "write.log"), slice_ms=0)
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        rec = head + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    owner = make_reserve_server(owner_dir, str(tmp_path / "owner.log"), slice_ms=0)
+    owner.extra_args = ["--cache-tier-serve", f"127.0.0.1:{port}"]
+    owner.start()
+
+    log_r = str(tmp_path / "read.log")
+    reader = make_reserve_server(reader_dir, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off")
+    reader.extra_args = ["--cache-tier-peer-url", f"http://127.0.0.1:{port}"]
+    reader.start()
+    try:
+        n_gen = RESERVE_CTX - len(rec) - 64 - WAIT_GEN_N
+        gen = tok(reader, GEN_UNIT * 120)[:n_gen]
+        late = [tok(reader, f"Note {i}. " + HOL_LATE_UNIT * 3) for i in range(HOL_LATE)]
+        recs = {k: {"stamps": [], "text": "", "timings": {}, "done": False}
+                for k in ["gen", "head"] + [f"late{i}" for i in range(HOL_LATE)]}
+        threads = []
+
+        def run(key, prompt, n, slot=None):
+            def go():
+                stream(reader, prompt, n, id_slot=slot, rec=recs[key])
+            t = threading.Thread(target=go, daemon=True)
+            t.start()
+            threads.append(t)
+
+        run("gen", gen, HOL_GEN_N, slot=0)
+        deadline = time.time() + 60
+        while not recs["gen"]["stamps"] and time.time() < deadline:
+            time.sleep(0.002)
+        assert recs["gen"]["stamps"], "the generating seat never produced a token"
+
+        run("head", probe, 8, slot=1)
+        deadline = time.time() + 30
+        while "__TEST_TAG_POOL_RESTORE_WAIT__" not in read(log_r) and time.time() < deadline:
+            time.sleep(0.01)
+        assert "__TEST_TAG_POOL_RESTORE_WAIT__" in read(log_r), (
+            "precondition: the peer's record was admitted at once, so nothing waited:\n" + l2_lines(read(log_r)))
+
+        owner.stop()
+
+        for i in range(HOL_LATE):
+            run(f"late{i}", late[i], 8)
+            time.sleep(0.05)
+
+        for t in threads:
+            t.join(timeout=180)
+    finally:
+        reader.stop()
+        owner.stop()
+
+    text = read(log_r)
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+    overtook = launched_before_head(text, len(probe) + 8)
+    assert not overtook, (
+        f"{len(overtook)} later arrival(s) launched while the head waited for cells: tasks {overtook}\n"
         + l2_lines(text))
