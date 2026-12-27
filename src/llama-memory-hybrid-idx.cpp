@@ -176,6 +176,9 @@ void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p
         for (auto & p : mem_idx_stale) {
             p = std::min(p, p0);
         }
+        for (auto & g : mem_idx_stale_gen) {
+            g++;
+        }
 
         return;
     }
@@ -183,6 +186,15 @@ void llama_memory_hybrid_idx::mem_idx_stale_set(llama_seq_id seq_id, llama_pos p
     GGML_ASSERT(seq_id < (llama_seq_id) LLAMA_MAX_SEQ);
 
     mem_idx_stale[seq_id] = std::min(mem_idx_stale[seq_id], p0);
+    mem_idx_stale_gen[seq_id]++;
+}
+
+void llama_memory_hybrid_idx::mem_idx_stale_consume(const stale_gen_t & gen_read) {
+    for (size_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (mem_idx_stale_gen[s] == gen_read[s]) {
+            mem_idx_stale[s] = POS_CLEAN;
+        }
+    }
 }
 
 // An edit at or below the first position moves pos_min, which regroups the whole sequence.
@@ -571,6 +583,9 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     return *kpool_lay;
 }
 
+// cells checked before the end of the kept part of a layout, covers a speculative step's rejected drafts
+static constexpr uint32_t KPOOL_KEEP_CHECK = 16;
+
 // Pools are fixed by the positions relative to the sequence's first one, so the layout survives a plain
 // append. A sequence edit can regroup them, and mem_idx_stale tells us it happened.
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_update() {
@@ -616,10 +631,21 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
                 sq.j_next = sq.pools.empty() ? 0 : sq.pools.back() + kpool;
             }
             auto it = stale == POS_CLEAN ? sp.upper_bound(sq.cells.back()) : sp.lower_bound(std::make_pair(stale, uint32_t(0)));
-            for (; it != sp.end(); ++it) {
+            // the kept cells end where the appended ones start: an edit nobody marked (rejected drafts re-drafted
+            // into other cells) shows there, while the count alone can still match
+            auto a = sq.cells.end();
+            auto b = it;
+            for (uint32_t k = 0; keep && k < KPOOL_KEEP_CHECK && a != sq.cells.begin(); ++k) {
+                keep = b != sp.begin() && *--a == *--b;
+            }
+            for (; keep && it != sp.end(); ++it) {
                 sq.cells.push_back(*it);
             }
-            keep = sq.cells.size() == sp.size();
+            keep = keep && sq.cells.size() == sp.size();
+            if (!keep) {
+                // the pooled keys of the old grouping are stale too
+                mem_idx_stale_set(s, 0);
+            }
         }
 
         // a new sequence, an edit at or before pos_min, or cells that do not match: group the whole sequence again
@@ -771,8 +797,6 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     sinfos_kpool(mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && mem->get_kpool_by_order() ? sinfos_idx : slot_info_vec_t()),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), ubatches)) {
-    // Sequence edits force the touched positions to re-pool.
-    mem_idx_stale_batch = mem->mem_idx_stale_get();
 }
 
 // a context lives for one decode: its k-pool state goes back here for the next one instead of being freed, so its
@@ -786,9 +810,9 @@ llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() {
 }
 
 bool llama_memory_hybrid_idx_context::next() {
-    // Clear only after a successful ubatch.
-    if (i_cur == 0 && mem != nullptr) {
-        mem->mem_idx_stale_clear();
+    // Clear only after a successful ubatch, and only the marks its apply() read.
+    if (stale_read && i_kpool == i_cur) {
+        mem->mem_idx_stale_consume(mem_idx_stale_gen_batch);
     }
 
     if (ctx_idx) {
@@ -814,6 +838,10 @@ bool llama_memory_hybrid_idx_context::apply() {
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
         mem->kpool_layout_update();
+        // Sequence edits force the touched positions to re-pool, the layout update can add one.
+        mem_idx_stale_batch     = mem->mem_idx_stale_get();
+        mem_idx_stale_gen_batch = mem->mem_idx_stale_gen_get();
+        stale_read              = true;
         if (!kpool_st) {
             kpool_st = g_kpool_spare ? std::move(g_kpool_spare) : std::make_unique<kpool_state>();
         }
@@ -942,8 +970,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         ip += (uint32_t) sq.pools.size();
 
         // A sequence edit invalidates only pools ending after the edited position.
-        const llama_pos stale_from = i_cur == 0 ?
-            mem_idx_stale_batch[s] : llama_memory_hybrid_idx::POS_CLEAN;
+        const llama_pos stale_from = mem_idx_stale_batch[s];
         if (stale_from == llama_memory_hybrid_idx::POS_CLEAN) {
             continue;
         }

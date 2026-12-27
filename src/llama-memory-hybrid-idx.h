@@ -168,8 +168,13 @@ public:
         return res;
     }
 
+    // each mark carries the count of edits that set it, so a decode clears only the marks it read: an edit made
+    // while its graph runs (a step inside a layer-yield pause) stays marked for the next one
+    using stale_gen_t = std::array<uint32_t, LLAMA_MAX_SEQ>;
+
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
-    void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+    const stale_gen_t & mem_idx_stale_gen_get() const { return mem_idx_stale_gen; }
+    void mem_idx_stale_consume(const stale_gen_t & gen_read);
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
@@ -197,6 +202,7 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+    stale_gen_t mem_idx_stale_gen = {};
 
     // true when the sequences pass the pool bound of unshared cells with these ubatches, kpool_n_max() grows then
     bool kpool_shared_update(const llama_ubatch_vec & ubatches);
@@ -312,6 +318,8 @@ private:
     // Whether this context tracks k-pool states.
     bool kpool_track() const;
 
-    // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
+    // Positions each sequence must re-pool from, read at apply() and cleared only after that ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+    llama_memory_hybrid_idx::stale_gen_t mem_idx_stale_gen_batch = {};
+    bool stale_read = false;
 };
