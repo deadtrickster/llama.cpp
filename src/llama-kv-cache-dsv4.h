@@ -418,6 +418,8 @@ public:
     //
 
     const llama_kv_cache_dsv4_raw_context * get_raw() const;
+    // the ubatch after the current one, nullptr at the last
+    const llama_ubatch * peek_next_ubatch() const;
     const llama_kv_cache_dsv4_comp_context * get_csa() const;
     const llama_kv_cache_dsv4_comp_context * get_hca() const;
     const llama_kv_cache_dsv4_comp_context * get_lid() const;

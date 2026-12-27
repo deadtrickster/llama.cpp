@@ -2488,6 +2488,10 @@ const llama_kv_cache_dsv4_raw_context * llama_kv_cache_dsv4_context::get_raw() c
     return ctx_raw.get();
 }
 
+const llama_ubatch * llama_kv_cache_dsv4_context::peek_next_ubatch() const {
+    return i_next + 1 < ubatches.size() ? &ubatches[i_next + 1] : nullptr;
+}
+
 const llama_kv_cache_dsv4_comp_context * llama_kv_cache_dsv4_context::get_csa() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 

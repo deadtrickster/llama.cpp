@@ -1597,8 +1597,14 @@ struct llama_model_xing4_0 : public llama_model_base {
 };
 
 
+struct llama_engram_prep;
+
 struct llama_model_deepseek41 : public llama_model_deepseek4 {
     llama_model_deepseek41(const struct llama_model_params & params) : llama_model_deepseek4(params) {}
+
+    // [engram-prep] the worker that gathers the next ubatch's Engram rows, made on first use
+    mutable std::shared_ptr<llama_engram_prep> engram_prep;
+    llama_engram_prep & engram_prep_get() const;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return false; }
@@ -1610,6 +1616,10 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
     // module e's row ids of one token at pos; prev[n_prev - s] is the token s positions back, tok < 0 for an embedding
     void engram_hash_one(int e, llama_token tok, const llama_token * prev, llama_pos pos, int32_t * out) const;
+
+    // [engram-prep] rows of the Engram table, dequantized as the CPU get_rows does
+    void engram_gather(const int32_t * ids, int64_t n_ids, std::vector<float> & out) const;
+    void engram_gather_into(const int32_t * ids, int64_t n_ids, float * dst) const;
 
     struct graph : public llama_model_deepseek4::graph {
         graph(const llm_graph_params & params);
