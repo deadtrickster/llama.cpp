@@ -614,6 +614,39 @@ size_t server_tokens::size_up_to_pos(llama_pos max_pos) const {
     return idx;
 }
 
+llama_pos server_tokens::n_pos_of(size_t n) const {
+    n = std::min(n, tokens.size());
+    llama_pos pos = (llama_pos) n;
+    for (const auto & [start, chunk] : map_idx_to_media) {
+        if (start >= n) {
+            break;
+        }
+        const size_t end = start + mtmd_input_chunk_get_n_tokens(chunk.get());
+        pos += mtmd_input_chunk_get_n_pos(chunk.get()) - (llama_pos) (std::min(end, n) - start);
+    }
+    return pos;
+}
+
+size_t server_tokens::n_tokens_below_pos(llama_pos p) const {
+    if (p <= 0) {
+        return 0;
+    }
+    size_t    idx = 0;
+    llama_pos pos = 0;
+    for (const auto & [start, chunk] : map_idx_to_media) {
+        const size_t run = start - idx;
+        if (pos + (llama_pos) run >= p) {
+            return idx + (size_t) (p - pos);
+        }
+        idx  = start + mtmd_input_chunk_get_n_tokens(chunk.get());
+        pos += (llama_pos) run + mtmd_input_chunk_get_n_pos(chunk.get());
+        if (pos >= p) {
+            return idx;
+        }
+    }
+    return std::min(tokens.size(), idx + (size_t) (p - pos));
+}
+
 std::string server_tokens::str() const {
     std::ostringstream oss;
     oss << "tokens: ";
@@ -893,13 +926,15 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
 
             GGML_ASSERT(a_chunk && b_chunk);
 
-            const std::string id_ai = mtmd_input_chunk_get_id(a_chunk.get());
-            const std::string id_bi = mtmd_input_chunk_get_id(b_chunk.get());
+            // the id is the SHA-256 of the media bytes; a chunk without one is never taken for another
+            const char * id_ai = mtmd_input_chunk_get_id(a_chunk.get());
+            const char * id_bi = mtmd_input_chunk_get_id(b_chunk.get());
+            const bool   same  = id_ai != nullptr && id_bi != nullptr && id_ai[0] != '\0' && strcmp(id_ai, id_bi) == 0;
 
             const size_t n_tok_a = mtmd_input_chunk_get_n_tokens(a_chunk.get());
             const size_t n_tok_b = mtmd_input_chunk_get_n_tokens(b_chunk.get());
 
-            if (id_ai == id_bi && n_tok_a == n_tok_b) {
+            if (same && n_tok_a == n_tok_b) {
                 GGML_ASSERT(n_tok_a > 0 && "Invalid media chunk"); // should never happen
                 i += n_tok_a - 1; // will be +1 by the for loop
                 continue;

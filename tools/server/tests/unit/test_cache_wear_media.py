@@ -13,7 +13,8 @@ from utils import *
 # (darwin-1, rel-35): a 260k-token letibot conversation with screenshots wrote 4.1-8.4 GB per turn, 9 times in an hour.
 # The off-seat split now windows such a state by its positions, which is what its rows are keyed by.
 
-SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens \(([0-9.]+) MiB: main ([0-9.]+), draft ([0-9.]+)")
+# a record from the RAM tier (spilled) or from the seat (wrote through), whose windows are by position as well
+SPILLED = re.compile(r"L2: (?:spilled|wrote through)\s+(\d+) tokens \(([0-9.]+) MiB: main ([0-9.]+), draft ([0-9.]+)")
 ROWS_NEW = re.compile(r"\+\s+(\d+) of (\d+) (?:draft )?row groups new, ([0-9.]+) MiB written")
 
 FILLER = "The lighthouse keeper counted the ships that passed the rocky shore each night and wrote them down. " * 120

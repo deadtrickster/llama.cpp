@@ -232,6 +232,12 @@ public:
     // number of tokens with position < max_pos
     size_t size_up_to_pos(llama_pos max_pos) const;
 
+    // the positions the first n tokens span, n at a chunk boundary. O(media chunks), allocates nothing
+    llama_pos n_pos_of(size_t n) const;
+
+    // the tokens whose first position is below p: a media chunk counts whole. O(media chunks), allocates nothing
+    size_t n_tokens_below_pos(llama_pos p) const;
+
     // true if the prompt contains media. note: has_mtmd only tells that a projector is loaded
     // note: do not use find_next_media_chunk(0) here, its upper_bound misses a chunk at index 0
     bool has_media() const;

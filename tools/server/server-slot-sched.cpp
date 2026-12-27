@@ -4342,9 +4342,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         return 0;
     }
 
+    // windows are positions and the record's cut is tokens: the two differ past a media chunk. With media a record
+    // is only written at the tip, where both ends are known; the passes before it stage rows only
+    const bool media = prompt.tokens.has_media();
+    const int  n_pos = media ? (int) prompt.tokens.n_pos_of((size_t) n_tokens) : n_tokens;
+
     // whole windows only: a record names the groups it holds, so a snapshot covers the positions it can name
     // and the rows between the last boundary and the tip stay in RAM for the next one
-    const int n_groups_all = n_tokens / group_tokens;
+    const int n_groups_all = n_pos / group_tokens;
 
     if (n_groups_all <= 0) {
         return 0;
@@ -4420,9 +4425,9 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // record naming the same groups for nothing, and the rows between the last boundary and the tip are not a
     // window yet. A release is the exception when no record covers them: its caller would otherwise save the whole
     // state, copying every row the packs hold, only to persist the little a span cannot carry
-    const bool needs_record = tail && (rec == nullptr || !rec->written) && n_tokens == n_groups_all * group_tokens;
+    const bool needs_record = tail && (rec == nullptr || !rec->written) && n_pos == n_groups_all * group_tokens;
 
-    if ((int) groups.size() == n_groups_all && !(tail && n_tokens > n_groups_all * group_tokens) && !needs_record) {
+    if ((int) groups.size() == n_groups_all && !(tail && n_pos > n_groups_all * group_tokens) && !needs_record) {
         return 0;
     }
 
@@ -4460,6 +4465,11 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         n_groups = n_groups_all;
     }
 
+    // a media prompt has no window-aligned record to turn a pass into, whatever --cache-tier-chunk-tokens says
+    if (media && !tail) {
+        chunk = true;
+    }
+
     // [stage-cap] --cache-tier-wt-stage-mib: a deep conversation's windows are gigabytes, and every byte of them is a copy
     // on the server thread with the batch waiting. A capped pass walks fewer windows and leaves the rest as the next
     // pass's backlog; the record it writes is priced as before, since the checkpoint states dominate it.
@@ -4494,7 +4504,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // a release writes the record for the whole conversation: the rows past the last boundary are too few and too
     // specific to be a window of their own, so they ride in the record. without them the tip would have to be
     // saved as a whole state, which copies back every row the groups already hold
-    const int n_snap = tail ? n_tokens : n_groups * group_tokens;
+    const int n_snap = tail || media ? n_tokens : n_groups * group_tokens;
 
     server_prompt prefix;
     std::vector<char> packed;
@@ -4611,14 +4621,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // the rows past the last whole window, for a record that covers the conversation's tip. they are read like
     // any other span and installed like one, but they live in this file because no group names them
     const llama_pos p_tail0 = (llama_pos) n_groups_all * group_tokens;
-    const size_t    bytes_tail = (tail && n_tokens > n_groups_all * group_tokens)
-        ? llama_state_seq_get_size_span(ctx_tgt, seq_id, p_tail0, (llama_pos) n_tokens)
+    const size_t    bytes_tail = (tail && n_pos > n_groups_all * group_tokens)
+        ? llama_state_seq_get_size_span(ctx_tgt, seq_id, p_tail0, (llama_pos) n_pos)
         : 0;
 
     // the draft's own rows past its last whole window: the draft has to reach as far as the target or every
     // speculative batch fails its position check, so a tip record carries them in a section of their own
-    const size_t bytes_drft_tail = (draft_rows && tail && n_tokens > n_groups_all * group_tokens)
-        ? llama_state_seq_get_size_span(ctx_dft, seq_id, p_tail0, (llama_pos) n_tokens)
+    const size_t bytes_drft_tail = (draft_rows && tail && n_pos > n_groups_all * group_tokens)
+        ? llama_state_seq_get_size_span(ctx_dft, seq_id, p_tail0, (llama_pos) n_pos)
         : 0;
 
     // a pinned layout below v7 has its shape decide its version, because a v6 reader expects a tail block and a
@@ -4890,11 +4900,11 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     if (bytes_drft_tail > 0) {
         const size_t got = llama_state_seq_get_data_span(ctx_dft,
-                reinterpret_cast<uint8_t *>(job->drft_tail.data()), bytes_drft_tail, seq_id, p_tail0, (llama_pos) n_tokens);
+                reinterpret_cast<uint8_t *>(job->drft_tail.data()), bytes_drft_tail, seq_id, p_tail0, (llama_pos) n_pos);
 
         if (got != bytes_drft_tail) {
             SRV_WRN(" - L2: the draft's tail rows [%d, %d) read %zu of %zu bytes, skipping the snapshot\n",
-                    p_tail0, n_tokens, got, bytes_drft_tail);
+                    p_tail0, n_pos, got, bytes_drft_tail);
             job->drft_tail = common_state_buf();
             groups_out.clear();
             return 0;
@@ -4913,11 +4923,11 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         }
 
         const size_t got = llama_state_seq_get_data_span(ctx_tgt,
-                reinterpret_cast<uint8_t *>(job->tail.data()), bytes_tail, seq_id, p_tail0, (llama_pos) n_tokens);
+                reinterpret_cast<uint8_t *>(job->tail.data()), bytes_tail, seq_id, p_tail0, (llama_pos) n_pos);
 
         if (got != bytes_tail) {
             SRV_WRN(" - L2: the tail rows [%d, %d) read %zu of %zu bytes, skipping the snapshot\n",
-                    p_tail0, n_tokens, got, bytes_tail);
+                    p_tail0, n_pos, got, bytes_tail);
             job->tail = common_state_buf();
             groups_out.clear();
             return 0;
@@ -5010,7 +5020,8 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
             continue; // a resident entry is the normal save's business, not this one's, one on its way out is
                       // not here to be adopted, and a broken record names groups the store has dropped
         }
-        if (!state.groups.empty() && !record_at_tip && !state.tip_adoptable) {
+        // a media record is cut only at its tip, from the seat that held these rows
+        if (!state.groups.empty() && !record_at_tip && !state.tip_adoptable && !state.prompt.tokens.has_media()) {
             // a grouped record names its rows in the pack store, and a seat adopting it would inherit a group list
             // it did not compute, so a snapshot continuing from it could name another conversation's rows - the
             // eviction writes the whole state instead. The restore side reads these records fine
@@ -5084,7 +5095,7 @@ server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_promp
 
     const int n = (int) prompt.tokens.size();
 
-    if (n == 0 || prompt.tokens.has_media()) {
+    if (n == 0) {
         return best;
     }
 
@@ -5118,7 +5129,9 @@ server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_promp
         best.draft_groups.clear();
 
         if (group_tokens > 0 && state.draft_groups.size() == state.groups.size()) {
-            const size_t n_shared = std::min<size_t>(state.groups.size(), (size_t) lcp / (size_t) group_tokens);
+            // windows are positions: past a media chunk the shared prefix spans fewer of them than tokens
+            const size_t lcp_pos  = prompt.tokens.has_media() ? (size_t) prompt.tokens.n_pos_of((size_t) lcp) : (size_t) lcp;
+            const size_t n_shared = std::min<size_t>(state.groups.size(), lcp_pos / (size_t) group_tokens);
 
             best.groups.assign(state.groups.begin(), state.groups.begin() + n_shared);
             best.draft_groups.assign(state.draft_groups.begin(), state.draft_groups.begin() + n_shared);

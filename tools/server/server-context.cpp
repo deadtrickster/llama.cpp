@@ -571,6 +571,20 @@ static void alloc_ctx_format(char * buf, size_t n) {
              g_actx_processing.load(), g_actx_deferred.load(), g_actx_installing.load(), g_actx_task, g_actx_prompt);
 }
 
+// [mtmd-records] a grouped written point counts positions, a record's cut counts tokens; the two differ past a media
+// chunk. The tokens whose rows a sequence holds (pos_max from the memory), and the positions n tokens span
+static int wt_tokens_held(const server_tokens & tokens, llama_pos pos_max) {
+    if (pos_max < 0) {
+        return 0;
+    }
+    return tokens.has_media() ? (int) tokens.n_tokens_below_pos(pos_max + 1)
+                              : std::min<int>((int) pos_max + 1, (int) tokens.size());
+}
+
+static int wt_pos_of(const server_tokens & tokens, int n) {
+    return tokens.has_media() ? (int) tokens.n_pos_of((size_t) std::max(n, 0)) : n;
+}
+
 // a tip record from a seat, in pieces of --cache-tier-wt-stage-mib when it is over that. Only a caller that may wait
 // for each piece to land takes the pieces (`wait_pieces`); the others are told "not now" and nothing is staged.
 // True when the record was staged
@@ -654,20 +668,21 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
     // [hold-tip] the state of a conversation leaving its seat is kept in RAM until the conversation itself leaves
     // RAM: a resident entry is what the next turn replaces, and an eviction, the idle clock, an unload or a shutdown
-    // writes it once. A conversation with media has no grouped form to hold, and a tier that cannot take the entry
-    // (a refusal below) still writes it, since the seat is what it is being taken from
+    // writes it once. A conversation with media is written as it leaves instead, and a tier that cannot take the
+    // entry (a refusal below) still writes it, since the seat is what it is being taken from
     const bool hold = (prompt_cache.hold_tip || ram_first) && no_media;
 
     // the seat's rows go to the packs in the configured shape: the grouped shape names its windows, the whole shape
-    // writes the state it cannot name. Used by both the seat that has rows already and the tier that refused one
+    // writes the state it cannot name. Used by both the seat that has rows already and the tier that refused one.
+    // A whole state with media is the RAM tier's to write: its split windows it by position
     const auto write_from_seat = [&]() -> bool {
-        if (!no_media) {
-            return false;
-        }
         if (prompt_cache.record_grouped) {
             return prompt_write_tip_groups(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, groups_in,
                         wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
                         ckpt_tokens, recorded_ckpt, wait_pieces);
+        }
+        if (!no_media) {
+            return false;
         }
         return prompt_cache.write_through(prompt, (int) prompt.tokens.size(), ctx_tgt, ctx_dft, seq_id,
                                           ckpt_tokens, recorded_ckpt, /*chosen_ckpt*/ nullptr,
@@ -678,7 +693,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // record extends them whatever the shape says. Otherwise the RAM tier takes the state as an entry and nothing
     // reaches the disk, whatever the shape. Only a state the tier refuses (no tier, or over its limit) is written
     // from the seat, in the configured shape: a tier kept from writing what it could hold is wear nothing asked for
-    if (wt_groups != nullptr && no_media && !hold) {
+    if (wt_groups != nullptr && !hold) {
         if (prompt_write_tip_groups(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, groups_in,
                     wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
                     ckpt_tokens, recorded_ckpt, wait_pieces)) {
@@ -689,7 +704,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // [wear] the disk already covers this conversation, so the release writes only what is past its record, and
     // nothing when the record is as long. A copy taken whole here is what an eviction writes out whole again - one
     // growing conversation on darwin-0 paid 5-8 GiB a turn for a prefix its own records already held
-    if (prompt_cache.covered_release && no_media && !hold && prompt_cache.groups_enabled(ctx_tgt)) {
+    if (prompt_cache.covered_release && !hold && prompt_cache.groups_enabled(ctx_tgt)) {
         const auto cover = prompt_cache.covered_by(prompt);
 
         if (cover.covered >= (int) prompt.tokens.size()) {
@@ -1195,7 +1210,9 @@ struct server_slot {
         // [wear] with --cache-tier-record-at-tip the reply-end record already covers this conversation to its tip, so the
         // release offers the tier the depth that record reached rather than its own window-rounded cursor: that is
         // what makes the file adoptable, and the release then copies nothing a second time
-        const bool adopt     = prompt_cache.record_at_tip || prompt_cache.tip_records || (wt_tip_at > 0 && wt_tip_at == wt_n_recorded);
+        // a media record is only ever cut at the tip, so its length is one to adopt as well
+        const bool adopt     = prompt_cache.record_at_tip || prompt_cache.tip_records || (wt_tip_at > 0 && wt_tip_at == wt_n_recorded) ||
+                               prompt.tokens.has_media();
         const int  n_written = adopt ? std::max(wt_n_tokens, wt_n_recorded) : wt_n_tokens;
 
         return prompt_state_save(prompt_cache, ctx_tgt, spec_off ? nullptr : ctx_dft, seq_id, prompt, n_written,
@@ -1261,17 +1278,19 @@ struct server_slot {
                 // a record naming its groups covers whole windows plus a tail shorter than one, so its length is a
                 // written point the list can vouch for. One naming none (a slot save, a whole-state spill) holds
                 // rows no window names, so the cursor starts at the boundary the list does cover instead.
-                const bool grouped = prompt_cache.groups_enabled(ctx_tgt) && !prompt.tokens.has_media();
+                // A grouped cursor counts positions; past a media chunk they are fewer than tokens
+                const bool grouped = prompt_cache.groups_enabled(ctx_tgt);
+                const bool media   = prompt.tokens.has_media();
 
                 wt_n_tokens = grouped
                     ? (int) wt_groups.size() * prompt_cache.group_tokens
                     : prompt.n_tokens();
 
                 // the windows the state arrived with were whole before the seat's first pass: they are the backlog
-                wt_n_whole = grouped ? (int) prompt.n_tokens() / prompt_cache.group_tokens : 0;
+                wt_n_whole = grouped ? wt_pos_of(prompt.tokens, prompt.n_tokens()) / prompt_cache.group_tokens : 0;
 
-                // the record this came from is the newest one there is
-                wt_n_recorded = grouped ? (int) wt_groups.size() * prompt_cache.group_tokens : prompt.n_tokens();
+                // the record this came from is the newest one there is. A media record is cut at its tip only
+                wt_n_recorded = grouped && !media ? (int) wt_groups.size() * prompt_cache.group_tokens : prompt.n_tokens();
             }
 
             // a load that installed nothing leaves the KV where it was, so the written point may only survive as
@@ -1295,7 +1314,9 @@ struct server_slot {
     // conversation's rows, and the next record built on them would restore that session's K/V into this one
     void wt_cut(int p0, int group_tokens) {
         p0 = std::max(p0, 0);
-        const size_t n_groups = group_tokens > 0 ? (size_t) (p0 / group_tokens) : 0;
+        // the group list is cut by position, the token cursors by token
+        const int    p0_pos   = wt_pos_of(prompt.tokens, std::min(p0, (int) prompt.tokens.size()));
+        const size_t n_groups = group_tokens > 0 ? (size_t) (p0_pos / group_tokens) : 0;
         if (wt_groups.size() > n_groups) {
             wt_groups.resize(n_groups);
         }
@@ -1305,7 +1326,7 @@ struct server_slot {
         wt_n_tokens = std::min(wt_n_tokens, group_tokens > 0 ? (int) n_groups * group_tokens : p0);
         wt_n_whole  = std::min(wt_n_whole, (int) n_groups);
         if (wt_n_recorded > p0) {
-            wt_n_recorded = wt_n_tokens;
+            wt_n_recorded = prompt.tokens.has_media() ? 0 : wt_n_tokens;
         }
         if (wt_pending_tokens > p0) {
             wt_pending_tokens = 0;
@@ -4444,7 +4465,8 @@ private:
         // the cursor counts, so that file is the one the release should take instead of writing the state again
         // [shard] and so does the tip record a takeover or a fallback wrote
         const bool adopt = prompt_cache != nullptr &&
-            (prompt_cache->record_at_tip || prompt_cache->tip_records || (tip_at > 0 && tip_at == recorded));
+            (prompt_cache->record_at_tip || prompt_cache->tip_records || (tip_at > 0 && tip_at == recorded) ||
+             seq_prompt(s).tokens.has_media());
         return adopt ? std::max(cursor, recorded) : cursor;
     }
 
@@ -10734,14 +10756,15 @@ private:
         // the prefix the state covers: positions run 0..n-1 through a prefill, and the prompt is the shorter
         // of the two when the seat's KV holds rows past what it has been asked to write
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.seq_id);
-        const int       n       = std::min<int>((int) pos_max + 1, slot.prompt.n_tokens());
+        const int       n       = wt_tokens_held(slot.prompt.tokens, pos_max);
 
         // a grouped snapshot describes whole windows, so the seat's cursor is a group boundary: the rows between it
         // and the tip stay in the seat until the next one, and the written point must not claim them. The windows
-        // span *positions* while the record's token cut is by index, so the two line up only while a position is a
-        // token index - a text prompt yes, a prompt with media no. has_mtmd only says a projector is loaded, so
-        // the test is has_media(). A windowed cache reporting its lowest retained row above 0 is not a gap.
-        const bool grouped = prompt_cache->groups_enabled(ctx_tgt) && !slot.prompt.tokens.has_media();
+        // span *positions* while the record's token cut is by index: past a media chunk the cursor counts positions
+        // and a record is cut only at the tip. A windowed cache reporting its lowest retained row above 0 is not a gap.
+        const bool grouped = prompt_cache->groups_enabled(ctx_tgt);
+        const bool media   = slot.prompt.tokens.has_media();
+        const int  n_pos   = wt_pos_of(slot.prompt.tokens, n);
         if (!grouped) {
             slot.wt_groups.clear();
             slot.wt_draft_groups.clear();
@@ -10782,13 +10805,21 @@ private:
         const bool tip_now = force && at_reply_end && !prompt_cache->record_at_tip && slot.wt_n_recorded < n &&
                              prompt_cache->tip_allowed();
         const bool takeover = force && at_reply_end && !slot.takeover_owner.empty();
-        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover;
+        // a media record is cut only at the tip, so a forced write of one goes there
+        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover || (media && force);
 
-        const int n_snap = grouped && !at_tip
+        if (media && force && !takeover && slot.wt_n_recorded >= n) {
+            return;
+        }
+
+        const int n_snap = grouped && !at_tip && !media
             ? (n / prompt_cache->group_tokens) * prompt_cache->group_tokens
             : n;
+        const int snap_pos = grouped && !at_tip
+            ? (n_pos / prompt_cache->group_tokens) * prompt_cache->group_tokens
+            : n_pos;
 
-        if (!force && n_snap - slot.wt_n_tokens < prompt_cache->wt_tokens) {
+        if (!force && snap_pos - slot.wt_n_tokens < prompt_cache->wt_tokens) {
             return;
         }
 
@@ -10894,7 +10925,7 @@ private:
         if (grouped) {
             // what this pass saw whole is the next pass's backlog; a pass that staged nothing keeps the old line,
             // so its windows still count as the backlog rather than as fresh ones
-            slot.wt_n_whole = n_snap / prompt_cache->group_tokens;
+            slot.wt_n_whole = snap_pos / prompt_cache->group_tokens;
         }
 
         SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache, staged in %.1f ms\n", slot.wt_n_tokens,
@@ -10990,13 +11021,13 @@ private:
             }
 
             const auto & prompt = seq_prompt(*s);
-            if (prompt.tokens.empty() || prompt.tokens.has_media()) {
+            if (prompt.tokens.empty()) {
                 continue;
             }
 
             const int recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
             const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s->seq_id);
-            const int n = std::min<int>((int) pos_max + 1, prompt.n_tokens());
+            const int n = wt_tokens_held(prompt.tokens, pos_max);
 
             if (n <= 0 || recorded >= n || !prompt_cache->tip_allowed()) {
                 continue;
@@ -11016,7 +11047,7 @@ private:
 
         int & recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s->seq_id);
-        const int n = std::min<int>((int) pos_max + 1, prompt.n_tokens());
+        const int n = wt_tokens_held(prompt.tokens, pos_max);
 
         if (n <= 0 || recorded >= n) {
             return 0;
@@ -11024,6 +11055,9 @@ private:
 
         // [shard] --cache-tier-peer-whole: a model with no row groups writes its tip as one whole-state record
         if ((prompt_cache->peer_whole || whole_ok) && !prompt_cache->groups_enabled(ctx_tgt)) {
+            if (prompt.tokens.has_media()) {
+                return 0;
+            }
             int & depth_w = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
             int   chosen  = 0;
             const size_t staged = prompt_cache->write_through(prompt, n, ctx_tgt, ctx_dft, s->seq_id,
@@ -11060,8 +11094,10 @@ private:
         rec.n_recorded = recorded;
         int chosen = 0;
 
+        const int n_pos = wt_pos_of(prompt.tokens, n);
+
         const size_t staged = prompt_cache->write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, s->seq_id,
-                out, /*tail*/ true, 0, n / gt, dgroups, &out_draft, &rec, trigger, prompt_cache->ckpt_tokens,
+                out, /*tail*/ true, 0, n_pos / gt, dgroups, &out_draft, &rec, trigger, prompt_cache->ckpt_tokens,
                 depth, &chosen);
 
         // a refused write is asked again next pass; a written one moves the cursors and the record point
@@ -11077,9 +11113,9 @@ private:
         written = (int) groups.size() * gt;
         recorded = rec.written ? rec.n_recorded : recorded;
         if (s->slot != nullptr) {
-            s->slot->wt_n_whole = n / gt;
+            s->slot->wt_n_whole = n_pos / gt;
         } else {
-            s->wt_n_whole = n / gt;
+            s->wt_n_whole = n_pos / gt;
         }
         if (wrote_record != nullptr) {
             *wrote_record = rec.written;
@@ -11262,7 +11298,7 @@ public:
         }
         for (auto * s : seq_evictable()) {
             const auto & prompt = seq_prompt(*s);
-            if (s->seq_id < 0 || prompt.tokens.empty() || prompt.tokens.has_media()) {
+            if (s->seq_id < 0 || prompt.tokens.empty() || (prompt.tokens.has_media() && !prompt_cache->groups_enabled(ctx_tgt))) {
                 continue;
             }
             const int recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
@@ -11290,13 +11326,13 @@ private:
 
         for (auto * s : seq_evictable()) {
             auto & prompt = const_cast<server_prompt &>(seq_prompt(*s));
-            if (s->seq_id < 0 || prompt.tokens.empty() || prompt.tokens.has_media()) {
+            if (s->seq_id < 0 || prompt.tokens.empty() || (prompt.tokens.has_media() && !prompt_cache->groups_enabled(ctx_tgt))) {
                 continue;
             }
 
             const int recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
             const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s->seq_id);
-            const int n = std::min<int>((int) pos_max + 1, prompt.n_tokens());
+            const int n = wt_tokens_held(prompt.tokens, pos_max);
 
             if (n <= 0 || recorded >= n) {
                 prompt.t_unsaved_ms = 0;
@@ -11357,9 +11393,6 @@ private:
             return 0;
         }
         const auto & prompt = seq_prompt(s);
-        if (prompt.tokens.has_media()) {
-            return 0;
-        }
         const int gt = prompt_cache->group_tokens;
         const auto & groups = s.slot != nullptr ? s.slot->wt_groups : s.wt_groups;
         const int  written  = s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
@@ -11372,7 +11405,7 @@ private:
             return 0;
         }
 
-        return std::max(0, (int) prompt.n_tokens() / gt - (int) groups.size());
+        return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - (int) groups.size());
     }
 
     // [release] whether a sequence's record can be written here at all: with no disk tier, or for a conversation this
@@ -11383,7 +11416,7 @@ private:
             return false;
         }
         const auto & prompt = seq_prompt(s);
-        if (prompt.tokens.empty() || prompt.tokens.has_media() || !prompt_cache->forward_of(prompt).empty()) {
+        if (prompt.tokens.empty() || !prompt_cache->forward_of(prompt).empty()) {
             return false;
         }
         return prompt_cache->released.empty() || !prompt_cache->is_released(prompt);
@@ -11392,7 +11425,7 @@ private:
     // the tokens the sequence's cells hold, which is what a record of it can cover
     int seq_kv_tokens(const server_sequence & s) const {
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
-        return std::min<int>((int) pos_max + 1, seq_prompt(s).n_tokens());
+        return wt_tokens_held(seq_prompt(s).tokens, pos_max);
     }
 
     // a landed record covers everything the cells hold: the save that hands them over has at most the tail left
@@ -11452,8 +11485,8 @@ private:
         int chosen = 0;
 
         const size_t staged = prompt_cache->write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, s.seq_id, out,
-                /*tail*/ true, 0, n / gt, dgroups, &out_draft, &rec, L2_WEAR_EVICT, prompt_cache->ckpt_tokens, depth,
-                &chosen);
+                /*tail*/ true, 0, wt_pos_of(prompt.tokens, n) / gt, dgroups, &out_draft, &rec, L2_WEAR_EVICT,
+                prompt_cache->ckpt_tokens, depth, &chosen);
         if (staged == 0) {
             return false;
         }
@@ -11564,9 +11597,12 @@ private:
         }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
-        const int n             = std::min<int>((int) pos_max + 1, prompt.n_tokens());
-        const int n_snap        = (n / gt) * gt;
-        const int remaining     = n_snap / gt - (int) groups.size();
+        const int n             = wt_tokens_held(prompt.tokens, pos_max);
+        const bool media        = prompt.tokens.has_media();
+        // windows count positions; a media record is cut at the tip only, so its walk passes the held tokens
+        const int n_whole       = wt_pos_of(prompt.tokens, n) / gt;
+        const int n_snap        = media ? n : n_whole * gt;
+        const int remaining     = n_whole - (int) groups.size();
         if (remaining <= 0) {
             return false;
         }
@@ -11582,7 +11618,7 @@ private:
         rec.n_recorded = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
         int chosen_ckpt = 0;
         const size_t staged = prompt_cache->write_through_groups(prompt, tail ? n : n_snap, groups, ctx_tgt, ctx_dft,
-                                                                s.seq_id, out, tail, chunk_windows, n_snap / gt,
+                                                                s.seq_id, out, tail, chunk_windows, n_whole,
                                                                 s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups,
                                                                 &out_draft, &rec, L2_WEAR_IDLE,
                                                                 prompt_cache->ckpt_tokens,
@@ -11613,9 +11649,9 @@ private:
         }
         written = (int) groups.size() * gt;
         if (s.slot != nullptr) {
-            s.slot->wt_n_whole = n_snap / gt;
+            s.slot->wt_n_whole = n_whole;
         } else {
-            s.wt_n_whole = n_snap / gt;
+            s.wt_n_whole = n_whole;
         }
 
         SRV_INF(" - L2: sequence %d wrote through %d tokens (%.3f MiB) to the disk cache while idle%s\n", s.seq_id,
