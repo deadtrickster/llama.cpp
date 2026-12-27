@@ -7051,7 +7051,12 @@ private:
         }
 
         if (offload) {
-            if (!seq_try_move_out(*v)) {
+            if (!seq_try_move_out(*v) && seq_move_staged_pending(*v)) {
+                // [move] it leaves the pool when its staged record lands
+                victim->callback_on_release(victim->id);
+                return nullptr;
+            }
+            if (!v->offloaded()) {
                 // [pool-drop] it keeps its seat and its cells: the waiting one waits for a release
                 victim->seat_acquire(*v, /*undo*/ true);
                 victim->t_seated_us = t_seated;
@@ -7156,7 +7161,8 @@ private:
 
     // [pool-drop] may a move of `s` be tried now? Not again before something changed since its last refusal
     bool seq_may_move(server_sequence & s) {
-        if (pool_changed_since(s.move_mark)) {
+        // [move] a staged move asks again freely: it only completes or answers "not yet", and its landing is the event
+        if (pool_changed_since(s.move_mark) || seq_move_staged_pending(s)) {
             return true;
         }
         n_pool_move_waited++;
@@ -7672,8 +7678,13 @@ private:
             return false;
         }
 
-        // [pool-drop] no room to move it now: it keeps its seat and its cells, and the restore waits
-        if (!seq_try_move_out(*s)) {
+        // [pool-drop] no room to move it now: it keeps its seat and its cells, and the restore waits. [move] A staged
+        // move leaves the pool when its record lands: it stays off its seat
+        if (!seq_try_move_out(*s) && seq_move_staged_pending(*s)) {
+            slot.callback_on_release(slot.id);
+            return false;
+        }
+        if (!s->offloaded()) {
             slot.seat_acquire(*s, /*undo*/ true);
             slot.t_seated_us = t_seated;
             n_pool_kept++;
@@ -7968,6 +7979,19 @@ private:
         GGML_ASSERT(released);
 
         bool out = may_move && seq_try_move_out(*s);
+        if (!out && seq_move_staged_pending(*s)) {
+            // [move] its record is staged: it leaves the pool when the record lands, so it does not take its seat
+            // back, and the loop waits for that landing instead of failing a seat
+            SLT_INF(slot, "%s: sequence %d leaves the pool when its staged record lands\n",
+                    parking ? "parked" : "suspended", id_seq);
+            if (bf_out) {
+                bf_class_of(bf_lane).overran();
+                n_bf_parked++;
+                SRV_DBG("%s", "__TEST_TAG_BACKFILL_PARKED__\n");
+            }
+            slot.callback_on_release(slot.id);
+            return false;
+        }
         if (!out && may_drop) {
             out = seq_drop(*s, why);
         }
