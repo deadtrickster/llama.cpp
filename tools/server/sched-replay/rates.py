@@ -137,7 +137,7 @@ class Rates:
         return best
 
     def prefill_tps(self, k, depth, noise=False):
-        b = self._lookup(self.pf, (min(k, 3), depth_bin(depth)), nmin=10)
+        b = self._lookup(self.pf, (min(k, 3), depth_bin(depth)), nmin=30)
         if b is None:
             return 1000.0
         r = b.rate

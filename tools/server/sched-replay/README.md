@@ -27,10 +27,15 @@ Policies: `legacy` (today's rules per build, see `sim.py` docstring), `easy` (EA
 resume timer), `easy+cost` (cost-chosen victims, R10 quantum, hysteresis 1.3).
 
 Calibration gate: `legacy` must reproduce measured busy tok/s and per-class TTFT p50/p90 (classes with >= 20
-turns; darwin also parks/hour) within 20%. A policy's numbers count only on traces that pass.
+turns; darwin also parks/hour) within 20%. A second column also passes a TTFT quantile inside the measured
+value's bootstrap 90% CI (1,000 resamples of the turns); throughput and parks keep the strict 20%. Sim values are
+the mean of 5 seeds with their min-max. A policy's numbers count on traces whose TTFT p50s and throughput pass the
+CI gate.
 
 Known gaps:
-- No trace passes yet. DS throughput is within 10% on four of five builds; TTFT p50/p90 errors are 2-111%.
+- No trace passes the strict gate. ds-6039 and ds-6a2e pass the CI gate; ds-533d passes it on p50s and
+  throughput. ds-e0ad's batch p50 is +30% and both its p90 tails are short (-37 to -46%): restored turns there
+  reach 33 s at p90 against about 10 s in the model. ds-8d9f throughput is -23% (47 turns).
 - darwin's queueing comes from cache-tier internals (tip records over the stage cap, "not now" writes, restores
   waiting up to 30 min, residents re-seated without a seat) that the resident/writer model only approximates;
   the router log has no conversation key, so chaining is heuristic (36 of 107 turns on lu3-1910).

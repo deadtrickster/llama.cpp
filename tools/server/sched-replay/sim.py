@@ -25,7 +25,8 @@ P_MAX = 2  # parks per request
 K_QUANTUM = 4.0  # R10: a resumed job is not a victim before k x its own park + resume cost
 HYSTERESIS = 1.3
 MOVE_BUDGET_S = 5.0
-RESTORE_WAIT_S = 1800.0  # darwin --pool-restore-wait-ms
+RESTORE_WAIT_S = 1800.0
+PREFILL_MAX_PASSES = 16  # darwin --pool-restore-wait-ms
 
 
 def _fresh(j):
@@ -41,7 +42,7 @@ class JS:
     __slots__ = (
         "j", "phase", "seat", "rem_restore", "pf_left", "pf_total", "gen_left", "gen_done", "cells", "resv",
         "t_seat", "t_first", "t_end", "parks", "t_parked", "parked", "t_resumed", "bf", "bf_head", "pf_noise",
-        "dec_noise", "t_noise", "depth0", "stall_cells", "launched", "cell_wait", "cells_rec", "t_lastpass", "t_arr", "t_cellwait",
+        "dec_noise", "t_noise", "depth0", "stall_cells", "launched", "cell_wait", "cells_rec", "t_lastpass", "t_arr", "t_cellwait", "passed", "t_ready",
     )
 
     def __init__(self, j):
@@ -75,6 +76,8 @@ class JS:
         self.t_lastpass = -1e18
         self.t_arr = j.arrival
         self.t_cellwait = 0.0
+        self.passed = 0
+        self.t_ready = -1.0
 
     @property
     def depth(self):
@@ -275,6 +278,7 @@ class Sim:
             if self.box.kind == "ds" or not js.cells:
                 js.cells = j.cached if self.box.pool_cells is not None else 0
             js.launched = True
+        js.t_ready = self.t
         js.phase = "r" if js.rem_restore > 0 else ("p" if js.pf_left > 0 else "d")
         if self.policy != "legacy":
             js.resv = self.need_cells(js) if self.box.pool_cells is not None else 0
@@ -350,6 +354,8 @@ class Sim:
 
     # ------------------------------------------------------------------ legacy
     def order_legacy(self):
+        # A6 without --slot-defer-rank: (class, FIFO); pure FIFO for the builds without --seat-priority replayed
+        # worse on both of them
         self.queue.sort(key=lambda s: (s.cls, s.t_arr))
 
     def schedule_legacy(self):
@@ -692,16 +698,21 @@ class Sim:
             if self.box.serial_restore:
                 rs = [min(rs, key=lambda s: s.t_seat)]
             for s in rs:
+                left = s.rem_restore
                 s.rem_restore -= dt
                 progressed = True
                 if s.rem_restore <= 0:
                     s.rem_restore = 0.0
+                    s.t_ready = self.t + max(0.0, left)  # inside the tick, not at its end
                     s.phase = "p" if s.pf_left > 0 else "d"
         # prefill
         if pfs and self.box.kind == "ds" and self.box.prefill_short > 0:
             short = [s for s in pfs if s.pf_total <= self.box.prefill_short]
             for s in short:
                 self._prefill(s, s.pf_left)  # rides in the batch beside the decode rows
+                if s.phase == "d":
+                    k = max(1, self.k_dec())
+                    s.t_first = max(self.t, s.t_ready) + 1.0 / max(1.0, self.rates.decode_tps(k, False))
                 progressed = True
             pfs = [s for s in pfs if s.phase == "p" and s.seat >= 0]
         if pfs:
@@ -709,13 +720,22 @@ class Sim:
                 # one pass holder at a time; it keeps the pass for a chunk, then the next prefill takes it
                 # (rotate; interactive first under --seat-priority's prefill priority and under EASY)
                 prio = self.box.seat_prio or self.policy != "legacy"
+
+                def pclass(x):
+                    # --prefill-priority-max-passes 16: a batch prefill passed over 16 times outranks the rest
+                    return (-1 if x.passed >= PREFILL_MAX_PASSES else x.cls) if prio else 0
+
                 h = self.pass_holder
-                top = min(s.cls for s in pfs) if prio else 0
+                top = min(pclass(s) for s in pfs)
                 if h is None or h.phase != "p" or h.seat < 0 or self.pass_done >= self.box.chunk or (
-                        prio and h.cls > top):
+                        pclass(h) > top):
                     if h is not None:
                         h.t_lastpass = self.t
-                    h = min(pfs, key=lambda s: (s.cls if prio else 0, s.t_lastpass, s.t_arr))
+                    h = min(pfs, key=lambda s: (pclass(s), s.t_lastpass, s.t_arr))
+                    for x in pfs:
+                        if x is not h and pclass(x) > pclass(h):
+                            x.passed += 1
+                    h.passed = 0
                     self.pass_holder = h
                     self.pass_done = 0.0
                 self.refresh_noise(h)
@@ -730,7 +750,7 @@ class Sim:
                     if h.phase == "p" or not rest or used >= agg - 1e-6:
                         break
                     h.t_lastpass = self.t
-                    h = min(rest, key=lambda x: (x.cls if prio else 0, x.t_lastpass, x.t_arr))
+                    h = min(rest, key=lambda x: (pclass(x), x.t_lastpass, x.t_arr))
                     self.pass_holder = h
                     self.pass_done = 0.0
             else:
