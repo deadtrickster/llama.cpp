@@ -2717,6 +2717,7 @@ private:
     // that used to walk `slots` and miss what was not in one: flush, sleep, shutdown, cancel, abort,
     // metrics, eviction. A std::list because seats point into it.
     std::list<server_sequence> seqs;
+    uint64_t n_move_media_declined = 0; // media sequences the disk move declined: they stayed resident, never copied
 
     // seq_rm/seq_cp on both contexts for records that have no seat
     common_memory seq_mem;
@@ -5056,9 +5057,11 @@ private:
                     s.prompt.owner.c_str());
             s.prompt.owner.clear();
         }
+        // a conversation with media takes this rung too: its record is cut at the tip, the windows count positions
+        // and an image window is written as groups of at most a window of rows
         const server_prompt & prompt = s.prompt;
         const int n = (int) prompt.tokens.size();
-        if (n <= 0 || prompt.tokens.has_media()) {
+        if (n <= 0) {
             return false;
         }
 
@@ -5173,6 +5176,14 @@ private:
     bool seq_move_out(server_sequence & s) {
         if (seq_move_to_disk(s)) {
             return true;
+        }
+        // a whole-sequence host copy is never the path for a conversation with media: it stays resident under its
+        // id and the caller waits, as for a full arena
+        if (seq_prompt(s).tokens.has_media()) {
+            n_move_media_declined++;
+            SRV_WRN("[move] sequence %d (task %d) has media and did not go to disk now: it stays resident\n",
+                    s.seq_id, s.task != nullptr ? s.task->id : -1);
+            return false;
         }
         return seq_offload(s);
     }
@@ -12550,6 +12561,10 @@ private:
                         SRV_INF("[mem] http: %d admitted (%.1f MiB of bodies), %d waiting (%.1f MiB)\n",
                                 n_in, b_in / (1024.0 * 1024.0), n_wait, b_wait / (1024.0 * 1024.0));
                     }
+                }
+                if (n_move_media_declined > 0) {
+                    SRV_INF("[mem] media sequences the disk move declined (kept resident, no host copy): %llu\n",
+                            (unsigned long long) n_move_media_declined);
                 }
                 if (metrics.n_restore_dropped > 0) {
                     SRV_INF("[mem] restores dropped for a gone task: %llu, each released its seat\n",
