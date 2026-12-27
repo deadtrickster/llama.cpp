@@ -187,7 +187,7 @@ private:
     server_http_res_ptr precheck_chat(const server_http_req & req) const;
 
   private:
-    json delta_probe(const server_http_req & req, const llama_tokens & tokens);
+    json delta_probe(const server_http_req & req, server_tokens tokens);
     std::unique_ptr<server_delta_store> delta_store;
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);

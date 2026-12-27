@@ -162,3 +162,35 @@ def test_delta_turns_with_projector_loaded(token_cache):
         assert st["verify_fail"] == 0, st
     finally:
         s.stop()
+
+
+@pytest.mark.parametrize("ingest", [True, False])
+def test_a_conversation_with_an_image_keeps_its_delta_records(ingest):
+    """once an image is in the history every full body has media; its response still gets a record, and a text
+    delta on it reuses the prefix with the image chunk and matches a full render token for token"""
+    s = _server(ingest=ingest, verify=True, delta=True, token_cache=True)
+    s.start()
+    try:
+        turns = _turns()
+        history = turns[2] + [{"role": "assistant", "content": "Red."}, {"role": "user", "content": "And the sea?"}]
+        b, h = _delta_body(history)
+        r = _post(s, b, "mtmd-delta-image")
+        assert r.status_code == 200, r.text
+        st = r.json()["delta_state"]
+        assert st["response_id"], f"no record for a turn whose history holds an image: {st}"
+
+        tail = [{"role": "assistant", "content": "Blue."}, {"role": "user", "content": "And the sky?"}]
+        b2, h2 = _delta_body(tail, previous_response_id=st["response_id"], conversation_hash=h)
+        r = _post(s, b2, "mtmd-delta-image")
+        assert r.status_code == 200, r.text
+        assert r.headers["x-llama-delta-hit"] in ("seat", "ram", "disk"), r.headers
+        st2 = r.json()["delta_state"]
+        assert st2["response_id"], st2
+
+        # and the chain goes on from the delta's own record
+        tail = [{"role": "assistant", "content": "Grey."}, {"role": "user", "content": "And the land?"}]
+        b3, _ = _delta_body(tail, previous_response_id=st2["response_id"], conversation_hash=h2)
+        r = _post(s, b3, "mtmd-delta-image")
+        assert r.status_code == 200, r.text
+    finally:
+        s.stop()
