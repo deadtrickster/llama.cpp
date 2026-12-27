@@ -326,6 +326,37 @@ bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_
 llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype,
         llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE);
 
+// a record's row-group list is in window order, window 0 first. A window is one id, or a run of ids sharing its key
+// when its positions hold more rows than the window has positions (media): each id is then at most that many rows.
+// The window of an id is key.pos_lo / key.n_window
+
+// the windows a list covers
+inline int l2_list_windows(const std::vector<cache_group_id> & ids) {
+    if (ids.empty() || ids.back().key.n_window <= 0) {
+        return 0;
+    }
+    return ids.back().key.pos_lo / ids.back().key.n_window + 1;
+}
+
+// how many leading ids cover the first n windows
+inline size_t l2_list_ids_for(const std::vector<cache_group_id> & ids, int n_windows) {
+    size_t i = 0;
+    while (i < ids.size() && ids[i].key.n_window > 0 && ids[i].key.pos_lo / ids[i].key.n_window < n_windows) {
+        i++;
+    }
+    return i;
+}
+
+// whether a window of the list is named by more than one id
+inline bool l2_list_split(const std::vector<cache_group_id> & ids) {
+    for (size_t i = 1; i < ids.size(); ++i) {
+        if (ids[i].key.pos_lo == ids[i - 1].key.pos_lo) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // [ram-first] the class of the write the current thread is doing, read by wear_add()
 inline thread_local bool l2_wear_batch = false;
 
