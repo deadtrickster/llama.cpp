@@ -208,6 +208,30 @@ def test_ingest_full_path_counts_spans_without_tokenizing_prefixes():
     assert stats["span_tokenized"] < len(body) // 100, stats
 
 
+# the span renders take the conversation with its long strings stubbed: no render of the real 4 MB prefix
+def test_ingest_full_path_span_renders_are_stubbed():
+    s = _vocab_server(ingest=True, verify=False, ring_mib=8)
+    s.env["LLAMA_CHAT_SPANS_VERIFY"] = "1"  # every stub offset is checked against a real render, which aborts on a difference
+    s.start()
+    try:
+        body = _body(_long_conversation())
+        st, res = _post(s, "/v1/chat/completions/input_tokens", body, "stub")
+        assert st == 200, res
+        stats = _stats(s)
+    finally:
+        s.stop()
+    assert stats["full"] == 1, stats
+    s = _vocab_server(ingest=True, verify=False, ring_mib=8)
+    s.start()
+    try:
+        st, res = _post(s, "/v1/chat/completions/input_tokens", body, "stub")
+        assert st == 200, res
+        stats = _stats(s)
+    finally:
+        s.stop()
+    assert stats["span_real_renders"] == 0, stats
+
+
 # heap calls of the full path through the counting shim (tools/server/bench/alloc-count.c, ALLOC_COUNT_LIB): the
 # tokenizer reuses its word buffers and bigram queue, so what is left does not scale with the prompt's tokens
 ALLOC_COUNT_LIB = os.environ.get("ALLOC_COUNT_LIB", "")

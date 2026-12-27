@@ -19,6 +19,10 @@
 #include "peg-vm.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string_view>
+#include <unordered_map>
+#include <random>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -2105,6 +2109,89 @@ size_t common_chat_session::message_start_chars(size_t k) const {
     return chars;
 }
 
+// [spans] the turn offsets from renders whose long strings are stubs: a stub keeps the string's first and last bytes
+// around a tag naming its content, so a prefix render costs the template's work and not the conversation's bytes.
+// The stub render is compared with the full render where each input part that is a whole long string reads as its
+// stub; an offset that falls inside an input part is not trusted and is found by the real render instead
+static const std::string & span_stub_tag() {
+    static const std::string tag = [] {
+        std::random_device rd;
+        char buf[40];
+        snprintf(buf, sizeof(buf), "~~span%08x%08x:", rd(), rd());
+        return std::string(buf);
+    }();
+    return tag;
+}
+
+static constexpr size_t SPAN_STUB_MIN = 512; // strings up to this size are rendered as they are
+static constexpr size_t SPAN_STUB_END = 64;
+
+static std::string span_stub(const std::string & s) {
+    size_t h = SPAN_STUB_END;
+    while (h > 0 && ((unsigned char) s[h] & 0xC0) == 0x80) {
+        h--;
+    }
+    size_t t = s.size() - SPAN_STUB_END;
+    while (t < s.size() && ((unsigned char) s[t] & 0xC0) == 0x80) {
+        t++;
+    }
+    char id[24];
+    snprintf(id, sizeof(id), "%016llx~~", (unsigned long long) std::hash<std::string>{}(s));
+    std::string out;
+    out.reserve(h + span_stub_tag().size() + sizeof(id) + (s.size() - t));
+    out.append(s, 0, h);
+    out += span_stub_tag();
+    out += id;
+    out.append(s, t, std::string::npos);
+    return out;
+}
+
+static std::atomic<uint64_t> g_span_real_renders{0};
+
+uint64_t common_chat_span_real_renders() {
+    return g_span_real_renders.load(std::memory_order_relaxed);
+}
+
+static bool span_stub_verify() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_CHAT_SPANS_VERIFY");
+        return e != nullptr && atoi(e) > 0;
+    }();
+    return v;
+}
+
+static bool span_stub_on() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_CHAT_SPANS_STUB");
+        return e == nullptr || atoi(e) > 0;
+    }();
+    return v;
+}
+
+namespace {
+// the full render with its long input strings read as stubs, and where each part starts in both
+struct span_stub_view {
+    bool                ok = false;
+    std::string         text;   // the full render, stubs in place of the long input strings
+    std::vector<size_t> v_start; // part starts in text
+    std::vector<size_t> f_start; // part starts in the real render
+    std::vector<uint8_t> kind;   // 0 template text, 1 input as it is, 2 stubbed input
+    size_t              f_size = 0;
+
+    // the real render's offset of offset c of a stub render, npos when it falls inside an input part
+    size_t map(size_t c) const {
+        if (c >= text.size()) {
+            return c == text.size() ? f_size : std::string::npos;
+        }
+        const size_t i = std::upper_bound(v_start.begin(), v_start.end(), c) - v_start.begin() - 1;
+        if (kind[i] != 0 && c != v_start[i]) {
+            return std::string::npos;
+        }
+        return f_start[i] + (c - v_start[i]);
+    }
+};
+}
+
 static int32_t chat_head_min() {
     // LLAMA_CHAT_HEAD_MIN overrides the floor (tests run models whose whole context is smaller than it)
     static const int32_t n = [] {
@@ -2195,6 +2282,73 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
         // render of message k itself is not usable: a template that treats its last message specially - the
         // newest turn carries fields the history turns had stripped - renders history differently, and matching
         // it put the first user turn at 180k in a 180k conversation. Each k is rendered once
+        // the inputs with their long strings stubbed, and the full render read the same way
+        common_chat_templates_inputs inputs_s;
+        span_stub_view view;
+        if (span_stub_on()) {
+            std::unordered_map<std::string_view, std::string> stub_of;
+            inputs_s = inputs;
+            const auto stub_field = [&](std::string & dst, const std::string & real) {
+                if (real.size() > SPAN_STUB_MIN) {
+                    auto it = stub_of.find(real);
+                    if (it == stub_of.end()) {
+                        it = stub_of.emplace(std::string_view(real), span_stub(real)).first;
+                    }
+                    dst = it->second;
+                }
+            };
+            for (size_t i = 0; i < msgs.size(); i++) {
+                stub_field(inputs_s.messages[i].content, msgs[i].content);
+                stub_field(inputs_s.messages[i].reasoning_content, msgs[i].reasoning_content);
+                for (size_t j = 0; j < msgs[i].content_parts.size(); j++) {
+                    stub_field(inputs_s.messages[i].content_parts[j].text, msgs[i].content_parts[j].text);
+                }
+            }
+            size_t f = 0;
+            for (const auto & part : prompt_parts.parts) {
+                view.v_start.push_back(view.text.size());
+                view.f_start.push_back(f);
+                auto it = part.is_input() ? stub_of.find(part.text) : stub_of.end();
+                if (it != stub_of.end()) {
+                    view.text += it->second;
+                    view.kind.push_back(2);
+                } else {
+                    view.text += part.text;
+                    view.kind.push_back(part.is_input() ? 1 : 0);
+                }
+                f += part.text.size();
+            }
+            view.f_size = f;
+            view.ok = !stub_of.empty();
+        }
+
+        // the common prefix of a render of `in` with the full one: from the stub view when it can say, else the real render
+        const auto common_with_full = [&](const std::function<common_chat_templates_inputs()> & make_real,
+                                          const common_chat_templates_inputs * in_stub) -> size_t {
+            size_t got = std::string::npos;
+            if (view.ok && in_stub != nullptr) {
+                const std::string past_s = common_chat_templates_apply(tmpls, *in_stub).prompt.str();
+                size_t c = 0;
+                while (c < past_s.size() && c < view.text.size() && past_s[c] == view.text[c]) {
+                    c++;
+                }
+                got = view.map(c);
+                if (got != std::string::npos && !span_stub_verify()) {
+                    return got;
+                }
+            }
+            g_span_real_renders.fetch_add(1, std::memory_order_relaxed);
+            const std::string past = common_chat_templates_apply(tmpls, make_real()).prompt.str();
+            size_t chars = 0;
+            while (chars < past.size() && chars < full.size() && past[chars] == full[chars]) {
+                chars++;
+            }
+            if (got != std::string::npos && got != chars) {
+                GGML_ABORT("message span: the stub render puts a turn at byte %zu, the real render at %zu", got, chars);
+            }
+            return chars;
+        };
+
         std::vector<size_t> start_chars(msgs.size() + 1, std::string::npos);
         const auto turn_at = [&](size_t k) -> size_t {
             if (k == 0 || full.empty()) {
@@ -2203,16 +2357,20 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
             if (start_chars[k] != std::string::npos) {
                 return start_chars[k];
             }
-            common_chat_templates_inputs in = inputs;
-            in.messages.assign(msgs.begin(), msgs.begin() + k);
-            in.add_generation_prompt = false;
-            const std::string past = common_chat_templates_apply(tmpls, in).prompt.str();
-            size_t chars = 0;
-            while (chars < past.size() && chars < full.size() && past[chars] == full[chars]) {
-                chars++;
+            const auto make_real = [&]() {
+                common_chat_templates_inputs in = inputs;
+                in.messages.assign(msgs.begin(), msgs.begin() + k);
+                in.add_generation_prompt = false;
+                return in;
+            };
+            common_chat_templates_inputs in_s;
+            if (view.ok) {
+                in_s = inputs_s;
+                in_s.messages.resize(k);
+                in_s.add_generation_prompt = false;
             }
-            start_chars[k] = chars;
-            return chars;
+            start_chars[k] = common_with_full(make_real, view.ok ? &in_s : nullptr);
+            return start_chars[k];
         };
 
         // the end of the leading system/tools block: the preamble, and the depth that must not move. A resumed
@@ -2225,16 +2383,21 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
             // Its end is where the first message's text starts: the common prefix with a render that changes only
             // that text. A short head prefills faster than its state is copied out and back
             try {
-                common_chat_templates_inputs in = inputs;
-                in.messages[0].content = in.messages[0].content == "\x01" ? "\x02" : "\x01";
-                in.messages[0].content_parts.clear();
-                const std::string other = common_chat_templates_apply(tmpls, in).prompt.str();
-                size_t chars = 0;
-                while (chars < other.size() && chars < full.size() && other[chars] == full[chars]) {
-                    chars++;
+                const std::string probe = msgs[0].content == "\x01" ? "\x02" : "\x01";
+                const auto make_real = [&]() {
+                    common_chat_templates_inputs in = inputs;
+                    in.messages[0].content = probe;
+                    in.messages[0].content_parts.clear();
+                    return in;
+                };
+                common_chat_templates_inputs in_s;
+                if (view.ok) {
+                    in_s = inputs_s;
+                    in_s.messages[0].content = probe;
+                    in_s.messages[0].content_parts.clear();
                 }
+                sc.head     = common_with_full(make_real, view.ok ? &in_s : nullptr);
                 sc.has_head = true;
-                sc.head     = chars;
             } catch (const std::exception &) {
                 // a template that rejects the probe has no head boundary to offer
             }
