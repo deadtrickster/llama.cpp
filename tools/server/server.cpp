@@ -3,6 +3,7 @@
 #include "server-http.h"
 #include "server-ingest.h"
 #include "server-slot-sched.h"
+#include "server-sched-observe.h"
 #include "server-models.h"
 #include "server-service.h"
 #include "server-cors-proxy.h"
@@ -246,6 +247,50 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
             {"last_us",       st.last_us},
             {"last_allocs",   st.last_allocs},
         });
+        return res;
+    }));
+    // [sched] the last scheduling decisions (EXPLAIN) and the measured rates; 501 unless --sched-explain/--sched-stats
+    ctx_http.get ("/sched/explain",            ex_wrapper([](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        const sched_observer * o = sched_observer_get();
+        if (o == nullptr || !o->explain) {
+            res->status = 501;
+            res->data   = "{\"error\":\"start the server with --sched-explain N\"}";
+            return res;
+        }
+        const auto num = [&](const char * key, long long def) {
+            const std::string v = req.get_param(key);
+            return v.empty() ? def : std::atoll(v.c_str());
+        };
+        sched_explain_ring::filter f;
+        f.n    = (size_t) std::clamp<long long>(num("n", 100), 0, (long long) o->ring.capacity());
+        f.task = (int32_t) num("task", -1);
+        f.slot = (int32_t) num("slot", -1);
+        f.since    = (uint64_t) std::max<long long>(0, num("since", 0));
+        f.disagree = num("disagree", 0) != 0;
+        const std::string type = req.get_param("type");
+        for (int t = 0; t < SD_COUNT && !type.empty(); ++t) {
+            if (type == sched_decision_name((uint8_t) t)) {
+                f.type = t;
+            }
+        }
+        if (!type.empty() && f.type < 0) {
+            res->status = 400;
+            res->data   = "{\"error\":\"unknown type\"}";
+            return res;
+        }
+        res->data = o->explain_json(f);
+        return res;
+    }));
+    ctx_http.get ("/sched/stats",              ex_wrapper([](const server_http_req &) {
+        auto res = std::make_unique<server_http_res>();
+        const sched_observer * o = sched_observer_get();
+        if (o == nullptr) {
+            res->status = 501;
+            res->data   = "{\"error\":\"start the server with --sched-stats or --sched-explain N\"}";
+            return res;
+        }
+        res->data = o->stats_json(ggml_time_ms());
         return res;
     }));
     ctx_http.post_ingest("/v1/chat/completions", ex_wrapper(routes.post_chat_completions), chat_precheck);

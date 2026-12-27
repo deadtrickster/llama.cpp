@@ -1089,6 +1089,12 @@ struct common_params {
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
 
+    // [sched] observation only: EXPLAIN records, the statistics collector and the shadow cost model; see --sched-explain
+    int32_t sched_explain     = 0;     // ring size, 0 = off
+    bool    sched_explain_log = false; // one log line per record
+    bool    sched_stats       = false; // measured rates per shape, at /sched/stats and /metrics
+    bool    sched_shadow      = false; // what the cost model would choose, beside each decision
+
     // enable built-in tools
     std::vector<std::string> server_tools;
     std::string server_tools_runtime;

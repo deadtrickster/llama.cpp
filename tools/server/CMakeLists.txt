@@ -42,6 +42,8 @@ add_library(${TARGET} STATIC
     server-rt-trace.cpp
     server-rt-trace.h
     server-loop-guard.h
+    server-sched-observe.cpp
+    server-sched-observe.h
     server-ingest.cpp
     server-ingest.h
     server-ingest-chat.cpp
