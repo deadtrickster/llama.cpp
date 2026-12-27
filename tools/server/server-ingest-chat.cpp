@@ -111,12 +111,17 @@ json ingest_chat_run(const ingest_chat_ctx & c, ingest_slot & slot, std::vector<
     // full-path tokens are made per part here too, so the next turn can reuse them; with media the old
     // tokenizer runs (in handle_completions_impl) and nothing is kept
     const bool keep = conv != nullptr && files.empty() && ir.scan_ok && !ir.doubt && ir.msgs_closed;
+    // media in the conversation: later turns carry it in their history, so they skip the byte match
+    if (conv != nullptr && !files.empty()) {
+        conv->valid = false;
+    }
     if (!hit && keep) {
         ingest_tokenize_full(c.vocab, session.prompt(), whole, slot.tok);
         if (cfg.verify) {
             const server_tokens vt = tokenize_chat_prompt(c.vocab, c.mctx, session, files,
                                                           c.chat_input_special, c.init_opt);
-            if (vt.get_tokens() != slot.tok.tokens) {
+            // the text view: a server with a projector loaded keeps text-only prompts in mtmd-flagged tokens
+            if (vt.has_media() || vt.get_text_tokens() != slot.tok.tokens) {
                 SRV_WRN("ingest: conversation %s: per-part tokens differ from tokenize_chat_prompt\n", ir.key.c_str());
                 ingest_count(&ingest_stats::verify_fail);
             } else {
@@ -225,9 +230,9 @@ json ingest_chat_run(const ingest_chat_ctx & c, ingest_slot & slot, std::vector<
         json vparsed = oaicompat_chat_params_parse(c.vocab, vbody, *c.chat_params, vfiles, vsession);
         server_tokens vt = tokenize_chat_prompt(c.vocab, c.mctx, vsession, vfiles,
                                                 c.chat_input_special, c.init_opt);
-        const llama_tokens & a = vt.get_tokens();
+        const llama_tokens   a = vt.get_text_tokens();
         const llama_tokens & b = slot.tok.tokens;
-        if (a != b) {
+        if (vt.has_media() || a != b) {
             size_t d = 0;
             while (d < a.size() && d < b.size() && a[d] == b[d]) {
                 d++;
