@@ -3912,7 +3912,7 @@ static bool ggml_cuda_graph_enabled_peek(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-// GGML_CUDA_GRAPH_STATS=<n>: how graphs of <= 8 rows ran (no graph, eager after a property change, capture, replay) and
+// GGML_CUDA_GRAPH_STATS=<n>: how graphs of <= 64 rows ran (no graph, eager after a property change, capture, replay) and
 // their host time, per widest matmul row count, printed every n such graphs
 struct ggml_cuda_graph_stats {
     int64_t every = [] {
@@ -3941,7 +3941,7 @@ static int ggml_cuda_graph_stats_rows(const ggml_cgraph * cgraph) {
     return (int) widest;
 }
 
-static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int64_t t_us) {
+static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int64_t t_us, size_t n_map, size_t n_captured) {
     auto & s = ggml_cuda_graph_stats_get();
     const int rows = ggml_cuda_graph_stats_rows(cgraph);
     if (rows < 1 || rows > 64) {
@@ -3963,8 +3963,8 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
                 line += buf;
             }
         }
-        GGML_LOG_WARN("cuda-graph-stats: %" PRId64 " graphs, %" PRId64 " incompatible (count/host ms: nograph eager capture replay)%s\n",
-                s.n, s.n_incompatible, line.c_str());
+        GGML_LOG_WARN("cuda-graph-stats: %" PRId64 " graphs, %" PRId64 " incompatible, map %zu (%zu captured) (count/host ms: nograph eager capture replay)%s\n",
+                s.n, s.n_incompatible, n_map, n_captured, line.c_str());
         std::vector<std::pair<int64_t, std::string>> why;
         for (const auto & [k, v] : ggml_cuda_graph_change_reasons()) {
             why.emplace_back(v, k);
@@ -4083,12 +4083,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     cuda_ctx->q8_1_cache_clear();
 
     if (stats_on) {
+        size_t n_captured = 0;
 #ifdef USE_CUDA_GRAPH
         if (!use_cuda_graph && graph == nullptr && ggml_cuda_graph_stats_rows(cgraph) <= 64) {
             ggml_cuda_graph_stats_get().n_incompatible++;
         }
+        for (const auto & [k, g] : cuda_ctx->cuda_graphs) {
+            n_captured += !g->instances.empty();
+        }
+        const size_t n_map = cuda_ctx->cuda_graphs.size();
+#else
+        const size_t n_map = 0;
 #endif
-        ggml_cuda_graph_stats_add(cgraph, use_cuda_graph ? (cuda_graph_update_required ? 2 : 3) : stats_path, ggml_time_us() - t_stats0);
+        ggml_cuda_graph_stats_add(cgraph, use_cuda_graph ? (cuda_graph_update_required ? 2 : 3) : stats_path, ggml_time_us() - t_stats0,
+                n_map, n_captured);
     }
 
     return GGML_STATUS_SUCCESS;
