@@ -140,14 +140,14 @@ def test_ingest_without_session_key_takes_the_full_path():
     assert st["hits"] == 0 and st["full"] == 4, st
 
 
-def test_ingest_refuses_a_body_larger_than_the_ring():
+def test_ingest_takes_a_body_larger_than_the_ring_on_the_full_path():
     s = _server(ingest=True, ring_mib=1)
     s.start()
     try:
         big = _body([{"role": "user", "content": "a" * (2 << 20)}])
-        st, res = _post(s, "/v1/chat/completions", big, "big")
-        assert st == 413, res
-        # a body that fits still works on the same connection pool
+        st, res = _post(s, "/v1/chat/completions/input_tokens", big, "big")
+        assert st == 200, res
+        # a body that fits still takes the ring on the same connection pool
         assert _post(s, "/v1/chat/completions/input_tokens", _body(_turns(2)[-1]), "small")[0] == 200
     finally:
         s.stop()

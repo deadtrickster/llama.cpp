@@ -1327,7 +1327,9 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
                               const httplib::ContentReader & reader) {
         const std::string cl = req.get_header_value("Content-Length");
         const bool chunked = !req.get_header_value("Transfer-Encoding").empty();
-        if (req.is_multipart_form_data() || cl.empty() || chunked) {
+        // a body larger than the ring (images, long base64) takes the old path instead of a 413
+        const bool oversize = !cl.empty() && (size_t) std::strtoull(cl.c_str(), nullptr, 10) > ingest_get_config().ring_bytes;
+        if (req.is_multipart_form_data() || cl.empty() || chunked || oversize) {
             // the old way: the whole body in a string
             std::string body;
             std::map<std::string, uploaded_file> files;
@@ -1379,26 +1381,7 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
             return;
         }
 
-        const auto & cfg = ingest_get_config();
         const size_t n = (size_t) std::strtoull(cl.c_str(), nullptr, 10);
-        if (n > cfg.ring_bytes) {
-            // read and drop the body so the client sees the answer, not a reset; a very large one is not read
-            if (n <= 16 * cfg.ring_bytes) {
-                reader([](const char *, size_t) { return true; });
-            } else {
-                res.set_header("Connection", "close");
-            }
-            res.status = 413;
-            res.set_content(safe_json_to_str(json {
-                {"error", {
-                    {"message", string_format("request body of %zu bytes is larger than the receive ring (%zu MiB, LLAMA_SERVER_INGEST_RING_MIB)",
-                                              n, cfg.ring_bytes >> 20)},
-                    {"type", "invalid_request_error"},
-                    {"code", 413}
-                }}
-            }), "application/json; charset=utf-8");
-            return;
-        }
 
         // admitted on the declared length, before the body is read: a waiting request holds its socket only.
         // [queue-pos] one that asked for an event stream reads its body and waits in a gate stream instead
