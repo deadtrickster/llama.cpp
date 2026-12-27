@@ -4,9 +4,8 @@ import time
 
 from utils import *
 
-# [pool-restore-wait] The wait's budget is per TASK, and a resend is a new task: every attempt at the same
-# conversation arms a fresh wait at the same full pool, so the fallback prefill never runs. The budget
-# belongs to the conversation (the cache entry): one wait, then prefill now.
+# [pool-restore-wait] A resend is a new task, and since c9c85c9e39 every attempt at the same conversation waits
+# again at the full pool: the record is never given up for a prefill while it can come back.
 #
 # The shape: B generates, so the pool is genuinely full and nothing may move; R comes back and waits; the
 # client cancels inside the wait and resends the same prompt three times.
@@ -205,10 +204,9 @@ def _scenario_resend(sp: ServerProcess) -> str:
     return r4.get("content", "")
 
 
-def test_a_restore_wait_budget_survives_cancel_and_resend(tmp_path):
-    # the livelock: per-task budgets mean every resend starts a fresh wait at the same full pool. The budget
-    # belongs to the conversation: the first attempt may wait, the resends refuse and prefill now, and the
-    # last one completes once the blocker's turn ends
+def test_a_restore_wait_rearms_on_every_resend(tmp_path):
+    # c9c85c9e39: a saved state is never dropped for a prefill while it can come back, so every resend of the
+    # same conversation waits again, and the last one completes once the blocker's turn ends
     cache_dir = str(tmp_path)
     sp = _mk(os.path.join(cache_dir, "server.log"))
     sp.slot_save_path = cache_dir
@@ -222,13 +220,9 @@ def test_a_restore_wait_budget_survives_cancel_and_resend(tmp_path):
         assert "no running generation is suspended under --pool-admit wait" in text, (
             "the refusal did not come from the wait policy: the pool was not genuinely full, nothing is "
             "proven about the wait")
-        # the load-bearing count: one budget for the conversation, so one wait across four attempts
+        # every attempt that found the pool full waits again: none of them gives the record up for a prefill
         arms = text.count("restore waiting for pool cells")
-        assert arms == 1, (
-            f"the wait's budget was spent {arms} times: every resend of the same conversation armed a "
-            f"fresh wait (per-task budget), and the fallback prefill is deferred behind a client that has "
-            f"already given up - the production livelock")
-        assert "restore wait budget already spent" in text, (
-            "the resends did not say why they prefilled instead of waiting: the spent budget is invisible")
+        assert arms >= 2, f"the wait armed {arms} time(s): a resend prefilled instead of waiting for its record"
+        assert "restore wait budget already spent" not in text, "a resend gave its record up for a prefill"
     finally:
         sp.stop()
