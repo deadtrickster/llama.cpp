@@ -4256,6 +4256,21 @@ bool server_prompt_cache::open_packs(std::string & err) {
 
     SRV_INF(" - L2: %s\n", packs->summary().c_str());
 
+    // [l2-reserve] the ring the blocking installs read through, made now and never grown
+    {
+        size_t ring = 8;
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_RING")) {
+            ring = (size_t) std::max(1, std::atoi(env));
+        }
+        size_t slot_mib = 16;
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_RESERVE_SLOT_MIB")) {
+            slot_mib = (size_t) std::max(1, std::atoi(env));
+        }
+        reserve_slot = slot_mib << 20;
+        reserve_pool = std::make_unique<cache_buf_pool>(ring, reserve_slot);
+        SRV_INF(" - L2: reserve ring for the blocking installs: %zu buffers of %zu MiB\n", ring, slot_mib);
+    }
+
     return true;
 }
 
@@ -7133,7 +7148,7 @@ void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cac
 }
 
 void server_prompt_cache::begin_group_read(const server_prompt_cache_state & state,
-        const std::vector<cache_group_id> & ids, cache_pack_store::stream & out) {
+        const std::vector<cache_group_id> & ids, cache_pack_store::stream & out, bool reserve) {
     if (ids.empty()) {
         return;
     }
@@ -7155,6 +7170,11 @@ void server_prompt_cache::begin_group_read(const server_prompt_cache_state & sta
 
     if (const char * env = std::getenv("LLAMA_SERVER_L2_RING")) {
         ring = (size_t) std::max(1, std::atoi(env));
+    }
+
+    if (reserve && reserve_pool != nullptr) {
+        out.begin(*rows, ids, ring, reserve_pool.get(), /*no_wait =*/ true);
+        return;
     }
 
     out.begin(*rows, ids, ring);
@@ -7207,6 +7227,7 @@ struct server_prompt_cache::l2_install_job {
     std::unique_ptr<cache_pack_store::stream>     rows_own;
     std::unique_ptr<cache_pack_store::stream>     rows_dft;
     bool                                          streamed = false;
+    bool                                          reserve  = false; // [l2-reserve] reads through the reserve ring
 
     l2_install_stage stage = L2_INSTALL_PARTIAL;
     size_t next             = 0;   // the next group of it->groups to install
@@ -7322,6 +7343,10 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
 
                 job.n_dev = job.rows->n_devices();
                 job.stage = L2_INSTALL_TAIL;
+                if (job.reserve) {
+                    // [l2-reserve] the target's ring gives its buffers back before the draft's ring needs them
+                    job.rows->cancel();
+                }
                 break;
             }
 
@@ -7469,7 +7494,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             if (job.draft_ok && job.next_dft == 0 && !job.bufs_dft_read && job.rows_dft == nullptr &&
                     !job.it->draft_groups.empty()) {
                 auto s = std::make_unique<cache_pack_store::stream>();
-                begin_group_read(*job.it, job.it->draft_groups, *s);
+                begin_group_read(*job.it, job.it->draft_groups, *s, job.reserve);
                 if (s->started()) {
                     job.rows_dft = std::move(s);
                 }
@@ -7759,12 +7784,28 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         return false;
     }
 
-    // [l2-ring] a caller that started no read gets one here: reading every group first held a whole record in host
-    // buffers (2.9 GiB for 100k tokens, times the restores in flight), the ring holds LLAMA_SERVER_L2_RING groups
+    // [l2-reserve] this install blocks the loop until it is done, so it may not wait on buffers other installs hold:
+    // it reads through the reserve ring, made at startup outside the shared pool's cap, and never runs twice at once.
+    // A read the caller started on the shared pool is dropped for it (at most a ring of groups read again)
+    // TODO(l2-yield): make both blocking callers yield instead (server-context.cpp resume of a moved generation,
+    // server-slot-sched.cpp restore when install_begin() declines); record: hands-off
+    // fleet/windows/2026-12-24/results-darwin-leti-gate.md, section "Second owner: L2 restore read buffers"
+    GGML_ASSERT(!reserve_busy && "install_groups() re-entered: there is one reserve ring");
+    reserve_busy = true;
+    struct reserve_guard {
+        bool & busy;
+        ~reserve_guard() { busy = false; }
+    } reserve_hold{ reserve_busy };
+    reserve_uses.fetch_add(1, std::memory_order_relaxed);
+
     std::unique_ptr<cache_pack_store::stream> pre_own;
-    if ((pre == nullptr || !pre->started()) && !it->groups.empty()) {
+    if (!it->groups.empty()) {
+        if (pre != nullptr && pre->started()) {
+            pre->cancel();
+        }
+        pre = nullptr;
         pre_own = std::make_unique<cache_pack_store::stream>();
-        begin_group_read(*it, it->groups, *pre_own);
+        begin_group_read(*it, it->groups, *pre_own, /*reserve =*/ true);
         if (pre_own->started()) {
             pre = pre_own.get();
         }
@@ -7783,6 +7824,7 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         job.store      = rows;
         job.rows       = pre;
         job.streamed   = pre != nullptr && pre->started();
+        job.reserve    = true;
         job.t_begin_us = ggml_time_us();
 
         install_step(job, nullptr);
@@ -10536,6 +10578,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                 }
             }
 
+            // TODO(l2-yield): blocking install, reads through the reserve ring; make it yield like install_begin().
+            // Record: hands-off fleet/windows/2026-12-24/results-darwin-leti-gate.md, section "Second owner: L2 restore
+            // read buffers"
             if (!install_groups(it_best, ctx_tgt, ctx_dft, id_slot, rows_read.get())) {
                 // false, not true: the sequence was emptied before the first group was fetched, so the seat is
                 // not "untouched" any more and its prompt has to go with the state - which is what a false

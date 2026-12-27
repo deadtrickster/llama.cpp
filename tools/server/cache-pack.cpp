@@ -103,6 +103,28 @@ cache_buf_pool::cache_buf_pool(size_t max_idle_bytes) : max_idle_(max_idle_bytes
         mib = (size_t) std::max(0LL, std::atoll(env));
     }
     max_out_ = mib << 20;
+    // test hook: the cap in bytes, small enough to fill with a test model's groups
+    if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_OUT_BYTES"); env != nullptr && *env != '\0') {
+        max_out_ = (size_t) std::max(0LL, std::atoll(env));
+    }
+}
+
+cache_buf_pool::cache_buf_pool(size_t n, size_t cap) : max_idle_(n * size_class(cap)) {
+    const size_t want = size_class(cap);
+    idle_.reserve(n);
+    for (size_t k = 0; k < n; ++k) {
+        uint8_t * p = l2_aligned_alloc(want);
+        if (p == nullptr) {
+            break;
+        }
+        idle_.push_back(item{ p, want });
+        c_.n_alloc++;
+        c_.n_idle++;
+        c_.bytes_idle += want;
+    }
+    // nothing past what was made: a fresh allocation is always "not now"
+    max_out_ = 1;
+    fixed_   = true;
 }
 
 cache_buf_pool::~cache_buf_pool() {
@@ -158,7 +180,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
         for (size_t k = 0; k < idle_.size(); ++k) {
             const size_t c = idle_[k].cap;
 
-            if (c >= cap && c - cap <= cap / 8 && (best == idle_.size() || c < idle_[best].cap)) {
+            if (c >= cap && (fixed_ || c - cap <= cap / 8) && (best == idle_.size() || c < idle_[best].cap)) {
                 best = k;
             }
         }
@@ -184,7 +206,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
     if (max_out_ > 0) {
         std::lock_guard<std::mutex> lk(mtx_);
 
-        if (c_.bytes_out + want > max_out_) {
+        if (fixed_ || c_.bytes_out + want > max_out_) {
             c_.n_not_now++;
             if (not_now != nullptr) {
                 *not_now = true;
@@ -2153,7 +2175,8 @@ void cache_pack_store::stream::drop_bufs() {
     }
 }
 
-bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring) {
+bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring,
+                                     cache_buf_pool * pool, bool no_wait) {
     cancel();
 
     want_.clear();
@@ -2169,7 +2192,8 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     began_us_  = cache_pack_store::now_us();
     done_us_   = 0;
 
-    pool_ = store.buf_pool();
+    pool_    = pool != nullptr ? pool : store.buf_pool();
+    no_wait_ = no_wait;
 
     if (!store.locate(ids, want_, err_)) {
         failed_ = true;
@@ -2286,7 +2310,7 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                     while (!have) {
                         bool not_now = false;
                         have = buf.reserve(need, pool_, &not_now);
-                        if (have || !not_now) {
+                        if (have || !not_now || no_wait_) {
                             break;
                         }
                         // [l2-ring] the readers' cap: this slot waits for a buffer to come back. Its installer sees
@@ -2303,7 +2327,8 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                         ok = l2_read_group_into(fd, direct, l.path, l.offset, l.size,
                                                 l2_group_dst{ buf.data(), buf.capacity() }, why);
                     } else {
-                        why = "cannot allocate room for a group of " + l.path;
+                        why = no_wait_ ? "the reserve ring has no buffer this group of " + l.path + " fits"
+                                       : "cannot allocate room for a group of " + l.path;
                     }
 
                     disk_us_ += cache_pack_store::now_us() - t_disk;

@@ -101,6 +101,9 @@ class cache_buf_pool {
 public:
     // `max_idle_bytes` 0: nothing is kept, every buffer goes back to the heap
     explicit cache_buf_pool(size_t max_idle_bytes);
+    // [l2-reserve] a fixed pool: `n` buffers of `cap` bytes made now, nothing allocated later, any idle buffer at least
+    // as large as an ask serves it. What the two restore paths that cannot yield read through
+    cache_buf_pool(size_t n, size_t cap);
     ~cache_buf_pool();
 
     cache_buf_pool(const cache_buf_pool &) = delete;
@@ -147,6 +150,7 @@ private:
     std::vector<item>       idle_; // oldest first: an over-cap give_back frees from the front
     const size_t            max_idle_;
     size_t                  max_out_ = 0; // 0 = no cap
+    bool                    fixed_   = false; // [l2-reserve] the buffers made at construction are all there is
     counters                c_;
 };
 
@@ -357,7 +361,10 @@ public:
 
         // start reading `ids` out of `store`, `ring` groups in flight. False when there is nothing to read: no ids,
         // or every one of them names no rows. The store must outlive the stream
-        bool begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring);
+        // `pool`: where the ring takes its buffers instead of the store's. `no_wait`: a slot told not-now fails the
+        // stream instead of waiting for a buffer to come back (a caller that holds the loop cannot wait on others)
+        bool begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring,
+                   cache_buf_pool * pool = nullptr, bool no_wait = false);
 
         // the next group in the order the ids were given: `i` is its index among them. False when the stream is
         // finished or failed, and then `err` says which. The bytes stay the stream's: `buf` is valid until the next
@@ -395,6 +402,7 @@ public:
         void drop_bufs();
 
         cache_buf_pool *           pool_ = nullptr;
+        bool                       no_wait_ = false;
         bool                       held_      = false;
         size_t                     held_slot_ = 0;
         std::vector<located_group> want_;

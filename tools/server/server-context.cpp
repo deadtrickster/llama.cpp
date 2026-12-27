@@ -5344,6 +5344,9 @@ private:
             // "invalid seq_id-agnostic kv cell", then 1090 failed restores of the same 68777192 bytes), so the
             // resume takes the row-group install a cached prompt's restore takes and the conversation comes back
             if (st.main_is_partial || !st.groups.empty()) {
+                // TODO(l2-yield): this resume blocks the loop for the whole install, so install_groups() reads through
+                // the reserve ring; make it yield like the sliced restore. Record: hands-off
+                // fleet/windows/2026-12-24/results-darwin-leti-gate.md, "Second owner: L2 restore read buffers"
                 if (!prompt_cache->install_groups(it, ctx_tgt, ctx_dft, id, nullptr)) {
                     SRV_WRN("[host-ram] task %d's record would not install from its %zu row groups under sequence %d\n",
                             s.task->id, st.groups.size(), id);
@@ -12557,6 +12560,13 @@ private:
                 }
                 // restore read buffers: allocs should stop growing once the first restores have run
                 const auto bp = cache_buf_pool::shared().stats();
+                if (prompt_cache && prompt_cache->reserve_pool) {
+                    const auto rp = prompt_cache->reserve_pool->stats();
+                    SRV_INF("[mem] l2 reserve ring: %zu MiB, %zu MiB in use, %llu blocking installs, %llu not now\n",
+                            prompt_cache->reserve_pool->max_idle_bytes() >> 20, rp.bytes_out >> 20,
+                            (unsigned long long) prompt_cache->reserve_uses.load(std::memory_order_relaxed),
+                            (unsigned long long) rp.n_not_now);
+                }
                 if (bp.n_alloc > 0) {
                     SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB (peak %zu of a %zu MiB cap, %llu not now) | allocs %llu, reuses %llu, frees %llu\n",
                             bp.bytes_idle >> 20, bp.n_idle, cache_buf_pool::shared().max_idle_bytes() >> 20,
