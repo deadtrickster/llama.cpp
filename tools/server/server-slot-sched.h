@@ -32,6 +32,8 @@ struct server_prompt_reuse {
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
 };
 
+struct server_delta_link;
+
 struct server_prompt {
     server_tokens tokens;
 
@@ -76,6 +78,9 @@ struct server_prompt {
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
 
+    // [delta] the record of the response that left the conversation here, shared by every copy of this state
+    std::shared_ptr<server_delta_link> delta;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
@@ -83,6 +88,7 @@ struct server_prompt {
         t_unsaved_ms = 0;
         n_system = -1;
         last_user_pos = -1;
+        delta.reset();
     }
 
     int n_tokens() const {
@@ -103,6 +109,7 @@ struct server_prompt {
             t_unsaved_ms,
             n_system,
             last_user_pos,
+            delta,
         };
     }
 

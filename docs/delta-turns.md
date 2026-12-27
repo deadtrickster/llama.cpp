@@ -83,9 +83,13 @@ what it sent.
 
 `reason` is for logs; the client acts on `code` only:
 
-- `unknown_id` - the server never had this id, evicted its record, or restarted. The error says which in
-  `cause`: `evicted` (the record left under `--delta-turns-mib`), `restarted` (an earlier process of this backend
-  made the id), `other_backend` (another host or port made it), `never_seen`. `full_hits_prefix` says whether the
+- `unknown_id` - no tier holds a state that carries this id. A record rides the KV state of its response: on the
+  seat, in the RAM tier's entries, and in the header of every disk record written from that state, so it survives a
+  restart and a move to a peer replica wherever the state does, and goes when the state goes. The error says why in
+  `cause`: `evicted` (this process finished the response and its state left every tier), `cancelled` (this process
+  made the id and the response never finished), `restarted` (an earlier process of
+  this backend made it and no record of it survived), `other_backend` (another host or port made it and no peer
+  record carries it), `never_seen`. `full_hits_prefix` says whether the
   full body that follows will start from the previous turn's bytes on this server (the ingest path holds them for
   this `X-Session-Id`).
 - `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected: the
@@ -158,10 +162,14 @@ it at compaction with a short tail.
   usable only when its prompt is in the cache. The lineage stays at its last complete extension; send the next
   extension on that id.
 - One id may be continued more than once (after a swap the live chain and the shadow both go on from it, even
-  concurrently). Records are immutable: each continuation gets its own new id, the continued id stays usable,
-  and each branch reuses the shared prefix from whichever tier holds it and prefills only its own tail.
+  concurrently). Records are immutable: each continuation gets its own new id, and the continued id stays usable
+  while a state carrying its continuation is held (a state carries its own record and the one it continued). Each
+  branch reuses the shared prefix from whichever tier holds it and prefills only its own tail. A disk record
+  carries only the latest id: an older id answers `409`, and the full body still hits the prefix.
+- A record of a conversation with media stays with the seat and the RAM tier: disk records do not carry it, so it
+  does not survive a restart.
 - Several lineages under one `X-Session-Id` coexist: ids are independent. The old lineage needs no pin and no
-  delete; it ages out through the normal cache eviction and record LRU, and a delta on it then answers `409`.
+  delete; it ages out through the normal cache eviction, and a delta on it then answers `409`.
 - At compaction, send the short tail as a delta on the shadow's id with the request's normal `max_tokens` and
   generation prompt. The prompt is token for token the one a full body of the compacted conversation renders.
 

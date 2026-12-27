@@ -13,6 +13,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "server-delta.h"
 #include "mtmd-helper.h"
 
 
@@ -247,6 +248,12 @@ struct server_task {
     // the handler that saw the body, not from the token list: the no-projector fallback counts media parts as
     // placeholders and carries no media map to read it back from
     bool cache_probe_media = false;
+
+    // [delta] SERVER_TASK_TYPE_CACHE_PROBE: find the record of this response id in every tier instead of probing
+    std::string delta_lookup_id;
+
+    // [delta] the record of this task's response: the seat takes it when the response finishes
+    std::shared_ptr<server_delta_link> delta_link;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
@@ -834,6 +841,9 @@ struct server_task_result_slots : server_task_result {
 // [probe] the answer to POST /v1/cache/probe: what a request would find, per tier
 struct server_task_result_cache_probe : server_task_result {
     json data = json::object();
+
+    // [delta] the record a delta_lookup_id asked for, with its tokens; nullptr when no tier holds it
+    std::shared_ptr<server_delta_record> delta;
 
     virtual json to_json() override;
 };

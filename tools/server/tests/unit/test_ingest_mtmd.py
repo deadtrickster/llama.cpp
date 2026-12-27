@@ -194,3 +194,33 @@ def test_a_conversation_with_an_image_keeps_its_delta_records(ingest):
         assert r.status_code == 200, r.text
     finally:
         s.stop()
+
+
+def test_an_image_conversations_delta_turn_hits_after_a_restart(tmp_path):
+    """the record of a response whose history holds an image rides the disk record of its state, its media named by
+    the record's own chunk ids: after a restart the next delta turn continues it instead of answering unknown_id"""
+    s = _server(ingest=True, verify=True, delta=True, token_cache=True)
+    s.slot_save_path = str(tmp_path / "cache")
+    s.cache_tier_disk_mib = 256
+    os.makedirs(s.slot_save_path, exist_ok=True)
+    s.start()
+    try:
+        turns = _turns()
+        history = turns[2] + [{"role": "assistant", "content": "Red."}, {"role": "user", "content": "And the sea?"}]
+        b, h = _delta_body(history)
+        r = _post(s, b, "mtmd-delta-restart")
+        assert r.status_code == 200, r.text
+        st = r.json()["delta_state"]
+        assert st["response_id"], st
+    finally:
+        s.stop()
+
+    s.start()
+    try:
+        tail = [{"role": "assistant", "content": "Blue."}, {"role": "user", "content": "And the sky?"}]
+        b2, _ = _delta_body(tail, previous_response_id=st["response_id"], conversation_hash=h)
+        r = _post(s, b2, "mtmd-delta-restart")
+        assert r.status_code == 200, r.text
+        assert r.headers["x-llama-delta-hit"] == "disk", r.headers
+    finally:
+        s.stop()
