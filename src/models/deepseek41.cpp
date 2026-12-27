@@ -13,6 +13,7 @@
 // ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
 // LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
 // LLAMA_DSV4_GATHER_ROWS: most query rows per stream for the gather path (default 32, 0 = one row per stream or one stream)
+// LLAMA_DSV4_IDX_SKIP=1: no indexer projection, scores or top-k while every compressed row fits in top-k (default off)
 
 static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
 
@@ -838,7 +839,17 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const int64_t n_stream = comp_all->ne[3];
 
         ggml_tensor * top_k = topk_of[hparams.dsv41_topk_src[il]];
-        if (hparams.dsv41_topk_src[il] == il) {
+        // [idx-skip] every compressed row fits in top-k: the selection is all rows. Consumers sort it or scatter it
+        // into a mask, so iota gives the same bytes. The candidate source still scores, its blocks feed later layers
+        const bool skip_idx = idx_skip && hparams.dsv41_topk_src[il] == il && n_comp <= (int64_t) hparams.indexer_top_k &&
+                !(hparams.dsv41_cand_src == il && cand_pin);
+        if (skip_idx) {
+            ggml_tensor * ids = ggml_repeat_4d(ctx0, ggml_arange(ctx0, 0.0f, (float) n_comp, 1.0f), n_comp, nt_a/n_stream, 1, n_stream);
+            top_k = ggml_cast(ctx0, ids, GGML_TYPE_I32);
+            cb(top_k, "idx_top_k_iota", il);
+            topk_of[il] = top_k;
+        }
+        if (hparams.dsv41_topk_src[il] == il && !skip_idx) {
             ggml_tensor * ik = ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
                     comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], ggml_row_size(comp_all->type, n_embd_head));
             // the fused indexer reads the strided view in place, the unfused path needs it contiguous; CUDA has no same-type copy of quantized views, so dequantize them
@@ -1342,6 +1353,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     if (const char * v = getenv("LLAMA_DSV4_INDEX_TP_SHARD")) {
         const int64_t n = atoll(v);
         index_tp_shard = n <= 0 ? 0 : n == 1 ? 32 : n;
+    }
+    if (const char * v = getenv("LLAMA_DSV4_IDX_SKIP")) {
+        idx_skip = atoi(v) != 0;
     }
 
     topk_of.assign(n_layer, nullptr);

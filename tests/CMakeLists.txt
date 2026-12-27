@@ -357,6 +357,16 @@ foreach(arch deepseek41 hy_v4_flash)
     set_tests_properties(test-llama-context-yield-topk-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
 endforeach()
 
+# the indexer skip below and above the threshold: the compressed view is padded to 256 rows
+llama_test(
+    test-llama-context
+    NAME test-llama-context-idx-skip-deepseek41
+    LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/deepseek41-moe.gguf" --override-kv deepseek41.attention.indexer.top_k=int:256
+         --test "^idx_skip$"
+)
+set_tests_properties(test-llama-context-idx-skip-deepseek41 PROPERTIES FIXTURES_REQUIRED generate-models)
+
 llama_build(test-memory-can-shift.cpp)
 # every cache shifts positions (attention-only, recurrent, hybrid) except one that cannot apply a K-shift (M-RoPE)
 foreach(can_shift_model mamba-dense qwen35-dense nemotron_h-dense llama-dense)
