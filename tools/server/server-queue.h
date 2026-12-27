@@ -2,8 +2,10 @@
 
 #include "server-task.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <string>
 #include <exception>
 #include <functional>
 #include <type_traits>
@@ -15,6 +17,9 @@
 // struct for managing server tasks
 // in most cases, use server_response_reader to post new tasks and retrieve results
 struct server_queue {
+    // [queue-pos] buckets of the wait histogram, see observe_wait()
+    static constexpr int n_wait_buckets = 12;
+
 private:
     int id = 0;
     bool running  = true; // set to false by terminate(), also before start_loop()
@@ -96,6 +101,15 @@ public:
     }
 
   private:
+    std::atomic<uint64_t> wait_hist[n_wait_buckets] = {};
+    std::atomic<uint64_t> wait_count{0};
+    std::atomic<int64_t>  wait_sum_us{0};
+
+    // keys of restores whose task was cancelled while deferred, newest last; guarded by mutex_tasks
+    static constexpr int n_cancelled_keys = 64;
+    uint64_t cancelled_keys[n_cancelled_keys] = {};
+    int      cancelled_next = 0;
+
     int64_t restore_wait_earliest_ms = 0;   // guarded by mutex_tasks; 0 = nothing waiting
     void recompute_restore_wait_locked() {
         restore_wait_earliest_ms = 0;
@@ -219,6 +233,22 @@ public:
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return queue_tasks_deferred.size();
     }
+
+    // [queue-pos] a request's 1-based place among the tasks waiting for a seat, in arrival order, and how many wait.
+    // Waiting: deferred, or back in the main queue for a retry, and holding no seat (a sliced restore holds one).
+    // `pos` is 0 when none of `ids` waits. A walk of the lists under the lock, nothing allocated
+    void queue_position(const std::unordered_set<int> & ids, int & pos, int & depth);
+    int  n_waiting();
+
+    // [queue-pos] time from arrival to seat, one observation per launched request: a fixed histogram
+    static const double wait_bucket_le_s[n_wait_buckets];   // upper bounds in seconds; +Inf is the count
+    void observe_wait(int64_t us);
+    // the histogram and the depth in Prometheus text, appended to `out`
+    void wait_metrics(std::string & out, int n_gate_waiting);
+
+    // [queue-pos] was the restore with this key asked for by a task its client cancelled? A cancel is not a lost
+    // restore, so the restore counters ask before they count a drop
+    bool fetch_cancelled(uint64_t key);
 
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called

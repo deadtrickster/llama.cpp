@@ -1,0 +1,273 @@
+import http.client
+import json
+import re
+import socket
+import threading
+import time
+
+import pytest
+from utils import *
+
+# [queue-pos] a streaming request that waits for a seat gets its headers at once, with its place in the queue, and
+# SSE comments while it waits: `: queued N/M`, `: restoring <tier> <done>/<total> tokens`, `: seated`. One seat here,
+# so every request after the first waits. The seat holders generate until their client goes away: the test moves the
+# queue by closing streams, not by guessing how long a generation takes on a loaded box.
+
+server: ServerProcess
+
+HOLD_N = 1000000  # tokens a seat holder may generate; it is closed long before
+HEADERS_S = 10    # an early header must come this fast; without the feature it comes when the seat frees
+
+
+@pytest.fixture(autouse=True)
+def create_server():
+    global server
+    server = ServerPreset.tinyllama2()
+    server.n_slots = 1
+    server.n_ctx = 2048
+    server.enable_ctx_shift = True   # a seat holder runs until it is closed: past the context it shifts
+    server.n_predict = None
+    server.temperature = 0.0
+    server.spec_type = "none"
+    server.server_metrics = True
+    server.n_threads = 2
+    server.env = {"CUDA_VISIBLE_DEVICES": ""}
+
+
+class Stream:
+    """one streamed /completion read line by line on its own thread; `close()` is the client going away"""
+
+    def __init__(self, name: str, n_predict: int, stream: bool = True):
+        self.name = name
+        self.body = json.dumps({"prompt": f"Once upon a time {name}", "n_predict": n_predict, "temperature": 0.0,
+                                "ignore_eos": True, "stream": stream, "cache_prompt": False})
+        self.status = None
+        self.headers = {}
+        self.lines: list[str] = []
+        self.got_headers = threading.Event()
+        self.got_data = threading.Event()
+        self.done = threading.Event()
+        self.conn = None
+        self.closed = False
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def run(self):
+        try:
+            self.conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=120)
+            self.conn.request("POST", "/completion", body=self.body, headers={"Content-Type": "application/json"})
+            resp = self.conn.getresponse()
+            self.status = resp.status
+            self.headers = {k.lower(): v for k, v in resp.getheaders()}
+            self.got_headers.set()
+            while True:
+                raw = resp.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").rstrip("\r\n")
+                if not line:
+                    continue
+                self.lines.append(line)
+                if line.startswith("data:") or line.startswith("{"):
+                    self.got_data.set()
+        except (OSError, http.client.HTTPException, ValueError, AttributeError):
+            # a close from the test thread races the reader: whatever it raises then is the close
+            if not self.closed:
+                raise
+        finally:
+            self.got_headers.set()
+            self.done.set()
+
+    def close(self):
+        self.closed = True
+        try:
+            self.conn.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.conn.close()
+
+    def comments(self) -> list[str]:
+        return [l for l in self.lines if l.startswith(":")]
+
+    def queued(self) -> list[tuple[int, int]]:
+        out = []
+        for l in self.lines:
+            m = re.match(r"^: queued (\d+)/(\d+)$", l)
+            if m:
+                out.append((int(m.group(1)), int(m.group(2))))
+        return out
+
+    def first_data(self) -> int:
+        for i, l in enumerate(self.lines):
+            if l.startswith("data:"):
+                return i
+        return -1
+
+    def final(self) -> dict:
+        for l in reversed(self.lines):
+            if l.startswith("data:"):
+                d = json.loads(l[5:])
+                if d.get("stop"):
+                    return d
+        return {}
+
+
+def wait_for(pred, timeout: float, what: str):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def seat_holder(name: str) -> Stream:
+    s = Stream(name, HOLD_N).start()
+    assert s.got_data.wait(60), f"{name} never started generating"
+    assert "x-llama-queue-position" not in s.headers, s.headers
+    return s
+
+
+def queued_stream(name: str, n_predict: int) -> Stream:
+    s = Stream(name, n_predict).start()
+    assert s.got_headers.wait(HEADERS_S), f"{name}: no headers in {HEADERS_S} s while queued"
+    assert s.status == 200, s.status
+    assert s.headers.get("content-type", "").startswith("text/event-stream"), s.headers
+    return s
+
+
+def metrics() -> str:
+    m = server.make_request("GET", "/metrics")
+    assert m.status_code == 200
+    return m.body
+
+
+def metric(body: str, name: str) -> float:
+    m = re.search(rf"^llamacpp:{re.escape(name)} ([\d.e+-]+)$", body, re.M)
+    assert m, f"{name} not in /metrics"
+    return float(m.group(1))
+
+
+def test_queued_streams_get_positions_and_count_down():
+    global server
+    server.start()
+
+    a = seat_holder("A")
+    b = queued_stream("B", HOLD_N)
+    assert b.headers.get("x-llama-queue-position") == "1", b.headers
+    assert b.headers.get("x-llama-queue-depth") == "1", b.headers
+    c = queued_stream("C", 16)
+    assert c.headers.get("x-llama-queue-position") == "2", c.headers
+    assert c.headers.get("x-llama-queue-depth") == "2", c.headers
+    # B is told the depth grew
+    wait_for(lambda: (1, 2) in b.queued(), 5, "B to see the depth grow to 2")
+
+    body = metrics()
+    assert metric(body, "queue_depth") == 2, body[-1500:]
+
+    # A goes: B takes the seat, C moves up
+    a.close()
+    wait_for(lambda: ": seated" in b.lines, 15, "B to be seated")
+    wait_for(lambda: (1, 1) in c.queued(), 15, "C to move to 1/1")
+    assert ": seated" not in c.lines
+
+    # B goes: C takes the seat and finishes
+    b.close()
+    assert c.done.wait(60), "C did not finish"
+
+    assert a.comments() == [], a.comments()
+    assert b.queued()[0] == (1, 1), b.lines[:5]
+    assert b.lines.index(": seated") < b.first_data(), b.lines[:8]
+
+    q = c.queued()
+    assert q[0] == (2, 2), c.lines[:5]
+    positions = [p for p, _ in q]
+    assert positions == sorted(positions, reverse=True), f"C's position went up: {q}"
+    assert c.lines.index(": seated") < c.first_data(), c.lines[:8]
+    assert c.lines[-1].startswith("data:"), c.lines[-3:]
+    # comments carry no data line: every data line still parses
+    for l in c.lines:
+        if l.startswith("data:"):
+            json.loads(l[5:])
+
+    fin = c.final()
+    assert fin.get("timings", {}).get("queued_ms", 0) > 200, fin.get("timings")
+
+    body = metrics()
+    assert metric(body, "queue_depth") == 0, body[-1500:]
+    assert metric(body, "queue_wait_seconds_count") >= 3, body[-1500:]
+    assert re.search(r'^llamacpp:queue_wait_seconds_bucket\{le="\+Inf"\} \d+$', body, re.M), body[-1500:]
+
+
+def test_cancel_while_queued_shifts_the_others():
+    global server
+    server.start()
+
+    a = seat_holder("A")
+    b = queued_stream("B", 16)
+    c = queued_stream("C", 16)
+    assert c.headers.get("x-llama-queue-position") == "2", c.headers
+
+    # B's client goes while B waits: C moves up, A keeps its seat and keeps generating
+    n_a = len(a.lines)
+    b.close()
+    wait_for(lambda: (1, 1) in c.queued(), 10, "C to move to 1/1 after B's cancel")
+    assert ": seated" not in c.lines
+    wait_for(lambda: len(a.lines) > n_a + 10, 10, "A to keep generating")
+    assert not a.done.is_set()
+
+    body = metrics()
+    assert metric(body, "queue_depth") == 1, body[-1500:]
+    assert metric(body, "restores_dropped_total") == 0, body[-1500:]
+
+    a.close()
+    assert c.done.wait(60), "C did not finish"
+    assert c.lines.index(": seated") < c.first_data(), c.lines[:8]
+    assert c.final(), c.lines[-3:]
+
+    body = metrics()
+    assert metric(body, "queue_depth") == 0, body[-1500:]
+    assert metric(body, "restores_dropped_total") == 0, body[-1500:]
+
+
+def test_non_streaming_queued_request_reports_queued_ms():
+    global server
+    server.start()
+
+    a = seat_holder("A")
+    b = Stream("B", 8, stream=False).start()
+    time.sleep(1.5)
+    assert not b.got_headers.is_set(), f"a non-streaming request cannot answer before its seat: {b.status} {b.lines[:3]} A done={a.done.is_set()} {a.lines[-2:]}"
+    a.close()
+    assert b.done.wait(60)
+    assert b.status == 200
+    res = json.loads("\n".join(b.lines))
+    assert res["timings"]["queued_ms"] >= 1000, res["timings"]
+
+
+def test_unqueued_stream_has_no_comments():
+    global server
+    server.start()
+    s = Stream("A", 16).start()
+    assert s.done.wait(60)
+    assert s.comments() == [], s.comments()
+    assert "x-llama-queue-position" not in s.headers
+    assert s.final()["timings"]["queued_ms"] >= 0
+
+
+def test_queue_feedback_off():
+    global server
+    server.env["LLAMA_SERVER_QUEUE_FEEDBACK"] = "0"
+    server.start()
+
+    a = seat_holder("A")
+    b = Stream("B", 8).start()
+    time.sleep(1.5)
+    assert not b.got_headers.is_set(), f"with the feedback off a queued stream waits for its first result: {b.status} {b.headers} {b.lines[:3]} A done={a.done.is_set()}"
+    a.close()
+    assert b.done.wait(60)
+    assert b.comments() == [], b.comments()
+    assert "x-llama-queue-position" not in b.headers

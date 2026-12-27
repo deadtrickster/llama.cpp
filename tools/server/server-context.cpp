@@ -38,6 +38,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cstdarg>
 #include <dlfcn.h>
 #include <cstddef>
 #include <cstdio>
@@ -546,15 +547,21 @@ static server_stall server_stall_now() {
     return st;
 }
 
-static std::string server_stall_metrics() {
+static std::string server_stall_metrics(server_queue & queue_tasks) {
     const server_stall st = server_stall_now();
-    return string_format(
+    std::string out = string_format(
         "# HELP llamacpp:progress_age_seconds Time since the last decode or slot launch\n"
         "# TYPE llamacpp:progress_age_seconds gauge\n"
         "llamacpp:progress_age_seconds %.3f\n"
         "# HELP llamacpp:stalled 1 when requests wait and nothing progressed for LLAMA_SERVER_HEALTH_STALL_MS\n"
         "# TYPE llamacpp:stalled gauge\n"
         "llamacpp:stalled %d\n", st.age_ms / 1000.0, st.stalled ? 1 : 0);
+    // [queue-pos] the depth a queued stream is told, and how long requests waited for a seat
+    int n_in = 0, n_wait = 0;
+    size_t b_in = 0, b_wait = 0;
+    server_http_admit_stats(n_in, b_in, n_wait, b_wait);
+    queue_tasks.wait_metrics(out, n_wait);
+    return out;
 }
 static thread_local int g_actx_task   = -1;
 static thread_local int g_actx_prompt = -1;
@@ -4104,6 +4111,7 @@ private:
             // answered). Wired here, with fetch_wake, and not in init(): load_model() runs again on every wake
             // from sleep and builds a new cache, which would otherwise have no idea what the queue is waiting for
             prompt_cache->task_waiting     = [this](uint64_t key) { return queue_tasks.deferred_with_fetch(key); };
+            prompt_cache->task_cancelled   = [this](uint64_t key) { return queue_tasks.fetch_cancelled(key); };
             // [restore-slice] the budget one pass of the loop spends installing a restore. With it the install runs
             // between decode steps instead of holding the loop; 0 is the one blocking call it has always been
             prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
@@ -8640,6 +8648,17 @@ private:
         }
         slot.t_seated_us = ggml_time_us();
 
+        // [queue-pos] the wait ends here: the timings carry it, the histogram counts it, the stream says so
+        if (slot.task->t_arrive_us > 0) {
+            slot.stats.t_queued_us = slot.t_seated_us - slot.task->t_arrive_us;
+            if (!slot.task->is_child()) {
+                queue_tasks.observe_wait(slot.stats.t_queued_us);
+            }
+        }
+        if (slot.task->watch) {
+            slot.task->watch->phase.store(SERVER_TASK_PHASE_SEATED, std::memory_order_release);
+        }
+
         // reset server kill-switch counter
         n_empty_consecutive = 0;
 
@@ -9856,7 +9875,9 @@ private:
             if (task.type == SERVER_TASK_TYPE_COMPLETION && !task.tokens.empty() && task.fetch_key == 0) {
                 const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
                 if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
+                    prompt_cache->watch_next = task.watch;
                     task.fetch_key = prompt_cache->submit_fetch_key(*st);
+                    prompt_cache->watch_next.reset();
                 }
             }
         }
@@ -9966,7 +9987,14 @@ private:
                     uint64_t fetch_key = resuming ? task.fetch_key : 0;
                     bool     seat_held = false;
 
-                    if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held, resuming)) {
+                    if (prompt_cache) {
+                        prompt_cache->watch_next = task.watch;
+                    }
+                    const bool launched = launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held, resuming);
+                    if (prompt_cache) {
+                        prompt_cache->watch_next.reset();
+                    }
+                    if (!launched) {
                         // [mover] the record is being read on the mover thread. The seat goes back and the task
                         // waits, carrying the read it waits for: the queue will not hand it a seat until those
                         // bytes are here, and the loop decodes for everyone else in the meantime
@@ -11951,7 +11979,8 @@ private:
                         seq_mem.seq_rm(sid, -1, -1);
                     });
 
-                metrics.n_restore_dropped = prompt_cache->install_dropped_total;
+                metrics.n_restore_dropped   = prompt_cache->install_dropped_total;
+                metrics.n_restore_cancelled = prompt_cache->install_cancelled_total;
 
                 for (size_t i = prompt_cache->poll_installs(); i > 0; --i) {
                     queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
@@ -16456,11 +16485,53 @@ server_context_meta server_context::get_meta() const {
     };
 }
 
+// the queue tells a sliced restore's task by this bit of its key (task_holds_seat in server-queue.cpp)
+static_assert(server_prompt_cache::install_key_bit == (1ull << 63), "server_queue reads the install bit as bit 63");
+
+// [queue-pos] LLAMA_SERVER_QUEUE_FEEDBACK=0 turns the early headers and the queue comments off
+static bool queue_feedback_on() {
+    static const bool v = [] {
+        const char * e = std::getenv("LLAMA_SERVER_QUEUE_FEEDBACK");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+static int http_gate_waiting() {
+    int n_in = 0, n_wait = 0;
+    size_t b_in = 0, b_wait = 0;
+    server_http_admit_stats(n_in, b_in, n_wait, b_wait);
+    return n_wait;
+}
+
+// [queue-pos] an SSE comment appended to the stream's reused buffer: no data line, so OpenAI clients skip it
+static void sse_comment(std::string & out, const char * fmt, ...) {
+    char buf[128];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        out.append(buf, std::min<size_t>((size_t) n, sizeof(buf) - 1));
+    }
+}
+
+// [queue-pos] what a streaming request that waits for a seat has told its client
+struct server_queue_feed {
+    std::shared_ptr<server_task_watch> watch;
+    bool    active    = false;   // headers went out before any result: comments until the seat
+    int     pos       = 0;       // the last position and depth sent
+    int     depth     = 0;
+    int64_t done      = -1;      // the last restore progress sent
+    int64_t t_sent_ms = 0;
+};
+
 // generator-like API for HTTP response generation
 // may have bypass_sleep = true if the task does not use ctx_server
 struct server_res_generator : server_res_spipe {
     server_response_reader rd;
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
+    server_queue_feed qf;
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
         // fast path in case sleeping is disabled
@@ -16558,6 +16629,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     }
 
     int32_t sse_ping_interval = params.sse_ping_interval;
+
+    const bool stream = json_value(data, "stream", false);
+    if (stream && queue_feedback_on()) {
+        res->qf.watch = std::make_shared<server_task_watch>();
+    }
 
     try {
         std::vector<server_task> tasks;
@@ -16667,6 +16743,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
             }
             sse_ping_interval = task.params.sse_ping_interval;
+            task.watch = res->qf.watch;
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -16696,8 +16773,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
-
-    bool stream = json_value(data, "stream", false);
 
     if (!stream) {
         // non-stream, wait for the results
@@ -16744,37 +16819,78 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior
         // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
-        auto first_result = rd.next(req.should_stop);
-        if (first_result == nullptr) {
+        // [queue-pos] unless the request is waiting for a seat: then the headers go out now, with its place in the
+        // queue, and an error that comes later is an SSE error event like any error mid-stream
+        server_queue_feed & qf = res->qf;
+        server_task_result_ptr first_result;
+        if (qf.watch) {
+            first_result = rd.next([&]() {
+                if (req.should_stop()) {
+                    return true;
+                }
+                int pos = 0, depth = 0;
+                rd.queue_tasks.queue_position(rd.id_tasks, pos, depth);
+                // a sliced restore holds its seat and is not in line (position 0), but its client waits all the same
+                if (pos > 0 || qf.watch->phase.load(std::memory_order_acquire) == SERVER_TASK_PHASE_RESTORING) {
+                    qf.active = true;
+                    qf.pos    = pos;
+                    qf.depth  = depth + http_gate_waiting();
+                    return true;
+                }
+                return false;
+            }, 100);
+        } else {
+            first_result = rd.next(req.should_stop);
+        }
+        if (first_result == nullptr && qf.active && !req.should_stop()) {
+            res->status       = 200;
+            res->content_type = "text/event-stream";
+            res->headers["X-Llama-Queue-Position"] = std::to_string(qf.pos);
+            res->headers["X-Llama-Queue-Depth"]    = std::to_string(qf.depth);
+            res->data.clear();
+            if (qf.pos > 0) {
+                sse_comment(res->data, ": queued %d/%d\n\n", qf.pos, qf.depth);
+            }
+            if (qf.watch->phase.load(std::memory_order_acquire) == SERVER_TASK_PHASE_RESTORING) {
+                qf.done = qf.watch->done.load(std::memory_order_relaxed);
+                sse_comment(res->data, ": restoring %s %lld/%lld tokens\n\n",
+                            server_task_watch::tier_name(qf.watch->tier.load(std::memory_order_relaxed)),
+                            (long long) qf.done, (long long) qf.watch->total.load(std::memory_order_relaxed));
+            }
+            qf.t_sent_ms = ggml_time_ms();
+            SRV_DBG("[queue-pos] tasks queued at %d/%d: headers sent before the seat\n", qf.pos, qf.depth);
+        } else if (first_result == nullptr) {
             GGML_ASSERT(req.should_stop());
             return res; // connection is closed
         }
 
-        if (first_result->is_error()) {
+        if (first_result != nullptr && first_result->is_error()) {
             res->error(first_result->to_json());
             return res;
         }
 
-        GGML_ASSERT(
-            dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
-            dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
-        );
+        if (first_result != nullptr) {
+            GGML_ASSERT(
+                dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
+                dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
+            );
 
-        // next responses are streamed
-        // to be sent immediately
-        json first_result_json = first_result->to_json();
-        attach_delta_state(first_result_json, first_result.get());
-        if (first_result_json == nullptr) {
-            res->data = ""; // simply send HTTP headers and status code
-        } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
-            res->data = format_anthropic_sse(first_result_json);
-        } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-            res->data = format_oai_resp_sse(first_result_json);
-        } else {
-            res->data = format_oai_sse(first_result_json);
+            // next responses are streamed
+            // to be sent immediately
+            json first_result_json = first_result->to_json();
+            attach_delta_state(first_result_json, first_result.get());
+            if (first_result_json == nullptr) {
+                res->data = ""; // simply send HTTP headers and status code
+            } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
+                res->data = format_anthropic_sse(first_result_json);
+            } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                res->data = format_oai_resp_sse(first_result_json);
+            } else {
+                res->data = format_oai_sse(first_result_json);
+            }
+            res->status = 200;
+            res->content_type = "text/event-stream";
         }
-        res->status = 200;
-        res->content_type = "text/event-stream";
         res->set_next([res_this = res.get(), res_type, sse_ping_interval, attach_delta_state, delta_state](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
@@ -16806,8 +16922,58 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
                 server_response_reader & rd = res_this->rd;
 
+                // [queue-pos] waiting for a seat: one short receive, then whatever changed as a comment
+                server_task_result_ptr queued_result;
+                server_queue_feed & qf = res_this->qf;
+                if (qf.active) {
+                    queued_result = rd.next([]() { return true; }, 250);
+                    if (queued_result == nullptr) {
+                        if (effective_should_stop()) {
+                            return false;
+                        }
+                        const int64_t now   = ggml_time_ms();
+                        const bool    due   = now - qf.t_sent_ms >= 5000;
+                        const int     phase = qf.watch->phase.load(std::memory_order_acquire);
+                        if (phase == SERVER_TASK_PHASE_SEATED) {
+                            qf.active = false;
+                            output += ": seated\n\n";
+                            return true;
+                        }
+                        int pos = 0, depth = 0;
+                        rd.queue_tasks.queue_position(rd.id_tasks, pos, depth);
+                        depth += http_gate_waiting();
+                        const bool restoring = phase == SERVER_TASK_PHASE_RESTORING;
+                        if (pos > 0 && (pos != qf.pos || depth != qf.depth)) {
+                            qf.pos   = pos;
+                            qf.depth = depth;
+                            sse_comment(output, ": queued %d/%d\n\n", pos, depth);
+                        }
+                        if (restoring) {
+                            const int64_t done = qf.watch->done.load(std::memory_order_relaxed);
+                            if (done != qf.done || (due && output.empty())) {
+                                qf.done = done;
+                                sse_comment(output, ": restoring %s %lld/%lld tokens\n\n",
+                                            server_task_watch::tier_name(qf.watch->tier.load(std::memory_order_relaxed)),
+                                            (long long) done,
+                                            (long long) qf.watch->total.load(std::memory_order_relaxed));
+                            }
+                        }
+                        if (due && output.empty() && qf.pos > 0) {
+                            sse_comment(output, ": queued %d/%d\n\n", qf.pos, qf.depth);
+                        }
+                        if (!output.empty()) {
+                            qf.t_sent_ms = now;
+                        }
+                        return true;
+                    }
+                    qf.active = false;
+                    if (!queued_result->is_error()) {
+                        output += ": seated\n\n";
+                    }
+                }
+
                 // check if there is more data
-                if (!rd.has_next()) {
+                if (!queued_result && !rd.has_next()) {
                     switch (res_type) {
                         case TASK_RESPONSE_TYPE_NONE:
                         case TASK_RESPONSE_TYPE_OAI_RESP:
@@ -16831,7 +16997,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     int     ping_s;
                     decltype(effective_should_stop) * should_stop;
                 } ws { false, ggml_time_ms(), sse_ping_interval, &effective_should_stop };
-                auto result = rd.next([&ws]() {
+                auto result = queued_result ? std::move(queued_result) : rd.next([&ws]() {
                     if ((*ws.should_stop)()) {
                         return true; // should_stop condition met
                     } else if (ws.ping_s > 0 && ggml_time_ms() - ws.start_time > (int64_t)ws.ping_s * 1000) {
@@ -16857,7 +17023,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 // send the results
                 if (result->is_error()) {
                     json res_json = result->to_json();
-                    output = format_error(res_type, res_json);
+                    output += format_error(res_type, res_json);
                     SRV_DBG("%s", "error received during streaming, terminating stream\n");
                     return false; // terminate on error
                 } else {
@@ -16875,12 +17041,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     }
                     json res_json = result->to_json();
                     attach_delta_state(res_json, result.get());
+                    if (res_json == nullptr) {
+                        // nothing to send, as for a first result before the headers ([queue-pos]: it came after them)
+                        return true;
+                    }
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
-                        output = format_anthropic_sse(res_json);
+                        output += format_anthropic_sse(res_json);
                     } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-                        output = format_oai_resp_sse(res_json);
+                        output += format_oai_resp_sse(res_json);
                     } else {
-                        output = format_oai_sse(res_json);
+                        output += format_oai_sse(res_json);
                     }
                 }
 
@@ -16889,7 +17059,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             } catch (const std::exception & e) {
                 json error_json = format_error_response(e.what(), ERROR_TYPE_SERVER);
-                output = format_error(res_type, error_json);
+                output += format_error(res_type, error_json);
 
                 // terminate on exception
                 return false;
@@ -17115,7 +17285,7 @@ void server_routes::init_routes() {
             tmp.metrics = cached_metrics;
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = tmp.to_metrics() + server_stall_metrics();
+            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks);
             // the gauges are averaged over the window between two scrapes
             cached_metrics.reset_bucket();
             should_reset_buckets = true;
@@ -17138,7 +17308,7 @@ void server_routes::init_routes() {
             res->headers["Process-Start-Time-Unix"] = std::to_string(tmp.metrics.t_start);
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = tmp.to_metrics() + server_stall_metrics();
+            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks);
         };
 
         if (queue_tasks.is_sleeping()) {
@@ -17186,7 +17356,7 @@ void server_routes::init_routes() {
             res->headers["Process-Start-Time-Unix"] = std::to_string(res_task->metrics.t_start);
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = res_task->to_metrics() + server_stall_metrics();
+            res->data = res_task->to_metrics() + server_stall_metrics(queue_tasks);
         }
 
         return res;

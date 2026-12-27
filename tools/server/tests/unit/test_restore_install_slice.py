@@ -624,7 +624,9 @@ def test_a_cancelled_restore_releases_its_seat(tmp_path):
 
         m = server.make_request("GET", "/metrics")
         assert m.status_code == 200
-        assert re.search(r"^llamacpp:restores_dropped_total 1\b", m.body, re.M), m.body[-2000:]
+        # [queue-pos] the client went away: a cancel, not a lost restore
+        assert re.search(r"^llamacpp:restores_dropped_total 0\b", m.body, re.M), m.body[-2000:]
+        assert re.search(r"^llamacpp:restores_cancelled_total 1\b", m.body, re.M), m.body[-2000:]
         assert re.search(r"^llamacpp:stalled 0\b", m.body, re.M), m.body[-2000:]
         assert server.make_request("GET", "/health").status_code == 200
     finally:
@@ -667,6 +669,73 @@ def test_health_fails_when_waiting_work_makes_no_progress(tmp_path):
         assert re.search(r"^llamacpp:stalled 1\b", m.body, re.M), m.body[-2000:]
         age = float(re.search(r"^llamacpp:progress_age_seconds ([\d.]+)", m.body, re.M).group(1))
         assert age >= STALL_MS / 1000.0, age
+    finally:
+        server.stop()
+
+
+# --- [queue-pos] a stream whose conversation installs in slices hears about it before its first token ----
+#
+# The install holds the seat for seconds while the client sees nothing; a client that cancels on no first byte then
+# drops the restore and resends it. The headers go out at once and `: restoring` comments count the install up.
+
+def test_a_restoring_stream_gets_early_headers_and_progress(tmp_path):
+    import http.client
+    cache = cache_dir_of(tmp_path, "progress")
+    one_seat = {"n_slots": 1, "parallel_max": 1, "server_metrics": True}
+
+    server = make_server(cache, str(tmp_path / "write.log"), slice_ms=0, **one_seat)
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        rec = head + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    log_r = str(tmp_path / "read.log")
+    server = make_server(cache, log_r, slice_ms=SLICE_MS, cache_write_at_reply_end="off", **one_seat)
+    server.env["LLAMA_SERVER_TEST_INSTALL_DELAY_US"] = str(CANCEL_DELAY_US)
+    server.start()
+    try:
+        body = json.dumps({"prompt": probe, "n_predict": 8, "temperature": 0.0, "top_k": 1,
+                           "cache_prompt": True, "stream": True})
+        conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=60)
+        t0 = time.time()
+        conn.request("POST", "/completion", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        t_headers = time.time() - t0
+        lines = []
+        stamps = []
+        while True:
+            raw = resp.readline()
+            if not raw:
+                break
+            line = raw.decode().rstrip("\r\n")
+            if line:
+                lines.append(line)
+                stamps.append(time.time() - t0)
+        conn.close()
+        text = read(log_r)
+        assert "installed in" in text and re.search(r"installed in (\d+) slices", text), (
+            "precondition: the restore was not installed in slices:\n" + l2_lines(text))
+
+        first_data = next(i for i, l in enumerate(lines) if l.startswith("data:"))
+        print(f"\n[queue-pos] headers at {t_headers:.3f} s, first data at {stamps[first_data]:.3f} s:")
+        for l, t in zip(lines[:first_data + 1], stamps):
+            print(f"  {t:7.3f}  {l[:100]}")
+        assert resp.status == 200
+        assert resp.getheader("X-Llama-Queue-Position") == "0", resp.getheaders()
+        assert t_headers < stamps[first_data] - 1.0, (t_headers, stamps[first_data], lines[:6])
+
+        progress = [re.match(r"^: restoring disk (\d+)/(\d+) tokens$", l) for l in lines[:first_data]]
+        progress = [(int(m.group(1)), int(m.group(2))) for m in progress if m]
+        assert len(progress) >= 2, lines[:first_data + 1]
+        done = [d for d, _ in progress]
+        assert done == sorted(done) and done[-1] > done[0], progress
+        assert lines[first_data - 1] == ": seated", lines[:first_data + 1]
+        assert "data: null" not in lines, lines[:first_data + 2]
     finally:
         server.stop()
 

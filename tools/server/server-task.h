@@ -3,6 +3,8 @@
 #include "common.h"
 #include "llama.h"
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -181,6 +183,39 @@ struct task_result_state {
     std::vector<common_chat_msg_diff> raw_diffs; // before the tool-call filter
 };
 
+// [queue-pos] what a streaming request's HTTP thread reads while it waits for a seat. The loop writes it, the HTTP
+// thread reads it without a lock; one per request, allocated before the task is posted
+enum server_task_phase {
+    SERVER_TASK_PHASE_WAITING   = 0,
+    SERVER_TASK_PHASE_RESTORING = 1,   // its saved state is being read or installed
+    SERVER_TASK_PHASE_SEATED    = 2,
+};
+
+struct server_task_watch {
+    std::atomic<int>     phase{SERVER_TASK_PHASE_WAITING};
+    std::atomic<int>     tier{0};      // 0 none, 1 ram, 2 disk, 3 peer
+    std::atomic<int64_t> done{0};      // restore progress, tokens
+    std::atomic<int64_t> total{0};
+
+    void restoring(int t, int64_t d, int64_t n) {
+        tier.store(t, std::memory_order_relaxed);
+        total.store(n, std::memory_order_relaxed);
+        done.store(d, std::memory_order_relaxed);
+        if (phase.load(std::memory_order_relaxed) != SERVER_TASK_PHASE_SEATED) {
+            phase.store(SERVER_TASK_PHASE_RESTORING, std::memory_order_release);
+        }
+    }
+
+    static const char * tier_name(int t) {
+        switch (t) {
+            case 1:  return "ram";
+            case 2:  return "disk";
+            case 3:  return "peer";
+            default: return "none";
+        }
+    }
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -267,6 +302,9 @@ struct server_task {
 
     // [rt-trace] when the request arrived, and the salted hash of its X-Session-Id (empty: none)
     int64_t     t_arrive_us = 0;
+
+    // [queue-pos] set for a streaming request: the loop marks restore progress and the seat here
+    std::shared_ptr<server_task_watch> watch;
     std::string trace_key;
 
     // [shard] X-Cache-Owner: the base URL of the box the router says holds this conversation. A local miss lists

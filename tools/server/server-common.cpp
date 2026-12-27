@@ -164,6 +164,7 @@ json server_slot_stats::to_json() const {
         {"predicted_ms",           t_gen_ms()},
         {"predicted_per_token_ms", t_gen_per_token_ms()},
         {"predicted_per_second",   n_gen_tps()},
+        {"queued_ms",              t_queued_us / 1000.0},
     };
 
     if (n_draft_tokens > 0) {

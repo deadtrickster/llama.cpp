@@ -2007,8 +2007,12 @@ std::string server_task_result_metrics::to_metrics() {
             (double) metrics.n_spec_round_fb_grammar
         }, {
             "restores_dropped_total",
-            "Sliced restores dropped because their task went away, each releasing the seat it was filling",
+            "Sliced restores dropped because their task went away (a client's cancel is not counted), each releasing the seat it was filling",
             (double) metrics.n_restore_dropped
+        }, {
+            "restores_cancelled_total",
+            "Sliced restores ended because their client cancelled the request while it waited",
+            (double) metrics.n_restore_cancelled
         }, {
             "spec_rounds_fallback_budget_total",
             "Speculative: fallback rounds declined by a reasoning budget that is forcing",
@@ -2327,6 +2331,7 @@ static void sse_write_stats(common_json_writer & w, const server_slot_stats & st
     w.raw(",").key("predicted_ms").f64(st.t_gen_ms());
     w.raw(",").key("predicted_per_token_ms").f64(st.t_gen_per_token_ms());
     w.raw(",").key("predicted_per_second").f64(st.n_gen_tps());
+    w.raw(",").key("queued_ms").f64(st.t_queued_us / 1000.0);
     if (st.n_draft_tokens > 0) {
         w.raw(",").key("draft_n").u64(st.n_draft_tokens);
         w.raw(",").key("draft_n_accepted").u64(st.n_draft_accepted);

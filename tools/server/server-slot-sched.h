@@ -728,11 +728,14 @@ struct server_prompt_cache {
     uint64_t                                    install_seq  = 0;
     size_t                                      install_done = 0;
     uint64_t                                    install_dropped_total = 0;   // installs dropped for a gone task
+    uint64_t                                    install_cancelled_total = 0; // [queue-pos] its client cancelled it
     void stage_release(const std::shared_ptr<l2_fetch_job> & job);   // give a job's bytes back, once
     void prune_fetches();                                            // drop reads nobody can install (server thread)
     // does a deferred task still carry this read's key? The queue answers; without it a finished read is kept
     // until its record leaves the index, which a cancelled task never does
     std::function<bool(uint64_t)> task_waiting;
+    // [queue-pos] did the task that asked for this key go because its client cancelled? Not a lost restore then
+    std::function<bool(uint64_t)> task_cancelled;
     // [mover] a finished read has to bring the loop back: a deferred task waits for it, and with every seat
     // idle nothing else would run update_slots() to notice. Set by the server to post a NEXT_RESPONSE
     std::function<void()>                       fetch_wake;
@@ -741,6 +744,9 @@ struct server_prompt_cache {
     std::function<void()>                       write_wake;
 
     void mover_worker();
+    // [queue-pos] the streaming task the server is asking for right now; a read or an install started for it reports
+    // its progress there. Set and cleared by the server around one call, on the loop
+    std::shared_ptr<server_task_watch> watch_next;
     // the identity of a record, for matching a finished read against the entry that asked for it
     static uint64_t fetch_key(const server_prompt_cache_state & state);
     // start and stop the mover thread. Started once the cache is set up. The staging is plain host memory: the

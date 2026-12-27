@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <iterator>
 #include <thread>
 
@@ -542,6 +543,13 @@ void server_queue::cleanup_pending_task(int id_target) {
     auto rm_func = [id_target](const server_task & task) {
         return task.id == id_target;
     };
+    // [queue-pos] a deferred task waiting for a read or an install: the restore it leaves behind was cancelled
+    for (const auto & t : queue_tasks_deferred) {
+        if (t.id == id_target && t.fetch_key != 0) {
+            cancelled_keys[cancelled_next] = t.fetch_key;
+            cancelled_next = (cancelled_next + 1) % n_cancelled_keys;
+        }
+    }
     queue_tasks.erase(
         std::remove_if(queue_tasks.begin(),           queue_tasks.end(),           rm_func),
         queue_tasks.end());
@@ -554,6 +562,120 @@ void server_queue::cleanup_pending_task(int id_target) {
         queue_tasks_unhandled.end());
     // [pool-restore-wait] a cancelled launch must not keep the loop waking for its bound
     recompute_restore_wait_locked();
+}
+
+//
+// [queue-pos]
+//
+
+// a sliced restore's key (server_prompt_cache::install_key_bit): the task holds the seat the install fills
+static bool task_holds_seat(const server_task & t) {
+    return (t.fetch_key >> 63) != 0;
+}
+
+static bool task_waits(const server_task & t) {
+    return t.defer_seq >= 0 && !task_holds_seat(t);
+}
+
+void server_queue::queue_position(const std::unordered_set<int> & ids, int & pos, int & depth) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    int mine = -1;
+    depth = 0;
+    const auto scan = [&](const std::deque<server_task> & q) {
+        for (const auto & t : q) {
+            if (!task_waits(t)) {
+                continue;
+            }
+            depth++;
+            if (ids.count(t.id) != 0 && (mine < 0 || t.defer_seq < mine)) {
+                mine = t.defer_seq;
+            }
+        }
+    };
+    scan(queue_tasks_deferred);
+    scan(queue_tasks);
+    scan(queue_tasks_unhandled);
+    pos = 0;
+    if (mine < 0) {
+        return;
+    }
+    const auto ahead = [&](const std::deque<server_task> & q) {
+        for (const auto & t : q) {
+            if (task_waits(t) && t.defer_seq <= mine) {
+                pos++;
+            }
+        }
+    };
+    ahead(queue_tasks_deferred);
+    ahead(queue_tasks);
+    ahead(queue_tasks_unhandled);
+}
+
+int server_queue::n_waiting() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    int n = 0;
+    for (const auto * q : { &queue_tasks_deferred, &queue_tasks, &queue_tasks_unhandled }) {
+        for (const auto & t : *q) {
+            n += task_waits(t) ? 1 : 0;
+        }
+    }
+    return n;
+}
+
+const double server_queue::wait_bucket_le_s[server_queue::n_wait_buckets] = {
+    0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800,
+};
+
+void server_queue::observe_wait(int64_t us) {
+    us = std::max<int64_t>(0, us);
+    const double s = us / 1e6;
+    for (int i = 0; i < n_wait_buckets; i++) {
+        if (s <= wait_bucket_le_s[i]) {
+            wait_hist[i].fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    wait_count.fetch_add(1, std::memory_order_relaxed);
+    wait_sum_us.fetch_add(us, std::memory_order_relaxed);
+}
+
+void server_queue::wait_metrics(std::string & out, int n_gate_waiting) {
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "# HELP llamacpp:queue_depth Requests waiting for a seat: deferred, restore-waiting, at the HTTP admission gate\n"
+             "# TYPE llamacpp:queue_depth gauge\n"
+             "llamacpp:queue_depth %d\n", n_waiting() + n_gate_waiting);
+    out += buf;
+    out += "# HELP llamacpp:queue_wait_seconds Time from a request's arrival to its seat\n"
+           "# TYPE llamacpp:queue_wait_seconds histogram\n";
+    uint64_t cum = 0;
+    for (int i = 0; i < n_wait_buckets; i++) {
+        cum += wait_hist[i].load(std::memory_order_relaxed);
+        snprintf(buf, sizeof(buf), "llamacpp:queue_wait_seconds_bucket{le=\"%g\"} %llu\n",
+                 wait_bucket_le_s[i], (unsigned long long) cum);
+        out += buf;
+    }
+    // read after the buckets, so +Inf is never below one of them
+    const uint64_t n = std::max<uint64_t>(cum, wait_count.load(std::memory_order_relaxed));
+    snprintf(buf, sizeof(buf),
+             "llamacpp:queue_wait_seconds_bucket{le=\"+Inf\"} %llu\n"
+             "llamacpp:queue_wait_seconds_sum %.6f\n"
+             "llamacpp:queue_wait_seconds_count %llu\n",
+             (unsigned long long) n, wait_sum_us.load(std::memory_order_relaxed) / 1e6, (unsigned long long) n);
+    out += buf;
+}
+
+bool server_queue::fetch_cancelled(uint64_t key) {
+    if (key == 0) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    for (const uint64_t k : cancelled_keys) {
+        if (k == key) {
+            return true;
+        }
+    }
+    return false;
 }
 
 //
