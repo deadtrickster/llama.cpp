@@ -3856,7 +3856,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, gg
 }
 #endif // USE_CUDA_GRAPH
 
-// GGML_CUDA_GRAPH_STATS=<n>: how graphs of <= 8 rows ran (no graph, eager after a property change, capture, replay) and
+// GGML_CUDA_GRAPH_STATS=<n>: how graphs of <= 20 rows ran (no graph, eager after a property change, capture, replay) and
 // their host time, per widest matmul row count, printed every n such graphs
 struct ggml_cuda_graph_stats {
     int64_t every = [] {
@@ -3864,8 +3864,8 @@ struct ggml_cuda_graph_stats {
         return e != nullptr ? (int64_t) std::max(1, atoi(e)) : (int64_t) 0;
     }();
     int64_t n = 0;
-    int64_t cnt[9][4] = {};
-    int64_t us[9][4]  = {};
+    int64_t cnt[21][4] = {};
+    int64_t us[21][4]  = {};
 };
 
 static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get() {
@@ -3884,17 +3884,17 @@ static int ggml_cuda_graph_stats_rows(const ggml_cgraph * cgraph) {
     return (int) widest;
 }
 
-static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int64_t t_us) {
+static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int64_t t_us, size_t n_map, size_t n_captured) {
     auto & s = ggml_cuda_graph_stats_get();
     const int rows = ggml_cuda_graph_stats_rows(cgraph);
-    if (rows < 1 || rows > 8) {
+    if (rows < 1 || rows > 20) {
         return;
     }
     s.cnt[rows][path]++;
     s.us[rows][path] += t_us;
     if (++s.n % s.every == 0) {
         std::string line;
-        for (int r = 1; r <= 8; ++r) {
+        for (int r = 1; r <= 20; ++r) {
             const int64_t tot = s.cnt[r][0] + s.cnt[r][1] + s.cnt[r][2] + s.cnt[r][3];
             if (tot == 0) {
                 continue;
@@ -3906,7 +3906,8 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
                 line += buf;
             }
         }
-        GGML_LOG_INFO("cuda-graph-stats: %" PRId64 " graphs (count/host ms: nograph eager capture replay)%s\n", s.n, line.c_str());
+        GGML_LOG_WARN("cuda-graph-stats: %" PRId64 " graphs, map %zu (%zu captured) (count/host ms: nograph eager capture replay)%s\n",
+                s.n, n_map, n_captured, line.c_str());
         std::vector<std::pair<int64_t, std::string>> why;
         for (const auto & [k, v] : ggml_cuda_graph_change_reasons()) {
             why.emplace_back(v, k);
@@ -3916,7 +3917,7 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
         for (size_t i = 0; i < why.size() && i < 10; ++i) {
             top += " " + why[i].second + "=" + std::to_string(why[i].first);
         }
-        GGML_LOG_INFO("cuda-graph-stats: first changed node:%s\n", top.c_str());
+        GGML_LOG_WARN("cuda-graph-stats: first changed node:%s\n", top.c_str());
     }
 }
 
@@ -4021,7 +4022,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     cuda_ctx->q8_1_cache_clear();
 
     if (stats_on) {
-        ggml_cuda_graph_stats_add(cgraph, use_cuda_graph ? (cuda_graph_update_required ? 2 : 3) : stats_path, ggml_time_us() - t_stats0);
+        size_t n_captured = 0;
+#ifdef USE_CUDA_GRAPH
+        for (const auto & [k, g] : cuda_ctx->cuda_graphs) {
+            n_captured += !g->instances.empty();
+        }
+        const size_t n_map = cuda_ctx->cuda_graphs.size();
+#else
+        const size_t n_map = 0;
+#endif
+        ggml_cuda_graph_stats_add(cgraph, use_cuda_graph ? (cuda_graph_update_required ? 2 : 3) : stats_path, ggml_time_us() - t_stats0,
+                n_map, n_captured);
     }
 
     return GGML_STATUS_SUCCESS;
