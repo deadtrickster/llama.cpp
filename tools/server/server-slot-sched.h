@@ -1057,6 +1057,10 @@ struct server_prompt_cache {
     // LLAMA_SERVER_L2_WT_CHUNK_WINDOWS pins it, which is how a test asks for a walk without sizing a model to it
     int wt_chunk_windows(llama_context * ctx_tgt, llama_seq_id seq_id) const;
 
+    // [keep] name in a record being staged the checkpoint states the records of its prefix name and it does not, as
+    // metadata-only checkpoints of `prefix` (the record's own copy, never a seat's), within the record's state budget
+    void keep_prefix_ckpts(server_prompt & prefix, std::vector<uint64_t> & sizes, l2_write_job & job) const;
+
     // true when the file of an entry already on disk holds exactly `prompt`'s state, so saving it is a
     // metadata update instead of another copy. `n_written` is the seat's write-through cursor: the file is
     // trusted for the length the seat itself submitted, for nothing longer or shorter

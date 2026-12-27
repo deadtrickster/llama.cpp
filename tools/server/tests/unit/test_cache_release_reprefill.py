@@ -6,7 +6,7 @@ import pytest
 from utils import *
 
 # Returning turns that re-prefilled under load: a sequence handed over before it was on disk, a tip record staged
-# past --cache-tier-wt-stage-mib and refused by the strict arena.
+# past --cache-tier-wt-stage-mib and refused by the strict arena, a rewritten record that lost its checkpoint states.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -18,6 +18,8 @@ OTHER_SYSTEM = "Completely unrelated rules about gardening, soil, and the wateri
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
 SNOW = "Snow fell on the mountain pass and the road closed for the night before the trucks came. "
 
+DEPTHS = re.compile(r"restored \d+ checkpoint states? with the entry \((\d+) tokens\).*record depths:(.*)")
+PUNCHED = re.compile(r"punched ([0-9.]+) MiB of checkpoint states no record names")
 WAITED = re.compile(r"tokens that are not on disk yet: the task waits while they are written")
 
 # small enough that a whole conversation's rows do not fit one stage, large enough for its pieces
@@ -151,3 +153,43 @@ def test_a_tip_record_over_the_stage_cap_is_written_in_pieces(tmp_path):
         server.stop()
 
     assert out["timings"]["cache_n"] >= n_first - 64, (out["timings"], n_first)
+
+
+def test_a_record_rewritten_after_a_restore_keeps_its_checkpoint_states(tmp_path):
+    """A record with several checkpoint states is restored after a restart, reading two of them; the turn's own record
+    rewrites it. It must still name every state, or the next start punches them and the lookup skips the record."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    turns = ["Then it slept.", "The river went on.", "A boat passed by.", "The sun came up."]
+
+    server = make_server(cache_dir, str(tmp_path / "seed.log"))
+    server.start()
+    try:
+        messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX}]
+        for t in turns:
+            r = chat(server, messages)
+            messages = messages + [{"role": "assistant", "content": r["choices"][0]["message"]["content"]},
+                                   {"role": "user", "content": t}]
+        chat(server, messages)
+        chat(server, [{"role": "system", "content": OTHER_SYSTEM}, {"role": "user", "content": "Weeds? " + FOX}])
+    finally:
+        server.stop()
+
+    depths = []
+    punched = []
+    for i in range(2):
+        log = str(tmp_path / f"restart{i}.log")
+        server = make_server(cache_dir, log)
+        server.start()
+        try:
+            chat(server, messages)
+            time.sleep(0.5)
+        finally:
+            server.stop()
+        text = open(log).read()
+        depths.append(DEPTHS.findall(text))
+        punched.append(PUNCHED.findall(text))
+
+    assert depths[0] and len(depths[0][0][1].split("[n=")) - 1 >= 3, depths
+    assert depths[1] == depths[0], depths
+    assert not punched[1], punched

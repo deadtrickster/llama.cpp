@@ -3979,6 +3979,116 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     return staged;
 }
 
+// [keep] a seat restored from a record holds only the states the restore read, and a state no record names is punched
+// at the next start. So a rewrite also names the states its prefix's records name: names only, deepest first, within
+// spill_ckpt_max and spill_ckpt_bytes
+void server_prompt_cache::keep_prefix_ckpts(server_prompt & prefix, std::vector<uint64_t> & sizes, l2_write_job & job) const {
+    if (!packs_ckpt || job.ckpt_named.size() != prefix.checkpoints.size() || sizes.size() != prefix.checkpoints.size()) {
+        return;
+    }
+
+    int    n_named = 0;
+    size_t used    = 0;
+    for (const auto sz : sizes) {
+        n_named += sz != 0;
+        used    += sz;
+    }
+
+    struct kept {
+        common_prompt_checkpoint meta;
+        uint64_t                 size;
+        cache_group_id           id;
+    };
+    std::vector<kept> cand;
+
+    const size_t n = prefix.tokens.size();
+    for (const auto & st : states) {
+        if (st.dropped || st.broken || st.from_peer || st.spilled_ckpt_named.empty() || st.prompt.tokens.size() > n ||
+                !are_lora_equal(st.prompt.lora, prefix.lora) ||
+                st.prompt.tokens.get_common_prefix(prefix.tokens) != st.prompt.tokens.size()) {
+            continue;
+        }
+        for (size_t i = 0; i < st.spilled_ckpt_named.size() && i < st.spilled_checkpoints.size() &&
+                           i < st.spilled_ckpt_bytes.size(); ++i) {
+            const auto & id = st.spilled_ckpt_named[i];
+            if ((id.hash_hi == 0 && id.hash_lo == 0) || st.spilled_ckpt_bytes[i] == 0 ||
+                    st.spilled_checkpoints[i].n_tokens > (int64_t) n || !packs_ckpt->exists_or_pinned(id)) {
+                continue;
+            }
+            cand.push_back({ st.spilled_checkpoints[i], st.spilled_ckpt_bytes[i], id });
+        }
+    }
+
+    std::sort(cand.begin(), cand.end(), [](const kept & a, const kept & b) { return a.meta.n_tokens > b.meta.n_tokens; });
+
+    std::vector<kept> add;
+    for (const auto & c : cand) {
+        if (n_named >= spill_ckpt_max || used + c.size > spill_ckpt_bytes) {
+            break;
+        }
+
+        bool have = false;
+        size_t i  = 0;
+        for (const auto & ck : prefix.checkpoints) {
+            if (ck->n_tokens == c.meta.n_tokens) {
+                if (sizes[i] == 0) {
+                    // the seat's own checkpoint at this depth was not selected: the record names the stored state
+                    sizes[i]          = c.size;
+                    job.ckpt_named[i] = c.id;
+                    n_named++;
+                    used += c.size;
+                }
+                have = true;
+                break;
+            }
+            i++;
+        }
+        for (const auto & a : add) {
+            have = have || a.meta.n_tokens == c.meta.n_tokens;
+        }
+        if (have) {
+            continue;
+        }
+
+        add.push_back(c);
+        n_named++;
+        used += c.size;
+    }
+
+    if (add.empty()) {
+        return;
+    }
+
+    // a metadata-only checkpoint for each kept state, in depth order with the seat's: the header lists them in this
+    // order, and the entry keeps the names, never these objects
+    std::vector<std::shared_ptr<const common_prompt_checkpoint>> ckpts(prefix.checkpoints.begin(), prefix.checkpoints.end());
+    std::vector<uint64_t>       sz    = sizes;
+    std::vector<cache_group_id> named = job.ckpt_named;
+
+    for (const auto & a : add) {
+        auto m = std::make_shared<common_prompt_checkpoint>();
+        m->n_tokens = a.meta.n_tokens;
+        m->id_task  = a.meta.id_task;
+        m->pos_min  = a.meta.pos_min;
+        m->pos_max  = a.meta.pos_max;
+
+        size_t at = 0;
+        while (at < ckpts.size() && ckpts[at]->n_tokens < a.meta.n_tokens) {
+            at++;
+        }
+        ckpts.insert(ckpts.begin() + at, std::move(m));
+        sz.insert(sz.begin() + at, a.size);
+        named.insert(named.begin() + at, a.id);
+    }
+
+    prefix.checkpoints.assign(ckpts.begin(), ckpts.end());
+    sizes          = std::move(sz);
+    job.ckpt_named = std::move(named);
+    job.n_ckpt_states += add.size();
+
+    SRV_INF(" - L2: the record keeps %zu checkpoint state(s) an earlier record of its prefix names\n", add.size());
+}
+
 // stage the state of a live sequence at `n_tokens` prompt tokens and queue it to the disk tier while the request
 // is still running. unlike a spill the seat keeps its KV, so the job holds a copy and the entry this creates is
 // only the index entry that names the file. 0 = skipped: the caller leaves its cursor where it is
@@ -4027,7 +4137,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     const std::string forward    = peer_whole ? forward_of(prompt) : std::string();
     cache_pack_store * ckpt_dedup = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? peer_store(true) : nullptr);
 
-    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_dedup,
+    auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_dedup,
                                                    ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                    ckpt_interval_names);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
@@ -4057,6 +4167,9 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
 
     job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
                                               job->version >= L2_SPILL_VERSION_NAMED ? ckpt_dedup : nullptr, *job);
+    if (forward.empty() && job->version >= L2_SPILL_VERSION_NAMED) {
+        keep_prefix_ckpts(prefix, ckpt_bytes, *job);
+    }
 
     {
         server_prompt_cache_state hdr_state;
@@ -4433,7 +4546,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const bool ckpt_gate = ckpt_tokens > 0 && packs_ckpt != nullptr;
     const int  ckpt_from = ckpt_gate ? std::max(recorded_ckpt, stored_ckpt_depth(prefix)) : recorded_ckpt;
     cache_pack_store * ckpt_store = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? fwd_ckpt : nullptr);
-    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_store,
+    auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_store,
                                                   ckpt_tokens, ckpt_from, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
 
@@ -4547,6 +4660,9 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         wt_prof::lap lp(prof, prof.ckpt);
         job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
                                                   version >= L2_SPILL_VERSION_NAMED ? (forward.empty() ? packs_ckpt.get() : fwd_ckpt) : nullptr, *job);
+        if (forward.empty() && version >= L2_SPILL_VERSION_NAMED) {
+            keep_prefix_ckpts(prefix, ckpt_bytes, *job);
+        }
     } else {
         job->groups_only = true;
         job->seq         = seq_id;
