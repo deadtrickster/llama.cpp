@@ -228,3 +228,41 @@ def test_a_crumb_freed_conversation_is_room_for_the_prefill_that_asked(tmp_path)
     assert not failed, "a prefill was failed beside the cells freed for it:\n" + "\n".join(failed)
     assert res.get("alive"), "the server died:\n" + "\n".join(lines[-60:])
     _all_answered(res)
+
+
+SLOT_TASK = re.compile(r" id +(\d+) \| task +(-?\d+) \| ")
+ADMIT_WHY = ("- a prefill chunk", "- a generation's next step")
+
+
+def _moves_without_another_runner(lines: list[str]) -> list[str]:
+    # a batch admission's move whose victim was the only slot processing: the asker moved itself
+    running: dict[int, int] = {}
+    bad = []
+    for l in lines:
+        m = SLOT_TASK.search(l)
+        if not m:
+            continue
+        slot, task = int(m.group(1)), int(m.group(2))
+        if "processing task" in l or "| resumed" in l:
+            running[slot] = task
+        elif "stop processing" in l or "| parked at" in l or "| suspended after" in l:
+            running.pop(slot, None)
+        elif "KV pool full: parking" in l or "KV pool full: suspending" in l:
+            if l.rstrip().endswith(ADMIT_WHY) and not any(s != slot for s in running):
+                bad.append(l)
+    return bad
+
+
+# [pool-admit] P generates beside A2's sliced install and meets the wall. Moving P frees nothing P can use: it
+# resumes into the same wall, and while the install held the cells it was moved again every ~2 s. P waits instead,
+# and is moved only for another slot that can run
+def test_a_slot_is_never_moved_for_its_own_cells(tmp_path):
+    res, text, lines = _scenario(tmp_path, SELFTEST_WIDE)
+    assert res["caught"], "P was never caught mid-prefill"
+    assert re.search(r"stays at \d+ cells: .*\(a generation's next step\)", text), \
+        "no generation met the wall: nothing was tested"
+
+    selfish = _moves_without_another_runner(lines)
+    assert not selfish, "a slot was moved for its own cells:\n" + "\n".join(selfish)
+    assert res.get("alive"), "the server died:\n" + "\n".join(lines[-60:])
+    _all_answered(res)
