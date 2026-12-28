@@ -62,6 +62,9 @@ struct cache_vfs_counters {
     std::atomic<uint64_t> served_raw{0};
     std::atomic<uint64_t> served_wire{0};
     std::atomic<uint64_t> us_z{0};
+    // [peer-retry] connections asked again after a failure, and ranges that went on from the bytes already in
+    std::atomic<uint64_t> retries{0};
+    std::atomic<uint64_t> resumed{0};
 };
 
 cache_vfs_counters & cache_vfs_stats();
