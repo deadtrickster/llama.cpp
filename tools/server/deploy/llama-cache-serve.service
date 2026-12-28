@@ -12,7 +12,7 @@ ExecStart=/home/dead/darwin-fork/deploy/llama-cache-serve \
 	--dir /home/dead/darwin-fork/kvcache \
 	--listen 10.99.13.1:18099 \
 	--listen 10.99.12.1:18099 \
-	--forward http://127.0.0.1:18100 \
+	--forward http://127.0.0.1:18098 \
 	--zstd
 Restart=always
 RestartSec=2

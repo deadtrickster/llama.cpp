@@ -35,7 +35,7 @@ in-process endpoint has, from the same `cache_vfs_server` code. Nothing is opene
 | `--dir DIR` | one of the server's own cache directories, **in the server's order**: `d0` is the first, and a record's directory index is part of the name a peer indexes. Repeatable. |
 | `--listen HOST:PORT` | the address to serve on. Repeatable. |
 | `--key KEY` | serve only this model key's records and packs. Repeatable; absent, every tier name is served (the reader opens only the key it reads). |
-| `--forward URL` | the llama-server that owns the store, e.g. `http://127.0.0.1:18100`. Its two write routes are proxied there. |
+| `--forward URL` | the llama-server that owns the store, e.g. `http://127.0.0.1:18098`. Its two write routes are proxied there. |
 | `--zstd` | answer the compressed fetch (`--cache-tier-wire-zstd`). |
 
 The directories must be listed the way the server pools them: `--slot-save-path` first, then each
@@ -46,8 +46,10 @@ The directories must be listed the way the server pools them: `--slot-save-path`
 The sidecar takes the addresses llama-server had; llama-server keeps a listener on loopback for the writes.
 
 - sidecar: `--listen 10.99.13.1:18099 --listen 10.99.12.1:18099` (lu1's values; the launcher's two `--cache-serve`
-  addresses on the other box), `--forward http://127.0.0.1:18100`.
-- llama-server: `--cache-serve 127.0.0.1:18100 --cache-serve-ingest --cache-serve-advertise http://10.99.13.1:18099`.
+  addresses on the other box), `--forward http://127.0.0.1:18098`.
+- llama-server: `--cache-serve 127.0.0.1:18098 --cache-serve-ingest --cache-serve-advertise http://10.99.13.1:18099`.
+
+The loopback port is 18098 and not 18100: 18100 belongs to the `cache-relay-*` units on these boxes.
 
 `--cache-peer-url`, `--cache-peer-alt` and the router's `[pool.shard.peer_urls]` are **unchanged**: they name
 `10.99.x.y:18099`, which is now the sidecar. `--cache-serve-advertise` is what keeps `X-Cache-Owner-Now` naming
@@ -62,7 +64,7 @@ In `darwin-fork-server`, the `DARWIN_SHARD` block: replace
 with
 
 ```
---cache-serve 127.0.0.1:18100 --cache-serve-advertise http://10.99.13.1:18099
+--cache-serve 127.0.0.1:18098 --cache-serve-advertise http://10.99.13.1:18099
 ```
 
 and leave `--cache-serve-ingest`, `--cache-peer-forward`, `--cache-peer-fallback`, `--cache-peer-url`,
