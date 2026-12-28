@@ -364,7 +364,8 @@ def _mk_priced(log_path: str, cache_dir: str, paced: bool) -> ServerProcess:
     sp.cache_group_tokens = 32
     sp.cache_record_shape = "grouped"
     sp.extra_args = ["--cache-tier-tip-records"]
-    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1"}
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1",
+              "LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS": "0"}
     if paced:
         sp.env["LLAMA_SERVER_TEST_STEP_DELAY_US"] = "20000"
     return sp

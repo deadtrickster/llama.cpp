@@ -63,7 +63,8 @@ def _mk(log_path: str, delay_us: int, slice_ms: int) -> ServerProcess:
     sp.env = {"CUDA_VISIBLE_DEVICES": "",
               "LLAMA_SERVER_TEST_INSTALL_DELAY_US": str(delay_us),
               "LLAMA_ARG_RESTORE_INSTALL_SLICE_MS": str(slice_ms),
-              "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1"}
+              "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1",
+              "LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS": "0"}
     sp.log_path = log_path
     return sp
 
@@ -186,7 +187,8 @@ def _mk_draft(log_path: str, delay_us: int, slice_ms: int) -> ServerProcess:
     sp.env = {"CUDA_VISIBLE_DEVICES": "",
               "LLAMA_SERVER_TEST_INSTALL_DELAY_US": str(delay_us),
               "LLAMA_ARG_RESTORE_INSTALL_SLICE_MS": str(slice_ms),
-              "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1"}
+              "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1",
+              "LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS": "0"}
     sp.log_path = log_path
     return sp
 
@@ -253,7 +255,8 @@ def test_a_cut_restore_keeps_drafting_at_the_full_prefill_arms_rate(tmp_path):
 # that no event touches must still reach it: the stall is a deadline on the loop's pass count, not a count kept by
 # relaunches that never come. Here C and D generate and hold the cells, nothing is released and no cells free, and
 # B's restore waits on a bound priced at the prefill of its record, a few hundred ms here, while C's passes are
-# paced at 30 ms. B must leave the wait at its stall bound of one pass, long before its price.
+# paced at 30 ms. The stall exit would switch B to a prefill that has no room either (C and D hold the cells), so
+# under the cache ladder B keeps waiting and restores once they free.
 STALL_PASSES = 1
 STALL = re.compile(r"restore wait timed out after (\d+) ms")
 PRICED = re.compile(r"deferring the launch for up to (\d+) ms - the priced bound")
@@ -285,7 +288,7 @@ def test_a_priced_cell_wait_no_event_touches_ends_at_its_stall_bound(tmp_path):
         sp.n_threads = 4
         sp.debug = True
         sp.slot_save_path = cache
-        sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1",
+        sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1", "LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS": "0",
                   "LLAMA_SERVER_TEST_RESTORE_STALL_PASSES": str(STALL_PASSES)}
         if paced:
             sp.env["LLAMA_SERVER_TEST_STEP_DELAY_US"] = "30000"
@@ -327,11 +330,11 @@ def test_a_priced_cell_wait_no_event_touches_ends_at_its_stall_bound(tmp_path):
     assert m is not None, "precondition: B's restore never waited on a priced bound:\n" + text[-3000:]
     bound_ms = int(m.group(1))
     assert bound_ms >= 150, f"precondition: the priced bound is {bound_ms} ms, too short to tell a stall from it"
-    assert "__TEST_TAG_POOL_RESTORE_STALL_EXIT__" in text, (
-        "B's wait did not end at its stall bound: nothing relaunched it before its price\n" +
+    # [ladder] the stall exit switches to a prefill that needs the same cells, and here C and D hold them: a full
+    # pool is not a reason to step down, so B keeps waiting and restores once the cells free
+    assert "__TEST_TAG_POOL_RESTORE_STALL_EXIT__" not in text, (
+        "B's wait stalled out into a prefill that had no room\n" +
         "\n".join(l for l in text.splitlines() if "restore" in l)[-3000:])
-    waited = [int(x) for x in STALL.findall(text)]
-    assert waited and waited[0] < bound_ms / 2, f"B waited {waited} ms against a {bound_ms} ms price"
     assert b["content"] == ref["content"], f"{b['content']!r} vs {ref['content']!r}"
 
 
@@ -375,6 +378,7 @@ def _held_arm(tmp_path, cache: str, texts: list, flag: bool) -> tuple:
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     if flag:
         sp.env["LLAMA_SERVER_RESTORE_PRICED_EXIT"] = "1"
+        sp.env["LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS"] = "0"
     sp.log_path = log
     sp.start()
     try:
