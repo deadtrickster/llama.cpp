@@ -116,8 +116,9 @@ def seat_holder(name: str) -> Stream:
     return s
 
 
-def queued_stream(name: str, query_since_ms: int | None = None, n_predict: int = 16) -> Stream:
-    s = Stream(name, n_predict, query_since_ms).start()
+def queued_stream(name: str, query_since_ms: int | None = None) -> Stream:
+    # once seated it holds the seat like the first holder: the test moves the queue by closing streams
+    s = Stream(name, HOLD_N, query_since_ms).start()
     assert s.got_headers.wait(HEADERS_S), f"{name}: no headers in {HEADERS_S} s while queued"
     assert s.status == 200, s.status
     return s
@@ -147,8 +148,11 @@ def test_queue_since_oldest_is_admitted_first():
     wait_for(b.seated, 15, "B to be seated after R")
     assert not c.seated() and not d.seated(), (c.lines[:4], d.lines[:4])
     b.close()
-    assert c.done.wait(60), "C did not finish"
-    assert d.done.wait(60), "D did not finish"
+    wait_for(c.seated, 15, "C to be seated after B")
+    assert not d.seated(), d.lines[:4]
+    c.close()
+    wait_for(d.seated, 15, "D to be seated after C")
+    d.close()
 
 
 def test_queue_since_future_or_too_old_is_ignored():
@@ -169,7 +173,8 @@ def test_queue_since_future_or_too_old_is_ignored():
     wait_for(f.seated, 15, "F to be seated second")
     assert not t.seated(), t.lines[:4]
     f.close()
-    assert t.done.wait(60), "T did not finish"
+    wait_for(t.seated, 15, "T to be seated third")
+    t.close()
 
 
 def test_queue_since_does_not_jump_an_earlier_arrival():
@@ -187,4 +192,5 @@ def test_queue_since_does_not_jump_an_earlier_arrival():
     wait_for(b.seated, 15, "B to be seated first")
     assert not r.seated(), r.lines[:4]
     b.close()
-    assert r.done.wait(60), "R did not finish"
+    wait_for(r.seated, 15, "R to be seated after B")
+    r.close()
