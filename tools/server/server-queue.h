@@ -26,6 +26,7 @@ private:
     bool sleeping = false;
     bool req_stop_sleeping = false;
     bool next_response = false; // a NEXT_RESPONSE without its task object, see post_next_response()
+    std::atomic<bool> wake_requested{false}; // [media-store] see wake()
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
     bool shutting_down = false; // set once, before the cache is flushed on the way out
@@ -63,6 +64,19 @@ public:
     // what posting a SERVER_TASK_TYPE_NEXT_RESPONSE does (one more pass of the loop, the idle timer reset), as a
     // flag: no task is built, and a yield's worker does not decline and re-queue it
     void post_next_response();
+
+    // [media-store] go round the loop once, without a task: room the loop waits for has come free. Takes no lock, so
+    // it may run from a reference dropped under the queue's lock; a wake lost to the race is the loop's 1 s poll
+    void wake();
+
+    // [media-store] every deferred task, under the queue's lock; `fn` must not call back into the queue
+    template <typename F>
+    void visit_deferred(F && fn) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        for (const auto & t : queue_tasks_deferred) {
+            fn(t);
+        }
+    }
 
     int post(server_task && task, bool front = false);
 

@@ -459,7 +459,7 @@ struct server_task {
         copy.id_parent = id_parent;
         copy.params    = params;
         copy.type      = type;
-        copy.tokens    = tokens.clone();
+        copy.tokens    = tokens.clone(/* with_data */ true);
         copy.id_slot   = -1; // child tasks cannot specify slot
 
         // use different sampling seed for each child

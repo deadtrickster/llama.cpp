@@ -765,6 +765,8 @@ struct common_params {
     int32_t http_admit          = -1;    // [admit] large POSTs parsed at once; -1 = the seats + 4, 0 = no gate
     int32_t http_admit_mib      = 256;   // [admit] raw bytes of the admitted requests at once
     int32_t http_wait_mib       = 512;   // [admit] raw bytes the waiting requests may hold; over it a 503
+    int32_t media_store_chunks  = 64;    // [media-store] decoded media chunks held at once; 0 = no store, no cap
+    int32_t media_store_mib     = 0;     // [media-store] byte cap; 0 = the chunks times the largest chunk the projector makes
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task

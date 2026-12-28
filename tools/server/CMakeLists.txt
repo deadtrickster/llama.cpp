@@ -12,6 +12,8 @@ add_library(${TARGET} STATIC
     server-queue.cpp
     server-queue.h
     server-common.cpp
+    server-media.cpp
+    server-media.h
     server-delta.cpp
     server-delta.h
     server-common.h

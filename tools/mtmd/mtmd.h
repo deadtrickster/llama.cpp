@@ -282,6 +282,16 @@ MTMD_API void               mtmd_input_chunk_free(mtmd_input_chunk * chunk);
 // similar to mtmd_input_chunk_copy, but returns a placeholder chunk
 MTMD_API mtmd_input_chunk * mtmd_input_chunk_get_placeholder(const mtmd_input_chunk * chunk);
 
+// moves the chunk at idx out of the list, nothing is copied; an empty text chunk is left in its place
+MTMD_API mtmd_input_chunk * mtmd_input_chunks_take(mtmd_input_chunks * chunks, size_t idx);
+// true if the chunk holds no image/audio data (it cannot be encoded)
+MTMD_API bool               mtmd_input_chunk_is_placeholder(const mtmd_input_chunk * chunk);
+// bytes of preprocessed data the chunk holds; for an image, the bytes it holds once filled (placeholders included)
+MTMD_API size_t             mtmd_input_chunk_get_payload_bytes(const mtmd_input_chunk * chunk);
+// a new image chunk with the metadata of `meta` and the data of `src`, moved out of `src`
+// returns nullptr if the two do not have the same id and entry sizes
+MTMD_API mtmd_input_chunk * mtmd_input_chunk_graft(const mtmd_input_chunk * meta, mtmd_input_chunk * src);
+
 // save/load an input chunk to/from a buffer (useful for KV save/load)
 // important: only chunk's metadata will be saved, the actual image/audio data will not be saved
 // the loaded chunk will always be a placeholder, cannot be used for mtmd_encode() or mtmd_batch_encode()

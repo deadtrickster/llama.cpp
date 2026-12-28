@@ -569,6 +569,37 @@ static std::string server_stall_metrics(server_queue & queue_tasks) {
     size_t b_in = 0, b_wait = 0;
     server_http_admit_stats(n_in, b_in, n_wait, b_wait);
     queue_tasks.wait_metrics(out, n_wait);
+    uint64_t n_copies = 0, b_copies = 0;
+    server_media_copy_stats(n_copies, b_copies);
+    if (server_media_enabled()) {
+        const server_media_stats ms = server_media_get_stats();
+        const struct { const char * name; const char * help; const char * type; unsigned long long v; } rows[] = {
+            { "media_store_cap_bytes",      "Byte cap of the media store",                                 "gauge",   ms.cap },
+            { "media_store_bytes",          "Decoded media and files held in the store",                   "gauge",   ms.bytes },
+            { "media_store_reserved_bytes", "Bytes reserved for decodes in flight",                        "gauge",   ms.reserved },
+            { "media_store_peak_bytes",     "The most held plus reserved at once",                         "gauge",   ms.peak },
+            { "media_store_entries",        "Store entries in use or reserved",                            "gauge",   ms.n_used },
+            { "media_store_hits_total",     "Chunks found in the store instead of decoded",                "counter", ms.hits },
+            { "media_store_decodes_total",  "Media files decoded into the store",                          "counter", ms.decodes },
+            { "media_store_waits_total",    "Requests that waited for room",                               "counter", ms.waits },
+            { "media_store_wait_ms_total",  "Time requests waited for room",                               "counter", ms.wait_ms },
+            { "media_store_not_now_total",  "Prefill steps that found no room and waited",                 "counter", ms.not_now },
+            { "media_store_lazy_total",     "Prompts sent on without their data, decoded at prefill",      "counter", ms.lazy },
+            { "media_store_dropped_total",  "Chunk data let go by a prompt once in the KV",                "counter", ms.dropped },
+        };
+        for (const auto & r : rows) {
+            out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\nllamacpp:%s %llu\n",
+                                 r.name, r.help, r.name, r.type, r.name, r.v);
+        }
+    }
+    out += string_format(
+        "# HELP llamacpp:media_chunk_copies_total Media chunks deep-copied by prompts\n"
+        "# TYPE llamacpp:media_chunk_copies_total counter\n"
+        "llamacpp:media_chunk_copies_total %llu\n"
+        "# HELP llamacpp:media_chunk_copy_bytes_total Image/audio bytes those copies carried\n"
+        "# TYPE llamacpp:media_chunk_copy_bytes_total counter\n"
+        "llamacpp:media_chunk_copy_bytes_total %llu\n",
+        (unsigned long long) n_copies, (unsigned long long) b_copies);
     return out;
 }
 static thread_local int g_actx_task   = -1;
@@ -1596,6 +1627,10 @@ struct server_slot {
 
         task_prev = std::move(task);
         task.reset();
+        // [media-store] kept for debugging only: it holds no media in the store
+        if (task_prev) {
+            task_prev->tokens.release_media();
+        }
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
@@ -2474,6 +2509,11 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
+    // [media-store] the batch keeps the chunks it encoded alive: the prompt lets go of a chunk's data once it is in
+    // the KV, and a pending decode still reads the chunk through the batch
+    std::vector<server_media_chunk> keep;
+    keep.push_back(chunk.full ? chunk.full : chunk.meta);
+
     mtmd::batch_ptr mbatch(mtmd_batch_init(mctx));
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
@@ -2483,13 +2523,14 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     size_t idx_cur = idx;
     while (res == 0) {
         auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx_cur);
-        if (next_chunk == nullptr) {
+        if (next_chunk == nullptr || !next_chunk->has_data()) {
             break;
         }
         res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
         if (res == 0) {
             n_added++;
             idx_cur = next_idx;
+            keep.push_back(next_chunk->full);
         }
         SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
         // if res != 0, batch is full or chunk is not compatible -> this loop breaks
@@ -2505,7 +2546,8 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
         return -1;
     }
 
-    cache = { std::move(mbatch), idx, idx_cur };
+    cache = { std::shared_ptr<mtmd_batch>(mbatch.release(), [keep = std::move(keep)](mtmd_batch * b) { mtmd_batch_free(b); }),
+              idx, idx_cur };
     return 0;
 }
 
@@ -3703,6 +3745,19 @@ private:
             if (params_base.ctx_shift) {
                 params_base.ctx_shift = false;
                 SRV_WRN("%s\n", "ctx_shift is not supported by multimodal, it will be disabled");
+            }
+
+            // [media-store] sized once from constants: the chunk count and the largest chunk this projector makes
+            if (!is_resume && params_base.media_store_chunks > 0) {
+                const size_t   max_chunk = server_media_probe_max_chunk(mctx);
+                const uint32_t n_chunks  = (uint32_t) params_base.media_store_chunks;
+                // at least 4 MiB a chunk: a small projector still decodes a screenshot-sized file
+                const size_t   cap = params_base.media_store_mib > 0 ? (size_t) params_base.media_store_mib << 20
+                                   : (size_t) n_chunks * std::max<size_t>(max_chunk, 4u << 20);
+                // entries for the chunks, the files they are decoded from and a margin
+                server_media_init(4 * n_chunks + 64, cap);
+                SRV_INF("[media-store] %.1f MiB for decoded media (%u chunks, the largest %.1f MiB), %u entries\n",
+                        cap / (1024.0 * 1024.0), n_chunks, max_chunk / (1024.0 * 1024.0), 4 * n_chunks + 64);
             }
         }
 
@@ -8077,6 +8132,56 @@ private:
             return false;
         }
         return pool_move_victim(*victim, /*parking*/ true, n_more, why);
+    }
+
+    // [media-store] set while a seated prompt waits for room in the media store: a reference that drops wakes the loop
+    std::atomic<bool> media_waiting{false};
+
+    // [media-store] the data of the chunk at idx of the slot's prompt: 1 ready, 0 not now (the slot waits for
+    // references to drop), -1 failed (the slot was released with an error)
+    int media_ensure(server_slot & slot, size_t idx) {
+        const server_tokens & tokens = slot.task->tokens;
+        if (tokens.find_chunk(idx).has_data()) {
+            return 1;
+        }
+        server_media_status st = SERVER_MEDIA_OK;
+        std::string err;
+        const auto run = [&]() {
+            try {
+                st = tokens.ensure_data(mctx, idx);
+            } catch (const std::exception & e) {
+                err = e.what();
+            }
+        };
+        // a decode on the worker thread, so the queue still answers metrics, as an encode does
+        if (queue_tasks.in_yield()) {
+            run();
+        } else {
+            queue_tasks.yield_to_queue(run);
+        }
+        if (!err.empty()) {
+            SLT_ERR(slot, "[media-store] %s\n", err.c_str());
+            send_error(slot, "failed to process mtmd chunk: " + err, ERROR_TYPE_SERVER);
+            slot.release();
+            return -1;
+        }
+        if (st == SERVER_MEDIA_NOT_NOW) {
+            media_waiting = true;
+            // the prompts that wait for a seat give their data back: a seated prompt goes first, and they decode
+            // theirs again once seated
+            size_t n = 0;
+            queue_tasks.visit_deferred([&](const server_task & t) {
+                n += t.tokens.drop_data_below(SIZE_MAX);
+            });
+            for (auto & sq : seqs) {
+                if (sq.slot == nullptr && sq.task) {
+                    n += sq.task->tokens.drop_data_below(SIZE_MAX);
+                }
+            }
+            SLT_DBG(slot, "[media-store] no room for the data of chunk %zu now, %zu waiting prompt(s) let go of theirs\n", idx, n);
+            return 0;
+        }
+        return 1;
     }
 
     // [scheduler] may `slot` put `n_need` more tokens in the batch this tick? Every token in the batch needs a
@@ -15803,6 +15908,13 @@ private:
 
                     bool has_mtmd = false;
 
+                    // [media-store] the chunks below the prompt's cached prefix are in the KV: their data goes.
+                    // LLAMA_SERVER_MEDIA_DROP_TEST: all of it goes, as after a lost state, and is decoded again
+                    if (input_tokens.has_media()) {
+                        static const bool drop_test = getenv("LLAMA_SERVER_MEDIA_DROP_TEST") != nullptr;
+                        input_tokens.drop_data_below(drop_test ? SIZE_MAX : (size_t) slot.prompt.n_tokens());
+                    }
+
                     // check if we should process the mtmd chunk
                     while (true) {
                         auto cur_token_idx = slot.prompt.n_tokens();
@@ -15818,6 +15930,17 @@ private:
                         const size_t n_chunk_tokens = mtmd_input_chunk_get_n_tokens(input_tokens.find_chunk(cur_token_idx).get());
                         if (!pool_admit(slot, (int32_t) n_chunk_tokens, "an image chunk")) {
                             return;
+                        }
+
+                        // [media-store] the chunk's data, decoded again from its file if it was let go
+                        if (!slot.mbatch.contains(cur_token_idx)) {
+                            const int mst = media_ensure(slot, cur_token_idx);
+                            if (mst < 0) {
+                                return; // the slot is done, skip it entirely
+                            }
+                            if (mst == 0) {
+                                return; // no room in the media store now: this slot waits for references to drop
+                            }
                         }
 
                         // process the mtmd chunk
@@ -15847,7 +15970,8 @@ private:
                         {
                             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
                             // the chunk is already in the KV cache at this point, so we don't need to keep its data around
-                            slot.prompt.tokens.push_back_placeholder(chunk.get());
+                            slot.prompt.tokens.push_back_placeholder(chunk);
+                            input_tokens.drop_data_below((size_t) slot.prompt.n_tokens());
                         }
 
                         has_mtmd = true;
@@ -16666,6 +16790,19 @@ private:
             return false;
         }
 
+        // [media-store] the data of every chunk left, before anything goes in the batch
+        input_tokens.drop_data_below((size_t) slot.prompt.n_tokens());
+        for (size_t idx = slot.prompt.n_tokens(); idx < (size_t) slot.task->n_tokens(); idx++) {
+            if (input_tokens[idx] != LLAMA_TOKEN_NULL || slot.mbatch.contains(idx)) {
+                continue;
+            }
+            const int mst = media_ensure(slot, idx);
+            if (mst <= 0) {
+                return false;
+            }
+            idx += mtmd_input_chunk_get_n_tokens(input_tokens.find_chunk(idx).get()) - 1;
+        }
+
         while (slot.prompt.n_tokens() < slot.task->n_tokens()) {
             const auto cur_token_idx = slot.prompt.n_tokens();
             const llama_token cur_tok = input_tokens[cur_token_idx];
@@ -16708,8 +16845,11 @@ private:
                 }
             }
 
-            slot.prompt.tokens.push_back_placeholder(chunk.get());
+            slot.prompt.tokens.push_back_placeholder(chunk);
         }
+
+        // [media-store] in the batch: the batch holds the chunks until it is decoded
+        input_tokens.drop_data_below((size_t) slot.prompt.n_tokens());
 
         return true;
     }
@@ -17228,6 +17368,12 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+
+                // [media-store] the prompt is in the KV and decoded: the embeddings and the chunks' data go
+                if (slot.task->tokens.has_media()) {
+                    slot.mbatch = {};
+                    slot.task->tokens.drop_data_below(SIZE_MAX);
+                }
 
                 // [delta] max_tokens 0 is a prefill-only turn: the prompt is in the cache and nothing is sampled
                 if (params_base.delta_turns && slot.n_predict_max == 0) {
@@ -17955,7 +18101,15 @@ void server_context::start_loop() {
     if (params.cache_tip_records) {
         periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->tip_idle_due() || periodic_wake(); };
     }
+    // [media-store] a seated prompt waits for room in the media store: a reference that drops wakes the loop
+    server_media_set_wake([impl = impl.get()]() {
+        if (impl->media_waiting.load()) {
+            impl->queue_tasks.wake();
+        }
+    });
+    periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->media_waiting.exchange(false) || periodic_wake(); };
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure, periodic_wake);
+    server_media_set_wake(nullptr);
 }
 
 void server_context::begin_shutdown() {
