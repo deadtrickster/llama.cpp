@@ -6,12 +6,9 @@ import time
 import pytest
 from utils import *
 
-# [io-wait] LLAMA_SERVER_IO_WAIT_SKIP looks up the record a task would restore when the task is seen, so a read can
-# start before the task holds a seat. That lookup walks every cache entry over the prompt's common prefix. Asked on
-# every launch of a waiting task, a wait woken by a seat release, a write landing or a freed cell paid it again for a
-# record it had already looked up, and the cost of one event grew with the waiters. Here waiters are refused for pool
-# cells while a seat decodes, then the seat is released and every waiter is launched again. The lookup is asked once
-# per task, on first sight, and no pass of the decode loop makes one while the waiters only wait.
+# [io-wait] LLAMA_SERVER_IO_WAIT_SKIP looks a task's record up when the task is seen: an LCP walk over the cache.
+# Waiters are refused for cells while a seat decodes, then relaunched by its release. No decode pass may look a record
+# up, and each task is looked up once, whatever the number of waiters.
 
 MODEL = os.environ.get("RESTORE_EQ_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
