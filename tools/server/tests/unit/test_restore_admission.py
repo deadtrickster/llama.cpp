@@ -354,6 +354,7 @@ def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path)
     cache_dir = str(tmp_path)
     sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=PRICED_CAP_MS)
     sp.slot_save_path = cache_dir
+    sp.n_predict = None            # the preset's -n 64 caps every request, B's long turn included
     sp.env["LLAMA_SERVER_RESTORE_PRICED_EXIT"] = "1"
     sp.start()
     try:
@@ -363,32 +364,32 @@ def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path)
         reply_a = r1["content"]
 
         prompt_b = _prompt_of(sp, SENT_B, N_B)
-        res: dict = {}
 
         def b_turn():
-            res["b"] = _gen(sp, prompt_b, PRICED_B_REPLY)
+            try:
+                _gen(sp, prompt_b, PRICED_B_REPLY)
+            except Exception:
+                pass    # the server is stopped out from under it at the end of the case
 
         tw, caught, state = _watch(sp, _b_is_generating, "the blocker never arrived")
-        tb = threading.Thread(target=b_turn)
+        tb = threading.Thread(target=b_turn, daemon=True)
         tb.start()
         assert caught.wait(30), (
             f"{state.get('missed', 'the blocker never arrived')}, "
             f"last slots (id, proc, prompt, processed, decoded): {state.get('seen')}")
 
         # A's turn comes back while B holds the pool: the launch waits for the cells it needs
-        out: dict = {}
-
         def a_turn():
-            out["r2"] = _gen(sp, prompt_a + reply_a + " And what happened next? ", 8)
+            try:
+                _gen(sp, prompt_a + reply_a + " And what happened next? ", 8)
+            except Exception:
+                pass
 
-        ta = threading.Thread(target=a_turn)
+        ta = threading.Thread(target=a_turn, daemon=True)
         ta.start()
         deadline = time.time() + 120
-        while time.time() < deadline and "r2" not in out:
-            if "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" in _log(sp.log_path):
-                break
+        while time.time() < deadline and "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in _log(sp.log_path):
             time.sleep(0.05)
-        ta.join(timeout=120)
         _assert_wall(sp)
         text = _log(sp.log_path)
 

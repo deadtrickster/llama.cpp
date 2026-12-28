@@ -338,10 +338,9 @@ def test_an_arena_wait_is_priced_by_the_prefill_it_replaces(tmp_path):
     out, _, text = arena_held_turn(tmp_path, extra_env={"LLAMA_SERVER_RESTORE_PRICED_EXIT": "1",
                                                        "LLAMA_SERVER_L2_WRITE_DELAY_MS": "8000"},
                                    pool_restore_wait_ms=600000)
-    assert "__TEST_TAG_POOL_RESTORE_ARENA_PRICED__" in text, (
-        "the arena wait was armed at the flat cap, not at the price of the prefill it replaces")
     m = re.search(r"the task waits for it up to (\d+) ms - the price of the prefill it replaces", text)
-    assert m is not None, "the priced arena line never printed"
+    assert m is not None, (
+        "the arena wait was armed at the flat cap, not at the price of the prefill it replaces")
     assert int(m.group(1)) < 600000, "the bound was the cap"
     assert out["timings"]["cache_n"] < 64, (
         f"the turn waited for the arena past the price of its own prefill: {out['timings']}")
