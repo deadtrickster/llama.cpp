@@ -768,6 +768,10 @@ struct server_prompt_cache {
     bool spill_write_ok(const server_tokens & tokens, int n_key, int n_tokens, size_t bytes, uint8_t retention);
     // true while a refusal of this entry is still in force, so the caller returns before rebuilding or pricing it
     bool spill_write_refused(const server_tokens & tokens, int n_key, uint8_t retention);
+    // the same answer for an entry key a caller kept from an earlier refusal: no hashing of the prompt
+    bool spill_key_refused(uint64_t key, uint8_t retention);
+    // the key of the entry the gates refused on this thread since the last take, 0 if none
+    static uint64_t spill_refused_key_take();
     // the conversation returned: forget what the gates refused on any entry of it
     void spill_refusal_forget(const server_tokens & tokens);
     bool spill_cost_worth(int n_tokens, size_t bytes);
@@ -1725,6 +1729,10 @@ struct server_prompt_cache {
     // sequences whose last chunked snapshot did not land: their seats roll the list back, because the ids it
     // hashed name rows the store never got
     std::vector<int> wt_chunk_failed_seqs;
+
+    bool wt_chunk_failure_pending(int seq) const {
+        return std::find(wt_chunk_failed_seqs.begin(), wt_chunk_failed_seqs.end(), seq) != wt_chunk_failed_seqs.end();
+    }
 
     bool take_wt_chunk_failure(int seq) {
         auto it = std::find(wt_chunk_failed_seqs.begin(), wt_chunk_failed_seqs.end(), seq);

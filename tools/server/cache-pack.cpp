@@ -768,6 +768,7 @@ bool cache_pack_store::open(std::string & err) {
     std::lock_guard<std::mutex> lock(mtx_);
 
     index_.clear();
+    drops_++;
     packs_.clear();
     std::fill(current_.begin(), current_.end(), -1);
     std::fill(appended_.begin(), appended_.end(), 0);
@@ -3059,6 +3060,9 @@ size_t cache_pack_store::reclaim(std::string & err) {
 
     for (const auto & id : gone) {
         index_.erase(id);
+    }
+    if (!gone.empty()) {
+        drops_++;
     }
 
     return punched;

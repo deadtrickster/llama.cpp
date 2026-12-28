@@ -4354,6 +4354,15 @@ static uint64_t spill_entry_key_of(const server_tokens & tokens, int n, uint64_t
     return h ^ ((uint64_t) n * 0x9e3779b97f4a7c15ull);
 }
 
+// the entry the gates last refused on this thread, for a caller that skips the same write on later passes
+static thread_local uint64_t spill_refused_key_tl = 0;
+
+uint64_t server_prompt_cache::spill_refused_key_take() {
+    const uint64_t key = spill_refused_key_tl;
+    spill_refused_key_tl = 0;
+    return key;
+}
+
 static bool spill_rate_moved(double was, double now) {
     if (was <= 0.0 || now <= 0.0) {
         return was != now;
@@ -4394,7 +4403,7 @@ bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key
     }
     uint64_t conv = 0;
     const uint64_t key = spill_entry_key_of(tokens, n_key, &conv);
-    if (spill_write_refused(tokens, n_key, retention)) {
+    if (spill_key_refused(key, retention)) {
         return false;
     }
     int gate = -1;
@@ -4433,6 +4442,7 @@ bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key
         r.rd           = spill_read_bytes_per_ms;
         spill_refusals[key] = r;
     }
+    spill_refused_key_tl = key;
 
     spill_refused[gate]   += bytes;
     spill_refused_n[gate] += 1;
@@ -4455,7 +4465,13 @@ bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int 
     if (!spill_cost) {
         return false;
     }
-    const uint64_t key = spill_entry_key_of(tokens, n_key, nullptr);
+    return spill_key_refused(spill_entry_key_of(tokens, n_key, nullptr), retention);
+}
+
+bool server_prompt_cache::spill_key_refused(uint64_t key, uint8_t retention) {
+    if (!spill_cost) {
+        return false;
+    }
     std::lock_guard<std::mutex> lk(spill_cost_mtx);
     auto it = spill_refusals.find(key);
     if (it == spill_refusals.end()) {
@@ -4478,6 +4494,7 @@ bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int 
         spill_refusals.erase(it);
         return false;
     }
+    spill_refused_key_tl = key;
     return true;
 }
 
@@ -4513,6 +4530,13 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     if (state.writing) {
         return 0; // a write is already in flight: the result arrives in poll_writes()
+    }
+
+    // [spill-cost] the idle clock asks every pass: a refusal this entry holds answers before the tier is searched
+    // for a record covering it. Other callers keep the order below, since they read disk_covered after a refusal
+    if (trigger == L2_WEAR_IDLE && !state.spilled() &&
+            spill_write_refused(state.prompt.tokens, state.prompt.n_tokens(), state.prompt.retention)) {
+        return 0;
     }
 
     // [wear] the disk already holds this conversation at least this deep: the copy in RAM repeats a state a record
