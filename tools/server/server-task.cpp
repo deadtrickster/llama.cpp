@@ -2209,6 +2209,24 @@ std::string server_task_result_metrics::to_metrics() {
                        << metrics.l2_wear.ckpt_uses[i] << "\n";
         }
 
+        // [spill-cost] the writes the disk write gates kept off the disk, by which gate refused them
+        {
+            static const char * const gates[] = { "retention", "worth", "budget" };
+            static_assert(sizeof(gates) / sizeof(gates[0]) == L2_GATE_COUNT, "a gate without a label");
+            prometheus << "# HELP llamacpp:cache_write_refused_total Writes the disk cache tier's gates refused, by gate\n"
+                       << "# TYPE llamacpp:cache_write_refused_total counter\n";
+            for (int i = 0; i < L2_GATE_COUNT; i++) {
+                prometheus << "llamacpp:cache_write_refused_total{gate=\"" << gates[i] << "\"} "
+                           << metrics.l2_wear.refused_n[i] << "\n";
+            }
+            prometheus << "# HELP llamacpp:cache_write_refused_bytes_total Bytes the disk cache tier's gates kept off the disk\n"
+                       << "# TYPE llamacpp:cache_write_refused_bytes_total counter\n";
+            for (int i = 0; i < L2_GATE_COUNT; i++) {
+                prometheus << "llamacpp:cache_write_refused_bytes_total{gate=\"" << gates[i] << "\"} "
+                           << metrics.l2_wear.refused[i] << "\n";
+            }
+        }
+
         // [ram-first] what the RAM tier holds and serves, and the disk bytes each class cost
         const auto & w = metrics.l2_wear;
         prometheus << "# HELP llamacpp:cache_class_write_bytes_total Bytes the disk cache tier wrote, by request class\n"

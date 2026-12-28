@@ -4153,6 +4153,25 @@ private:
             // the row-group store sits beside the spill files and needs the same disk tier; a store that will
             // not open is a warning and a whole-state cache, not a failed start
             prompt_cache->group_tokens = params_base.cache_group_tokens;
+            // [spill-cost] LLAMA_SERVER_SPILL_COST=1: the disk write gates (retention priority, re-prefill priced
+            // against the measured round trip, and an hourly write budget in LLAMA_SERVER_SPILL_BUDGET_MIB_H)
+            {
+                const char * e = std::getenv("LLAMA_SERVER_SPILL_COST");
+                prompt_cache->spill_cost = e != nullptr && *e != '\0' && std::string(e) != "0";
+                if (prompt_cache->spill_cost) {
+                    if (const char * b = std::getenv("LLAMA_SERVER_SPILL_BUDGET_MIB_H")) {
+                        const double mib = std::atof(b);
+                        if (mib > 0.0) {
+                            prompt_cache->spill_budget_bytes_h = (uint64_t) (mib * 1024.0 * 1024.0);
+                        }
+                    }
+                    SRV_INF(" - L2: [spill-cost] disk writes gated: retention >= %d, re-prefill > 1.25x the measured round "
+                            "trip, budget %s\n", prompt_cache->spill_min_retention,
+                            prompt_cache->spill_budget_bytes_h > 0
+                                ? string_format("%.3f MiB/h", prompt_cache->spill_budget_bytes_h / (1024.0 * 1024.0)).c_str()
+                                : "none");
+                }
+            }
             prompt_cache->disk_peers   = params_base.cache_disk_peer;
             // [shard] another box's directories, one per directory it serves; a box that does not answer yet is
             // taken to serve one, which is every box without a pool
@@ -10080,6 +10099,9 @@ private:
         // [ram-first] the conversation takes the class of its newest request, and this turn adds state the disk
         // does not hold
         slot.prompt.batch = slot.task->priority == 1;
+        // [spill-cost] a one-shot request (one user message, no tools) is never offloaded: its priority is under
+        // the offload threshold, so the disk tier drops its state instead of writing it
+        slot.prompt.retention = slot.task->params.one_shot ? 0 : server_prompt::RETENTION_DEFAULT;
         if (slot.prompt.t_unsaved_ms == 0) {
             slot.prompt.t_unsaved_ms = ggml_time_ms();
         }
@@ -14585,6 +14607,10 @@ private:
                         }
 
                         metrics.add_decode(n_prompt, n_gen, (uint64_t) dt_us);
+                        // [spill-cost] a prompt pass is a prefill rate sample: what the worth gate prices a re-prefill with
+                        if (prompt_cache && n_prompt > 0) {
+                            prompt_cache->spill_cost_saw_prefill((int) n_prompt, dt_us / 1000.0);
+                        }
                         bf_note_decode(n_prompt, n_gen, dt_us);
                         progress_mark();
                         sched_note_step(n_prompt, n_gen, dt_us);

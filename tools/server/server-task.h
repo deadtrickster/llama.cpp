@@ -89,6 +89,9 @@ struct task_params {
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool return_tokens   = false;
     bool return_progress = false;
+    // [spill-cost] a chat request with one user message and no tools: nothing a later turn extends, so its
+    // state is never offloaded to the disk tier (set by the chat parser, not a client field)
+    bool one_shot        = false;
 
     int32_t sse_ping_interval = 30; // seconds between SSE comment pings while the stream stays silent, -1 disables
 

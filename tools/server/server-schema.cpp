@@ -40,6 +40,11 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("return_progress", params.return_progress))
         ->set_desc("Include prompt processing progress events in stream mode"));
 
+    // [spill-cost] set by the chat parser for a request of one user message and no tools, never by a client:
+    // its state is never offloaded to the disk tier
+    add((new field_bool("one_shot", params.one_shot))
+        ->set_desc("Internal: a one-shot prompt, kept out of the disk cache"));
+
     add((new field_num("sse_ping_interval", params.sse_ping_interval))
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Interval in seconds between SSE comment pings emitted while the stream stays silent, -1 disables pings"));
