@@ -9165,6 +9165,11 @@ private:
         if (task.restore_wait_deadline_ms != 0 && ggml_time_ms() >= task.restore_wait_deadline_ms) {
             return true;
         }
+        // [restore-priced-exit] the stall bound is a deadline on the loop's pass count
+        if (task.restore_wait_stall_fired ||
+                (task.restore_wait_stall_due != 0 && loop_pass >= task.restore_wait_stall_due)) {
+            return true;
+        }
         if (task.fetch_key != 0) {
             // the read (or the sliced install) this launch waits for: only its landing asks again
             return prompt_cache == nullptr || prompt_cache->fetch_ready(task.fetch_key);
@@ -9400,7 +9405,7 @@ private:
                             }
                             // a fresh wait counts its stall from now
                             if (stall_pass0 != nullptr) {
-                                *stall_pass0 = 0;
+                                *stall_pass0 = std::max<uint64_t>(loop_pass, 1);
                                 *stall_need = 0;
                                 if (stall_passes != nullptr) {
                                     *stall_passes = 0;
@@ -10176,6 +10181,8 @@ private:
         task.io_wait = false;
         // [wait-event] the attempt decides afresh what it waits for; a refusal below arms the wait
         task.wait_events = 0;
+        task.restore_wait_stall_due   = 0;
+        task.restore_wait_stall_fired = false;
 
         // [io-wait] the record this launch would restore is on a tier below RAM: its bytes have to be read before the
         // cells it asks for can be of any use, whatever the pool does meanwhile
@@ -10362,6 +10369,11 @@ private:
                     // [wait-event] what a refused restore for cells waits for: a seat released, cells freed, the
                     // peer epoch moving, and its own bound (read in wait_changed), never another launch's cleanup
                     task.wait_events = WAIT_EV_RELEASE | WAIT_EV_CELLS | WAIT_EV_PEER;
+                    // [restore-priced-exit] the stall bound is armed as a pass deadline: the wait is asked again
+                    // when it falls due, even if no event moves
+                    if (restore_priced_exit() && task.restore_wait_stall_pass0 != 0) {
+                        task.restore_wait_stall_due = task.restore_wait_stall_pass0 + restore_stall_passes();
+                    }
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
                     // the bound passes, and restores or prefills then depending on whether the room came
@@ -14731,6 +14743,10 @@ private:
         // passes even if no seat freed and no read landed since it last asked: the expiry is the event
         if (queue_tasks.restore_wait_expired(ggml_time_ms())) {
             queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+        }
+        // [restore-priced-exit] and so does a priced wait's stall bound, on the loop's pass count
+        if (queue_tasks.restore_stall_due(loop_pass)) {
+            queue_tasks.pop_restore_stalls(loop_pass);
         }
 
         // [wait-event] cells freed by any path (an eviction, a park, a sequence dropped) are a reason to ask again;

@@ -104,6 +104,12 @@ void server_queue::defer(server_task && task) {
         restore_wait_earliest_ms = task.restore_wait_deadline_ms;
     }
     deferred_wait_events |= task.wait_events;
+    if (task.restore_wait_stall_due != 0) {
+        const uint64_t e = restore_stall_earliest.load(std::memory_order_relaxed);
+        if (e == 0 || task.restore_wait_stall_due < e) {
+            restore_stall_earliest.store(task.restore_wait_stall_due, std::memory_order_relaxed);
+        }
+    }
     invalidate_cell_head_locked();
     server_req_task_deferred(task);
     queue_tasks_deferred.push_back(std::move(task));
@@ -259,6 +265,36 @@ size_t server_queue::pop_restore_waits(uint8_t events) {
     if (n > 0) {
         invalidate_cell_head_locked();
         recompute_restore_wait_locked();
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+    return n;
+}
+
+size_t server_queue::pop_restore_stalls(uint64_t pass) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    size_t n = 0;
+    std::deque<server_task> heads;
+    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
+        if (it->restore_wait_stall_due == 0 || it->restore_wait_stall_due > pass) {
+            ++it;
+            continue;
+        }
+        // spent here: a task deferred again before its launch (no seat) must not be popped on every pass
+        it->restore_wait_stall_due   = 0;
+        it->restore_wait_stall_fired = true;
+        server_req_task_queued(*it);
+        heads.push_back(std::move(*it));
+        it = queue_tasks_deferred.erase(it);
+        n++;
+    }
+    for (auto it = heads.rbegin(); it != heads.rend(); ++it) {
+        queue_tasks.push_front(std::move(*it));
+    }
+    // recomputed even when nothing was due: a stale earliest bound must not make every pass walk the list
+    recompute_restore_wait_locked();
+    if (n > 0) {
+        invalidate_cell_head_locked();
         time_last_task = ggml_time_ms();
         condition_tasks.notify_one();
     }
