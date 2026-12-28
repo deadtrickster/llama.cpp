@@ -10692,6 +10692,22 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
+        // [delta] a delta turn names the response it continues, and that is the id the client resends against if
+        // this turn is cut: a seat that restored an older record (or none) still carries it, so the state written
+        // while the turn runs, at a save or the shutdown flush, names the last completed response
+        if (slot.task->delta_link) {
+            const server_delta_record_ptr prev = slot.task->delta_link->prev();
+            if (prev) {
+                const server_delta_record_ptr cur = slot.prompt.delta ? slot.prompt.delta->get() : nullptr;
+                if (!cur || cur->id != prev->id) {
+                    auto link = std::make_shared<server_delta_link>();
+                    link->set_record(prev);
+                    link->set_final();
+                    slot.prompt.delta = link;
+                }
+            }
+        }
+
         // [ram-first] the conversation takes the class of its newest request, and this turn adds state the disk
         // does not hold
         slot.prompt.batch = slot.task->priority == 1;
