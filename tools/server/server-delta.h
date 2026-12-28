@@ -77,6 +77,9 @@ struct server_delta_link {
     server_delta_record_ptr get();
     server_delta_record_ptr parent();
     bool has_parent();
+    // the record this response continued, whether or not this response has finished: the state of a turn still
+    // running names it, so a record written while that turn is cut carries the id the client resends against
+    server_delta_record_ptr prev();
 
   private:
     std::mutex              mtx;
@@ -89,7 +92,9 @@ using server_delta_link_ptr = std::shared_ptr<server_delta_link>;
 
 // the record as a cache record's header carries it: its prompt as the record's first n tokens (media by the record's
 // own chunk ids, no pixels) and the text after them. Empty when the record leaves the conversation's path before the
-// shorter of the two ends (a seat that moved on), or when media sits past the record's tokens
+// shorter of the two ends (a seat that moved on), or when media sits past the record's tokens. A record whose prompt
+// shares the state's history prefix up to its own stable part but re-tokenizes the seam after it (the generation
+// prompt met a different boundary in the longer prompt) is carried with its own tail as the extra tokens
 std::string server_delta_serialize(const server_delta_record & rec, const server_tokens & record_tokens);
 
 // nullptr when the bytes are not a record

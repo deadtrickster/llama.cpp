@@ -276,6 +276,58 @@ def test_restart_hits_the_record_on_disk(tmp_path):
     server.stop()
 
 
+# a shutdown with a turn in flight writes the state of that turn, and it must still name the last response that
+# finished: that is the id the client resends against when the cut request never answered. The template ends the
+# assistant prompt with a space, so the reply's first word tokenizes with that space in the next render: the
+# generation prompt's last token is not a token prefix of the conversation that continues it. Turn 2's own record
+# does not fit the tiny disk tier, so the record the shutdown writes is the only one that can carry the id
+def test_restart_after_an_inflight_turn_keeps_the_last_finished_id(tmp_path):
+    os.makedirs(tmp_path, exist_ok=True)
+    tmpl = tmp_path / "space-prompt.jinja"
+    tmpl.write_text(
+        "{% for m in messages %}{{ '<|im_start|>' + m['role'] + '\\n ' + m['content'] + '<|im_end|>\\n' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n ' }}{% endif %}")
+    server = make_server(tmp_path, disk=True, disk_mib=2, n_ctx=8192, template=str(tmpl))
+    server.n_predict = None
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    a.add_user("Continue the story.")
+    state_of(a.turn())
+    prev_id, prev_hash = a.prev_id, a.prev_hash
+    # turn 3's tail opens with a reply that starts with a letter: the assistant prompt's trailing space
+    # tokenizes with it, while the model's own reply starts with a digit the tokenizer keeps apart
+    tail = [{"role": "assistant", "content": "Answer the question."}, {"role": "user", "content": "And then?"}]
+
+    # turn 3: its answer never arrives, the server is stopped while it is generating
+    b, _ = body_bytes(tail, None, previous_response_id=prev_id, conversation_hash=prev_hash,
+                      max_tokens=4096, stream=True)
+    res = requests.post(server.make_url("/v1/chat/completions"), data=b, stream=True,
+                        headers={"Content-Type": "application/json"}, timeout=600)
+    assert res.status_code == 200, res.text[:500]
+    started = False
+    for line in res.iter_lines():
+        line = line.decode()
+        if line.startswith("data: ") and "[DONE]" not in line:
+            chunk = json.loads(line[6:])
+            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            if delta.get("content") or delta.get("reasoning_content"):
+                started = True
+                break
+    assert started, "turn 3 never started generating"
+    server.stop()
+    res.close()
+
+    server.start()
+    # the client's retry of turn 3 names turn 2's id: it hits the state rather than answering unknown_id
+    b, _ = body_bytes(tail, None, previous_response_id=prev_id, conversation_hash=prev_hash)
+    st = state_of(post(server, b))
+    assert st["hit"] == "disk" and st["reused"] > st["prefilled"], st
+    probe = server.make_request("GET", f"/v1/delta/{prev_id}")
+    assert probe.status_code == 200, probe.body
+    server.stop()
+
+
 # another replica that reads this one's directory finds the record in the peer's header and continues the turn
 def test_peer_replica_hits_the_record(tmp_path):
     a_srv = make_server(tmp_path / "a", disk=True)
