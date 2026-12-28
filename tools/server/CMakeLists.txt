@@ -125,3 +125,16 @@ add_executable(${TARGET} ingest-bench.cpp)
 target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PRIVATE server-context ${CMAKE_DL_LIBS})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# [serve] this box's disk cache tier served read-only by a process with no model loaded, so a peer can read it
+# while the model server restarts
+
+set(TARGET llama-cache-serve)
+
+add_executable(${TARGET} cache-serve-main.cpp)
+target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
+target_link_libraries(${TARGET} PRIVATE server-context cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+if(LLAMA_TOOLS_INSTALL)
+    install(TARGETS ${TARGET} RUNTIME)
+endif()
