@@ -8069,23 +8069,33 @@ void server_prompt_cache::install_seat_cursor(std::list<server_prompt_cache_stat
 void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_state>::iterator it,
         server_prompt & prompt) {
     if (it->preamble && it->resident) {
-        // the next new conversation needs the same state: the seat takes a copy and the entry stays resident
-        prompt = it->prompt.clone();
+        // the next new conversation needs the same state: the seat takes a copy, written into the buffers of the
+        // prompt it held, and the entry stays resident
+        prompt.assign(it->prompt);
         it->t_last_used = ggml_time_us();
         return;
     }
 
     if (it->spilled()) {
-        // the state moved into the slot; the file keeps standing for the conversation until a longer
-        // snapshot of it is on disk. the entry stays as an index of that file: tokens for the prefix
-        // match, no RAM
-        server_prompt stub;
-        stub.tokens = it->prompt.tokens.clone();
-        stub.owner  = it->prompt.owner;
+        // the state moved into the slot; the file keeps standing for the conversation until a longer snapshot of
+        // it is on disk. The entry stays as an index of that file: tokens for the prefix match, no RAM. The seat
+        // takes the entry's prompt whole and the index is written into the buffers of the prompt the seat held
+        std::swap(prompt, it->prompt);
 
-        prompt = std::move(it->prompt);
+        server_prompt & stub = it->prompt;
+        stub.tokens.assign(prompt.tokens);
+        stub.checkpoints.clear();
+        stub.lora.clear();
+        stub.pinned_n_tokens.clear();
+        stub.preamble_pin = -1;
+        stub.turn_start_n_tokens.clear();
+        stub.deep_reuse   = false;
+        stub.owner        = prompt.owner;
+        stub.batch        = false;
+        stub.t_unsaved_ms = 0;
+        stub.n_system     = -1;
+        stub.last_user_pos = -1;
 
-        it->prompt      = std::move(stub);
         it->data        = {};
         it->resident    = false;
         it->t_last_used = ggml_time_us();

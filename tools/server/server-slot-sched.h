@@ -106,6 +106,25 @@ struct server_prompt {
         };
     }
 
+    // clone() written into this prompt's own buffers: a seat that held a prompt as large allocates nothing
+    void assign(const server_prompt & o) {
+        if (this == &o) {
+            return;
+        }
+        tokens.assign(o.tokens);
+        checkpoints         = o.checkpoints;
+        lora                = o.lora;
+        pinned_n_tokens     = o.pinned_n_tokens;
+        preamble_pin        = o.preamble_pin;
+        turn_start_n_tokens = o.turn_start_n_tokens;
+        deep_reuse          = o.deep_reuse;
+        owner               = o.owner;
+        batch               = o.batch;
+        t_unsaved_ms        = o.t_unsaved_ms;
+        n_system            = o.n_system;
+        last_user_pos       = o.last_user_pos;
+    }
+
     // n_prefix: tokens shared with the new prompt, must be > 0
     // has_new_tokens: the new prompt is longer than n_prefix
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)

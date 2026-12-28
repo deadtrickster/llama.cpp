@@ -184,11 +184,14 @@ struct server_tokens {
 
     using prompt_hash = std::array<uint8_t, 32>; // SHA-256
 
+    // a media chunk is never written after it is made, so copies of a prompt share it instead of copying its image
+    using media_ptr = std::shared_ptr<mtmd_input_chunk>;
+
 private: // disallow accessing these members directly, risking out-of-sync
 
     // map a **start** index in tokens to the image chunk
     // note: the order need to be in-sync with tokens
-    std::map<size_t, mtmd::input_chunk_ptr> map_idx_to_media;
+    std::map<size_t, media_ptr> map_idx_to_media;
 
     // list of tokens
     //   if the token is LLAMA_TOKEN_NULL, it indicates that this position is occupied by media chunk
@@ -242,13 +245,13 @@ public:
     // note: do not use find_next_media_chunk(0) here, its upper_bound misses a chunk at index 0
     bool has_media() const;
 
-    const mtmd::input_chunk_ptr & find_chunk(size_t idx) const;
+    const media_ptr & find_chunk(size_t idx) const;
 
     size_t n_media() const { return map_idx_to_media.size(); }
 
     // find next media chunk after idx
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
-    std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
+    std::pair<const media_ptr *, size_t> find_next_media_chunk(size_t idx) const;
 
     void push_back(llama_token tok);
 
@@ -303,7 +306,11 @@ public:
     // check text token IDs and the mapping between media chunks and token ranges
     bool validate(const struct llama_context * ctx) const;
 
+    // media chunks are shared, never copied
     server_tokens clone() const;
+
+    // the same contents written into this object's own buffers: no allocation when they are large enough
+    void assign(const server_tokens & other);
 
     // [respell] the same prompt spelled the way a cached sequence already holds it, where the two say the same
     // bytes. `cached` is the sequence a restore or a reuse would take: a seat's prompt, or a record's

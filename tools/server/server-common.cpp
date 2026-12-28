@@ -671,7 +671,7 @@ bool server_tokens::has_media() const {
     return !map_idx_to_media.empty();
 }
 
-const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
+const server_tokens::media_ptr & server_tokens::find_chunk(size_t idx) const {
     auto it = map_idx_to_media.find(idx);
     if (it != map_idx_to_media.end()) {
         return it->second;
@@ -679,7 +679,7 @@ const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
     throw std::runtime_error("Chunk not found");
 }
 
-std::pair<const mtmd::input_chunk_ptr *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
+std::pair<const server_tokens::media_ptr *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
     auto it = map_idx_to_media.upper_bound(idx);
     if (it != map_idx_to_media.end()) {
         return { &it->second, it->first };
@@ -1189,12 +1189,17 @@ server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
-    for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
-        size_t idx = it->first;
-        const mtmd::input_chunk_ptr & chunk = it->second;
-        res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
-    }
+    res.map_idx_to_media = map_idx_to_media;
     return res;
+}
+
+void server_tokens::assign(const server_tokens & other) {
+    if (this == &other) {
+        return;
+    }
+    has_mtmd         = other.has_mtmd;
+    tokens           = other.tokens;
+    map_idx_to_media = other.map_idx_to_media;
 }
 
 //
