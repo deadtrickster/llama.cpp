@@ -408,6 +408,10 @@ private:
     };
     mutable kpool_input_scratch kpool_in;
 
+    // state_read_meta's batch allocator and saved cell exts, kept between restores
+    mutable std::unique_ptr<llama_batch_allocr>   balloc_read;
+    mutable std::vector<llama_kv_cell_ext>         exts_read;
+
     uint32_t n_seq_max = 1; // [seq-max] mutable under a unified cache, see seq_max_resize()
 
     // [pool] a dry-run cap on the n_kv the full-memory context reports; 0 = none. see set_n_kv_limit()

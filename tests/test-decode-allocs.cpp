@@ -143,8 +143,13 @@ int main(int argc, char ** argv) {
         printf("state of a %d-cell sequence: %zu bytes, %ld allocations to size it; state checksum %016" PRIx64 "\n",
                seats[0].pos, n0, n_state, hs);
     }
+    // the allocation counts are judged at the end, so a build can be compared on every check
+    bool counts_ok = true;
 #ifdef TEST_COUNT_ALLOCS
-    CHECK(n_state < 1000, "sizing the state of %d cells made %ld allocations", seats[0].pos, n_state);
+    if (n_state >= 1000) {
+        fprintf(stderr, "FAIL sizing the state of %d cells made %ld allocations\n", seats[0].pos, n_state);
+        counts_ok = false;
+    }
 #endif
 
     // verify-shaped steps: 4 rows of every seat, all outputs, through the batch the server uses
@@ -187,6 +192,27 @@ int main(int argc, char ** argv) {
     const int n_meas = n_steps - n_warm;
     printf("warm decode steps: %.1f allocations per step, %ld large in %d steps; logits checksum %016" PRIx64 "\n",
            (double) n_a / n_meas, n_b, n_meas, h);
+    // a restore of that state into another id, twice: the second reads its cells without a new batch allocator
+    long n_restore = 0;
+    {
+        std::vector<uint8_t> blob(llama_state_seq_get_size(ctx, 0));
+        CHECK(llama_state_seq_get_data(ctx, blob.data(), blob.size(), 0) == blob.size(), "state of seq 0");
+        for (int k = 0; k < 2; ++k) {
+            llama_memory_seq_rm(llama_get_memory(ctx), 2, -1, -1);
+#ifdef TEST_COUNT_ALLOCS
+            const long r0 = n_all.load();
+#endif
+            CHECK(llama_state_seq_set_data(ctx, blob.data(), blob.size(), 2) == blob.size(), "restore %d", k);
+#ifdef TEST_COUNT_ALLOCS
+            n_restore = n_all.load() - r0;
+#endif
+        }
+        std::vector<uint8_t> back(llama_state_seq_get_size(ctx, 2));
+        CHECK(llama_state_seq_get_data(ctx, back.data(), back.size(), 2) == blob.size(), "state of seq 2");
+        printf("restored state checksum %016" PRIx64 "\n", fnv(1469598103934665603ull, back.data(), back.size()));
+        printf("restore of a %zu-byte state: %ld allocations the second time\n", blob.size(), n_restore);
+    }
+
     llama_batch_ext_free(bx);
     llama_batch_free(batch);
     llama_free(ctx);
@@ -194,7 +220,9 @@ int main(int argc, char ** argv) {
     llama_backend_free();
 #ifdef TEST_COUNT_ALLOCS
     CHECK(n_b == 0, "%ld large allocations in %d warm decode steps", n_b, n_meas);
+    CHECK(n_restore < 1000, "the second restore made %ld allocations", n_restore);
 #endif
+    CHECK(counts_ok, "allocation counts");
     printf("ok\n");
     return 0;
 }
