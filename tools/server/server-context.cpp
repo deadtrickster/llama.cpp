@@ -802,6 +802,18 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     return write_from_seat();
 }
 
+// [anti-churn] LLAMA_SERVER_ANTI_CHURN=1: one victim per scheduling pass and the pass ends after a successful
+// preemption; a moved sequence resumes only after a release or cells freed since it moved, and only into room its
+// whole need fits in; --slot-resume-after is retired; a damper is raised after each suspend; and the cached
+// prefixes of queued requests are touched in reverse queue order so the head's entry outlives later arrivals
+static bool anti_churn_enabled() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_SERVER_ANTI_CHURN");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
 // [pool-drop] what the pool looked like when a move was refused. A retry before any of it changes is refused again
 struct pool_wait_mark {
     bool     set        = false;
@@ -2874,6 +2886,15 @@ private:
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
+
+    // [anti-churn] one victim per scheduling pass: the pass id is bumped at the end of every update_slots(), so a
+    // pass covers the launches before it and the batch it then builds; a preemption in it ends the pass. The
+    // damper is raised by a suspend and decays over anti_churn_decay_passes passes, and the touch counter paces
+    // the waiting-prefix refresh
+    int64_t anti_churn_pass        = 1;
+    int64_t anti_churn_victim_pass = -1;
+    double  anti_churn_damper      = 0.0;
+    int64_t anti_churn_touch_calls = 0;
 
     // [pool-drop] the "not now" answers of a full pool, for the [mem] line
     uint64_t n_pool_move_refused = 0;   // a move out of the pool (disk, then copy) was refused
@@ -5705,6 +5726,9 @@ private:
                 s.move_groups.clear();
                 s.move_draft.clear();
                 s.seq_id = -1;
+                if (anti_churn_enabled()) {
+                    s.move_mark = pool_mark_now(SIZE_MAX);   // [anti-churn] its record landed: the move is complete
+                }
                 n_move_staged++;
                 return 1;
             }
@@ -5813,6 +5837,9 @@ private:
                 s.seq_id, s.task->id, seq_prompt(s).tokens.size(), sz_tgt / 1048576.0, s.data_dft.size() / 1048576.0, s.n_cells_dft);
 
         s.seq_id = -1;
+        if (anti_churn_enabled()) {
+            s.move_mark = pool_mark_now(SIZE_MAX);   // [anti-churn] the copy freed its cells: the move is complete
+        }
 
         pool_suspend_settle();
         return true;
@@ -7290,6 +7317,9 @@ private:
     // frees its id and its cells. A prefill cannot be taken (half its prompt is in the KV; seat_release refuses)
     // nor a parent or child (shared cells). nullptr when nothing running can be taken this pass.
     server_slot * pool_preempt_running(bool offload, const server_sequence & waiting, const char * why) {
+        if (anti_churn_pass_closed()) {
+            return nullptr;   // [anti-churn] the pass already moved a victim
+        }
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.task) {
@@ -7344,6 +7374,11 @@ private:
             }
             SLT_INF(*victim, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
             victim->callback_on_release(victim->id);
+        }
+
+        if (anti_churn_enabled()) {
+            v->move_mark = pool_mark_now(SIZE_MAX);
+            anti_churn_note_victim("a deadline preemption");
         }
 
         SRV_DBG("%s", "__TEST_TAG_DEADLINE_PREEMPT__\n");
@@ -7437,6 +7472,92 @@ private:
                (arena_free > m.arena_free && arena_free >= m.need);
     }
 
+    // [anti-churn] one victim per scheduling pass: the preemption ends the pass, the freed cells are the payer's
+    // next pass, and the damper is raised (SGLang's new_token_ratio, raised after a retraction)
+    static constexpr int64_t anti_churn_decay_passes = 600;
+
+    void anti_churn_note_victim(const char * what) {
+        anti_churn_victim_pass = anti_churn_pass;
+        anti_churn_damper      = 1.0;
+        SRV_INF("[anti-churn] pass %" PRId64 ": %s moved a sequence out of the pool; the pass ends, later askers wait "
+                "(damper %.2f)\n", anti_churn_pass, what, anti_churn_damper);
+    }
+
+    bool anti_churn_pass_closed() const {
+        return anti_churn_enabled() && anti_churn_victim_pass == anti_churn_pass;
+    }
+
+    // [anti-churn] what new work pays while the damper is raised: a batch of growth for every processing seat
+    // (what is left of it, never more than one batch), scaled by the damper. `except` is the asker itself and a
+    // generation's own next step never pays it
+    size_t anti_churn_damper_cells(const server_slot * except = nullptr) const {
+        if (anti_churn_damper <= 0.0) {
+            return 0;
+        }
+        const int64_t batch = (int64_t) llama_n_batch(ctx_tgt);
+        size_t        growth = 0;
+        for (const auto & slot : slots) {
+            if (&slot == except || !slot.is_processing() || !slot.task) {
+                continue;
+            }
+            if (slot.state == SLOT_STATE_GENERATING) {
+                growth += (size_t) std::min<int64_t>(slot_cells_to_finish(slot), batch);
+            } else if (sched_in_prefill(slot)) {
+                const int64_t left = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - slot.prompt.n_tokens());
+                growth += (size_t) std::min<int64_t>(left, batch);
+            }
+        }
+        return (size_t) (anti_churn_damper * (double) growth);
+    }
+
+    // [anti-churn] the whole of what a moved sequence needs when it comes back: its state and the prompt its task
+    // still has ahead of it, plus the resume margin - not just the part that was in the KV when it moved
+    size_t seq_whole_need(const server_sequence & s) const {
+        size_t n = seq_resume_cells(s);
+        if (s.task != nullptr) {
+            n = std::max(n, (size_t) s.task->n_tokens());
+        }
+        return n + pool_resume_margin();
+    }
+
+    // [anti-churn] the pass is over: the damper decays one step, and the next pass begins
+    void anti_churn_end_pass() {
+        if (!anti_churn_enabled()) {
+            return;
+        }
+        if (anti_churn_damper > 0.0) {
+            anti_churn_damper -= 1.0 / (double) anti_churn_decay_passes;
+            if (anti_churn_damper <= 0.0) {
+                anti_churn_damper = 0.0;
+                SRV_INF("%s", "[anti-churn] the damper has decayed to 0\n");
+            }
+        }
+        anti_churn_pass++;
+    }
+
+    // [anti-churn] #12: the cached prefix of a queued request is touched, newest arrival first so the head of the
+    // line is touched last and is the last LRU victim while it waits (SGLang planner._touch_waiting_prefixes).
+    // One pass in 32 and at most 128 requests: the head's entry stays recent without a cache scan per pass
+    void anti_churn_touch_waiting() {
+        if (!anti_churn_enabled() || prompt_cache == nullptr) {
+            return;
+        }
+        if ((anti_churn_touch_calls++ % 32) != 0) {
+            return;
+        }
+        int n = 0;
+        queue_tasks.visit_deferred_newest_first([&](const server_task & t) {
+            if (n >= 128) {
+                return false;
+            }
+            if ((t.type == SERVER_TASK_TYPE_COMPLETION || t.type == SERVER_TASK_TYPE_INFILL) && !t.tokens.empty()) {
+                prompt_cache->touch_for(t.tokens, get_task_lora(t));
+                n++;
+            }
+            return true;
+        });
+    }
+
     // [pool-drop] may a move of `s` be tried now? Not again before something changed since its last refusal
     bool seq_may_move(server_sequence & s) {
         // [move] a staged move asks again freely: it only completes or answers "not yet", and its landing is the event
@@ -7450,7 +7571,8 @@ private:
     // [pool-drop] the move out of the pool, recorded when refused
     bool seq_try_move_out(server_sequence & s) {
         if (seq_move_out(s)) {
-            s.move_mark = {};
+            // [anti-churn] a moved sequence resumes only after a release or cells freed since it moved
+            s.move_mark = anti_churn_enabled() ? pool_mark_now(SIZE_MAX) : pool_wait_mark{};
             return true;
         }
         // [move] staged: not a refusal, its landing completes it
@@ -7562,7 +7684,7 @@ private:
         s.dropped           = true;
         s.seq_id            = -1;
         s.cache_uid         = 0;
-        s.move_mark         = {};
+        s.move_mark         = anti_churn_enabled() ? pool_mark_now(SIZE_MAX) : pool_wait_mark{};
         s.n_resume_failures = 0;
         s.t_next_resume_ms  = 0;
 
@@ -7905,6 +8027,9 @@ private:
         if (!params_base.kv_unified) {
             return false;
         }
+        if (anti_churn_pass_closed()) {
+            return false;   // [anti-churn] the pass already moved a victim
+        }
 
         // [pool-admit] under the default policy a restore does not take a running generation: it is refused here
         // and this conversation prefills instead, waiting behind the runners - the newcomer pays, not the runner
@@ -7981,6 +8106,10 @@ private:
         }
         SLT_INF(slot, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
         slot.callback_on_release(slot.id);
+        if (anti_churn_enabled()) {
+            s->move_mark = pool_mark_now(SIZE_MAX);
+            anti_churn_note_victim("a suspend for room");
+        }
 
         SRV_DBG("%s", "__TEST_TAG_POOL_SUSPEND_FOR_ROOM__\n");
 
@@ -8063,6 +8192,12 @@ private:
             if (pool_evict_resident(/*force*/ pass == 1, why, keep)) {
                 return true;
             }
+        }
+
+        // [anti-churn] one victim per pass: the pass that moved a victim out gave the freed cells to the asker
+        // that paid for them and ends; growing and evicting finished work are not preemptions and stay allowed
+        if (anti_churn_pass_closed()) {
+            return false;
         }
 
         // [move] a yielded generation's record is being written so its cells can go: the asker waits for that landing
@@ -8248,6 +8383,9 @@ private:
         if (s == nullptr) {
             return false;
         }
+        if (anti_churn_pass_closed()) {
+            return false;   // [anti-churn] the pass already moved a victim
+        }
         const bool may_move = seq_may_move(*s);
         sched_move_probe sched_probe(*this, slot, parking, parking ? "park" : "suspend");
         if (!may_move && !(may_drop && (parking || !slot.prompt.tokens.has_media()))) {
@@ -8336,6 +8474,10 @@ private:
             SRV_DBG("%s", "__TEST_TAG_BACKFILL_PARKED__\n");
         }
         slot.callback_on_release(slot.id);
+        if (anti_churn_enabled()) {
+            s->move_mark = pool_mark_now(SIZE_MAX);
+            anti_churn_note_victim(parking ? "a park" : "a suspend");
+        }
 
         SRV_DBG("%s", parking ? "__TEST_TAG_POOL_PARK_PREFILL__\n" : "__TEST_TAG_POOL_SUSPEND__\n");
         return true;
@@ -8427,12 +8569,22 @@ private:
         if (yield_nested) {
             return (size_t) batch.size() + (size_t) n_need <= pool_cells_free();
         }
+        // [anti-churn] the pass that moved a victim out admits no more work: the cells it freed are the payer's
+        if (anti_churn_pass_closed()) {
+            return false;
+        }
         for (;;) {
-            const size_t need = (size_t) batch.size() + (size_t) n_need;
-            const size_t free = pool_cells_free();
+            const size_t need   = (size_t) batch.size() + (size_t) n_need;
+            const size_t free   = pool_cells_free();
+            const size_t damper = anti_churn_damper_cells(&slot);
             if (need <= free) {
-                slot.pool_waiting = false;
-                return true;
+                if (need + damper <= free) {
+                    slot.pool_waiting = false;
+                    return true;
+                }
+                // [anti-churn] the cells are there but the damper's headroom is not: wait a pass, move nothing
+                slot.pool_waiting = true;
+                return false;
             }
             // the victim is chosen by cost (POOL-SCHEDULER.md: the largest C_j), the asking slot included only
             // under `quantum` beside another runner (pool_asker_may_go): moved alone, it resumes into the same wall
@@ -8746,7 +8898,8 @@ private:
             // [restore-wait] admitted only with room for the whole request: the record, the new tail and a decode margin,
             // so a seat that took the restore does not sit on it waiting for the next cells
             const size_t tail = tokens_new.size() > cur->prompt.tokens.size() ? tokens_new.size() - cur->prompt.tokens.size() : 0;
-            const size_t need = cur->prompt.tokens.size() + tail + restore_margin();
+            // [anti-churn] while the damper is raised a restore also leaves the running seats their batch of growth
+            const size_t need = cur->prompt.tokens.size() + tail + restore_margin() + anti_churn_damper_cells(&slot);
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
             restore_need_seen = need;
             return need > have ? need - have : 0;
@@ -13717,6 +13870,9 @@ private:
             }
         } session_guard{this};
 
+        // [anti-churn] #12: the cached prefixes of the queued requests are touched, the head of the line last
+        anti_churn_touch_waiting();
+
         // one pass of the loop is one unit of work (the loop waits for tasks outside it), so its wall time is the
         // busy time a rate can be taken against
         struct loop_busy_guard {
@@ -13727,6 +13883,7 @@ private:
             loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {}
             ~loop_busy_guard() {
                 self->batch_live = false;
+                self->anti_churn_end_pass();
                 m.loop_busy_us += (uint64_t) (ggml_time_us() - t0);
                 const int64_t tp = ggml_time_us();
                 self->publish_live();
@@ -14283,9 +14440,15 @@ private:
                     continue;
                 }
 
+                // [anti-churn] a moved sequence resumes only after a release or more free cells since it moved:
+                // a timer is not a change, and a resume into the same pool is parked again in the same second
+                if (anti_churn_enabled() && !pool_changed_since(s.move_mark)) {
+                    continue;
+                }
+
                 const bool     nobody_new = queue_tasks.queue_tasks_deferred_size() == 0;
                 const int64_t  waited_ms  = ggml_time_ms() - s.t_suspended_ms;
-                const bool     aged       = params_base.slot_resume_after_ms >= 0 &&
+                const bool     aged       = !anti_churn_enabled() && params_base.slot_resume_after_ms >= 0 &&
                                             waited_ms >= params_base.slot_resume_after_ms;
                 // the teeth: --slot-deadline-preempt (default off). Without it an aged sequence wins a seat that frees
                 // up on its own and nothing is taken from anyone, as before
@@ -14322,6 +14485,25 @@ private:
                 double        sched_restore_ms = -1.0;
 
                 if (s.offloaded()) {
+                    // [anti-churn] only into room its whole need fits in: finished residents are evictable for it,
+                    // but a running generation is not - no victim and no retry into a pool it does not fit beside
+                    if (anti_churn_enabled()) {
+                        const size_t need = seq_whole_need(s);
+                        if (need > pool_cells_free()) {
+                            pool_grow(need - pool_cells_free(), /*urgent*/ false, "resuming a suspended generation");
+                        }
+                        size_t evictable = 0;
+                        for (const auto & o : seqs) {
+                            if (o.seq_id >= 0 && !o.offloaded() && !o.mid_flight() && !seq_running(o)) {
+                                evictable += seq_prompt(o).tokens.size();
+                            }
+                        }
+                        const size_t held = pool_cells_held();
+                        if (need > pool_cells_free() + evictable ||
+                                (held > evictable ? held - evictable : 0) + need > (size_t) llama_n_ctx(ctx_tgt)) {
+                            continue;
+                        }
+                    }
                     // it needs an id back: a free one, one more from the model, or a finished conversation's (saved
                     // first) - never another yielded generation's, that would only move the problem along. Past the
                     // deadline, a running generation's (RULE 1).
@@ -14413,6 +14595,11 @@ private:
                     slot->seat_release(); // its idle sequence stays resident
                 }
                 slot->seat_acquire(s);
+                // [anti-churn] a sequence just resumed is not moved out again before the pool changes: the pool as
+                // it is now is the state it has to see change (a release, more free cells) to be parked again
+                if (anti_churn_enabled()) {
+                    s.move_mark = pool_mark_now(SIZE_MAX);
+                }
                 // [pool-admit] the copy this resume paid for buys a turn: the pool may not take it again first
                 sched_explain_resume(*slot, taken != nullptr ? SA_RESUME_PREEMPTED : aged && !nobody_new ? SA_RESUME_DEADLINE
                                      : SA_RESUME_IDLE, waited_ms, sched_restore_ms, aged);

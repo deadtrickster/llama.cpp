@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -75,6 +76,26 @@ public:
         std::unique_lock<std::mutex> lock(mutex_tasks);
         for (const auto & t : queue_tasks_deferred) {
             fn(t);
+        }
+    }
+
+    // [anti-churn] every deferred task, newest arrival first, so the head of the line is seen last; `fn`
+    // returns false to stop early and must not call back into the queue
+    template <typename F>
+    void visit_deferred_newest_first(F && fn) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        std::vector<const server_task *> order;
+        order.reserve(queue_tasks_deferred.size());
+        for (const auto & t : queue_tasks_deferred) {
+            order.push_back(&t);
+        }
+        std::sort(order.begin(), order.end(), [](const server_task * a, const server_task * b) {
+            return a->defer_seq > b->defer_seq;
+        });
+        for (const auto * t : order) {
+            if (!fn(*t)) {
+                break;
+            }
         }
     }
 
