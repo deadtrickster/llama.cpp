@@ -1637,6 +1637,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         int64_t       cand_n_comp = 0;       // compressed rows the candidate source scored
         ggml_tensor * cand_blk    = nullptr; // cand_sel in ascending order (idx_cand_only)
         bool          idx_cand_only = false; // LLAMA_DSV4_IDX_CAND_ONLY: score only the candidate rows
+        int64_t       idx_rows_tile_min = INT64_MAX; // rows a stream from which the full scan shares key tiles
 
         // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
         bool sparse = true;

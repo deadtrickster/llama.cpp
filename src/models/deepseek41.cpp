@@ -13,7 +13,8 @@
 // ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
 // LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
 // LLAMA_DSV4_GATHER_ROWS: most query rows per stream for the gather path (default 32, 0 = one row per stream or one stream)
-// LLAMA_DSV4_IDX_CAND_ONLY=1: layers after the candidate source score only the candidate rows (default off)
+// LLAMA_DSV4_IDX_CAND_ONLY=1: layers after the candidate source score only the candidate rows (default off), in ubatches
+//   narrower than GGML_CUDA_INDEXER_ROWS_MIN rows a stream when GGML_CUDA_INDEXER_ROWS is set (decode, verify)
 
 static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
 
@@ -874,8 +875,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
             // [idx-cand-only] score the candidate blocks' rows alone, then top-k over them: the rows are listed in
             // ascending order and top-k keeps the lowest column of a tie, so the picks are the masked full-depth ones.
-            // Only past the depth where the candidates are every block: CUDA's short top-k rows have no such tie rule
-            const bool cand_only = idx_cand_only && use_blk && fused_idx && cand_sel->ne[0] < n_blk &&
+            // Only past the depth where the candidates are every block: CUDA's short top-k rows have no such tie rule.
+            // Only below the rows a stream where the full scan shares key tiles across rows: per-row ids cannot
+            const bool cand_only = idx_cand_only && use_blk && fused_idx && cand_sel->ne[0] < n_blk && n_tok < idx_rows_tile_min &&
                 k_idx <= cand_sel->ne[0]*bs && (bs & (bs - 1)) == 0 && n_comp + bs < (INT64_C(1) << 24);
             if (cand_only && !cand_blk) {
                 const int64_t k_b = cand_sel->ne[0];
@@ -1383,6 +1385,11 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     }
     if (const char * v = getenv("LLAMA_DSV4_IDX_CAND_ONLY")) {
         idx_cand_only = atoi(v) != 0;
+    }
+    // the backend's rule for its shared-tile full scan (CUDA lightning_indexer_rows_mode, mma_rows)
+    if (const char * v = getenv("GGML_CUDA_INDEXER_ROWS"); v != nullptr && (atoi(v) == 1 || atoi(v) == 2)) {
+        const char * m = getenv("GGML_CUDA_INDEXER_ROWS_MIN");
+        idx_rows_tile_min = m != nullptr ? std::max(2, atoi(m)) : 64;
     }
 
     topk_of.assign(n_layer, nullptr);
