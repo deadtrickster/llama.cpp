@@ -2053,6 +2053,10 @@ public:
   const char *buffered_data(size_t &size) const override;
   void consume_buffered(size_t size) override;
 
+  // A server connection: once `stop` returns true, reads and writes take what
+  // the socket has ready and never wait for the peer.
+  void set_stop(std::function<bool()> stop) { stop_ = std::move(stop); }
+
   // The caller has just seen this socket become readable. Lets the next read
   // skip its own readiness wait, which would otherwise ask the kernel a
   // question that was answered a moment ago. Consumed by that read.
@@ -2076,6 +2080,7 @@ private:
   time_t max_timeout_msec_;
   std::chrono::time_point<std::chrono::steady_clock> start_time_;
   std::function<bool()> read_interrupted_;
+  std::function<bool()> stop_;
 
   std::vector<char> read_buff_;
   size_t read_buff_off_ = 0;
@@ -2155,6 +2160,9 @@ process_server_socket(const std::atomic<socket_t> &svr_sock, socket_t sock,
   // the next, pipelined request.
   SocketStream strm(sock, read_timeout_sec, read_timeout_usec,
                     write_timeout_sec, write_timeout_usec);
+  // a stopped server does not wait out the read and write timeouts of a peer
+  // that went quiet mid-request: its workers are joined at shutdown
+  strm.set_stop([&svr_sock] { return svr_sock == INVALID_SOCKET; });
   size_t served = 0;
   return process_server_socket_core(
       strm, served, keep_alive_max_count,
@@ -8613,22 +8621,43 @@ bool SocketStream::is_readable() const {
 }
 
 bool SocketStream::wait_readable() const {
-  if (max_timeout_msec_ <= 0) {
-    return select_read_interruptible(sock_, read_timeout_sec_,
-                                     read_timeout_usec_, read_interrupted_) > 0;
+  time_t read_timeout_sec = read_timeout_sec_;
+  time_t read_timeout_usec = read_timeout_usec_;
+  if (max_timeout_msec_ > 0) {
+    calc_actual_timeout(max_timeout_msec_, duration(), read_timeout_sec_,
+                        read_timeout_usec_, read_timeout_sec,
+                        read_timeout_usec);
   }
 
-  time_t read_timeout_sec;
-  time_t read_timeout_usec;
-  calc_actual_timeout(max_timeout_msec_, duration(), read_timeout_sec_,
-                      read_timeout_usec_, read_timeout_sec, read_timeout_usec);
+  if (!stop_) {
+    return select_read_interruptible(sock_, read_timeout_sec,
+                                     read_timeout_usec, read_interrupted_) > 0;
+  }
 
-  return select_read_interruptible(sock_, read_timeout_sec, read_timeout_usec,
-                                   read_interrupted_) > 0;
+  if (stop_()) { return select_read(sock_, 0, 0) > 0; }
+
+  const auto interrupted = [this] {
+    return stop_() || (read_interrupted_ && read_interrupted_());
+  };
+  if (select_read_interruptible(sock_, read_timeout_sec, read_timeout_usec,
+                                interrupted) > 0) {
+    return true;
+  }
+  return stop_() && select_read(sock_, 0, 0) > 0;
 }
 
 bool SocketStream::wait_writable() const {
-  return select_write(sock_, write_timeout_sec_, write_timeout_usec_) > 0;
+  if (!stop_) {
+    return select_write(sock_, write_timeout_sec_, write_timeout_usec_) > 0;
+  }
+
+  if (stop_()) { return select_write(sock_, 0, 0) > 0; }
+
+  if (select_interruptible(sock_, POLLOUT, write_timeout_sec_,
+                           write_timeout_usec_, stop_) > 0) {
+    return true;
+  }
+  return select_write(sock_, 0, 0) > 0;
 }
 
 bool SocketStream::ensure_readable() {
