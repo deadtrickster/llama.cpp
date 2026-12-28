@@ -29,11 +29,21 @@ import time
 
 from utils import *
 
-SENT = (
+SENTS = [
     "Once upon a time in a land far away, there lived a brave knight "
     "who traveled across mountains and rivers to find the legendary "
-    "golden sword hidden deep within the enchanted forest of whispers. "
-)
+    "golden sword hidden deep within the enchanted forest of whispers. ",
+    "In a small village by the sea an old fisherman mended his nets every morning "
+    "and told stories to the children who gathered on the harbor wall at dusk. ",
+    "The mountain road switched back eleven times before it reached the small stone "
+    "chapel whose bell had rung through every winter the valley had ever known. ",
+    "Deep in the forest a quiet cabin stood between two pines and a stream that "
+    "never froze, and a cat watched the fishing boats come home one by one. ",
+    "A white rocket left the pad at dawn and climbed through three layers of cloud "
+    "toward the station while the tracking dishes turned to follow its flame. ",
+    "The old library kept its clocks a minute slow so nobody would ever leave in a "
+    "hurry, and the baker rose at four each day to shape the loaves. ",
+]
 
 PROMPTS = [
     "Once upon a time in a land far away there lived a brave knight who",
@@ -60,12 +70,13 @@ def _wait_ready(sp: ServerProcess, timeout_s: int = 180) -> None:
     raise AssertionError("server never became ready")
 
 
-def _prompt_of(sp: ServerProcess, n_tokens: int) -> str:
-    r = sp.make_request("POST", "/tokenize", data={"content": SENT})
+def _prompt_of(sp: ServerProcess, which: int, n_tokens: int, tail: str = "") -> str:
+    sent = SENTS[which % len(SENTS)]
+    r = sp.make_request("POST", "/tokenize", data={"content": sent})
     assert r.status_code == 200
     per = len(r.body["tokens"])
     assert per > 0
-    return SENT * (n_tokens // per + 1)
+    return sent * (n_tokens // per + 1) + tail
 
 
 def _gen(sp: ServerProcess, prompt, n_predict: int, **extra) -> dict:
@@ -87,7 +98,7 @@ def _gen(sp: ServerProcess, prompt, n_predict: int, **extra) -> dict:
 BOUND_MS = 200
 
 
-def _mk_deadline(log_path: str, flag: str | None = ANTI_CHURN) -> ServerProcess:
+def _mk_deadline(log_path: str) -> ServerProcess:
     sp = ServerPreset.tinyllama2()
     sp.n_slots = 1
     sp.seq_max = 1
@@ -104,16 +115,13 @@ def _mk_deadline(log_path: str, flag: str | None = ANTI_CHURN) -> ServerProcess:
     sp.n_threads = 1
     sp.n_gpu_layer = 0
     sp.log_path = log_path
-    env = {"CUDA_VISIBLE_DEVICES": ""}
-    if flag is not None:
-        env[flag] = "1"
-    sp.env = env
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", ANTI_CHURN: "1"}
     return sp
 
 
-def _run_deadline(flag: str | None = ANTI_CHURN) -> dict:
+def _run_deadline() -> dict:
     log = server_log_path()
-    sp = _mk_deadline(log, flag)
+    sp = _mk_deadline(log)
     sp.start(timeout_seconds=120)
     try:
         _wait_ready(sp)
@@ -127,8 +135,7 @@ def _run_deadline(flag: str | None = ANTI_CHURN) -> dict:
 
         def run(tag, prompt, stagger):
             time.sleep(stagger)
-            rec = _gen(sp, prompt, 2000, cache_prompt=False)
-            out[tag] = rec
+            out[tag] = _gen(sp, prompt, 2000, cache_prompt=False)
 
         ts = [threading.Thread(target=run, args=("r0", PROMPTS[0], 0.0)),
               threading.Thread(target=run, args=("r1", PROMPTS[1], 0.05))]
@@ -170,8 +177,11 @@ def test_a_restored_sequence_is_not_moved_out_again_in_the_same_second():
     log = r["log"]
     assert "offloaded sequence" in log, "precondition: nothing ever left the pool"
     assert "resumed at" in log, "precondition: nothing ever resumed"
-    moves = re.findall(r"(?:offloaded sequence \d+ mid-flight|suspended after \d+ generated tokens \(sequence \d+ left the pool\)|parked at \d+ of \d+ prompt tokens \(sequence \d+ left the pool\))", log)
-    # A yields its seat once (the quantum yield) and B is never suspended in its place; without the flag the
+    moves = re.findall(
+        r"(?:offloaded sequence \d+ mid-flight"
+        r"|suspended after \d+ generated tokens \(sequence \d+ left the pool\)"
+        r"|parked at \d+ of \d+ prompt tokens \(sequence \d+ left the pool\))", log)
+    # A yields its seat once (offloaded for B) and B is never suspended in its place; without the flag the
     # deadline-preempt ping-pong moves a generation out on every 200 ms bound
     assert len(moves) <= 2, (
         f"{len(moves)} move-outs of the pool in one run: a moved sequence was restored and moved out again "
@@ -218,12 +228,12 @@ def test_one_victim_per_scheduling_pass():
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
-        prompt_c = _prompt_of(sp, C_TOKENS)
+        prompt_c = _prompt_of(sp, 2, C_TOKENS)
         # C's conversation first: its record is what the return restores
         c1 = _gen(sp, prompt_c, 4)
         assert c1["timings"]["prompt_n"] >= C_TOKENS - 40, c1["timings"]
-        prompt_a = _prompt_of(sp, A_TOKENS)
-        prompt_b = _prompt_of(sp, B_TOKENS)
+        prompt_a = _prompt_of(sp, 0, A_TOKENS)
+        prompt_b = _prompt_of(sp, 1, B_TOKENS)
 
         out = {}
 
@@ -261,13 +271,13 @@ def test_one_victim_per_scheduling_pass():
 # Test 4: a waiting head's cached prefix survives the later arrivals' evictions (the queue touch).
 # ---------------------------------------------------------------------------------------------------------------
 
-POOL4 = 1400      # cells: H's conversation and the blocker's generation do not both fit
-H_TOKENS = 900    # the head: its conversation is the cached prefix that must survive
-B_TOKENS = 450    # the blocker's prompt; its growth evicts H into the RAM tier
-P_TOKENS = 250    # a later arrival that fits beside the blocker; its eviction makes an entry
-M_TOKENS = 350    # the arrival whose eviction of P forces the LRU choice under test
-N_TOKENS = 400    # a third arrival, the one needing room after P's entry exists
-CACHE_RAM_MIB = 3
+POOL4 = 2048      # cells: H's whole need and the blocker's generation do not both fit
+H_TOKENS = 1100   # the head: its conversation is the cached prefix that must survive
+B_TOKENS = 950    # the blocker's prompt; it holds the pool while H returns
+P_TOKENS = 600    # a later arrival that fits beside the blocker; its eviction makes the second entry
+M_TOKENS = 300    # the arrival whose launch makes the third entry and forces the LRU choice
+N_TOKENS = 350    # a third arrival, the one whose launch evicts
+CACHE_RAM_MIB = 4          # MiB: two entries' 2 MiB slabs fit, a third does not
 
 
 def _mk_head(log_path: str) -> ServerProcess:
@@ -281,7 +291,7 @@ def _mk_head(log_path: str) -> ServerProcess:
     sp.kv_unified = True
     sp.pool_static = True
     sp.cache_ram = CACHE_RAM_MIB
-    sp.cache_wt_tokens = 0     # entries are made by eviction, not write-through
+    sp.cache_wt_tokens = 0     # entries are made by a launch or an eviction, not write-through
     sp.pool_admit = "wait"
     sp.pool_restore_wait_ms = 30000
     sp.n_threads = 2
@@ -291,34 +301,32 @@ def _mk_head(log_path: str) -> ServerProcess:
 
 
 def test_a_waiting_heads_entry_survives_later_arrivals_evictions():
-    """H's conversation is in the RAM tier and its return waits for pool cells (the blocker B holds them). A later
-    arrival P runs and finishes, the next two arrivals evict the finished residents, and each eviction makes a
-    fresh entry: the tier is over its budget and evicts the LRU one. Without the touch that is H's entry (its last
-    use predates P's); with it the queued head's entry is the most recent one, an older entry goes instead, and H
-    restores from RAM instead of being prefilled."""
+    """H's conversation is saved into the RAM tier when the blocker takes its seat, and H's return waits for pool
+    cells the blocker holds. Later arrivals run, finish, and their launches save the conversation they displace:
+    the tier is over its budget and evicts the LRU entry. Without the touch that is H's entry (its last use
+    predates the later ones); with it the queued head's entry is the most recent one, another goes instead, and
+    H restores from RAM instead of being prefilled."""
     log = server_log_path()
     sp = _mk_head(log)
     sp.start(timeout_seconds=120)
     try:
         _wait_ready(sp)
-        prompt_h = _prompt_of(sp, H_TOKENS)
+        prompt_h = _prompt_of(sp, 0, H_TOKENS)
         h1 = _gen(sp, prompt_h, 8)
         n_h = h1["timings"]["prompt_n"] + h1["timings"]["predicted_n"]
 
-        # the blocker: its growth evicts H's resident conversation into the RAM tier while H returns
-        prompt_b = _prompt_of(sp, B_TOKENS)
+        # the blocker: pinned to H's seat, its launch saves H's conversation into the RAM tier and it holds the
+        # pool while H returns
+        prompt_b = _prompt_of(sp, 1, B_TOKENS)
         res_b = {}
 
         def blocker():
-            res_b["b"] = _gen(sp, prompt_b, 900, cache_prompt=False)
+            res_b["b"] = _gen(sp, prompt_b, 600, id_slot=0, cache_prompt=False)
 
         tb = threading.Thread(target=blocker)
         tb.start()
-        # wait for the eviction that puts H in the RAM tier
-        deadline = time.time() + 30
-        while time.time() < deadline and "saved to the prompt cache" not in _log(log):
-            time.sleep(0.01)
-        assert "saved to the prompt cache" in _log(log), "precondition: H was never evicted into the RAM tier"
+        # B launches on H's seat: cache_idle_slots saves H's conversation into the RAM tier and clears its cells
+        time.sleep(0.4)
 
         # H's return is refused pool cells and waits: the head of the line
         res_h = {}
@@ -330,11 +338,12 @@ def test_a_waiting_heads_entry_survives_later_arrivals_evictions():
         th.start()
         time.sleep(0.4)
 
-        # later arrivals: each finishes (a resident), the next one's admission evicts it and makes a fresh entry
-        for i, n in enumerate((P_TOKENS, M_TOKENS, N_TOKENS)):
-            prompt_l = _prompt_of(sp, n) + f" Then {i}: "
-            _gen(sp, prompt_l, 8, cache_prompt=True)
-            time.sleep(0.15)
+        # later arrivals: each finishes as a resident, and the next one's launch saves it as a fresh entry
+        _gen(sp, _prompt_of(sp, 2, P_TOKENS), 8, cache_prompt=True)
+        time.sleep(0.35)
+        _gen(sp, _prompt_of(sp, 3, M_TOKENS), 8, cache_prompt=True)
+        time.sleep(0.35)
+        _gen(sp, _prompt_of(sp, 4, N_TOKENS), 8, cache_prompt=True)
 
         tb.join(timeout=300)
         th.join(timeout=300)
@@ -342,10 +351,92 @@ def test_a_waiting_heads_entry_survives_later_arrivals_evictions():
         sp.stop()
 
     text = _log(log)
-    assert "more cells than the pool has free" in text or "restore refused" in text or "waits" in text, (
+    assert "more cells than the pool has free" in text or "restore refused" in text, (
         "precondition: H's return never waited for the pool")
     assert "h" in res_h, "H's return never completed"
     t = res_h["h"]["timings"]
     assert t.get("cache_n", 0) >= 0.8 * n_h, (
         f"H's cached entry did not survive the later arrivals' evictions: cache_n={t.get('cache_n')} of {n_h}"
-        f"\nentries: " + "\n".join(ln for ln in text.splitlines() if "cache" in ln or "evict" in ln)[-3000:])
+        f"\nentries: " + "\n".join(ln for ln in text.splitlines() if "cache" in ln or "entries" in ln)[-3000:])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Test 5: the global damper raised by a suspend.
+# ---------------------------------------------------------------------------------------------------------------
+
+POOL5 = 1024
+A5_TOKENS = 600      # A holds 600 + its generation; B's arrival suspends it and raises the damper
+B5_TOKENS = 900      # B's prefill fills the pool and leaves ~120 cells free while it generates
+C5_TOKENS = 200      # C's 64-cell chunk fits those cells, but not the damper's charge on top
+
+
+def _mk_damper(log_path: str) -> ServerProcess:
+    sp = ServerPreset.tinygemma3()
+    sp.n_gpu_layer = 0
+    sp.no_mmproj = True
+    sp.n_threads = 2
+    sp.n_slots = 2
+    sp.parallel_max = 2
+    sp.n_ctx = POOL5
+    sp.n_batch = 64
+    sp.kv_unified = True
+    sp.pool_static = True
+    sp.cache_ram = 0
+    sp.n_predict = 0
+    sp.temperature = 0.0
+    sp.pool_admit = "quantum"
+    sp.log_path = log_path
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", ANTI_CHURN: "1", "LLAMA_SERVER_TEST_STEP_DELAY_US": "2000"}
+    return sp
+
+
+def test_the_damper_holds_new_work_back_after_a_suspend():
+    """SGLang's new_token_ratio: a global damper raised by each suspend and decayed a pass at a time. A's
+    generation is suspended so B's prefill can land; B then generates with ~120 cells free. C's first prefill
+    chunk fits those cells, but not the damper's charge on top of them (a batch of B's growth), so C waits for
+    the damper instead of taking B's headroom. Without the flag there is no charge and no wait."""
+    log = server_log_path()
+    sp = _mk_damper(log)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompt_a = _prompt_of(sp, 0, A5_TOKENS)
+        prompt_b = _prompt_of(sp, 1, B5_TOKENS)
+        prompt_c = _prompt_of(sp, 2, C5_TOKENS)
+
+        out = {}
+
+        def gen(tag, prompt, n, slot=None):
+            kw = {"id_slot": slot} if slot is not None else {}
+            try:
+                out[tag] = _gen(sp, prompt, n, cache_prompt=False, **kw)
+            except Exception as e:   # noqa: BLE001
+                out[tag] = {"error": str(e)}
+
+        ta = threading.Thread(target=gen, args=("a", prompt_a, 400, 0))
+        ta.start()
+        time.sleep(0.15)
+        # B's prefill meets the wall and suspends A, which raises the damper
+        tb = threading.Thread(target=gen, args=("b", prompt_b, 100, 1))
+        tb.start()
+        deadline = time.time() + 30
+        while time.time() < deadline and "[anti-churn]" not in _log(log):
+            time.sleep(0.01)
+        # B's generation has started: wait for its prompt eval to finish
+        while time.time() < deadline and "prompt eval time" not in _log(log):
+            time.sleep(0.01)
+        time.sleep(0.15)   # B is generating, a few dozen cells in, its headroom still ~120
+        gen("c", prompt_c, 4)
+        tb.join(timeout=120)
+        ta.join(timeout=120)
+    finally:
+        sp.stop()
+
+    text = _log(log)
+    assert "[anti-churn] pass" in text and "damper 1.00" in text, (
+        "precondition: no suspend raised the damper\n"
+        + "\n".join(l for l in text.splitlines() if "suspend" in l)[-2000:])
+    assert "waits for the damper" in text, (
+        "C took the running generation's headroom right after a suspend: the damper charged nothing\n"
+        + "\n".join(l for l in text.splitlines() if "anti-churn" in l or "waits" in l)[-2000:])
+    assert "error" not in out.get("c", {}), out

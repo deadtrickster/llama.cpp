@@ -8583,6 +8583,10 @@ private:
                     return true;
                 }
                 // [anti-churn] the cells are there but the damper's headroom is not: wait a pass, move nothing
+                if (!slot.pool_waiting) {
+                    SLT_INF(slot, "[anti-churn] %s waits for the damper (%.2f): %d cells needed, %zu free, "
+                            "%zu charged to the other seats\n", why, anti_churn_damper, n_need, free, damper);
+                }
                 slot.pool_waiting = true;
                 return false;
             }
