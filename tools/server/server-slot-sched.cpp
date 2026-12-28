@@ -4328,6 +4328,13 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
         return 0; // a write is already in flight: the result arrives in poll_writes()
     }
 
+    // [spill-cost] the idle clock asks every pass: a refusal this entry holds answers before the tier is searched
+    // for a record covering it. Other callers keep the order below, since they read disk_covered after a refusal
+    if (trigger == L2_WEAR_IDLE && !state.spilled() &&
+            spill_write_refused(state.prompt.tokens, state.prompt.n_tokens(), state.prompt.retention)) {
+        return 0;
+    }
+
     // [wear] the disk already holds this conversation at least this deep: the copy in RAM repeats a state a record
     // has, and a restore of that record resumes as far. An entry holds a serialized state, not a sequence, so the
     // rows past it cannot be read out here - the release writes those, and this is the net for an older entry
