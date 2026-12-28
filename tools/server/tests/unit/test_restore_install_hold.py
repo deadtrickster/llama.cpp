@@ -24,6 +24,7 @@ SENT_B = (
 
 POOL_R   = 8192
 SELFTEST = "1.9:0"     # the pool stops at 3072 cells: A's return parks P, and T's install and P's resume fit together
+SELFTEST_WIDE = "2.2:0"  # the pool reaches 3584 cells: P's prefill meets the crumb rule, and P generates beside A's install
 N_A      = 1900
 A_REPLY  = 16
 N_P      = 1800
@@ -39,7 +40,7 @@ RESUMED = re.compile(r"seq_restore: restored task (\d+) under sequence")
 SLICED  = re.compile(r"installed in (\d+) slices of the loop: [\d.]+ ms of install work inside ([\d.]+) ms")
 
 
-def _mk(log_path: str) -> ServerProcess:
+def _mk(log_path: str, selftest: str = SELFTEST) -> ServerProcess:
     sp = ServerPreset.tinyllama2()
     sp.n_slots = 3
     sp.n_ctx = POOL_R
@@ -64,7 +65,7 @@ def _mk(log_path: str) -> ServerProcess:
     sp.n_gpu_layer = 0
     sp.n_threads = 4
     sp.debug = True
-    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_POOL_SELFTEST": SELFTEST,
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_POOL_SELFTEST": selftest,
               "LLAMA_SERVER_TEST_INSTALL_DELAY_US": str(INSTALL_DELAY_US)}
     sp.log_path = log_path
     return sp
@@ -132,9 +133,9 @@ def _p_is_mid_prefill(slot: dict) -> bool:
     return bool(slot.get("is_processing")) and CATCH_LO <= done <= CATCH_HI
 
 
-def test_a_resume_from_a_record_keeps_the_hold_of_an_install_reading_it(tmp_path):
+def _scenario(tmp_path, selftest: str = SELFTEST):
     cache_dir = str(tmp_path)
-    sp = _mk(os.path.join(cache_dir, "server.log"))
+    sp = _mk(os.path.join(cache_dir, "server.log"), selftest)
     sp.slot_save_path = cache_dir
     sp.start(timeout_seconds=300)
     res: dict = {}
@@ -152,7 +153,7 @@ def test_a_resume_from_a_record_keeps_the_hold_of_an_install_reading_it(tmp_path
         tw, caught = _watch_slots(sp, _p_is_mid_prefill)
         tp = threading.Thread(target=p_turn)
         tp.start()
-        assert caught.wait(60), "P was never caught mid-prefill"
+        res["caught"] = caught.wait(60)
         tw.join()
 
         # A comes back and its record needs the cells P holds: P is parked to a record of its own
@@ -167,7 +168,17 @@ def test_a_resume_from_a_record_keeps_the_hold_of_an_install_reading_it(tmp_path
         sp.stop()
 
     text = _log(sp.log_path)
-    lines = text.splitlines()
+    return res, text, text.splitlines()
+
+
+def _all_answered(res: dict):
+    for k in ("a2", "p", "t"):
+        assert res.get(k, {}).get("status") == 200, (k, res.get(k))
+
+
+def test_a_resume_from_a_record_keeps_the_hold_of_an_install_reading_it(tmp_path):
+    res, text, lines = _scenario(tmp_path)
+    assert res["caught"], "P was never caught mid-prefill"
     assert "parking the largest prefill with a copy" in text, "P was never parked: nothing was tested"
 
     # the precondition: P resumed from a record while a sliced install was running
@@ -186,8 +197,22 @@ def test_a_resume_from_a_record_keeps_the_hold_of_an_install_reading_it(tmp_path
     assert "inconsistent sequence positions" not in text, (
         "an install lost part of its record under a resume of the same record:\n" +
         "\n".join(l for l in lines if "inconsistent" in l or "tail rows" in l or SLICED.search(l)))
-    for k in ("a2", "p", "t"):
-        assert res.get(k, {}).get("status") == 200, (k, res.get(k))
+    _all_answered(res)
     # greedy on one prompt: T's answer is the start of P's
     assert res["p"]["body"]["content"].startswith(res["t"]["body"]["content"]), (
         res["t"]["body"]["content"], res["p"]["body"]["content"])
+
+
+# [restore-slice] A2's restore is granted its cells at launch and fills them in slices. P, parked for that room,
+# resumes from its own record only into cells nobody was granted: seated in A2's, it leaves A2's next span with
+# none (production lu1 07:34: `failed to find 256 available cells`, the 235k restore prefilled in full)
+def test_a_resume_waits_for_the_cells_an_install_was_granted(tmp_path):
+    res, text, lines = _scenario(tmp_path)
+    assert res["caught"], "P was never caught mid-prefill"
+    assert "parking the largest prefill with a copy" in text, "P was never parked: nothing was tested"
+    assert SLICED.search(text), "no restore was installed in slices: nothing was tested"
+
+    lost = [l for l in lines if "available cells" in l or "failed to restore kv span" in l or "cannot restore" in l]
+    assert not lost, "a sliced install lost its cells to a resume:\n" + "\n".join(lost)
+    assert res.get("alive"), "the server died:\n" + "\n".join(lines[-60:])
+    _all_answered(res)
