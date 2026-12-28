@@ -24,6 +24,13 @@
 #include <utility>
 #include <vector>
 
+// a media chunk as server_tokens holds it once its data is in the KV: the chunk without the store's data reference
+static server_media_ref media_ref_of(const mtmd_input_chunk * chunk) {
+    server_media_ref ref;
+    ref.meta = server_media_chunk(mtmd_input_chunk_copy(chunk), mtmd_input_chunk_free);
+    return ref;
+}
+
 // unit tests for server internal components, no model required
 // upstream's disk prompt cache and deferred-queue order are not used by this fork (its own cache tier and ranked
 // admission replace them), so their cases are left out
@@ -190,13 +197,14 @@ static void test_server_tokens_get_hash(testing & t) {
     {
         mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
         const mtmd_input_chunk * image = chunks[1];
+        const server_media_ref   image_ref = media_ref_of(image);
         const size_t n_image = mtmd_input_chunk_get_n_tokens(image);
         const size_t i_image = 10;
 
         auto make_mtmd = [&](bool with_image, llama_token last) {
             server_tokens res(make_tokens(i_image), true);
             if (with_image) {
-                res.push_back(image);
+                res.push_back(image_ref);
             }
             while (res.size() < i_image + n_image) {
                 res.push_back(5);
