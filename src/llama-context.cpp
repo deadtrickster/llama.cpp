@@ -3054,6 +3054,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         llama_graph_kept & kept = gf_res_width[key];
         kept.last_used = ++gf_res_width_tick;
+        // LLAMA_GRAPH_WIDTH_RECYCLE=1: off by default. The rebuilt graph's nodes sit at the evicted graph's addresses,
+        // and the CUDA graph key is made of node addresses: other layouts collide, reset warmup and update captures
+        static const bool recycle = getenv("LLAMA_GRAPH_WIDTH_RECYCLE") != nullptr && atoi(getenv("LLAMA_GRAPH_WIDTH_RECYCLE")) != 0;
+        if (!recycle) {
+            gf_res_width_spare = {};
+        }
         if (!kept.res && gf_res_width_spare.res) {
             // the evicted key's result rebuilds for this one: can_reuse() compares the parameters, not the key
             kept.res   = std::move(gf_res_width_spare.res);
