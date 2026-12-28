@@ -672,3 +672,33 @@ def test_decode_keeps_its_own_clock_during_a_long_prefill():
     assert ratio >= 3 * greedy, (
         f"A got {ratio} tokens during B's prefill with --decode-per-prefill 8 against {greedy} merged "
         f"({n_prefill_batches} prefill batches): decode did not get its own clock")
+
+
+def test_static_pool_pins_the_ceiling():
+    """--pool-static with --seq-max 3: the ids are paid for at startup and stay. An idle pass does not lower the
+    ceiling, so the next conversation raises nothing: no recurrent state or compute buffer is reallocated while
+    serving. LLAMA_SEQ_CEILING_PINNED=0 brings the old moves back."""
+    for pinned in (True, False):
+        log = server_log_path()
+        sp = _mk(log, n_slots=1, seq_max=3)
+        sp.pool_static = True
+        if not pinned:
+            sp.env = {"LLAMA_SEQ_CEILING_PINNED": "0"}
+        sp.start(timeout_seconds=120)
+        try:
+            _wait_ready(sp)
+            toks_a = _tokens(sp, PROMPT_A)
+            toks_b = _tokens(sp, PROMPT_B)
+            a = _gen(sp, toks_a, 4)
+            time.sleep(0.3)
+            b = _gen(sp, toks_b, 4)
+            text = _log(log)
+        finally:
+            sp.stop()
+        moved = "lowered the sequence ceiling" in text or "raised the sequence ceiling" in text
+        if pinned:
+            assert not moved, "the ceiling of a static pool moved"
+            pinned_out = (a["tokens"], b["tokens"])
+        else:
+            assert moved, "the unpinned control did not move the ceiling, the test proves nothing"
+            assert (a["tokens"], b["tokens"]) == pinned_out, "pinning the ceiling changed the output"
