@@ -253,6 +253,33 @@ static std::vector<std::string> vfs_urls(const std::string & base) {
     return out;
 }
 
+// [peer-wait] every path to the peer this path names is in its down window
+bool cache_vfs_down(const std::string & path) {
+    const std::string base = cache_vfs_base(path);
+    if (base.empty()) {
+        return false;
+    }
+    for (const auto & url : vfs_urls(base)) {
+        if (!vfs_is_down(url)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void cache_vfs_expire_down() {
+    std::vector<std::string> urls;
+    {
+        std::lock_guard<std::mutex> lk(g_down_mtx);
+        for (const auto & d : g_down_until) {
+            urls.push_back(d.first);
+        }
+    }
+    for (const auto & u : urls) {
+        (void) vfs_is_down(u);
+    }
+}
+
 static bool vfs_get(const std::string & base, const std::string & route, std::string & body, int & status,
                     std::string & err) {
     bool tried = false;
