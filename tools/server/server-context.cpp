@@ -10425,7 +10425,7 @@ private:
         // [rewrite-loop] a resident sequence put back on its seat is what it was when it left it, and a record of it
         // at this depth, its checkpoints carried, is on disk: the save would write the same bytes again. A restore
         // waiting for cells re-seated and saved its neighbour on every pass, 489 writes of one record on lu3
-        if (do_save && io.reseated && slot.prompt.n_tokens() > 0 && prompt_cache->record_holds(slot.prompt)) {
+        if (do_save && io.reseated && slot.prompt.n_tokens() > 0 && prompt_cache->record_holds(slot.prompt, /*count_writing*/ true)) {
             prompt_cache->wear_rewrites_skipped++;
             SLT_DBG(slot, "%d tokens of the re-seated sequence are on disk as they are: the save writes nothing\n",
                     slot.prompt.n_tokens());

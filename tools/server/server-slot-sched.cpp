@@ -5923,10 +5923,17 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
 // what the records on disk already hold of this conversation, longest first: a release that finds one writes only
 // what is past it, and nothing at all when it reaches the prompt's tip. Only a record a restore can read counts -
 // one whose file is there, whose rows the store still holds, and which was written for this same conversation
-bool server_prompt_cache::record_holds(const server_prompt & prompt) const {
+bool server_prompt_cache::record_holds(const server_prompt & prompt, bool count_writing) const {
     const size_t n = prompt.tokens.size();
 
     for (const auto & state : states) {
+        // [rewrite-loop] a write of these same tokens on its way counts too when the caller only asks whether to write
+        // them again: the re-seat save loop wrote one 170494-token record five times in 3 s while the first landed
+        if (count_writing && state.writing && !state.dropped && !state.broken && !state.from_peer &&
+                state.prompt.tokens.size() == n && n > 0 && are_lora_equal(state.prompt.lora, prompt.lora) &&
+                state.prompt.tokens.get_common_prefix(prompt.tokens) == n) {
+            return true;
+        }
         // the same records covered_by() counts
         if (state.dropped || state.resident || state.writing || state.broken || state.from_peer || state.salvaged ||
                 !state.spilled() || state.spill_bytes == 0 || state.prompt.tokens.size() != n || n == 0) {

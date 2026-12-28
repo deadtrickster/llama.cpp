@@ -1257,7 +1257,7 @@ struct server_prompt_cache {
 
     // a landed record of exactly these tokens that carries every checkpoint state the prompt holds: writing the prompt
     // again would add no row and no state
-    bool record_holds(const server_prompt & prompt) const;
+    bool record_holds(const server_prompt & prompt, bool count_writing = false) const;
 
     // what restoring this entry would read: its payload plus the row groups it names (sizes from the pack
     // index, nothing is read). spill_bytes is 0 for a RAM-tier entry and misses grouped rows
