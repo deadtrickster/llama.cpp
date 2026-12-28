@@ -499,16 +499,18 @@ static bool vfs_names_inode(const std::string & path, uint64_t dev, uint64_t ino
     return ::stat(path.c_str(), &st) == 0 && (uint64_t) st.st_dev == dev && (uint64_t) st.st_ino == ino;
 }
 
-// [serve-pending] how long a read of a record the writer said it is writing waits for it, and how old a marker may
-// be before it stops being a promise (a writer killed mid-flush leaves one behind)
+// [serve-pending] how long a read of a record the writer is still writing waits for it, and how old the record's
+// .tmp may be before it stops being a promise (a writer killed mid-write leaves one behind)
 static std::atomic<int>     g_pending_wait_ms{10000};
 static constexpr int64_t    VFS_PENDING_MAX_AGE_S = 60;
+static constexpr const char * VFS_WRITING_SUFFIX = ".tmp";
 
 void cache_vfs_set_pending_wait_ms(int ms) {
     g_pending_wait_ms = ms;
 }
 
-// whether <dir>/<name> is a record a writer is in the middle of: its <name>.pending marker is there and fresh
+// whether <dir>/<name> is a record being written: its own .tmp is there - the writer puts the record's header in it
+// and the row data after, and renames it onto <name> when the record is whole - and is recent enough to be one
 static bool vfs_pending(const std::string & dir, const std::string & name) {
     if (g_pending_wait_ms.load() <= 0) {
         return false;
@@ -516,7 +518,7 @@ static bool vfs_pending(const std::string & dir, const std::string & name) {
 
     struct stat st {};
 
-    if (::stat((dir + "/" + name + ".pending").c_str(), &st) != 0) {
+    if (::stat((dir + "/" + name + VFS_WRITING_SUFFIX).c_str(), &st) != 0) {
         return false;
     }
 
@@ -1144,19 +1146,20 @@ struct cache_vfs_server::impl {
                 body += e.name + "\t" + std::to_string(e.size) + "\t" + std::to_string(e.mtime) + "\n";
             }
 
-            // [serve-pending] a record the writer has said it is writing: named here with a size of 0, so a peer
-            // indexes it and asks for it - and the ask is what waits for it to land
+            // [serve-pending] a record the writer is still writing: its .tmp is there and its name is not yet, so the
+            // listing names the record with a size of 0 - a peer indexes it, asks for it, and the ask is what waits
             if (g_pending_wait_ms.load() > 0) {
                 std::error_code ec;
 
                 for (const auto & entry : std::filesystem::directory_iterator(dirs[d], ec)) {
-                    const std::string fn = entry.path().filename().string();
+                    const std::string fn  = entry.path().filename().string();
+                    const size_t      suf = strlen(VFS_WRITING_SUFFIX);
 
-                    if (fn.size() <= 8 || fn.compare(fn.size() - 8, 8, ".pending") != 0) {
+                    if (fn.size() <= suf || fn.compare(fn.size() - suf, suf, VFS_WRITING_SUFFIX) != 0) {
                         continue;
                     }
 
-                    const std::string name = fn.substr(0, fn.size() - 8);
+                    const std::string name = fn.substr(0, fn.size() - suf);
 
                     if (!name_ok(name) || all.end() != std::find_if(all.begin(), all.end(),
                             [&](const cache_vfs_entry & e) { return e.name == name; }) || !vfs_pending(dirs[d], name)) {

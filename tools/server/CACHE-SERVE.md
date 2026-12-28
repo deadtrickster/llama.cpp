@@ -28,21 +28,25 @@ in-process endpoint has, from the same `cache_vfs_server` code. Nothing is opene
   size costs the same). With no server behind it (a restart, or no `--forward`) they answer `503` and the
   directory is untouched.
 
-## The shutdown flush
+## The record that is still being written
 
 A box stopping writes the conversations still on its seats: a few seconds in which the records it is writing are
 not on disk yet, and in which a peer that moved a conversation to it used to find nothing and re-prefill the whole
 conversation (53k tokens).
 
-When llama-server queues a shutdown-flush record it writes `<record name>.pending` beside it, and removes the
-marker when the record lands, whether it landed or not. The serve does two things with it:
+A record is written to `<name>.tmp` - the header first, which names the record, its tokens and the row groups it
+will name, then the row data - and renamed onto `<name>` once it is whole. The `.tmp` is therefore the record's
+own metadata and its marker at once, and it is there for every write, not only a shutdown flush.
 
-- `/cache/v1/list` names a pending record with a size of 0, so a peer indexes it and asks for it.
-- `/cache/v1/stat` and `/cache/v1/file` **wait** for a name that is pending, up to 10 s (`--pending-wait-ms`), and
-  answer the record when it lands. Past that, or with no marker, a read is a miss as before.
+The serve reads that as the record being on its way:
 
-A marker older than a minute stops being a promise: a writer killed mid-flush leaves one behind, and a peer must
-not be held for it on every listing. The server removes its own leftovers at the next start.
+- `/cache/v1/list` names a record whose `.tmp` is there and whose name is not yet, with a size of 0, so a peer
+  indexes it and asks for it.
+- `/cache/v1/stat` and `/cache/v1/file` **wait** for such a name, up to 10 s (`--pending-wait-ms`), and answer the
+  record when the rename lands. Past that, or with no `.tmp`, a read is a miss as before.
+
+A `.tmp` older than a minute stops being a promise: a writer killed mid-write leaves one behind, and a peer must
+not be held for it on every listing.
 
 A peer that indexes such a record is handed the packs the record names: the peer refresh looks at the journals
 once more after indexing, because the row groups and checkpoint states a flushing server writes come before the

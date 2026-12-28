@@ -326,8 +326,9 @@ def test_the_serve_lists_and_serves_a_record_a_running_server_wrote(tmp_path, se
 
 
 def test_a_record_being_written_is_not_served_until_it_is_complete(tmp_path, serve_of):
-    """A record under its .tmp name is a record the writer has not finished: the listing does not name it and
-    neither the stat nor the file route answers it. The rename is what makes it whole."""
+    """A record under its .tmp name is named by the listing - its header is the metadata that says it is coming -
+    but its bytes are not served until the rename: the .tmp itself is not a record, and the record is the whole
+    file and not the part written so far."""
     d = str(tmp_path / "cache")
     os.makedirs(d, exist_ok=True)
     write_record(d, str(tmp_path / "writer.log"))
@@ -340,18 +341,17 @@ def test_a_record_being_written_is_not_served_until_it_is_complete(tmp_path, ser
     with open(writing, "wb") as f:
         f.write(payload)
 
-    assert record not in listing(serve), \
-        f"a record the writer has not finished was listed: {sorted(listing(serve))}"
+    assert listing(serve).get(record) == 0, \
+        f"a record being written was not named with a size of 0: {sorted(listing(serve))}"
     assert record + ".tmp" not in listing(serve), f"a .tmp was listed: {sorted(listing(serve))}"
     assert serve.get(f"/cache/v1/file/0/{record}.tmp?off=0&len=1").status_code == 404, "a .tmp was served"
     assert serve.get(f"/cache/v1/stat/0/{record}.tmp").status_code == 404, "a .tmp was stated"
-    assert serve.get(f"/cache/v1/file/0/{record}?off=0&len=1").status_code == 404, \
-        "a record whose name is not on disk yet was served"
 
     # the writer finishes it: fsync, then rename. From here the name holds all of it and the serve answers it
     os.replace(writing, os.path.join(d, record))
 
-    assert record in listing(serve), f"a finished record was not listed: {sorted(listing(serve))}"
+    got = listing(serve)
+    assert got.get(record) == len(payload), f"a finished record was listed as {got.get(record)}: {sorted(got)}"
     res = serve.get(f"/cache/v1/file/0/{record}?off=0&len={len(payload)}")
     assert res.status_code == 200, f"a finished record was not served: {res.status_code}"
     assert res.content == payload, "the serve answered something other than the finished record"
@@ -618,14 +618,15 @@ def test_the_owner_now_header_names_the_advertised_address(tmp_path):
          f"sending the next turn there would be sent to the box's own loopback")
 
 
-# [serve-pending] the shutdown flush: a stopping server says which record it is writing, and a read of that record
-# waits for it instead of missing it. The flush is ~3-4 s of a restart, the window in which a conversation moved to
-# the other box has no record anywhere yet and re-prefills in full.
+# [serve-pending] the write a peer cannot afford to miss: a record is written to <name>.tmp - the header, which
+# names the record, its tokens and its row groups, first, then the row data - and renamed onto <name>. The .tmp is
+# therefore the record's own metadata and its marker at once: a serve that sees it names the record and waits for
+# it, so a peer read in the seconds a box is flushing gets the record instead of a miss.
 
 
 def test_a_record_a_writer_said_it_is_writing_is_listed_and_waited_for(tmp_path, serve_of):
-    """The marker names a record the writer has not landed yet: the listing names it, so a peer indexes it and
-    asks for it, and the ask waits for the file instead of answering a miss."""
+    """The record's own .tmp names it before it lands: the listing names it, so a peer indexes it and asks for it,
+    and the ask waits for the rename instead of answering a miss."""
     d = str(tmp_path / "cache")
     os.makedirs(d, exist_ok=True)
     write_record(d, str(tmp_path / "writer.log"))
@@ -633,19 +634,21 @@ def test_a_record_a_writer_said_it_is_writing_is_listed_and_waited_for(tmp_path,
 
     name = f"l2p-{key_of(d)}-3-3333333333333333.spill"
     payload = b"a record that lands while a reader waits for it"
-    marker = os.path.join(d, name + ".pending")
-    with open(marker, "wb"):
-        pass
+    head = payload[:8]                              # the metadata first, the row data after
+    writing = os.path.join(d, name + ".tmp")
+    with open(writing, "wb") as f:
+        f.write(head)
 
     assert listing(serve).get(name) == 0, \
-        f"a record the writer said it is writing was not listed: {sorted(listing(serve))}"
+        f"a record being written was not listed: {sorted(listing(serve))}"
+    assert name + ".tmp" not in listing(serve), f"the .tmp itself was listed: {sorted(listing(serve))}"
 
     def land_later() -> threading.Thread:
         def go() -> None:
             time.sleep(0.5)
-            with open(os.path.join(d, name), "wb") as f:
-                f.write(payload)
-            os.unlink(marker)
+            with open(writing, "ab") as f:
+                f.write(payload[len(head):])
+            os.replace(writing, os.path.join(d, name))
 
         t = threading.Thread(target=go)
         t.start()
@@ -654,55 +657,58 @@ def test_a_record_a_writer_said_it_is_writing_is_listed_and_waited_for(tmp_path,
     land = land_later()
     try:
         res = serve.get(f"/cache/v1/stat/0/{name}")
-        assert res.status_code == 200, f"a read of a pending record did not wait for it: {res.status_code} {res.text}"
+        assert res.status_code == 200, f"a read of a record being written did not wait for it: {res.status_code} {res.text}"
     finally:
         land.join()
 
     # the file route waits too: the reader that asks for the bytes is the one a shutdown flush must not fail
     os.unlink(os.path.join(d, name))
-    with open(marker, "wb"):
-        pass
+    with open(writing, "wb") as f:
+        f.write(head)
     land = land_later()
     try:
         got = serve.get(f"/cache/v1/file/0/{name}?off=0&len={len(payload)}")
-        assert got.status_code == 200, f"the file route did not wait for a pending record: {got.status_code}"
+        assert got.status_code == 200, f"the file route did not wait for a record being written: {got.status_code}"
         assert got.content == payload, "the wait answered bytes that are not the record"
     finally:
         land.join()
 
 
-def test_a_marker_with_no_record_behind_it_stops_waiting(tmp_path, sidecar_of):
-    """A writer killed mid-flush leaves its marker behind. The wait is bounded and a stale marker is not a promise
-    forever: a peer is told the record is not there rather than held for every refresh."""
+def test_a_record_whose_rows_never_land_is_a_miss_after_the_window(tmp_path, sidecar_of):
+    """A writer killed mid-write leaves its .tmp behind. The wait is bounded and a stale .tmp is not a promise
+    forever: a peer is told the record is not there rather than held for it on every refresh."""
     d = str(tmp_path / "cache")
     os.makedirs(d, exist_ok=True)
     write_record(d, str(tmp_path / "writer.log"))
     side = sidecar_of([d], str(tmp_path / "sidecar.log"), ["--pending-wait-ms", "400"])
 
     name = f"l2p-{key_of(d)}-4-4444444444444444.spill"
-    marker = os.path.join(d, name + ".pending")
-    with open(marker, "wb"):
-        pass
+    writing = os.path.join(d, name + ".tmp")
+    with open(writing, "wb") as f:
+        f.write(b"the header of a record whose rows never arrive")
 
     began = time.time()
     res = side.get(f"/cache/v1/stat/0/{name}")
     waited = time.time() - began
-    assert res.status_code == 404, f"a pending record that never lands was answered {res.status_code}"
-    assert waited >= 0.3, f"the wait for a pending record was {waited:.2f} s, not the 0.4 s it was given"
+    assert res.status_code == 404, f"a record whose rows never landed was answered {res.status_code}"
+    assert waited >= 0.3, f"the wait for a record being written was {waited:.2f} s, not the 0.4 s it was given"
     assert waited < 5.0, f"the wait was not bounded: {waited:.2f} s"
 
-    # a marker from a writer that is long gone: the record is not pending any more
+    # a .tmp from a writer that is long gone: the record is not on its way any more
     old = time.time() - 3600
-    os.utime(marker, (old, old))
-    assert name not in listing(side), f"a stale marker still named a record: {sorted(listing(side))}"
+    os.utime(writing, (old, old))
+    assert name not in listing(side), f"a stale .tmp still named a record: {sorted(listing(side))}"
     began = time.time()
-    assert side.get(f"/cache/v1/stat/0/{name}").status_code == 404, "a stale pending record was answered"
-    assert time.time() - began < 0.3, "a stale marker was waited on"
+    assert side.get(f"/cache/v1/stat/0/{name}").status_code == 404, "a stale .tmp was answered"
+    assert time.time() - began < 0.3, "a stale .tmp was waited on"
 
 
 def test_a_peer_read_during_the_shutdown_flush_gets_the_record(tmp_path, sidecar_of):
     """SIGTERM with a conversation on the seat: the flush writes its record over the next seconds, and a peer
-    reading this box in that window must get it rather than re-prefill the whole conversation."""
+    reading this box in that window must get it rather than re-prefill the whole conversation.
+
+    The serve has to outlive the writer, so this is the sidecar: another llama-server over the same directory is a
+    second writer, and its own reclaim punched the groups out from under the read."""
     d = str(tmp_path / "cache")
     writer = make_server(d, str(tmp_path / "writer.log"))
     writer.cache_wt_tokens = None                 # no write-through: the conversation lives on the seat
@@ -710,7 +716,7 @@ def test_a_peer_read_during_the_shutdown_flush_gets_the_record(tmp_path, sidecar
     writer.start()
     try:
         complete(writer, PROMPT)
-        side = sidecar_of([d], str(tmp_path / "sidecar.log"))
+        serve = sidecar_of([d], str(tmp_path / "sidecar.log"))
 
         # what a restart is asked for: no record on disk for this conversation yet (the turn-end write is the same
         # record the flush writes, so removing it leaves the state where a conversation that has not been written
@@ -720,7 +726,7 @@ def test_a_peer_read_during_the_shutdown_flush_gets_the_record(tmp_path, sidecar
         assert not records(d), f"precondition: a record is on disk: {records(d)}"
 
         reader = make_server(str(tmp_path / "mine"), str(tmp_path / "reader.log"),
-                             ["--cache-tier-peer-url", side.base])
+                             ["--cache-tier-peer-url", serve.base])
         reader.start()
         try:
             time.sleep(2.2)   # the peer refresh is rate limited to the default 2000 ms
@@ -733,14 +739,14 @@ def test_a_peer_read_during_the_shutdown_flush_gets_the_record(tmp_path, sidecar
             deadline = time.time() + 10
             pending = []
             while time.time() < deadline:
-                pending = glob.glob(os.path.join(d, "l2p-*.spill.pending"))
+                pending = glob.glob(os.path.join(d, "l2p-*.spill.tmp"))
                 if pending:
                     break
                 time.sleep(0.005)
             assert pending, \
                 ("the stopping server never said which record it was flushing: a peer reading in those seconds "
                  f"can only miss it. {sorted(os.listdir(d))}")
-            assert not os.path.exists(pending[0][:-len(".pending")]), \
+            assert not os.path.exists(pending[0][:-len(".tmp")]), \
                 "the record had landed before the read: the window this test is about was not reached"
 
             got = complete(reader, PROMPT)

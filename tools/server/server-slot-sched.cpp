@@ -1110,34 +1110,10 @@ static std::string l2_spill_name(const std::string & model_key, int n_tokens, co
          + ".spill";
 }
 
-// [serve-pending] a record this box is in the middle of writing, said where a reading peer can see it: a marker
-// beside the record's name, made when a shutdown flush queues the write and removed when it lands either way. A
-// peer reading this box in those seconds asks for a record that is not there yet and waits for it, instead of
-// missing it and reprefilling the whole conversation while the box it came from is shutting down
-static std::string l2_pending_marker(const std::string & path) {
-    return path + ".pending";
-}
-
-static void l2_pending_mark(const std::string & path) {
-    if (cache_vfs_remote(path)) {
-        return;
-    }
-
-    const int fd = ::open(l2_pending_marker(path).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-
-    if (fd >= 0) {
-        ::close(fd);
-    }
-}
-
-static void l2_pending_clear(const std::string & path) {
-    if (cache_vfs_remote(path)) {
-        return;
-    }
-
-    std::error_code ec;
-    std::filesystem::remove(l2_pending_marker(path), ec);
-}
+// [serve-pending] the record this box is in the middle of is the marker a reading peer sees: l2_write_durable
+// writes the header - the record's name, its tokens, its groups - into <name>.tmp, then the row data, then renames
+// it onto <name>. A serve that finds the .tmp and not the record knows a record is coming and waits for it rather
+// than answering a miss, and there is nothing extra to keep in step: a write that fails removes its own .tmp
 
 static void l2_write_header(std::ostream & f, uint32_t version, const server_prompt_cache_state & state,
         const std::vector<char> & packed, const std::vector<uint64_t> & ckpt_bytes,
@@ -6308,9 +6284,6 @@ void server_prompt_cache::l2_worker() {
                 return f.good();
             });
 
-            // [serve-pending] the record is there or it never will be: either way it stops being pending now
-            l2_pending_clear(job->path);
-
             if (!landed) {
                 job->status = -1;
             } else {
@@ -6708,12 +6681,6 @@ void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
     }
     if (packs_ckpt && job->forward.empty()) {
         packs_ckpt->pin(job->ckpt_named);
-    }
-
-    // [serve-pending] the exit flush is the write a peer cannot afford to miss: the conversation is about to be
-    // gone from RAM and the box about to be gone from the link. The record's name goes out before its bytes do
-    if (shutdown_flush && job->forward.empty()) {
-        l2_pending_mark(job->path);
     }
 
     {
@@ -10475,15 +10442,6 @@ void server_prompt_cache::index_disk() {
     }
     for (const auto & entry : listed) {
         const std::string name = entry.name;
-
-        // [serve-pending] a marker a writer that was killed mid-flush left behind: the record it named never landed
-        if (name.size() > 8 && name.compare(name.size() - 8, 8, ".pending") == 0) {
-            if (!scan_peer) {
-                std::error_code ec;
-                std::filesystem::remove(l2_join(scan_dir, name), ec);
-            }
-            continue;
-        }
 
         // the model key is part of the name, so entries of another key are never opened - and never removed: a
         // key of another model or of another geometry is somebody else's cache, and it is said out loud instead,
