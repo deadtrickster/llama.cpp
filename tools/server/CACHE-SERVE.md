@@ -48,6 +48,20 @@ The serve reads that as the record being on its way:
 A `.tmp` older than a minute stops being a promise: a writer killed mid-write leaves one behind, and a peer must
 not be held for it on every listing.
 
+## A write that was killed
+
+The box that owns the directory salvages the `.tmp` at its next start (`index_disk`, once the file has not been
+touched for 10 s - a live write updates its mtime in every block). The header names the row groups the record
+meant to name and every group is content-hashed, so the salvage reads them back, keeps the longest prefix of
+consecutive groups that verify, and writes that as a record of its own under the name the shortened token list
+gives it (atomic rename), discarding the torn tail. A hybrid model has no state between checkpoints: its salvage is
+cut back to the deepest checkpoint whose named state verified, and that state travels as the state the record ends
+in, so a restore of the salvaged record resumes there and prefills only the rest. A group that fails its hash ends
+the prefix - nothing unverified is ever named, and the sidecar does not serve a record the owner would refuse.
+
+The sidecar itself never writes the directory, so on a peer's read it only stops naming the torn record (the
+minute-old `.tmp` rule) and answers a miss; the salvage belongs to the box that owns the directory.
+
 A peer that indexes such a record is handed the packs the record names: the peer refresh looks at the journals
 once more after indexing, because the row groups and checkpoint states a flushing server writes come before the
 record and were snapshotted before it landed.
