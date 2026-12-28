@@ -1682,7 +1682,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
 
         if (params.pf_group) {
-            // [pf-group] the FFN of all pieces runs once per layer, in build_ffn41_group
+            // [pf-group] the FFN of all pieces runs once per layer, in pf_group->finish below
             cur = params.pf_group->defer(ctx0, gf, il, cur, logits, exp_probs_b);
         } else {
             ggml_tensor * moe_out = build_moe41(il, cur, logits, exp_probs_b);

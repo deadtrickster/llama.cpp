@@ -3447,6 +3447,7 @@ llm_graph_result * llama_context::process_pf_group(uint32_t n, llm_graph_type gt
         pf_group.piece_node0[p] = ggml_graph_n_nodes(res->get_gf());
 
         graph_params_fill(gparams_step, res, ub, mctx, gtype);
+        gparams_step.sched    = sg;
         gparams_step.pf_group = &pf_group;
         ggml_cgraph * gf = nullptr;
         try {
@@ -3499,11 +3500,14 @@ llm_graph_result * llama_context::process_pf_group(uint32_t n, llm_graph_type gt
         }
         {
             ggml_tallocr ta = ggml_tallocr_new(bufs[p].get());
+            // placed like an unallocated graph input: on the last backend
+            ggml_backend_t be_in = ggml_backend_sched_get_backend(sg, ggml_backend_sched_get_n_backends(sg) - 1);
             for (ggml_tensor * t : ins) {
                 if (ggml_tallocr_alloc(&ta, t) != GGML_STATUS_SUCCESS) {
                     ret = GGML_STATUS_ALLOC_FAILED;
                     return nullptr;
                 }
+                ggml_backend_sched_set_tensor_backend(sg, t, be_in);
             }
         }
         for (ggml_tensor * t = last ? ggml_get_next_tensor(ctx, last) : ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
@@ -5425,6 +5429,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
 llm_graph_cb llama_context::graph_get_cb() const {
     return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+        // [pf-group] a group graph is placed by its own scheduler
+        ggml_backend_sched_t sched_pin = sched_group && sched_active == sched_group.get() ? sched_active : sched.get();
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -5438,10 +5444,20 @@ llm_graph_cb llama_context::graph_get_cb() const {
             const auto & dev_layer = model.dev_layer(il);
             for (const auto & backend : backends) {
                 if (ggml_backend_get_device(backend.get()) == dev_layer && ggml_backend_supports_op(backend.get(), cur)) {
-                    ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                    ggml_backend_sched_set_tensor_backend(sched_pin, cur, backend.get());
                 }
             }
             return;
+        }
+
+        // [pf-group] the next piece's ops follow a layer output in a group graph: keep it on its layer's device
+        if (il >= 0 && sched_pin != sched.get() && strcmp(name, "l_out") == 0) {
+            const auto & dev_layer = model.dev_layer(il);
+            for (const auto & backend : backends) {
+                if (ggml_backend_get_device(backend.get()) == dev_layer && ggml_backend_supports_op(backend.get(), cur)) {
+                    ggml_backend_sched_set_tensor_backend(sched_pin, cur, backend.get());
+                }
+            }
         }
 
         const bool full_offload = model.n_gpu_layers() > llama_model_n_layer_offload(&model);
@@ -5451,7 +5467,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(sched_pin, cur, backend.get());
                         }
                     }
                 }
