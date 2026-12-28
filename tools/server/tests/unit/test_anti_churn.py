@@ -16,8 +16,8 @@ With the flag on:
   - a moved (parked or suspended) sequence resumes only after a release or cells freed since it moved, and only
     into room its whole need (state plus the prompt still ahead of it) fits in;
   - --slot-resume-after is accepted and is a no-op: the pool changing is what resumes a moved sequence;
-  - a global damper is raised by every suspend and decays over 600 passes, charging new work a batch of growth
-    for every other processing seat;
+  - a global damper is raised by every suspend and decays over 60 s of wall time, charging new work a batch of
+    growth for every other processing seat; a decoding seat's next step never pays it;
   - the cached prefixes of queued requests are touched newest-first, so the head's entry is the last LRU victim
     while it waits.
 
@@ -398,17 +398,16 @@ def _mk_damper(log_path: str) -> ServerProcess:
     sp.temperature = 0.0
     sp.pool_admit = "quantum"
     sp.log_path = log_path
-    sp.env = {"CUDA_VISIBLE_DEVICES": "", ANTI_CHURN: "1", "LLAMA_SERVER_TEST_STEP_DELAY_US": "2000"}
+    # a decay of 5 s keeps a held prefill from waiting out the default 60 s in a test
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", ANTI_CHURN: "1", "LLAMA_SERVER_TEST_STEP_DELAY_US": "2000",
+              "LLAMA_SERVER_ANTI_CHURN_DECAY_MS": "5000"}
     return sp
 
 
-def test_the_damper_holds_new_work_back_after_a_suspend():
-    """SGLang's new_token_ratio: a global damper raised by each suspend and decayed a pass at a time. A's
-    generation is suspended so B's prefill can land; B then generates with ~120 cells free. C's first prefill
-    chunk fits those cells, but not the damper's charge on top of them (a batch of B's growth), so C waits for
-    the damper instead of taking B's headroom. Without the flag there is no charge and no wait."""
+def _run_damper(env: dict | None = None, after=None):
     log = server_log_path()
     sp = _mk_damper(log)
+    sp.env.update(env or {})
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
@@ -441,10 +440,19 @@ def test_the_damper_holds_new_work_back_after_a_suspend():
         gen("c", prompt_c, 4)
         tb.join(timeout=120)
         ta.join(timeout=120)
+        if after is not None:
+            after(sp, log)
     finally:
         sp.stop()
+    return _log(log), out
 
-    text = _log(log)
+
+def test_the_damper_holds_new_work_back_after_a_suspend():
+    """SGLang's new_token_ratio: a global damper raised by each suspend. A's generation is suspended so B's
+    prefill can land; B then generates with ~120 cells free. C's first prefill chunk fits those cells, but not
+    the damper's charge on top of them (a batch of B's growth), so C waits for the damper instead of taking B's
+    headroom. Without the flag there is no charge and no wait."""
+    text, out = _run_damper()
     assert "[anti-churn] pass" in text and "damper 1.00" in text, (
         "precondition: no suspend raised the damper\n"
         + "\n".join(l for l in text.splitlines() if "suspend" in l)[-2000:])
@@ -452,6 +460,37 @@ def test_the_damper_holds_new_work_back_after_a_suspend():
         "C took the running generation's headroom right after a suspend: the damper charged nothing\n"
         + "\n".join(l for l in text.splitlines() if "anti-churn" in l or "waits" in l)[-2000:])
     assert "error" not in out.get("c", {}), out
+
+
+DECAY5_MS = 8000
+
+
+def _log_s(line: str) -> float:
+    # the log prefix is M.ss.mmm.uuu since start
+    m, sec, ms, us = line.split(" ", 1)[0].split(".")
+    return int(m) * 60 + int(sec) + int(ms) / 1e3 + int(us) / 1e6
+
+
+def test_the_damper_decays_by_wall_time_not_passes():
+    """A pass is a 100 ms decode at 64k or a 1 ms empty loop, so a damper that decays per pass lived 1 s or a
+    minute depending on what the loop did. After the run above a 700-token decode runs 700 short passes, then
+    the server waits until the decay time is over: the damper reaches 0 no earlier than its decay time after
+    the suspend raised it."""
+    def after(sp, log):
+        _gen(sp, _prompt_of(sp, 3, 20), 700, cache_prompt=False)
+        time.sleep(DECAY5_MS / 1000.0 + 0.5)
+        _gen(sp, _prompt_of(sp, 4, 20), 4, cache_prompt=False)
+
+    text, out = _run_damper({"LLAMA_SERVER_ANTI_CHURN_DECAY_MS": str(DECAY5_MS)}, after)
+    lines = text.splitlines()
+    raised = [_log_s(l) for l in lines if "damper 1.00" in l]
+    zero = [_log_s(l) for l in lines if "the damper has decayed to 0" in l]
+    assert raised and zero, "precondition: the damper was never raised or never decayed"
+    gap = zero[0] - raised[0]
+    assert gap >= DECAY5_MS / 1000.0 * 0.95, (
+        f"the damper decayed {gap:.2f} s after the suspend, its decay time is {DECAY5_MS / 1000.0:.1f} s: "
+        "it is counted in passes")
+    assert all("error" not in v for v in out.values()), out
 
 
 # ---------------------------------------------------------------------------------------------------------------
