@@ -1273,6 +1273,50 @@ struct server_prompt_cache {
     // returns the bytes freed, so a ceiling can spend it against its own deficit
     size_t shed_recorded(size_t want);
 
+    // [keep] the entry a restore is about to read while the save of the outgoing seat precedes it: make_room and
+    // every rung pass it by, and alloc() skips the save when it cannot fit without taking it (upstream #34873).
+    // Compared by address only - the entry may be gone by the end of the save, so nothing dereferences it then.
+    // keep_guard sets the fields for one save and gives the previous ones back
+    const server_prompt_cache_state * keep_entry        = nullptr;
+    size_t                            keep_mapped_bytes = 0;
+    int                               keep_tokens       = 0;
+    bool                              keep_refused_save = false;
+
+    struct keep_guard {
+        server_prompt_cache & cache;
+        const server_prompt_cache_state * prev_keep;
+        size_t                            prev_mapped;
+        int                               prev_tokens;
+        bool                              prev_refused;
+        keep_guard(server_prompt_cache & c, const server_prompt_cache_state * keep)
+            : cache(c), prev_keep(c.keep_entry), prev_mapped(c.keep_mapped_bytes),
+              prev_tokens(c.keep_tokens), prev_refused(c.keep_refused_save) {
+            cache.keep_entry        = keep;
+            cache.keep_mapped_bytes = 0;
+            cache.keep_tokens       = 0;
+            cache.keep_refused_save = false;
+            if (keep != nullptr) {
+                cache.keep_tokens       = (int) keep->prompt.tokens.size();
+                cache.keep_mapped_bytes = keep->data.main.capacity() + keep->data.drft.capacity() +
+                                          keep->data.tail.capacity();
+                for (const auto & ck : keep->prompt.checkpoints) {
+                    cache.keep_mapped_bytes += ck->data_tgt.capacity() + ck->data_dft.capacity() + ck->data_spec.capacity();
+                }
+            }
+        }
+        ~keep_guard() {
+            cache.keep_entry        = prev_keep;
+            cache.keep_mapped_bytes = prev_mapped;
+            cache.keep_tokens       = prev_tokens;
+            cache.keep_refused_save = prev_refused;
+        }
+        keep_guard(const keep_guard &) = delete;
+        keep_guard & operator=(const keep_guard &) = delete;
+    };
+
+    // the entry a save that precedes a restore must leave standing (#34873)
+    bool is_keep(const server_prompt_cache_state & st) const { return keep_entry == &st; }
+
     // make room in the RAM tier for `need` more bytes, by the rungs in the order they cost: the RAM of an entry a
     // record already holds (a read at the next restore, no fidelity, no write), then a rung of fidelity off a
     // resident entry, then the LRU resident entry to disk, then the checkpoint copies a spent entry's record already
