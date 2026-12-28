@@ -11600,6 +11600,7 @@ private:
                         }
                     }
                     const bool was_cell_waiter = task.restore_wait_deadline_ms != 0;
+                    const bool was_io_wait     = task.io_wait;
 
                     server_slot * slot = install_slot != nullptr ? install_slot : get_available_slot(task, &cache_io);
 
@@ -11673,8 +11674,10 @@ private:
                         sched_explain_admit(task, SA_DEFER_FETCH, slot);
                         task.fetch_key = fetch_key;
                         // [io-wait] a head that left the line for an I/O wait leaves nothing behind it: the arrivals
-                        // that were held for the head it no longer is ask again now
-                        const bool left_the_head = was_cell_waiter && task.io_wait;
+                        // that were held for the head it no longer is ask again now. Asked once, on the transition:
+                        // pop_all_deferred puts this task back in the pass too, and a wait that woke itself on every
+                        // attempt spun two million defers in four seconds
+                        const bool left_the_head = was_cell_waiter && task.io_wait && !was_io_wait;
                         defer_task(std::move(task));
                         if (left_the_head) {
                             queue_tasks.pop_all_deferred();

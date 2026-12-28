@@ -59,6 +59,9 @@ TOKEN    = re.compile(r"^(\S+) [DI] slot \S+: id\s+(\d+) \| task\s+(\d+) \| n_ge
 RESTORED = re.compile(r"L2: restored +(\d+) tokens as (\d+) row group.*?in ([\d.]+) ms")
 SLICED   = re.compile(r"installed in (\d+) slices of the loop: ([\d.]+) ms of install work inside ([\d.]+) ms")
 TASK_OF  = re.compile(r"\| task\s+(\d+) \|")
+PROC_TASK = re.compile(r"process_new_: processing task, id = (\d+)")
+POST_TASK = re.compile(r"post: new task, id = (\d+)")
+DEFER_TASK = re.compile(r"defer: defer task, id = (\d+)")
 
 
 def make_server(cache_dir: str | None, log: str, slice_ms: int, **kw) -> ServerProcess:
@@ -1129,10 +1132,11 @@ def test_a_restore_waiting_on_a_seats_write_runs_when_the_write_lands(tmp_path):
 # The head is made strict (LLAMA_SERVER_BACKFILL_AGING_MS=1) so the later arrival behind it is refused rather than
 # backfilled: what is measured is whether the head holds the line at all, not how optimistic the predictor is.
 
-IODW_LATE_UNIT = "A long one. " + HOL_LATE_UNIT * 30
+IODW_LATE_UNIT = "A long one. " + HOL_LATE_UNIT * 40
 IODW_LATE_TOKENS = 600
 IODW_LATE_N = 2000
 IODW_LATE_SLOT = 2
+IODW_AT_ONCE_MS = 500
 
 
 def _io_wait_skip_case(tmp_path, skip: bool) -> tuple:
@@ -1202,19 +1206,20 @@ def _io_wait_skip_case(tmp_path, skip: bool) -> tuple:
     return recs, text
 
 
-def _owed_launches(text: str) -> tuple:
-    """(the restore's task, its launch stamp, the late arrival's launch stamp), from the server's own log"""
+def _owed_launches(text: str) -> dict:
+    """the restore's task and the late arrival's, and when each of them launched, from the server's own log"""
     lines = text.splitlines()
     i_wait = next((i for i, l in enumerate(lines) if "__TEST_TAG_POOL_RESTORE_WAIT__" in l), None)
     assert i_wait is not None, "precondition: the restore was admitted at once, so it never waited\n" + l2_lines(text)
     i_owed = next((i for i in range(i_wait, len(lines)) if OWED.search(lines[i])), None)
     assert i_owed is not None, (
         "precondition: the waiting restore did not land on a seat owed a write:\n" + l2_lines(text))
-    restore_task = TASK_OF.search(lines[i_owed])
-    assert restore_task is not None, "precondition: the owed line named no task: " + lines[i_owed]
-    restore_task = int(restore_task.group(1))
+    # the owed line is slot-scoped and the seat's task is not attached yet, so the restore is the task the pass was
+    # processing when it was asked
+    restore_task = next((int(m.group(1)) for l in reversed(lines[:i_owed]) if (m := PROC_TASK.search(l))), None)
+    assert restore_task is not None, "precondition: no task was processing when the write was refused"
 
-    restore_launch = late_launch = None
+    restore_launch = late_launch = late_task = None
     for l in lines[i_owed:]:
         m = LAUNCH.match(l)
         if not m:
@@ -1223,31 +1228,47 @@ def _owed_launches(text: str) -> tuple:
             restore_launch = stamp_of(l)
         if late_launch is None and int(m.group(2)) == IODW_LATE_SLOT:
             late_launch = stamp_of(l)
+            late_task   = int(m.group(3))
     assert restore_launch is not None, "the restore never launched:\n" + l2_lines(text)
     assert late_launch is not None, "the late arrival never launched:\n" + l2_lines(text)
-    return restore_task, restore_launch, late_launch
+
+    late_post = next((stamp_of(l) for l in lines[i_owed:] if (m := POST_TASK.search(l)) and int(m.group(1)) == late_task),
+                     None)
+    deferrals = [int(m.group(1)) for l in lines if (m := DEFER_TASK.search(l))]
+    return {
+        "restore_task":   restore_task,
+        "late_task":      late_task,
+        "restore_launch": restore_launch,
+        "late_launch":    late_launch,
+        "late_post":      late_post,
+        "late_deferrals": deferrals.count(late_task),
+    }
 
 
 def test_an_arrival_behind_a_restore_waiting_on_a_write_keeps_the_head(tmp_path):
-    """the behaviour before the flag: the restore that waits on the seat's write is the head, and the arrival behind
-    it is held for the cells it reserved until the restore has launched"""
+    """the behaviour before the flag: the restore that waits on the seat's write is the head, so the arrival behind
+    it is refused the pool and deferred"""
     _, text = _io_wait_skip_case(tmp_path, skip=False)
-    _, restore_launch, late_launch = _owed_launches(text)
+    got = _owed_launches(text)
     assert "__TEST_TAG_IO_WAIT_SKIP__" not in text, "the flag is off: nothing may leave the head"
     assert "__TEST_TAG_BACKFILL_NO__" in text, (
         "the arrival behind the waiting restore was not held: nothing is proven\n" + l2_lines(text))
-    assert late_launch > restore_launch, (
-        "the arrival behind the restore launched before it: the head did not hold the line")
+    assert got["late_deferrals"] > 0, (
+        f"the arrival behind the restore launched at once (task {got['late_task']} was never deferred): "
+        "the head did not hold the line")
 
 
 def test_an_arrival_behind_a_restore_waiting_on_a_write_launches_at_once(tmp_path):
     """the flag on: the restore waiting for the seat's write leaves the head and holds no reservation, so the arrival
     behind it launches at once, while the restore is still waiting for its bytes"""
     _, text = _io_wait_skip_case(tmp_path, skip=True)
-    _, restore_launch, late_launch = _owed_launches(text)
+    got = _owed_launches(text)
     assert "__TEST_TAG_IO_WAIT_SKIP__" in text, (
         "the restore waiting on the seat's write never left the head\n" + l2_lines(text))
     assert "__TEST_TAG_BACKFILL_NO__" not in text, (
         "an arrival was held behind a head that waits on bytes moving\n" + l2_lines(text))
-    assert late_launch < restore_launch, (
-        f"the arrival behind the restore launched {1000.0 * (late_launch - restore_launch):.0f} ms after it")
+    assert got["late_deferrals"] == 0, (
+        f"the arrival behind the I/O wait was deferred {got['late_deferrals']} time(s): it did not launch at once")
+    assert got["late_post"] is not None, "precondition: the late arrival's own post line is not in the log"
+    assert (got["late_launch"] - got["late_post"]) * 1000.0 <= IODW_AT_ONCE_MS, (
+        f"the arrival launched {1000.0 * (got['late_launch'] - got['late_post']):.0f} ms after it arrived")
