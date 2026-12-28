@@ -11448,7 +11448,7 @@ private:
         SRV_TRC("launching slots for parent task id_task = %d with %zu child tasks\n", id_parent, parent_task.child_tasks.size());
 
         // to be called in case of failure to release all launched slots
-        auto release_slots = [this, id_parent]() {
+        auto release_slots = [this, id_parent, &parent_task]() {
             for (auto & slot : slots) {
                 if (slot.is_processing() && (
                         slot.task->id == id_parent ||
@@ -11457,6 +11457,10 @@ private:
                     slot.release();
                 }
             }
+            for (server_task & child : parent_task.child_tasks) {
+                server_req_task_released(child);
+            }
+            server_req_task_released(parent_task);
         };
 
         // launch all child tasks first
