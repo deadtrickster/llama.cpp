@@ -2880,6 +2880,16 @@ static bool ggml_cuda_match_slice_mean(const ggml_cgraph * cgraph, int node_idx,
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops.data(), &output_idx, 1)) {
         return false;
     }
+    // a thread reads other tokens' rows that another thread's write would land on; the alloc deps keep a and b out of
+    // the output, this catches a graph that was allocated without them
+    if (scale->data != nullptr && !ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, node_count, &output_idx, 1, nullptr, true)) {
+        static const bool dbg = getenv("GGML_CUDA_SLICE_MEAN_DEBUG") != nullptr;
+        static int        n   = 0;
+        if (dbg && n++ < 3) {
+            GGML_LOG_INFO("slice_mean: output overlaps an input, not fused (%s)\n", scale->name);
+        }
+        return false;
+    }
 
     match.a          = a;
     match.b          = b;
@@ -4820,6 +4830,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         const int fa = qsa_pad_skip_match(cgraph, i);
         if (fa > 0) {
             params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[fa]);
+        }
+        // the slice mean reads every slice of a token while other threads write the output
+        ggml_cuda_slice_mean_match sm;
+        if (ggml_cuda_match_slice_mean(cgraph, i, sm)) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sm.a), sm.dst);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(sm.b), sm.dst);
         }
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
