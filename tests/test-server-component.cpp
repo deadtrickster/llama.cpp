@@ -303,6 +303,46 @@ static void test_prompt_cache_holds_nest(testing & t) {
     t.assert_equal("the entry is freed", (size_t) 0, cache.states.size());
 }
 
+// a write job holds the entry it writes for as long as the record is in flight: an erase() that meets the write
+// marks the entry dropped and leaves it in the list, and the write landing is what lets it go. Without the hold
+// the entry left the list under its job, and the record it was writing landed as an orphan the poll then unlinked
+static void test_prompt_cache_write_holds_entry(testing & t) {
+    const auto dir = std::filesystem::temp_directory_path() / ("test-server-component-write-" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+
+    // the writer stalls inside the record, so the erase lands while the write is in flight
+    setenv("LLAMA_SERVER_L2_WRITE_STALL_MS", "300", 1);
+
+    server_prompt_cache cache(64, 0, dir.string(), 0);
+
+    cache.states.emplace_back();
+    auto it = std::prev(cache.states.end());
+    it->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
+    it->resident      = true;
+    it->uid           = 1;
+    it->data.main.resize(1024 * 1024);
+    std::memset(it->data.main.data(), 7, it->data.main.size());
+
+    t.assert_true("the entry was handed to the writer", cache.spill(*it, /*release_ram*/ true) > 0);
+    t.assert_true("the write holds its entry", it->loading > 0);
+
+    cache.erase(it);
+    const bool kept = cache.states.size() == 1;
+    t.assert_true("erase() marks a writing entry instead of freeing it", kept);
+    if (kept) {
+        t.assert_true("marked dropped", it->dropped);
+    }
+
+    unsetenv("LLAMA_SERVER_L2_WRITE_STALL_MS");
+
+    // the landing gives the hold back and the poll that saw it sweeps the entry: the write cannot be applied to
+    // an entry that is gone, and the entry cannot be freed while the write names it
+    cache.wait_writes();
+    t.assert_equal("the entry is freed once the write let go of it", (size_t) 0, cache.states.size());
+
+    std::filesystem::remove_all(dir);
+}
+
 // [alloc-count] heap calls of one restore commit, counted when tools/server/bench/alloc-count.c is preloaded: the
 // seat's buffers are reused and media chunks shared, so nothing scales with the prompt
 static void test_prompt_cache_commit_allocs(testing & t) {
@@ -416,6 +456,7 @@ static void test_prompt_cache_commit_allocs(testing & t) {
 static void test_prompt_cache_commit(testing & t) {
     t.test("unspill_keeps_install_hold", test_prompt_cache_unspill_keeps_install_hold);
     t.test("holds_nest",                 test_prompt_cache_holds_nest);
+    t.test("write_holds_entry",          test_prompt_cache_write_holds_entry);
     t.test("commit_allocs",              test_prompt_cache_commit_allocs);
 }
 

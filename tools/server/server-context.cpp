@@ -793,6 +793,12 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
             return true;
         }
+
+        // [keep] the tier refused the room because the entry a restore is about to read stands in the way: the save
+        // is skipped, neither written from the seat nor kept in its cells (#34873)
+        if (prompt_cache.keep_refused_save) {
+            return false;
+        }
     }
 
     if (ram_first && prompt.batch && prompt_cache.batch_drop) {
@@ -9646,11 +9652,18 @@ private:
             const int64_t t_start = ggml_time_us();
 
             if (do_save) {
+                // [keep] the entry the restore below is about to read is not a victim of this save's room making
+                // (#34873). Address only - the entry may be gone by the end of the save
+                const auto lora_save = get_task_lora(task);
+                const server_prompt_cache_state * keep = do_load ? prompt_cache->best_for(task.tokens, lora_save) : nullptr;
+                server_prompt_cache::keep_guard keep_guard(*prompt_cache, keep);
+
                 // the cells go to this task only once the conversation that holds them is kept somewhere. A save the
                 // tier cannot take now (arena, permit, a record over the stage cap) is "not now": the task waits for
                 // its seat while the sequence is written in pieces, and nothing is dropped
                 if (!slot.prompt_save(*prompt_cache, /*must_save*/ true) && !prompt_cache->contains(slot.prompt) &&
-                        slot.seq != nullptr && !slot.seq->release_free && seq_drain_possible(*slot.seq)) {
+                        !prompt_cache->keep_refused_save && slot.seq != nullptr && !slot.seq->release_free &&
+                        seq_drain_possible(*slot.seq)) {
                     server_sequence & owed = *slot.seq;
                     if (!owed.release_owed) {
                         owed.release_owed        = true;

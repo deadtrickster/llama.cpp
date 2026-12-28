@@ -905,6 +905,10 @@ struct l2_bytes {
 // one write to disk: the header bytes built on the server thread, and the entry's buffers
 struct server_prompt_cache::l2_write_job {
     uint64_t    uid = 0;
+    // the job names a cache entry and holds it (`loading`) from submit until poll_writes() applies its result: an
+    // erase() met with the write in flight marks the entry dropped instead of freeing it, and the entry can no
+    // longer leave the list between the write starting and its result landing. A chunk job names no entry
+    bool        holds_entry = false;
     std::string path;
     std::string header;           // magic, version, identifying header
     common_state_buf main;
@@ -1562,7 +1566,8 @@ static bool grouped_record(const l2_spill_index_entry & entry) {
 // active_seconds) before touching any active one, so a busy conversation is not moved to disk while an idle
 // one still holds RAM
 static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
-        std::list<server_prompt_cache_state> & states, int64_t active_seconds) {
+        std::list<server_prompt_cache_state> & states, int64_t active_seconds,
+        const server_prompt_cache_state * keep = nullptr) {
     const int64_t now       = ggml_time_us();
     const int64_t threshold = active_seconds * 1000000;
 
@@ -1570,7 +1575,8 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 1: the LRU resident entry that is already inactive
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (it->loading || !it->resident || it->writing || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
+        if (&*it == keep || it->loading || !it->resident || it->writing ||
+                (active_seconds > 0 && now - it->t_last_used <= threshold)) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -1584,7 +1590,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
     // pass 2: the LRU resident entry, active or not. An entry a restore is installing is not a candidate: spilling
     // it clears the buffers the install is still reading groups out of ([restore-slice])
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->resident || it->writing || it->loading) {
+        if (&*it == keep || !it->resident || it->writing || it->loading) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -3009,7 +3015,7 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
 bool server_prompt_cache::degrade_one() {
     auto best = states.end();
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->can_degrade()) {
+        if (!it->can_degrade() || is_keep(*it)) {
             continue;
         }
         const bool better =
@@ -3039,7 +3045,7 @@ bool server_prompt_cache::shed_checkpoints() {
     size_t best_n = 0;
 
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (it->loading || it->writing || it->resident || !it->spilled()) {
+        if (is_keep(*it) || it->loading || it->writing || it->resident || !it->spilled()) {
             continue;
         }
 
@@ -3109,7 +3115,7 @@ bool server_prompt_cache::shed_unwritten_ckpt() {
 
     for (auto it = states.begin(); it != states.end(); ++it) {
         // only an entry whose record has landed: before that its checkpoints are the state itself
-        if (!it->spilled() || it->writing || it->loading || it->dropped) {
+        if (is_keep(*it) || !it->spilled() || it->writing || it->loading || it->dropped) {
             continue;
         }
 
@@ -3156,7 +3162,8 @@ size_t server_prompt_cache::shed_recorded(size_t want) {
     for (auto & state : states) {
         // a partial entry's `main` is the state a span does not carry and its record names no sections: dropping
         // those buffers would leave an entry with nothing to read back
-        if (!state.resident || !state.spilled() || state.writing || state.loading || state.dropped || state.main_is_partial) {
+        if (is_keep(state) || !state.resident || !state.spilled() || state.writing || state.loading || state.dropped ||
+                state.main_is_partial) {
             continue;
         }
         picked.push_back(&state);
@@ -3206,7 +3213,7 @@ bool server_prompt_cache::evict_batch_one() {
     bool best_idle = false;
 
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble) {
+        if (is_keep(*it) || !it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble) {
             continue;
         }
         const bool idle = batch_active_ms <= 0 || now - it->t_last_used > batch_active_ms * 1000;
@@ -3514,7 +3521,7 @@ bool server_prompt_cache::make_room(size_t need) {
         if (!waited) {
             server_prompt_cache_state * inflight = nullptr;
             for (auto & st : states) {
-                if (st.resident && st.writing &&
+                if (st.resident && st.writing && !is_keep(st) &&
                         (inflight == nullptr || st.t_last_used < inflight->t_last_used)) {
                     inflight = &st;
                 }
@@ -3526,7 +3533,7 @@ bool server_prompt_cache::make_room(size_t need) {
             }
         }
 
-        auto it = lru_find_inactive_first(states, active_seconds);
+        auto it = lru_find_inactive_first(states, active_seconds, keep_entry);
 
         if (it != states.end()) {
             if (wait_cap > 0 && pending_release_bytes() >= wait_cap) {
@@ -4228,6 +4235,8 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     state.writing       = true;
     state.write_release = release_ram;
+    entry_hold(state);
+    job->holds_entry = true;
     const size_t staged = bytes + job->ckpt.size() + job->bytes_ckpt;
     l2_enqueue(std::move(job));
     return staged;
@@ -4467,6 +4476,8 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
 
     states.push_back(std::move(state));
 
+    entry_hold(states.back());   // the entry lives for as long as the write of its record does
+    job->holds_entry = true;
     job->uid      = states.back().uid;
     job->bytes    = bytes;
     job->n_tokens = n_tokens;
@@ -5258,6 +5269,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     states.push_back(std::move(state));
 
+    entry_hold(states.back());   // the entry lives for as long as the write of its record does
+    job->holds_entry = true;
     job->uid      = states.back().uid;
     job->bytes    = bytes_part + bytes_drft + bytes_tail + bytes_drft_tail; // the record itself; the rows it names go to the packs
     job->bytes_groups = bytes_span;          // staged against the permit, given back with the job
@@ -6428,8 +6441,9 @@ void server_prompt_cache::poll_writes() {
             }
         }
         if (it == states.end()) {
-            // the entry went while its write was in flight (loaded into a slot and superseded, dropped): the file
-            // has no index entry any more
+            // the entry went while its write was in flight: true of a chunk job, which names none, and of a write
+            // whose entry a caller let go of before the hold existed. The file has no index entry any more
+            GGML_ASSERT(!job->holds_entry && "a write job's entry cannot leave the list while the job holds it");
             orphans.push_back(job->path);
             dead_rows.insert(dead_rows.end(), job->wrote.begin(), job->wrote.end());
             dead_ckpt.insert(dead_ckpt.end(), job->wrote_ckpt.begin(), job->wrote_ckpt.end());
@@ -6437,6 +6451,14 @@ void server_prompt_cache::poll_writes() {
         }
         auto & state = *it;
         state.writing = false;
+        // the hold goes when the result is applied, so an erase() this pass met with a hold is swept by the
+        // sweep_dropped() at the end of this same poll
+        const auto let_go = [&job, &state]() {
+            if (job->holds_entry) {
+                entry_release(state);
+                job->holds_entry = false;
+            }
+        };
         if (job->status != 1) {
             if (!job->forward.empty() && job->seq >= 0) {
                 // [shard] the owner refused or could not be reached: the seat's list names the owner's groups,
@@ -6457,11 +6479,13 @@ void server_prompt_cache::poll_writes() {
                 // the entry holds nothing but the tokens that name the file, and the seat still owns the KV:
                 // the next boundary's snapshot covers these rows again
                 SRV_WRN(" - L2: %s for the write-through file %s, the seat keeps its state\n", job->err.c_str(), job->path.c_str());
+                let_go();
                 erase(it);
                 continue;
             }
             SRV_WRN(" - L2: %s for %s, the entry stays in RAM\n", job->err.c_str(), job->path.c_str());
             state.write_release = false; // the entry never gave its buffers up: the shared view was all there was
+            let_go();
             continue;
         }
         if (!job->forward.empty() && job->seq >= 0) {
@@ -6482,6 +6506,7 @@ void server_prompt_cache::poll_writes() {
             state.draft_groups      = job->draft_groups;
             l2_set_spilled_ckpts(state, job->ckpt_meta, job->ckpt_sizes, job->ckpt_named);
             state.write_release = false;
+            let_go();
             continue;
         }
         state.spill_path  = job->path;
@@ -6570,6 +6595,7 @@ void server_prompt_cache::poll_writes() {
             }
         }
         state.write_release = false;
+        let_go();
     }
 
     for (const auto & path : orphans) {
@@ -10567,6 +10593,18 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
         make_room(state_mapped_new);
 
+        // [keep] the save this one precedes has a restore waiting for an entry of this tier: evicting that entry to
+        // make room for the save is the save undoing the restore (#34873). When it is what stood in the way, the
+        // save is skipped - the conversation keeps its cells - rather than the restore's entry taken
+        if (keep_entry != nullptr && size_mapped() + state_mapped_new > limit_size + pending_release_cap() &&
+                keep_mapped_bytes > 0 &&
+                size_mapped() + state_mapped_new - keep_mapped_bytes <= limit_size + pending_release_cap()) {
+            SRV_INF(" - prompt cache: keeping the %d-token entry a restore is about to read: the save of %d tokens is skipped\n",
+                    keep_tokens, (int) prompt.tokens.size());
+            keep_refused_save = true;
+            return nullptr;
+        }
+
         // the writer is behind and the tier is full of entries waiting for it: one more would only grow the
         // backlog. The caller keeps its conversation out of the cache (its cells stay in the pool) unless it
         // has no other way to keep it
@@ -10684,6 +10722,12 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt, std:
     for (auto it = states.begin(); it != states.end();) {
         // a preamble entry is the head every conversation of a client shares: a longer one never replaces it
         if (it->preamble) {
+            ++it;
+            continue;
+        }
+
+        // the entry a restore is about to read stays whatever this save contains (#34873)
+        if (is_keep(*it)) {
             ++it;
             continue;
         }
@@ -10891,8 +10935,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         // [restore-slice] a record a seat is installing right now is not a candidate for a second seat. Its hold ends
         // when that install commits, and committing a resident record moves its prompt into the seat and frees the
         // entry - an install started here would go on reading one that no longer exists. In the one-call shape the
-        // two installs could never overlap, so this is the same outcome it had: the second request prefills
-        if (it->loading) {
+        // two installs could never overlap, so this is the same outcome it had: the second request prefills. A
+        // record whose write is still in flight is a candidate: its own hold is not an install's, and the restore
+        // waits in unspill() for the write to land
+        if (it->held_by_install_or_read()) {
             continue;
         }
 
