@@ -1,6 +1,14 @@
 #include "cache-vfs.h"
 
-#include "log.h"
+#if defined(LLAMA_CACHE_SERVE_STANDALONE)
+// [serve-start] the sidecar links no model libraries: on a HIP build those pulled the ROCm and LLVM stacks into a
+// process that only serves files, and loading them was most of its restart
+#    include <cstdio>
+#    define LOG_INF(...) fprintf(stderr, __VA_ARGS__)
+#    define LOG_WRN(...) fprintf(stderr, __VA_ARGS__)
+#else
+#    include "log.h"
+#endif
 
 #include <cpp-httplib/httplib.h>
 
@@ -15,6 +23,11 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #if !defined(_WIN32)
 #  include <fcntl.h>
@@ -231,7 +244,8 @@ static httplib::Client & vfs_client(const std::string & base) {
         c = std::make_unique<httplib::Client>(base);
         c->set_keep_alive(true);
         c->set_connection_timeout(0, 500 * 1000);
-        c->set_read_timeout(30, 0);
+        // a peer that went silent mid-range is asked again from the bytes already in, not waited out
+        c->set_read_timeout(5, 0);
         c->set_write_timeout(30, 0);
         c->set_tcp_nodelay(true);
     }
@@ -719,25 +733,65 @@ static void vfs_done(const std::string & base, int i, size_t n, size_t got, size
     }
 }
 
-// one range of a remote file into dst, over whichever of the peer's paths would finish it first; a path that fails
-// is skipped and the next one tried
+// [peer-retry] how long a connection the peer refused or dropped is asked again, with a backoff, before the peer
+// counts as down: a serve that restarts is back in about a second, and a down peer costs a restore its rung
+static int64_t vfs_retry_us() {
+    static const int64_t us = [] {
+        const char * e = std::getenv("LLAMA_CACHE_VFS_RETRY_MS");
+        return (int64_t) (e != nullptr ? std::max(0, std::atoi(e)) : 3000) * 1000;
+    }();
+    return us;
+}
+
+static bool vfs_conn_error(httplib::Error e) {
+    return e == httplib::Error::Connection || e == httplib::Error::Read || e == httplib::Error::Write ||
+           e == httplib::Error::ConnectionClosed || e == httplib::Error::ConnectionTimeout ||
+           e == httplib::Error::Timeout;
+}
+
+// one range of a remote file into dst, over whichever of the peer's paths would finish it first. A connection that
+// fails is asked again with a backoff (another path first, when there is one); the bytes that came in stay and the
+// next request asks for the rest of the range only. A peer already in its down window gets one try, no backoff
 static bool vfs_pread_any(const std::string & base, const std::string & route_base, uint64_t off, size_t n,
                           char * dst, std::string & err) {
-    const std::string route = route_base + "?off=" + std::to_string(off) + "&len=" + std::to_string(n);
-    const bool        ask_z = g_compress.load();
-    auto &            st    = cache_vfs_stats();
+    const bool ask_z = g_compress.load();
+    auto &     st    = cache_vfs_stats();
+
+    const int64_t t_begin  = vfs_now_us();
+    const bool    was_down = vfs_is_down(base);
+    int64_t       backoff  = 50 * 1000;
+    size_t        done     = 0;   // the bytes of the range that are in dst already
+    size_t        wire_all = 0;
+    int64_t       unz_us   = 0;
 
     std::vector<char> skip;
 
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0;; ++attempt) {
         std::string url;
-        const int   pi = vfs_pick(base, n, skip, url);
+        int         pi = vfs_pick(base, n - done, skip, url);
 
+        if (pi < 0 && !skip.empty()) {
+            // every path was tried once: the backoff below decides whether they are tried again
+            skip.assign(skip.size(), 0);
+            pi = vfs_pick(base, n - done, skip, url);
+        }
         if (pi < 0) {
-            if (err.empty()) {
+            // every path is in its down window: one plain attempt on the base, so the read itself finds out
+            if (attempt > 0 || !was_down) {
                 err = base + " is down";
+                return false;
             }
-            return false;
+            std::lock_guard<std::mutex> lk(g_paths_mtx);
+            auto & v = g_paths[base];
+            if (v.empty()) {
+                v.resize(1);
+                v[0].url = base;
+            }
+            pi = 0;
+            v[0].n_inflight++;
+            v[0].busy_since = vfs_now_us();
+            v[0].inflight  += n - done;
+            url = v[0].url;
         }
 
         if (skip.size() <= (size_t) pi) {
@@ -745,14 +799,18 @@ static bool vfs_pread_any(const std::string & base, const std::string & route_ba
         }
         skip[pi] = 1;
 
+        const uint64_t    at    = off + done;
+        const size_t      want  = n - done;
+        const std::string route = route_base + "?off=" + std::to_string(at) + "&len=" + std::to_string(want);
+
         const int64_t t0 = vfs_now_us();
 
         size_t  got    = 0;
         int     status = 0;
         bool    z      = false;
         vfs_unz unz;
-        unz.dst = dst;
-        unz.n   = n;
+        unz.dst = dst + done;
+        unz.n   = want;
 
         httplib::Headers hdrs;
         if (ask_z) {
@@ -769,48 +827,68 @@ static bool vfs_pread_any(const std::string & base, const std::string & route_ba
                     if (z) {
                         return unz.feed(data, len);
                     }
-                    if (got + len > n) {
+                    if (got + len > want) {
                         return false;
                     }
-                    std::memcpy(dst + got, data, len);
+                    std::memcpy(dst + done + got, data, len);
                     got += len;
                     return true;
                 });
 
         if (z) {
-            got = unz.got;
+            // a compressed frame is whole or not there: only the frames that decoded count
+            got = unz.bad ? 0 : unz.got;
         }
 
         const size_t wire = z ? unz.wire : got;
 
-        vfs_done(base, pi, n, res && status == 200 && got == n ? got : 0, wire);
+        vfs_done(base, pi, want, res && status == 200 && got == want ? got : 0, wire);
+        wire_all += wire;
+        unz_us   += unz.us;
 
-        if (!res || status != 200 || got != n || (z && (unz.bad || !unz.pend.empty()))) {
-            if (!res && res.error() == httplib::Error::Connection) {
-                vfs_mark_down(url);
-            }
-
-            err = url + route + ": " + (!res ? httplib::to_string(res.error()) : "status " + std::to_string(status)) +
-                  ", " + std::to_string(got) + " of " + std::to_string(n) + " bytes" + (unz.bad ? " (bad frame)" : "");
-            st.failures++;
-
-            // a range the server does not have is not a path problem
-            if (res && status != 200) {
-                return false;
-            }
-            continue;
+        if (res && status == 200 && got == want && (!z || (!unz.bad && unz.pend.empty()))) {
+            st.bytes += n;
+            st.bytes_wire += wire_all;
+            st.requests++;
+            st.us += (uint64_t) (vfs_now_us() - t0);
+            st.us_unz += (uint64_t) unz_us;
+            return true;
         }
 
-        st.bytes += n;
-        st.bytes_wire += wire;
-        st.requests++;
-        st.us += (uint64_t) (vfs_now_us() - t0);
-        st.us_unz += (uint64_t) unz.us;
+        err = url + route + ": " + (!res ? httplib::to_string(res.error()) : "status " + std::to_string(status)) +
+              ", " + std::to_string(got) + " of " + std::to_string(want) + " bytes" + (unz.bad ? " (bad frame)" : "");
+        st.failures++;
 
-        return true;
+        // a range the server answered no to is not a path problem
+        if (res && status != 200) {
+            return false;
+        }
+
+        // [peer-retry] what came in stays: the next request asks for the rest of the range
+        if (!unz.bad) {
+            done += got;
+            if (got > 0) {
+                st.resumed++;
+            }
+        }
+
+        const bool conn = !res && vfs_conn_error(res.error());
+        const bool more = conn && !was_down && vfs_now_us() - t_begin + backoff <= vfs_retry_us();
+
+        if (!more) {
+            if (conn) {
+                vfs_mark_down(url);
+            }
+            return false;
+        }
+
+        // another path is asked at once; the same one after the backoff
+        if (std::find(skip.begin(), skip.end(), 0) == skip.end() || vfs_urls(base).size() <= 1) {
+            std::this_thread::sleep_for(std::chrono::microseconds(backoff));
+            backoff = std::min<int64_t>(backoff * 2, 1000 * 1000);
+        }
+        st.retries++;
     }
-
-    return false;
 }
 
 bool cache_vfs_pread(const std::string & path, uint64_t off, size_t n, void * dst, std::string & err) {
@@ -1116,12 +1194,35 @@ bool cache_vfs_post(const std::string & base, const std::string & route,
 // the owner's side
 //
 
+namespace {
+// [serve-activate] a listener systemd holds across restarts is adopted instead of bound: connects queue in its
+// backlog while the process is away, so a restart refuses nothing. It is closed on stop, never shut down: a
+// shutdown() ends the socket for systemd and for the next process as well
+struct vfs_http_server : httplib::Server {
+    int held = -1;
+
+    void adopt(int fd) {
+        svr_sock_ = fd;
+        held      = fd;
+    }
+
+    // the accept loop sees the socket gone at its next idle tick; the fd is closed once the loop has ended
+    void stop_serving() {
+        if (held >= 0) {
+            svr_sock_.exchange(INVALID_SOCKET);
+        } else {
+            stop();
+        }
+    }
+};
+}
+
 struct cache_vfs_server::impl {
     std::vector<std::string>                     dirs;
     accept_fn                                    accept;
     ingest_fn                                    ingest;
     release_fn                                   release;
-    std::vector<std::unique_ptr<httplib::Server>> servers;
+    std::vector<std::unique_ptr<vfs_http_server>> servers;
     std::vector<std::thread>                     threads;
 
     bool name_ok(const std::string & name) const {
@@ -1438,6 +1539,32 @@ cache_vfs_server::~cache_vfs_server() {
     stop();
 }
 
+namespace {
+// the socket-activated fd (LISTEN_FDS, starting at 3) listening on host:port, or -1
+int vfs_activated_fd(const std::string & host, int port) {
+    const char * pid = std::getenv("LISTEN_PID");
+    const char * nfd = std::getenv("LISTEN_FDS");
+    if (pid == nullptr || nfd == nullptr || std::atoll(pid) != (long long) getpid()) {
+        return -1;
+    }
+    const int n = std::atoi(nfd);
+    for (int fd = 3; fd < 3 + n; ++fd) {
+        struct sockaddr_storage ss {};
+        socklen_t               len = sizeof(ss);
+        if (getsockname(fd, reinterpret_cast<struct sockaddr *>(&ss), &len) != 0 || ss.ss_family != AF_INET) {
+            continue;
+        }
+        const auto * in = reinterpret_cast<const struct sockaddr_in *>(&ss);
+        char         buf[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &in->sin_addr, buf, sizeof(buf));
+        if (ntohs(in->sin_port) == port && (host == buf || host == "0.0.0.0")) {
+            return fd;
+        }
+    }
+    return -1;
+}
+}
+
 bool cache_vfs_server::start(const std::string & host_port, std::string & err) {
     const size_t colon = host_port.rfind(':');
 
@@ -1449,7 +1576,7 @@ bool cache_vfs_server::start(const std::string & host_port, std::string & err) {
     const std::string host = host_port.substr(0, colon);
     const int         port = std::atoi(host_port.c_str() + colon + 1);
 
-    auto s = std::make_unique<httplib::Server>();
+    auto s = std::make_unique<vfs_http_server>();
 
     // a keep-alive connection holds its thread until the peer closes it or it idles out: a fixed pool smaller than the
     // readers' connections stalls every request past it for the keep-alive timeout
@@ -1469,12 +1596,15 @@ bool cache_vfs_server::start(const std::string & host_port, std::string & err) {
         ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     });
 
-    if (!s->bind_to_port(host, port)) {
+    if (const int fd = vfs_activated_fd(host, port); fd >= 0) {
+        s->adopt(fd);
+        LOG_INF("cache vfs: serving %s on the listener systemd holds (fd %d)\n", host_port.c_str(), fd);
+    } else if (!s->bind_to_port(host, port)) {
         err = "cannot bind " + host_port + ": " + strerror(errno);
         return false;
     }
 
-    httplib::Server * raw = s.get();
+    vfs_http_server * raw = s.get();
 
     p->servers.push_back(std::move(s));
     p->threads.emplace_back([raw] { raw->listen_after_bind(); });
@@ -1488,12 +1618,19 @@ void cache_vfs_server::stop() {
     }
 
     for (auto & s : p->servers) {
-        s->stop();
+        s->stop_serving();
     }
 
     for (auto & t : p->threads) {
         if (t.joinable()) {
             t.join();
+        }
+    }
+
+    for (auto & s : p->servers) {
+        if (s->held >= 0) {
+            ::close(s->held);
+            s->held = -1;
         }
     }
 
