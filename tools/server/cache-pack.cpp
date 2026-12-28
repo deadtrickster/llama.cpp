@@ -958,6 +958,15 @@ size_t cache_pack_store::replay(pack & p, uint64_t from, int pack_index, bool qu
             break;
         }
 
+        // [peer-refresh] a peer's pack size comes from a listing taken before its journal was read: the writer
+        // appends the bytes before the record that names them, so a record past that size asks the file again
+        if (rec.offset + rec.size > p.file && cache_vfs_remote(p.path)) {
+            uint64_t now_size = 0;
+            if (cache_vfs_stat(p.path, now_size) && now_size > p.file) {
+                p.file = now_size;
+            }
+        }
+
         if (rec.offset + rec.size > p.file) {
             // the record says the bytes are there and the file says they are not. stop: the payload write is
             // what precedes the record, so a record this far in means later records name later offsets that
