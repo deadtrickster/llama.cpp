@@ -879,12 +879,15 @@ static bool vfs_pread_any(const std::string & base, const std::string & route_ba
             return true;
         }
 
-        err = url + route + ": " + (!res ? httplib::to_string(res.error()) : "status " + std::to_string(status)) +
+        // a status other than 200 cancels the read in the response handler, so the result is an error with the
+        // server's answer in `status`: that is the answer (410 punched, 404 gone), not a connection problem
+        const bool answered = status != 0 && status != 200;
+        err = url + route + ": " + (answered || res ? "status " + std::to_string(status) : httplib::to_string(res.error())) +
               ", " + std::to_string(got) + " of " + std::to_string(want) + " bytes" + (unz.bad ? " (bad frame)" : "");
         st.failures++;
 
         // a range the server answered no to is not a path problem
-        if (res && status != 200) {
+        if (answered) {
             return false;
         }
 

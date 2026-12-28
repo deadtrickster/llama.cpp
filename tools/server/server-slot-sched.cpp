@@ -8632,6 +8632,22 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                         }
                     }
 
+                    // [ladder] a group the peer answered no for (punched, gone) or that does not verify: the groups
+                    // before it are in, so the restore keeps that prefix (rung 4) instead of throwing it away
+                    // the group the read stopped at is remembered as unreadable: the next restore of this record cuts
+                    // before it at once, with the checkpoint below the cut asked for, instead of failing on it again
+                    if (!l2_peer_unreachable(why) && job.next < job.it->groups.size() &&
+                        (why.find("status ") != std::string::npos || why.find("does not hash") != std::string::npos)) {
+                        bad_groups.insert(job.it->groups[job.next]);
+                    }
+                    if (job.next > 0 && !l2_peer_unreachable(why)) {
+                        SRV_WRN(" - L2: [ladder] a row group did not read (%s): rung 4 at the %zu groups before it\n",
+                                why.c_str(), job.next);
+                        if (install_salvage_commit(job)) {
+                            return true;
+                        }
+                    }
+
                     rollback(why.c_str());
 
                     return true;
@@ -8669,6 +8685,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             }
 
             job.n_fetched++;
+            n_groups_installed.fetch_add(1, std::memory_order_relaxed);
             job.bytes += buf.size();
             job.next   = job.stream_base + i + 1;
 
@@ -8699,6 +8716,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     }
 
                     job.n_fetched++;
+                    n_groups_installed.fetch_add(1, std::memory_order_relaxed);
                     l2_add_dev(job.row_devs, dir);
 
                     if (const int64_t delay = l2_install_test_delay_us()) {
@@ -8749,6 +8767,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     }
 
                     job.n_fetched++;
+                    n_groups_installed.fetch_add(1, std::memory_order_relaxed);
                     job.bytes += buf.size();
 
                     job.bufs[job.next].release();
@@ -9116,7 +9135,7 @@ size_t server_prompt_cache::rows_held_prefix(server_prompt_cache_state & st, cac
 
     const auto first_missing = [&]() {
         size_t k = 0;
-        while (k < st.groups.size() && store->readable(st.groups[k])) {
+        while (k < st.groups.size() && store->readable(st.groups[k]) && bad_groups.count(st.groups[k]) == 0) {
             k++;
         }
         return k;
@@ -9189,6 +9208,9 @@ bool server_prompt_cache::install_salvage_commit(l2_install_job & job) {
 
     if (keep <= 0) {
         return false;
+    }
+    if (!ck) {
+        llama_memory_seq_rm(mem, job.seq_id, keep, -1);   // a partly installed window above the cut goes
     }
 
     // the draft's rows for the same windows, cut where the target is cut
