@@ -209,6 +209,9 @@ endif()
 llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-vfs.cpp LABEL behavior)
 target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-cache-pack PRIVATE vendor::hash cpp-httplib)
+llama_build(bench-cache-stream.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-vfs.cpp)
+target_include_directories(bench-cache-stream PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(bench-cache-stream PRIVATE vendor::hash cpp-httplib)
 
 # [sched] EXPLAIN ring, statistics and the shadow cost model, no model: bounded, allocation-free, trust transitions
 llama_build_and_test(test-server-sched-observe.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-sched-observe.cpp LABEL behavior)
