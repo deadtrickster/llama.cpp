@@ -618,6 +618,41 @@ def test_suspended_generation_gets_compute_within_the_deadline():
     assert out["r0"]["text"] == alone.body["content"], "A's continuation diverged across the swaps"
 
 
+@pytest.mark.parametrize("near_done", [False, True])
+def test_near_done_generation_is_not_taken(near_done):
+    """[near-done] the deadline setup (one id, a short --slot-resume-after, deadline preemption on, a quantum), with
+    LLAMA_SERVER_NEAR_DONE above n_predict: every generation is near its end from its first token, so none yields
+    or is preempted. B waits for A, both complete, and A's text equals its solo run. The control without the
+    variable must yield or preempt, else the setup proves nothing."""
+    n_predict = 2000   # the deadline test's length: B must arrive while A still runs
+    log = server_log_path()
+    sp = _mk(log, n_slots=1, seq_max=1, quantum=8, n_ctx=4096)
+    sp.slot_resume_after = 200
+    sp.slot_deadline_preempt = True
+    sp.n_threads = 1
+    sp.n_gpu_layer = 0
+    if near_done:
+        sp.env = {"LLAMA_SERVER_NEAR_DONE": str(n_predict + 100)}
+    sp.start(timeout_seconds=120)
+    try:
+        _wait_ready(sp)
+        alone = sp.make_request("POST", "/completion", data={
+            "prompt": PROMPTS[0], "n_predict": n_predict, "temperature": 0.0, "top_k": 1,
+            "seed": 42, "cache_prompt": False, "ignore_eos": True}, timeout=600)
+        assert alone.status_code == 200
+        out = _run_concurrently(sp, PROMPTS[:2], n_predict=n_predict, stagger_s=0.05)
+    finally:
+        sp.stop()
+
+    text = _log(log)
+    moved = "preempted after" in text or "yielded the slot after" in text
+    if near_done:
+        assert not moved, "a near-done generation yielded its seat or was preempted"
+    else:
+        assert moved, "precondition: without the gate the setup neither yields nor preempts"
+    assert out["r0"]["text"] == alone.body["content"]
+
+
 def _decode_during_prefill(ratio) -> tuple:
     """A generates 2000 tokens; 0.3 s in, B arrives with a ~1500-token prompt that takes ~47 batches of 32 to
     prefill. Returns (A tokens that arrived between B's send and B's first token, B's prompt_n)."""

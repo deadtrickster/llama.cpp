@@ -6645,7 +6645,7 @@ private:
             if (slot.state != SLOT_STATE_GENERATING || !slot.task) {
                 continue;
             }
-            if (slot.task->is_parent() || slot.task->is_child()) {
+            if (slot.task->is_parent() || slot.task->is_child() || slot_near_done(slot)) {
                 continue;
             }
             if (victim == nullptr || slot.t_seated_us < victim->t_seated_us) {
@@ -7019,10 +7019,21 @@ private:
         return std::min<int64_t>(q, 8192);
     }
 
+    // [near-done] LLAMA_SERVER_NEAR_DONE=N: a generation within N tokens of its n_predict is not taken for room or a
+    // deadline. It frees its cells itself within N steps, sooner than a suspend and resume would. 0 (default) = off
+    static bool slot_near_done(const server_slot & slot) {
+        static const int32_t n = [] {
+            const char * e = getenv("LLAMA_SERVER_NEAR_DONE");
+            return e != nullptr ? std::max(0, atoi(e)) : 0;
+        }();
+        const int32_t left = slot.n_remaining();
+        return n > 0 && left >= 0 && left <= n;
+    }
+
     // [pool-admit] may a runner be taken for room? `quantum` says yes (past its turn floor); `wait`, the default,
     // says no - the caller parks a prefill instead, or moves the asker itself as the last rung.
     bool pool_may_take_runner(const server_slot & victim, const server_slot * asker) const {
-        if (params_base.pool_admit_policy == 0) {
+        if (params_base.pool_admit_policy == 0 || slot_near_done(victim)) {
             return false;
         }
         (void) asker;
@@ -16411,7 +16422,7 @@ private:
             quantum = std::max<uint64_t>(8, quantum / 4);
         }
 
-        if (quantum == 0 || slot.state != SLOT_STATE_GENERATING || slot.stats.n_gen == 0) {
+        if (quantum == 0 || slot.state != SLOT_STATE_GENERATING || slot.stats.n_gen == 0 || slot_near_done(slot)) {
             return;
         }
 
