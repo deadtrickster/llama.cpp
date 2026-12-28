@@ -3023,12 +3023,19 @@ private:
 
     // [anti-churn] one victim per scheduling pass: the pass id is bumped at the end of every update_slots(), so a
     // pass covers the launches before it and the batch it then builds; a preemption in it ends the pass. The
-    // damper is raised by a suspend and decays over anti_churn_decay_passes passes, and the touch counter paces
-    // the waiting-prefix refresh
+    // damper is raised by a suspend and decays over anti_churn_decay_passes passes, and the waiting-prefix touch
+    // runs on the events that can evict a queued request's entry (a defer, a save), not on every pass
     int64_t anti_churn_pass        = 1;
     int64_t anti_churn_victim_pass = -1;
     double  anti_churn_damper      = 0.0;
-    int64_t anti_churn_touch_calls = 0;
+
+    // [wait-event] passes of the loop so far, the priced-exit stall detector's clock, and what one pass spent on
+    // relaunching waiting restores (a test reads it; a wait must cost nothing on a pass with no event)
+    uint64_t loop_pass = 0;
+    size_t   pass_wait_relaunched = 0;
+    int64_t  pass_wait_relaunch_us = 0;
+    // [wait-event] a release drain finished or gave up: the launches waiting on their write ask again
+    uint64_t n_release_wake = 0;
 
     // [pool-drop] the "not now" answers of a full pool, for the [mem] line
     uint64_t n_pool_move_refused = 0;   // a move out of the pool (disk, then copy) was refused
@@ -3151,7 +3158,7 @@ private:
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
     uint64_t n_restore_arena_waits = 0;   // [arena] restores that waited for room in the state arena
-    uint64_t n_restore_wait_unchanged = 0; // [rewrite-loop] relaunches of a cell wait skipped: the pool had not changed
+    uint64_t n_restore_wait_unchanged = 0; // [wait-event] relaunches of a waiting restore skipped: its event did not move
     // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
     uint64_t n_release_waits = 0, n_release_abandoned = 0;
     // [release] forced evictions told "not now" for a busy seat, and the times a landed record asked the deferred again
@@ -7543,8 +7550,10 @@ private:
         slot.callback_on_release = [this](int id_slot) {
             n_slot_release++;
             queue_tasks.pop_deferred_task(id_slot, [this](const server_task & t) { return admission_rank(t); });
-            // [restore-wait] a finished seat's cells are evictable now: a restore waiting for cells asks again
-            queue_tasks.pop_restore_waits();
+            // [wait-event] a finished seat's cells are evictable now: a restore waiting for them asks again
+            if (queue_tasks.has_wait_event(WAIT_EV_RELEASE)) {
+                queue_tasks.pop_restore_waits(WAIT_EV_RELEASE);
+            }
         };
 
         slot.callback_on_reset = [this](const server_slot & slot) {
@@ -7840,12 +7849,10 @@ private:
 
     // [anti-churn] #12: the cached prefix of a queued request is touched, newest arrival first so the head of the
     // line is touched last and is the last LRU victim while it waits (SGLang planner._touch_waiting_prefixes).
-    // One pass in 32 and at most 128 requests: the head's entry stays recent without a cache scan per pass
+    // Asked on the events that can put a fresher entry ahead of it (a defer, a save about to insert), never on a
+    // pass of its own: a pass with nothing arriving must not walk the queue
     void anti_churn_touch_waiting() {
         if (!anti_churn_enabled() || prompt_cache == nullptr) {
-            return;
-        }
-        if ((anti_churn_touch_calls++ % 32) != 0) {
             return;
         }
         int n = 0;
@@ -9137,9 +9144,52 @@ private:
 
     // [restore-wait] free cells when the loop last looked, so a growth retries the launches waiting for cells
     size_t   restore_wait_free_seen   = 0;
-    size_t   restore_wait_arena_seen  = 0;   // [arena] state arena bytes in use when the loop last looked
-    uint64_t restore_wait_landed_seen = 0;   // [arena] writes landed when the loop last looked
+    size_t   restore_wait_arena_seen  = SIZE_MAX;   // [arena] state arena bytes in use when the loop last looked
+    uint64_t restore_wait_landed_seen = UINT64_MAX; // [arena] writes landed when the loop last looked
     uint64_t restore_wait_peer_seen   = 0;   // [hol] cache_vfs_peer_epoch() when the loop last looked
+
+    // [wait-event] state arena bytes in use now, the room an arena wait asks about
+    static size_t wait_arena_used() {
+        size_t size = 0, used = 0, n_fallback = 0;
+        common_state_buf_arena_stats(size, used, n_fallback);
+        return used;
+    }
+
+    // [wait-event] did the thing this deferred launch waits for change since it was deferred? A task is looked
+    // at again only on the event it waits for (a seat released, cells freed, a write landed, its read landed, a
+    // peer change, a release drain over) or when its own bound passed
+    bool wait_changed(const server_task & task) {
+        if (task.restore_wait_deadline_ms != 0 && ggml_time_ms() >= task.restore_wait_deadline_ms) {
+            return true;
+        }
+        if (task.fetch_key != 0) {
+            // the read (or the sliced install) this launch waits for: only its landing asks again
+            return prompt_cache == nullptr || prompt_cache->fetch_ready(task.fetch_key);
+        }
+        if (task.wait_events == 0) {
+            return false;
+        }
+        if ((task.wait_events & WAIT_EV_RELEASE) && n_slot_release != task.wait_seen_release) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_CELLS) &&
+                (params_base.kv_unified ? pool_cells_free() : (size_t) 0) > task.wait_seen_free) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_WRITE) && prompt_cache && prompt_cache->n_writes_landed != task.wait_seen_landed) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_ARENA) && wait_arena_used() < task.wait_seen_arena) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_PEER) && cache_vfs_peer_epoch() != task.wait_seen_peer) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_RELEASE_DONE) && n_release_wake != task.wait_seen_release_done) {
+            return true;
+        }
+        return false;
+    }
 
     // [restore-wait] what an admitted restore keeps free past its record and tail: a decode margin, at most an
     // eighth of the pool, so a small pool is not asked for more than it has
@@ -9166,7 +9216,7 @@ private:
     // attempted as before
     bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
                                int64_t * wait_started_ms, size_t * stall_passes = nullptr,
-                               size_t * stall_need = nullptr) {
+                               size_t * stall_need = nullptr, uint64_t * stall_pass0 = nullptr) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -9285,12 +9335,15 @@ private:
                 const size_t  short_now    = priced ? need_more() : 0;
                 const int64_t stall_limit  = 4000;   // passes of the loop without the shortfall closing
                 bool          stalled      = false;
-                if (priced && stall_passes != nullptr) {
-                    // a pass that closes nothing: the cells the wait wants did not come, whatever the clock says
-                    if (short_now >= *stall_need) {
-                        (*stall_passes)++;
-                    } else {
+                if (priced && stall_passes != nullptr && stall_pass0 != nullptr) {
+                    // a wait that closes nothing ages on the loop's own clock, so a wait that is not relaunched
+                    // on every pass is still measured in passes of the loop without the shortfall closing
+                    const uint64_t pass_now = loop_pass;
+                    if (*stall_pass0 == 0 || short_now < *stall_need) {
+                        *stall_pass0 = pass_now;
                         *stall_passes = 0;
+                    } else {
+                        *stall_passes = (size_t) (pass_now - *stall_pass0);
                     }
                     *stall_need = short_now;
                     stalled     = (int64_t) *stall_passes >= stall_limit;
@@ -9331,6 +9384,14 @@ private:
                             *wait_deadline_ms = now_ms + bound_ms;
                             if (wait_started_ms != nullptr) {
                                 *wait_started_ms = now_ms;
+                            }
+                            // a fresh wait counts its stall from now
+                            if (stall_pass0 != nullptr) {
+                                *stall_pass0 = 0;
+                                *stall_need = 0;
+                                if (stall_passes != nullptr) {
+                                    *stall_passes = 0;
+                                }
                             }
                             if (priced && tps > 0.0 && bound_ms < cap_ms) {
                                 SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms - the priced bound, the prefill it replaces at %.1f t/s (~%.1f s) - instead of %lld ms\n",
@@ -10095,6 +10156,8 @@ private:
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
         // [io-wait] the flag states what THIS attempt waits on, so it is decided again every time the launch is asked
         task.io_wait = false;
+        // [wait-event] the attempt decides afresh what it waits for; a refusal below arms the wait
+        task.wait_events = 0;
 
         // [io-wait] the record this launch would restore is on a tier below RAM: its bytes have to be read before the
         // cells it asks for can be of any use, whatever the pool does meanwhile
@@ -10202,6 +10265,9 @@ private:
             const int64_t t_start = ggml_time_us();
 
             if (do_save) {
+                // [anti-churn] #12: this save is about to insert an entry and evict one; the queued head's entry
+                // is touched last so it stays the freshest for that eviction
+                anti_churn_touch_waiting();
                 // [keep] the entry the restore below is about to read is not a victim of this save's room making
                 // (#34873). Address only - the entry may be gone by the end of the save
                 const auto lora_save = get_task_lora(task);
@@ -10228,6 +10294,8 @@ private:
                     if (io_wait_skip()) {
                         io_wait_note(task);
                     }
+                    // [wait-event] its own write landing (or the drain of its release finishing) is the event
+                    task.wait_events = WAIT_EV_WRITE | WAIT_EV_RELEASE_DONE;
                     return false;
                 }
             }
@@ -10251,7 +10319,7 @@ private:
                 restore_asker_id  = task.id;
                 restore_asker_arrival = task.arrival_key();
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
-                        &task.restore_wait_stall_passes, &task.restore_wait_stall_need);
+                        &task.restore_wait_stall_passes, &task.restore_wait_stall_need, &task.restore_wait_stall_pass0);
                 restore_asker_id  = -1;
                 task.restore_wait_deadline_ms = restore_wait_ms;
                 task.restore_wait_started_ms  = restore_wait_started_ms;
@@ -10273,10 +10341,9 @@ private:
                     if (io_wait_skip() && record_not_in_ram()) {
                         io_wait_note(task);
                     }
-                    // [rewrite-loop] the pool this refusal saw: the launch is asked again once it has changed
-                    task.restore_wait_seen         = true;
-                    task.restore_wait_seen_release = n_slot_release;
-                    task.restore_wait_seen_free    = pool_cells_free();
+                    // [wait-event] what a refused restore for cells waits for: a seat released, cells freed, the
+                    // peer epoch moving, and its own bound (read in wait_changed), never another launch's cleanup
+                    task.wait_events = WAIT_EV_RELEASE | WAIT_EV_CELLS | WAIT_EV_PEER;
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
                     // the bound passes, and restores or prefills then depending on whether the room came
@@ -10340,6 +10407,8 @@ private:
                 if (now < deadline) {
                     task.restore_wait_deadline_ms = deadline;
                     task.restore_wait_started_ms  = task.arena_wait_started_ms;
+                    // [wait-event] an arena wait asks again when a write lands or the arena's use drops
+                    task.wait_events = WAIT_EV_WRITE | WAIT_EV_ARENA;
                     sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_ARENA, deadline - now);
                     prompt_cache->update();
                     return false;
@@ -12054,7 +12123,7 @@ private:
     // [admission] defer the task. The price of serving it is asked when the seat frees up (see
     // admission_rank), not here: a rank is only true at the moment it decides something. The prompt cache's
     // own writes are settled first, so the index a rank is read off is the current one
-    void defer_task(server_task && task) {
+    void defer_task(server_task && task, bool prefetch = true) {
         // [sched] a defer no gate recorded is the --slot-resume-after gate's: all new work waits behind an aged move
         if (sched_obs.on()) {
             if (sched_admit_seen != task.id && (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
@@ -12063,13 +12132,45 @@ private:
             }
             sched_admit_seen = -1;
         }
-        if (prompt_cache) {
+        // [wait-event] a launch deferred on a wait records the events it waits for and the counters at DEFER
+        // time, after any seat release, eviction, write landing or read the launch left behind: a relaunch is
+        // asked again only when one of them moves or its own bound passes
+        if (prompt_cache && prefetch) {
             prompt_cache->poll_writes();
 
             // [mover] start this task's read now, not when a seat is next handed over: a deferred task whose
             // record is on disk reads while it waits, and two of them read in parallel instead of one per seat
             // release. load() finds the fetch already there when the task is finally launched
             io_prefetch(task);
+        }
+        if (task.fetch_key != 0) {
+            task.wait_events |= WAIT_EV_FETCH;
+        }
+        task.wait_armed = task.wait_events != 0 || task.fetch_key != 0;
+        if (task.wait_armed) {
+            if (task.wait_events & WAIT_EV_RELEASE) {
+                task.wait_seen_release = n_slot_release;
+            }
+            if (task.wait_events & WAIT_EV_CELLS) {
+                task.wait_seen_free = params_base.kv_unified ? pool_cells_free() : 0;
+            }
+            if (task.wait_events & WAIT_EV_WRITE) {
+                task.wait_seen_landed = prompt_cache ? prompt_cache->n_writes_landed : 0;
+            }
+            if (task.wait_events & WAIT_EV_ARENA) {
+                task.wait_seen_arena = wait_arena_used();
+            }
+            if (task.wait_events & WAIT_EV_PEER) {
+                task.wait_seen_peer = cache_vfs_peer_epoch();
+            }
+            if (task.wait_events & WAIT_EV_RELEASE_DONE) {
+                task.wait_seen_release_done = n_release_wake;
+            }
+        }
+        // [anti-churn] #12: a queued request's entry is touched when the queue gains a waiter, not on a pass of its
+        // own; a quiet re-defer of an unchanged waiter touches nothing
+        if (prefetch) {
+            anti_churn_touch_waiting();
         }
         queue_tasks.defer(std::move(task));
     }
@@ -12157,6 +12258,30 @@ private:
                         break;
                     }
 
+                    // [wait-event] a launch deferred on a wait is asked again only when the thing it waits for
+                    // changed: a seat released, cells freed, a write landed, its read landed, a peer moving, or
+                    // its own deadline. Popped by an event that was not its own it goes straight back without a
+                    // seat hunt, a save attempt, a cache lookup or a save
+                    const bool was_waiting = !resuming && task.wait_armed;
+                    if (was_waiting && !wait_changed(task)) {
+                        n_restore_wait_unchanged++;
+                        SRV_DBG("%s", "__TEST_TAG_RESTORE_WAIT_UNCHANGED__\n");
+                        sched_explain_admit(task, SA_DEFER_CELLS, nullptr);
+                        defer_task(std::move(task), /*prefetch*/ false);
+                        break;
+                    }
+                    struct wait_relaunch_cost {
+                        server_context_impl * self;
+                        int64_t t0;
+                        wait_relaunch_cost(server_context_impl * s, int64_t t) : self(s), t0(t) {}
+                        ~wait_relaunch_cost() {
+                            if (t0 != 0) {
+                                self->pass_wait_relaunched++;
+                                self->pass_wait_relaunch_us += ggml_time_us() - t0;
+                            }
+                        }
+                    } wait_relaunch_probe(this, was_waiting ? ggml_time_us() : 0);
+
                     // [io-wait] the read a record on disk needs starts when the task is seen, not when it is handed a
                     // seat: the launch may wait for cells, for a write or for the seat, and the read holds no seat and
                     // no cells meanwhile (SGLang issues its prefetch at queue entry, not at the head)
@@ -12198,20 +12323,6 @@ private:
                     const bool was_cell_waiter = task.restore_wait_deadline_ms != 0;
                     const bool was_io_wait     = task.io_wait;
 
-                    // [rewrite-loop] a restore refused for cells is launched again only once the pool has changed (a
-                    // seat released, cells freed) or its wait is over. Launched on an unchanged pool it took a seat,
-                    // re-seated and saved the resident conversation sharing its prefix, and was refused again, every pass
-                    if (!resuming && was_cell_waiter && task.restore_wait_seen &&
-                            ggml_time_ms() < task.restore_wait_deadline_ms &&
-                            n_slot_release == task.restore_wait_seen_release &&
-                            pool_cells_free() <= task.restore_wait_seen_free) {
-                        n_restore_wait_unchanged++;
-                        SRV_DBG("%s", "__TEST_TAG_RESTORE_WAIT_UNCHANGED__\n");
-                        sched_explain_admit(task, SA_DEFER_CELLS, nullptr);
-                        defer_task(std::move(task));
-                        break;
-                    }
-
                     server_slot * slot = install_slot != nullptr ? install_slot : get_available_slot(task, &cache_io);
 
                     //
@@ -12222,6 +12333,9 @@ private:
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
                         sched_explain_admit(task, SA_DEFER_NO_SEAT, nullptr);
+                        if (was_waiting) {
+                            task.wait_events = WAIT_EV_RELEASE;
+                        }
                         defer_task(std::move(task));
                         break;
                     }
@@ -12230,6 +12344,9 @@ private:
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         sched_explain_admit(task, SA_DEFER_SEAT_BUSY, slot);
+                        if (was_waiting) {
+                            task.wait_events = WAIT_EV_RELEASE;
+                        }
                         defer_task(std::move(task));
                         break;
                     }
@@ -12242,6 +12359,9 @@ private:
                         if (child_slots.size() < n_child_tasks) {
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
                             sched_explain_admit(task, SA_DEFER_CHILDREN, slot);
+                            if (was_waiting) {
+                                task.wait_events = WAIT_EV_RELEASE;
+                            }
                             defer_task(std::move(task));
                             break;
                         }
@@ -13797,12 +13917,13 @@ private:
 
         if (wake) {
             n_release_woken++;
+            n_release_wake++;
             for (size_t i = std::max<size_t>(1, queue_tasks.n_deferred()); i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
-            // a launch waiting for pool cells may have been the one waiting for this write: pop_deferred_task
-            // skips it until its bound, and the head of the line it is holds every later arrival
-            queue_tasks.pop_restore_waits();
+            // [wait-event] a launch waiting on its write or on this drain is asked again now; the others wait for
+            // their own event
+            queue_tasks.pop_restore_waits(WAIT_EV_WRITE | WAIT_EV_RELEASE_DONE);
         }
     }
 
@@ -14393,6 +14514,7 @@ private:
     }
 
     void update_slots() {
+        loop_pass++;
         // [session-release] a release that waited for its turns is looked at once the pass is over
         struct session_release_guard {
             server_context_impl * self;
@@ -14405,9 +14527,6 @@ private:
             }
         } session_guard{this};
 
-        // [anti-churn] #12: the cached prefixes of the queued requests are touched, the head of the line last
-        anti_churn_touch_waiting();
-
         // one pass of the loop is one unit of work (the loop waits for tasks outside it), so its wall time is the
         // busy time a rate can be taken against
         struct loop_busy_guard {
@@ -14415,7 +14534,10 @@ private:
             server_context_impl * self;
             int64_t               t0;
 
-            loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {}
+            loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {
+                self->pass_wait_relaunched  = 0;
+                self->pass_wait_relaunch_us = 0;
+            }
             ~loop_busy_guard() {
                 self->batch_live = false;
                 self->anti_churn_end_pass();
@@ -14426,6 +14548,14 @@ private:
                 if (p.on) {
                     p.cur_pub    = ggml_time_us() - tp;
                     p.t_prev_end = ggml_time_us();
+                }
+                // [wait-event] LLAMA_SERVER_TEST_PASS_PROFILE=1: what this pass spent on waiting restores. A pass
+                // with no event must show none, whatever number of them is deferred
+                static const bool wait_pass_profile = std::getenv("LLAMA_SERVER_TEST_PASS_PROFILE") != nullptr;
+                if (wait_pass_profile) {
+                    SRV_DBG("%s", string_format("__TEST_TAG_WAIT_PASS__ pass %llu deferred %zu relaunched %zu relaunch_us %lld\n",
+                            (unsigned long long) self->loop_pass, self->queue_tasks.n_deferred(),
+                            self->pass_wait_relaunched, (long long) self->pass_wait_relaunch_us).c_str());
                 }
             }
         } busy_guard(metrics, this, ggml_time_us());
@@ -14522,8 +14652,8 @@ private:
             }
             // [io-wait] a restore waiting for cells was not a candidate for that pop until its bound passed, and the
             // read it was waiting for is the event it needed: its bytes are here, so it asks for the cells again now
-            if (io_wait_skip() && n_fetched > 0 && queue_tasks.has_restore_waits()) {
-                queue_tasks.pop_restore_waits();
+            if (io_wait_skip() && n_fetched > 0 && queue_tasks.has_wait_event(WAIT_EV_FETCH)) {
+                queue_tasks.pop_restore_waits(WAIT_EV_FETCH);
             }
 
             // [restore-slice] a grouped install is owed the loop between its slices: one pass installs at most the
@@ -14581,12 +14711,13 @@ private:
             queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
         }
 
-        // [restore-wait] cells freed by any path (an eviction, a park, a sequence dropped) are a reason to ask
-        // again; a release asks on its own. Free cells only, so an idle loop does not cycle the waits
+        // [wait-event] cells freed by any path (an eviction, a park, a sequence dropped) are a reason to ask again;
+        // a release asks on its own. Each wait is popped only by the event it waits for, and only while such a
+        // waiter exists - an idle pass asks O(1) and walks no queue
         {
             const size_t n_free = params_base.kv_unified ? pool_cells_free() : 0;
-            if (n_free > restore_wait_free_seen && queue_tasks.has_restore_waits()) {
-                queue_tasks.pop_restore_waits();
+            if (n_free > restore_wait_free_seen && queue_tasks.has_wait_event(WAIT_EV_CELLS)) {
+                queue_tasks.pop_restore_waits(WAIT_EV_CELLS);
             }
             restore_wait_free_seen = n_free;
 
@@ -14595,21 +14726,28 @@ private:
             const uint64_t peer_epoch = cache_vfs_peer_epoch();
             if (peer_epoch != restore_wait_peer_seen) {
                 restore_wait_peer_seen = peer_epoch;
-                if (queue_tasks.has_restore_waits()) {
-                    queue_tasks.pop_restore_waits();
+                if (queue_tasks.has_wait_event(WAIT_EV_PEER)) {
+                    queue_tasks.pop_restore_waits(WAIT_EV_PEER);
                 }
             }
         }
-        // [arena] and so is state arena room: a landing or a release gives it back
+        // [arena] state arena room comes back from a landing or a release, and a landing is the write a launch
+        // may be waiting for; the arena is asked about only while a waiter wants it
         if (prompt_cache) {
-            size_t ar_size = 0, ar_used = 0, ar_fb = 0;
-            common_state_buf_arena_stats(ar_size, ar_used, ar_fb);
-            const uint64_t landed = prompt_cache->n_writes_landed;
-            if ((ar_used < restore_wait_arena_seen || landed != restore_wait_landed_seen) && queue_tasks.has_restore_waits()) {
-                queue_tasks.pop_restore_waits();
+            const bool want_write = queue_tasks.has_wait_event(WAIT_EV_WRITE);
+            const bool want_arena = queue_tasks.has_wait_event(WAIT_EV_ARENA);
+            if (want_write || want_arena) {
+                const uint64_t landed  = prompt_cache->n_writes_landed;
+                const size_t   ar_used = want_arena ? wait_arena_used() : restore_wait_arena_seen;
+                if (want_write && landed != restore_wait_landed_seen) {
+                    queue_tasks.pop_restore_waits(WAIT_EV_WRITE);
+                }
+                if (want_arena && ar_used < restore_wait_arena_seen) {
+                    queue_tasks.pop_restore_waits(WAIT_EV_ARENA);
+                }
+                restore_wait_landed_seen = landed;
+                restore_wait_arena_seen  = ar_used;
             }
-            restore_wait_arena_seen  = ar_used;
-            restore_wait_landed_seen = landed;
         }
         spec_round_lap(__LINE__);
 
@@ -14839,7 +14977,7 @@ private:
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
-                        "%llu waited for state arena room, %llu relaunches skipped on an unchanged pool\n",
+                        "%llu waited for state arena room, %llu launches skipped with no event\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
                         (unsigned long long) n_install_lost, (unsigned long long) n_restore_arena_waits,
                         (unsigned long long) n_restore_wait_unchanged);
