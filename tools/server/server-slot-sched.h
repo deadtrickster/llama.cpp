@@ -221,9 +221,10 @@ struct server_prompt_cache_state {
     // stands for the ones behind it
     std::vector<cache_group_id> wt_trail;
 
-    // this entry is in a caller's hands across a poll: the installer or the copy-out is reading it, and the entry
-    // must not leave the list under a reference. erase() skips it and the LRU pickers pass it by
-    bool                        loading = false;
+    // how many callers hold this entry across a poll: a sliced install, a read of its record. While any does it may
+    // not leave the list under a reference: erase() marks it dropped and the LRU pickers pass it by. A count, so a
+    // holder that ends inside another's hold neither drops that hold nor brings its own back
+    uint32_t                    loading = 0;
 
     // [l2-wear] a restore of this record read it back at least once. An entry that is superseded or dropped
     // without this was written and thrown away: the counter of those is the measure of what the write bought
@@ -1342,6 +1343,20 @@ struct server_prompt_cache {
     // sequence the job started
     void install_slices(int64_t budget_us, const std::function<bool(llama_seq_id)> & seat_ok,
             const std::function<void(llama_seq_id)> & forget);
+
+    // take and give back a hold on an entry (`loading`); every hold is given back exactly once
+    static void entry_hold(server_prompt_cache_state & st) { st.loading++; }
+    static void entry_release(server_prompt_cache_state & st) {
+        GGML_ASSERT(st.loading > 0 && "an entry hold given back twice");
+        st.loading--;
+    }
+    struct entry_hold_guard {
+        server_prompt_cache_state & st;
+        explicit entry_hold_guard(server_prompt_cache_state & s) : st(s) { entry_hold(st); }
+        ~entry_hold_guard() { entry_release(st); }
+        entry_hold_guard(const entry_hold_guard &) = delete;
+        entry_hold_guard & operator=(const entry_hold_guard &) = delete;
+    };
 
     bool install_in_flight() const {
         return !install_live.empty();
