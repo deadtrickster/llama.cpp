@@ -1944,7 +1944,7 @@ bool cache_pack_store::locate_one(const cache_group_id & id, located_group & out
     }
 
     const pack & p = packs_[it->second.pack];
-    out = located_group{ 0, p.dir, p.path, it->second.offset, (size_t) it->second.size, key };
+    out = located_group{ 0, p.dir, p.path, it->second.offset, (size_t) it->second.size, key, {} };
 
     return true;
 }
