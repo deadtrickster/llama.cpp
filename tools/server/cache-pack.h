@@ -517,6 +517,10 @@ public:
     void pin(const std::vector<cache_group_id> & ids);
     void unpin(const std::vector<cache_group_id> & ids);
 
+    // bumps whenever groups leave the index, so a caller that priced a list against the store can tell that a
+    // later pin_missing() could answer differently without asking it
+    uint64_t drop_epoch() const { return drops_.load(std::memory_order_relaxed); }
+
     // how many of these ids the store cannot read back - neither indexed, nor on its way in under a pin. A caller
     // holding a list of ids (a seat's write-through cursor) asks this before it writes a record that names them
     size_t n_missing(const std::vector<cache_group_id> & ids) const;
@@ -718,6 +722,7 @@ private:
     size_t n_torn_records_ = 0;
     bool   deferred_ = false; // the last reclaim() found a batch in flight and left the punch for the next pass
     std::atomic<bool> punch_pending_ {false}; // a punch is waiting for the writer to be between batches
+    std::atomic<uint64_t> drops_ {0};
 
     mutable std::mutex mtx_;
     // held by the writer threads for the whole batch they are writing, which happens without the index lock.
