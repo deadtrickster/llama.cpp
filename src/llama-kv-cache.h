@@ -396,6 +396,18 @@ private:
     // memoized pooled-indexer scans, one per sequence; same consumer, same reason for mutable
     mutable std::map<llama_seq_id, llama_kpool_scan> kpool_scans;
 
+    // set_input_kpool's per-step arrays, kept with their capacity: a decode step sets its inputs without allocating
+    struct kpool_input_scratch {
+        std::vector<int32_t>     idxs, first, pool_next, pool_by_first;
+        std::vector<int32_t>     seq_pools, seq_pools_off;  // pools of sequence s: seq_pools[off[s], off[s + 1])
+        std::vector<int32_t>     order, order_off;          // cells of sequence s in order: order[off[s], off[s + 1])
+        std::vector<int32_t>     rank;                      // n_seqs_unq x n_kv
+        std::vector<std::pair<llama_pos, int32_t>> seq_cells;
+        std::vector<int32_t>     pool_idxs, pool_pos, tail_idxs;
+        std::vector<ggml_fp16_t> pool_mask;
+    };
+    mutable kpool_input_scratch kpool_in;
+
     uint32_t n_seq_max = 1; // [seq-max] mutable under a unified cache, see seq_max_resize()
 
     // [pool] a dry-run cap on the n_kv the full-memory context reports; 0 = none. see set_n_kv_limit()
