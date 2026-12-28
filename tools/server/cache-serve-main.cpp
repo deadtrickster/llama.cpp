@@ -203,7 +203,9 @@ int fwd_post(const std::string & base, const std::string & route,
         reply = "llama-cache-serve: no answer from " + base + " (" + err + ")";
         return 503;
     }
-    if (!ok) {
+    // the server answered, and its answer is the truth: a refusal (409, 400) is the reader's to act on. Only a
+    // success over a body the peer did not finish is a lie about a record this process never forwarded
+    if (!ok && status == 200) {
         reply = "llama-cache-serve: the peer stopped sending before the body ended";
         return 400;
     }

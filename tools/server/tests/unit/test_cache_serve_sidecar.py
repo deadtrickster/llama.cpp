@@ -407,15 +407,25 @@ def test_a_record_reaped_mid_read_ends_the_read_instead_of_tearing_it(tmp_path, 
 
     # a reader that asks for all of it and takes its time: the socket holds a few megabytes, the serve the rest
     sock = socket.create_connection(("127.0.0.1", serve.port), timeout=30)
-    sock.sendall(f"GET /cache/v1/file/0/{name}?off=0&len={length} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
-    head = sock.recv(1 << 16)
+    sock.sendall(f"GET /cache/v1/file/0/{name}?off=0&len={length} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        data = sock.recv(1 << 16)
+        assert data, f"the serve closed before a header: {buf[:80]!r}"
+        buf += data
+    head, body = buf.split(b"\r\n\r\n", 1)
     assert b"200" in head.split(b"\r\n")[0], head[:80]
 
     os.unlink(path)          # what the reaper does, between two chunks of the body
 
-    got = len(head)
-    while True:
-        data = sock.recv(1 << 20)
+    got = len(body)
+    sock.settimeout(10)
+    while got < length:
+        try:
+            data = sock.recv(1 << 20)
+        except socket.timeout:
+            break
         if not data:
             break
         got += len(data)
@@ -560,3 +570,46 @@ def test_a_forward_without_a_server_answers_a_refusal_and_writes_nothing(tmp_pat
 
     assert res.status_code == 503, f"a forward into a sidecar with no server behind it was answered {res.status_code}"
     assert payload_files(d) == before, f"the sidecar wrote into the directory: {sorted(payload_files(d))}"
+
+
+def test_the_owner_now_header_names_the_advertised_address(tmp_path):
+    """A box whose sidecar holds the peers' address keeps llama-server on loopback for the writes. What a router is
+    told about a conversation this box took over is the address a peer reaches, not the loopback one."""
+    d = str(tmp_path / "cache")
+    write_record(d, str(tmp_path / "writer.log"))
+
+    # a peer that serves reads and takes no forward: the reader's forward is refused, so it takes the conversation
+    peer = ServerServe([d], str(tmp_path / "peer.log"), ingest=False).start()
+    advertised = "http://10.99.13.1:18099"
+    loopback = claim_port()
+    reader = make_server(str(tmp_path / "mine"), str(tmp_path / "reader.log"), [
+        "--cache-tier-peer-url", peer.base,
+        "--cache-tier-peer-forward", "--cache-tier-peer-fallback",
+        "--cache-tier-serve", f"127.0.0.1:{loopback}",
+        "--cache-tier-serve-advertise", advertised,
+    ])
+    reader.start()
+    try:
+        first = complete(reader, PROMPT)
+        assert first["timings"]["cache_n"] > 0, f"precondition: nothing was restored from the peer: {first['timings']}"
+
+        deadline = time.time() + 25
+        prompt = PROMPT + MORE
+        now = None
+        while time.time() < deadline:
+            prompt += " And then he slept."
+            res = reader.make_request("POST", "/completion", data={
+                "prompt": prompt, "n_predict": 1, "cache_prompt": True})
+            assert res.status_code == 200, f"request failed: {res.body}"
+            now = {k.lower(): v for k, v in res.headers.items()}.get("x-cache-owner-now")
+            if now:
+                break
+            time.sleep(0.5)
+    finally:
+        reader.stop()
+        peer.stop()
+        release_port(loopback)
+
+    assert now == advertised, \
+        (f"the address a peer is told to reach this box on is {now!r}, not the advertised {advertised!r}: a router "
+         f"sending the next turn there would be sent to the box's own loopback")
