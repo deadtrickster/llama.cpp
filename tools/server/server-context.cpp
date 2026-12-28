@@ -9813,7 +9813,7 @@ private:
                         cap_ms = std::max<int64_t>(1, std::min<int64_t>(cap_ms,
                                 (int64_t) (n_rec / tps * 1000.0)));
                         if (task.arena_wait_started_ms == 0) {
-                            SRV_WRN(slot, "[restore-wait] no room in the state arena for the record of %zu tokens: the "
+                            SLT_WRN(slot, "[restore-wait] no room in the state arena for the record of %zu tokens: the "
                                     "task waits for it up to %lld ms - the price of the prefill it replaces at %.1f "
                                     "t/s - instead of %d ms\n", n_rec, (long long) cap_ms, tps,
                                     params_base.pool_restore_wait_ms);
