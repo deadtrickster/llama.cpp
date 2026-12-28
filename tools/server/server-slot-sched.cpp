@@ -1,4 +1,5 @@
 #include "server-slot-sched.h"
+#include "server-delta.h"
 #include "cache-vfs.h"
 
 #include "../../src/llama-ext.h" // staging API: the position-window sequence serializer behind --cache-tier-group-tokens
@@ -792,6 +793,7 @@ struct l2_section_ref {
     uint64_t crc    = 0;
 };
 
+static const uint32_t L2_DELTA_MAGIC    = 0x31544C44; // "DLT1", the delta record at the end of a header
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
@@ -1053,6 +1055,9 @@ struct l2_spill_index_entry {
     // v9: the draft context's rows per window, in the same window order as `groups`; a zero hash is a window the
     // draft held no rows in
     std::vector<cache_group_id> draft_groups;
+
+    // [delta] the response record the header carries, if any
+    std::shared_ptr<server_delta_link> delta;
 };
 
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
@@ -1172,6 +1177,18 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
                 w.put(g.hash_hi);
                 w.put(g.hash_lo);
             }
+        }
+    }
+
+    // [delta] the record of the response that left the conversation here, after every field a reader parses: a reader
+    // that does not know it stops before it and seeks past the header. Media is named by the chunk ids the record's
+    // own tokens carry; a record whose media sits past this record's tokens is not written here
+    if (state.prompt.delta) {
+        const server_delta_record_ptr rec = state.prompt.delta->get();
+        const std::string blob = rec ? server_delta_serialize(*rec, state.prompt.tokens) : std::string();
+        if (!blob.empty()) {
+            w.put(L2_DELTA_MAGIC);
+            w.put_bytes(blob.data(), blob.size());
         }
     }
 
@@ -1301,6 +1318,7 @@ static bool l2_prefix_at(const server_prompt & prompt, int n_tokens, server_prom
 
     out.deep_reuse = prompt.deep_reuse;
     out.owner      = prompt.owner;
+    out.delta      = prompt.delta;
 
     return true;
 }
@@ -1515,6 +1533,17 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
             }
 
             out->draft_groups.push_back(g);
+        }
+    }
+
+    // [delta] optional; one that does not parse is no record, not a bad header
+    uint32_t ext = 0;
+    std::vector<char> blob;
+    if (r.get(ext) && ext == L2_DELTA_MAGIC && r.get_bytes(blob)) {
+        if (auto rec = server_delta_deserialize(blob.data(), blob.size())) {
+            out->delta = std::make_shared<server_delta_link>();
+            out->delta->set_record(std::move(rec));
+            out->delta->set_final();
         }
     }
 
@@ -5333,6 +5362,7 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
         it->prompt.pinned_n_tokens     = prompt.pinned_n_tokens;
         it->prompt.turn_start_n_tokens = prompt.turn_start_n_tokens;
         it->prompt.deep_reuse          = prompt.deep_reuse;
+        it->prompt.delta               = prompt.delta;
         it->t_last_used                = ggml_time_us();
 
         SRV_INF(" - L2: adopted the write-through file of %d tokens (%.3f MiB), nothing to spill\n",
@@ -9792,6 +9822,7 @@ void server_prompt_cache::index_disk() {
         server_prompt_cache_state state;
         state.prompt.tokens     = std::move(c.idx->tokens);
         state.prompt.deep_reuse = c.idx->deep_reuse;
+        state.prompt.delta      = c.idx->delta;
 
         // keep the metadata of the checkpoints this file can restore from, in header order with the byte counts
         // unspill() slices by, in the one shape a live write and a scan both describe
@@ -9901,6 +9932,7 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 
     state.prompt.tokens     = std::move(idx.tokens);
     state.prompt.deep_reuse = idx.deep_reuse;
+    state.prompt.delta      = idx.delta;
 
     l2_set_spilled_ckpts(state, idx.checkpoints, idx.ckpt_state_bytes, idx.ckpt_named);
 
@@ -10319,6 +10351,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     states.back().prompt.batch        = prompt.batch;
     states.back().prompt.t_unsaved_ms = prompt.t_unsaved_ms > 0 ? prompt.t_unsaved_ms : ggml_time_ms();
+    states.back().prompt.delta        = prompt.delta;
 
     if (preamble) {
         states.back().preamble = true;
@@ -12020,6 +12053,7 @@ void server_prompt_cache::poll_ingest() {
 
             state.prompt.tokens     = std::move(idx.tokens);
             state.prompt.deep_reuse = idx.deep_reuse;
+            state.prompt.delta      = idx.delta;
             state.prompt.checkpoints.clear();
 
             l2_set_spilled_ckpts(state, idx.checkpoints, idx.ckpt_state_bytes, idx.ckpt_named);

@@ -179,8 +179,18 @@ private:
     // [delta] chat completions with delta turns enabled, docs/delta-turns.md
     std::unique_ptr<server_res_generator> handle_chat_delta(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_delta_state(const server_http_req & req);
-    json delta_probe(const server_http_req & req, const llama_tokens & tokens);
-    std::unique_ptr<server_delta_store> delta_store;
+    bool delta_check(const server_http_req & req, const json & body, bool touch, std::shared_ptr<server_delta_record> & prev,
+                     std::string & reason, std::string & message, json & extra) const;
+    std::string delta_backend; // [delta] this backend's identity in its response ids: host and port
+
+  public:
+    // [delta] the delta refusals a body earns before it waits at the admission gate, see server_http_context::post_ingest
+    server_http_res_ptr precheck_chat(const server_http_req & req) const;
+
+  private:
+    json delta_probe(const server_http_req & req, server_tokens tokens);
+    // the record of a response id, from whichever tier holds its state (seat, RAM, disk, peer); nullptr when none does
+    std::shared_ptr<server_delta_record> delta_lookup(const server_http_req & req, const std::string & id) const;
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

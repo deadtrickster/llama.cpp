@@ -1882,7 +1882,7 @@ json oaicompat_chat_params_parse(
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
     bool allow_media_marker_parts,
-    bool message_spans)
+    int  message_spans)
 {
     json llama_params;
 
@@ -2072,7 +2072,8 @@ json oaicompat_chat_params_parse(
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
     session_params.media_marker = media_marker;
-    session_params.message_spans = message_spans;
+    session_params.message_spans          = message_spans != 0;
+    session_params.message_spans_deferred = message_spans == 2;
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();

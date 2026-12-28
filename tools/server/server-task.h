@@ -3,6 +3,7 @@
 #include "common.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -12,6 +13,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "server-delta.h"
 #include "mtmd-helper.h"
 
 
@@ -246,6 +248,12 @@ struct server_task {
     // the handler that saw the body, not from the token list: the no-projector fallback counts media parts as
     // placeholders and carries no media map to read it back from
     bool cache_probe_media = false;
+
+    // [delta] SERVER_TASK_TYPE_CACHE_PROBE: find the record of this response id in every tier instead of probing
+    std::string delta_lookup_id;
+
+    // [delta] the record of this task's response: the seat takes it when the response finishes
+    std::shared_ptr<server_delta_link> delta_link;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
@@ -482,6 +490,14 @@ struct result_prompt_progress {
     int32_t cache = 0;
     int32_t processed = 0;
     int64_t time_ms = 0;
+
+    // [queue-pos] the prefill's ETA from its own rate: tokens it computed (not the cached ones) per ms. -1: none yet
+    int64_t eta_ms() const {
+        const int64_t computed = (int64_t) processed - cache;
+        return computed > 0 && time_ms > 0
+            ? (int64_t) ((double) std::max<int64_t>(0, (int64_t) total - processed) * (double) time_ms / (double) computed)
+            : -1;
+    }
 
     json to_json() const;
 };
@@ -830,6 +846,9 @@ struct server_task_result_slots : server_task_result {
 // [probe] the answer to POST /v1/cache/probe: what a request would find, per tier
 struct server_task_result_cache_probe : server_task_result {
     json data = json::object();
+
+    // [delta] the record a delta_lookup_id asked for, with its tokens; nullptr when no tier holds it
+    std::shared_ptr<server_delta_record> delta;
 
     virtual json to_json() override;
 };

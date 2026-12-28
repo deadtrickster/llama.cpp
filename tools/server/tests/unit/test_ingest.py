@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 import requests
@@ -151,3 +152,105 @@ def test_ingest_takes_a_body_larger_than_the_ring_on_the_full_path():
         assert _post(s, "/v1/chat/completions/input_tokens", _body(_turns(2)[-1]), "small")[0] == 200
     finally:
         s.stop()
+
+
+def _long_conversation(n_msgs=263, fill_lines=345):
+    """letibot-shaped: system, a user turn, read/result pairs, a closing user turn; about 4 MB at the defaults"""
+    fill = "the caravan crossed the desert counting wells and arguing about maps; water was rationed\n" * fill_lines
+    msgs = [{"role": "system", "content": "You are careful.\n" + fill}, {"role": "user", "content": "Find the bug"}]
+    t = 0
+    while len(msgs) < n_msgs - 1:
+        cid = f"call_{t}"
+        msgs.append({"role": "assistant", "reasoning_content": "step " * 80, "content": "",
+                     "tool_calls": [{"id": cid, "type": "function",
+                                     "function": {"name": "read", "arguments": json.dumps({"path": f"src/{t}.c"})}}]})
+        msgs.append({"role": "tool", "tool_call_id": cid, "content": f"// file {t}\n" + fill})
+        t += 1
+    msgs.append({"role": "user", "content": "and now?"})
+    return msgs
+
+
+# the full path counts the message spans from the prompt's own tokens: a span offset costs the rest of its segment, not
+# a tokenization of the prompt up to it (the last user turn of a 4 MB body is a 4 MB tokenization). The verify run
+# counts every offset the old way too and fails on any difference
+# the test models have none of the template's special tokens, so a whole-prompt tokenization is one segment: this
+# needs a vocab that has them (INGEST_VOCAB_MODEL, e.g. a Qwen3 GGUF)
+VOCAB_MODEL = os.environ.get("INGEST_VOCAB_MODEL", "")
+
+
+def _vocab_server(**kw):
+    if not VOCAB_MODEL or not os.path.exists(VOCAB_MODEL):
+        pytest.skip("INGEST_VOCAB_MODEL not set")
+    s = _server(**kw)
+    s.model_hf_repo = None
+    s.model_hf_file = None
+    s.model_file = VOCAB_MODEL
+    s.n_gpu_layer = 0
+    s.n_ctx = 4096
+    s.offline = True
+    return s
+
+
+def test_ingest_full_path_counts_spans_without_tokenizing_prefixes():
+    s = _vocab_server(ingest=True, verify=True, ring_mib=8)
+    s.start()
+    try:
+        body = _body(_long_conversation())
+        assert len(body) > 4_000_000
+        st, res = _post(s, "/v1/chat/completions/input_tokens", body, "long")
+        assert st == 200, res
+        stats = _stats(s)
+    finally:
+        s.stop()
+    assert stats["full"] == 1, stats
+    assert stats["verify_fail"] == 0, stats
+    assert stats["span_direct"] == 0, stats
+    assert stats["span_tokenized"] < len(body) // 100, stats
+
+
+# the span renders take the conversation with its long strings stubbed: no render of the real 4 MB prefix
+def test_ingest_full_path_span_renders_are_stubbed():
+    s = _vocab_server(ingest=True, verify=False, ring_mib=8)
+    s.env["LLAMA_CHAT_SPANS_VERIFY"] = "1"  # every stub offset is checked against a real render, which aborts on a difference
+    s.start()
+    try:
+        body = _body(_long_conversation())
+        st, res = _post(s, "/v1/chat/completions/input_tokens", body, "stub")
+        assert st == 200, res
+        stats = _stats(s)
+    finally:
+        s.stop()
+    assert stats["full"] == 1, stats
+    s = _vocab_server(ingest=True, verify=False, ring_mib=8)
+    s.start()
+    try:
+        st, res = _post(s, "/v1/chat/completions/input_tokens", body, "stub")
+        assert st == 200, res
+        stats = _stats(s)
+    finally:
+        s.stop()
+    assert stats["span_real_renders"] == 0, stats
+
+
+# heap calls of the full path through the counting shim (tools/server/bench/alloc-count.c, ALLOC_COUNT_LIB): the
+# tokenizer reuses its word buffers and bigram queue, so what is left does not scale with the prompt's tokens
+ALLOC_COUNT_LIB = os.environ.get("ALLOC_COUNT_LIB", "")
+
+
+def test_ingest_full_path_heap_calls_per_token():
+    if not ALLOC_COUNT_LIB or not os.path.exists(ALLOC_COUNT_LIB):
+        pytest.skip("ALLOC_COUNT_LIB not set")
+    s = _vocab_server(ingest=True, verify=False, ring_mib=8)
+    s.env["LD_PRELOAD"] = ALLOC_COUNT_LIB
+    s.start()
+    try:
+        body = _body(_long_conversation())
+        st, res = _post(s, "/v1/chat/completions/input_tokens", body, "heap")
+        assert st == 200, res
+        n_tokens = res["input_tokens"] if isinstance(res, dict) and "input_tokens" in res else None
+        stats = _stats(s)
+    finally:
+        s.stop()
+    assert n_tokens, res
+    assert stats["full"] == 1 and stats["last_allocs"] > 0, stats
+    assert stats["last_allocs"] < 3 * n_tokens, (stats["last_allocs"], n_tokens)

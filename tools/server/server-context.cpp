@@ -51,6 +51,7 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <malloc.h>
 #include <unistd.h>
+#include <strings.h>
 #endif
 #include <exception>
 #include <memory>
@@ -10056,7 +10057,67 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // [delta] the record of a response id in every tier, deepest state first; tokens rebuilt from the entry that carries
+    // a record read from disk. A peer that wrote since the last listing is listed again (rate-limited)
+    server_delta_record_ptr delta_find(const std::string & id) {
+        server_delta_record_ptr best;
+        size_t best_n = 0;
+        const auto consider = [&](const server_prompt & p) {
+            if (!p.delta || (best && p.tokens.size() <= best_n)) {
+                return;
+            }
+            for (const server_delta_record_ptr & r : { p.delta->get(), p.delta->parent() }) {
+                if (!r || r->id != id) {
+                    continue;
+                }
+                if (auto rr = server_delta_resolve(r, p.tokens)) {
+                    best   = std::move(rr);
+                    best_n = p.tokens.size();
+                    return;
+                }
+            }
+        };
+        for (const auto & slot : slots) {
+            consider(slot.prompt);
+        }
+        for (const auto & s : seqs) {
+            consider(s.prompt);
+        }
+        if (prompt_cache) {
+            for (const auto & st : prompt_cache->states) {
+                consider(st.prompt);
+            }
+            if (!best && prompt_cache->refresh_peers()) {
+                for (const auto & st : prompt_cache->states) {
+                    consider(st.prompt);
+                }
+            }
+        }
+        return best;
+    }
+
     void send_final_response(server_slot & slot) {
+        // [delta] the response finished: the seat's state is now this response's, and so is its record
+        if (slot.task->delta_link) {
+            auto & link = slot.task->delta_link;
+            // a delta turn named its parent when it was looked up; a full request continued what the seat held only if
+            // the seat's tokens still start with that record's
+            if (!link->has_parent() && slot.prompt.delta) {
+                const server_tokens & cur = slot.prompt.tokens;
+                auto par = server_delta_resolve(slot.prompt.delta->get(), cur);
+                bool same = par && par->tokens->size() <= cur.size();
+                for (size_t i = 0; same && i < par->tokens->size(); i++) {
+                    same = (*par->tokens)[i] == cur[i];
+                }
+                if (same) {
+                    link->set_parent(std::move(par));
+                }
+            }
+            link->set_final();
+            slot.prompt.delta = link;
+            server_delta_note_final(slot.task->params.oaicompat_cmpl_id);
+        }
+
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -11324,7 +11385,11 @@ private:
                     try {
                         auto res = std::make_unique<server_task_result_cache_probe>();
                         res->id   = task.id;
-                        res->data = cache_probe(task.tokens, task.cache_probe_media);
+                        if (!task.delta_lookup_id.empty()) {
+                            res->delta = delta_find(task.delta_lookup_id);
+                        } else {
+                            res->data = cache_probe(task.tokens, task.cache_probe_media);
+                        }
                         queue_results.send(std::move(res));
                     } catch (const std::exception & e) {
                         auto err = std::make_unique<server_task_result_error>();
@@ -18016,7 +18081,35 @@ struct server_queue_feed {
     int     depth     = 0;
     int64_t done      = -1;      // the last restore progress sent
     int64_t t_sent_ms = 0;
+    int64_t t_restore_ms  = 0;   // when this request's restore was first seen, and how far it was then
+    int64_t done_restore0 = 0;
 };
+
+// [queue-pos] tokens a restore moves per ms, measured over every restore a stream watched: the ETA of a restore that
+// has not moved yet. 0 until one has been measured
+static std::atomic<double> g_restore_tok_per_ms{0.0};
+
+// the restore line: position and depth stay with it (0 = out of the queue, being restored), and the progress carries
+// an ETA from this restore's own rate, or from the measured one until it has one. eta -1: nothing measured yet
+static void sse_restore_progress(std::string & out, server_queue_feed & qf, int depth, int64_t done, int64_t total) {
+    const int64_t now = ggml_time_ms();
+    if (qf.t_restore_ms == 0) {
+        qf.t_restore_ms  = now;
+        qf.done_restore0 = done;
+    }
+    double rate = 0.0;
+    const int64_t dt = now - qf.t_restore_ms;
+    if (dt > 0 && done > qf.done_restore0) {
+        rate = (double) (done - qf.done_restore0) / (double) dt;
+        const double prev = g_restore_tok_per_ms.load(std::memory_order_relaxed);
+        g_restore_tok_per_ms.store(prev > 0.0 ? 0.8 * prev + 0.2 * rate : rate, std::memory_order_relaxed);
+    } else {
+        rate = g_restore_tok_per_ms.load(std::memory_order_relaxed);
+    }
+    const long long eta = rate > 0.0 ? (long long) ((double) std::max<int64_t>(0, total - done) / rate) : -1;
+    sse_comment(out, ": queued 0/%d\n\n", depth);
+    sse_comment(out, ": progress restore %lld/%lld tokens eta_ms %lld\n\n", (long long) done, (long long) total, eta);
+}
 
 // generator-like API for HTTP response generation
 // may have bypass_sleep = true if the task does not use ctx_server
@@ -18099,6 +18192,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (!chunk.is_object() || !chunk.contains("choices") || !chunk.at("choices").is_array()) {
                     continue;
                 }
+                // the hit header, again where a client reading the stream's end looks: the usage chunk
+                if (chunk.contains("usage") && !chunk.at("usage").is_null() && st.contains("hit")) {
+                    chunk["delta_hit"] = st.at("hit");
+                }
                 for (const auto & c : chunk.at("choices")) {
                     if (c.contains("finish_reason") && !c.at("finish_reason").is_null()) {
                         chunk["delta_state"] = st;
@@ -18108,6 +18205,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
         } else if (out.is_object()) {
             out["delta_state"] = st;
+            if (st.contains("hit")) {
+                out["delta_hit"] = st.at("hit");
+            }
         }
     };
     auto & rd = res->rd;
@@ -18180,6 +18280,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
+        if (delta != nullptr && delta->on_tokens && inputs.size() == 1) {
+            delta->on_tokens(inputs[0]);
+        }
+
         // [shard] --cache-tier-peer-fallback: a conversation this box took over when its owner did not take a forward.
         // The router reads the header and routes the next turn here
         if (!inputs.empty()) {
@@ -18248,6 +18352,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 for (int j = 0; j < n_children; j++) {
                     task.add_child(task.id, rd.get_new_id());
                 }
+            }
+
+            // after the children: only the parent's response is the one the id names
+            if (delta != nullptr && i == 0) {
+                task.delta_link = delta->link;
             }
 
             tasks.push_back(std::move(task));
@@ -18345,9 +18454,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
             if (qf.watch->phase.load(std::memory_order_acquire) == SERVER_TASK_PHASE_RESTORING) {
                 qf.done = qf.watch->done.load(std::memory_order_relaxed);
+                const int64_t total = qf.watch->total.load(std::memory_order_relaxed);
                 sse_comment(res->data, ": restoring %s %lld/%lld tokens\n\n",
                             server_task_watch::tier_name(qf.watch->tier.load(std::memory_order_relaxed)),
-                            (long long) qf.done, (long long) qf.watch->total.load(std::memory_order_relaxed));
+                            (long long) qf.done, (long long) total);
+                sse_restore_progress(res->data, qf, qf.depth, qf.done, total);
             }
             qf.t_sent_ms = ggml_time_ms();
             SRV_DBG("[queue-pos] tasks queued at %d/%d: headers sent before the seat\n", qf.pos, qf.depth);
@@ -18444,10 +18555,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             const int64_t done = qf.watch->done.load(std::memory_order_relaxed);
                             if (done != qf.done || (due && output.empty())) {
                                 qf.done = done;
+                                const int64_t total = qf.watch->total.load(std::memory_order_relaxed);
                                 sse_comment(output, ": restoring %s %lld/%lld tokens\n\n",
                                             server_task_watch::tier_name(qf.watch->tier.load(std::memory_order_relaxed)),
-                                            (long long) done,
-                                            (long long) qf.watch->total.load(std::memory_order_relaxed));
+                                            (long long) done, (long long) total);
+                                sse_restore_progress(output, qf, depth, done, total);
                             }
                         }
                         if (due && output.empty() && qf.pos > 0) {
@@ -18571,7 +18683,13 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
-    delta_store = std::make_unique<server_delta_store>((size_t) std::max(1, params.delta_turns_mib) << 20);
+    {
+        char host[256] = {};
+        if (gethostname(host, sizeof(host) - 1) != 0) {
+            host[0] = 0;
+        }
+        delta_backend = std::string(host) + ":" + std::to_string(params.port);
+    }
     init_routes();
     server_http_set_queue_waiting([this]() { return queue_tasks.n_waiting(); });
 
@@ -20622,17 +20740,44 @@ json server_routes::ingest_chat(const server_http_req & req, std::vector<raw_buf
 }
 
 // [delta] the depth each tier holds of a prompt: the cache probe, run on the loop like a request
-json server_routes::delta_probe(const server_http_req & req, const llama_tokens & tokens) {
+json server_routes::delta_probe(const server_http_req & req, server_tokens tokens) {
     auto res = create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id     = res->rd.get_new_id();
-    task.tokens = server_tokens(tokens, false);
+    task.cache_probe_media = tokens.has_media();
+    task.tokens = std::move(tokens);
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
     if (!result || result->is_error()) {
         return json();
     }
     return result->to_json();
+}
+
+// [delta] a record's prompt as the server tokenizes it: with its media chunks when it has any
+static server_tokens delta_record_tokens(const server_delta_record & rec, bool has_mtmd) {
+    return rec.media ? rec.media->clone() : server_tokens(*rec.tokens, has_mtmd);
+}
+
+// the token list of a prompt with media: LLAMA_TOKEN_NULL where a chunk sits, as server_tokens keeps it
+static llama_tokens delta_token_view(const server_tokens & t) {
+    llama_tokens out(t.size());
+    for (size_t i = 0; i < t.size(); i++) {
+        out[i] = t[i];
+    }
+    return out;
+}
+
+std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id) const {
+    // a lookup reads no state of the routes; the response generator is only its channel to the loop
+    auto res = const_cast<server_routes *>(this)->create_response();
+    server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
+    task.id              = res->rd.get_new_id();
+    task.delta_lookup_id = id;
+    res->rd.post_task(std::move(task), true);
+    auto result = res->rd.next(req.should_stop);
+    const auto * probe = dynamic_cast<const server_task_result_cache_probe *>(result.get());
+    return probe != nullptr ? probe->delta : nullptr;
 }
 
 // tier name and depth of the deepest state a probe found; "gone" below `need`
@@ -20680,19 +20825,125 @@ static bool delta_verify() {
     return v;
 }
 
+// [delta] what a delta body is refused for without rendering anything: the record, the hash, the tail, the server.
+// false with a reason is a 409 resend_full, false without one a 400 (message says why)
+bool server_routes::delta_check(const server_http_req & req, const json & body, bool touch, server_delta_record_ptr & prev,
+                                std::string & reason, std::string & message, json & extra) const {
+    if (!body.at("previous_response_id").is_string()) {
+        reason  = "unknown_id";
+        message = "previous_response_id must be a string";
+        return false;
+    }
+    const std::string prev_id = body.at("previous_response_id").get<std::string>();
+    (void) touch;
+    prev = delta_lookup(req, prev_id);
+    if (!prev) {
+        reason  = "unknown_id";
+        message = "no state for " + prev_id + " on this server";
+        // why, and whether the full body that follows would still start from the previous turn's bytes
+        std::string key;
+        for (const auto & [k, v] : req.headers) {
+            if (k.size() == 12 && strcasecmp(k.c_str(), "x-session-id") == 0) {
+                key = v;
+            }
+        }
+        extra["cause"]            = server_delta_unknown_cause(prev_id, delta_backend);
+        // this request's own conversation is locked by it while the handler runs
+        const ingest_conv * own = req.ingest != nullptr && req.ingest->req.conv_lock.owns_lock() ? req.ingest->req.conv : nullptr;
+        extra["full_hits_prefix"] = ingest_get_config().enabled &&
+                                    (own != nullptr ? ingest_conv_ready(*own) : ingest_conv_holds(key));
+        return false;
+    }
+    const std::string hash = json_value(body, "conversation_hash", std::string());
+    if (hash != prev->body_hash) {
+        reason  = "hash_mismatch";
+        message = "conversation_hash does not match the request that produced " + prev_id;
+        return false;
+    }
+    if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
+        message = "a delta request needs the new messages in 'messages'";
+        return false;
+    }
+    if (server_delta_has_media(body.at("messages"))) {
+        reason  = "media";
+        message = "media in a delta tail is not supported";
+        return false;
+    }
+    const bool text_only_server = ctx_server.mctx == nullptr || token_cache_enabled();
+    if (!text_only_server || prev->single != params.chat_input_special) {
+        reason  = "template_unsafe";
+        message = "this server does not tokenize chat prompts as text";
+        return false;
+    }
+    return true;
+}
+
+static server_http_res_ptr delta_miss_response(const std::string & reason, const std::string & message,
+                                               const json & extra = json::object()) {
+    auto res = std::make_unique<server_http_res>();
+    res->status = 409;
+    res->headers["x-llama-delta-hit"] = "gone";
+    json err = {
+        { "code",    "resend_full" },
+        { "type",    "delta_miss" },
+        { "reason",  reason },
+        { "message", message },
+    };
+    for (const auto & [k, v] : extra.items()) {
+        err[k] = v;
+    }
+    res->data = safe_json_to_str({{ "error", err }});
+    SRV_INF("[delta] 409 %s: %s (before the admission stream)\n", reason.c_str(), message.c_str());
+    return res;
+}
+
+// [delta] run on the body before a streaming request waits at the admission gate: once that stream has sent its 200
+// headers a refusal can only travel inside it. nullptr: go on, the handler runs as usual
+server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) const {
+    const std::string_view raw(req.body);
+    if (raw.find("\"previous_response_id\"") == std::string_view::npos) {
+        return nullptr;
+    }
+    const json body = json::parse(req.body);
+    if (!body.contains("previous_response_id") || body.at("previous_response_id").is_null()) {
+        return nullptr;
+    }
+    if (!params.delta_turns) {
+        return delta_miss_response("disabled", "this server runs with --no-delta-turns: send the whole conversation");
+    }
+    server_delta_record_ptr prev;
+    std::string reason, message;
+    json extra = json::object();
+    if (delta_check(req, body, /*touch*/ false, prev, reason, message, extra)) {
+        return nullptr;
+    }
+    if (reason.empty()) {
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response(message, ERROR_TYPE_INVALID_REQUEST);
+        res->status = json_value(err, "code", 400);
+        res->data   = safe_json_to_str({{ "error", err }});
+        return res;
+    }
+    return delta_miss_response(reason, message, extra);
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const server_http_req & req) {
     const int64_t t_start = ggml_time_us();
 
-    auto miss = [&](const std::string & reason, const std::string & message) {
+    auto miss = [&](const std::string & reason, const std::string & message, const json & extra = json::object()) {
         auto res = create_response();
         res->status = 409;
         res->headers["x-llama-delta-hit"] = "gone";
-        res->data = safe_json_to_str({{ "error", {
+        json err = {
             { "code",    "resend_full" },
             { "type",    "delta_miss" },
             { "reason",  reason },
             { "message", message },
-        }}});
+        };
+        for (const auto & [k, v] : extra.items()) {
+            err[k] = v;
+        }
+        res->data = safe_json_to_str({{ "error", err }});
         SRV_INF("[delta] 409 %s: %s\n", reason.c_str(), message.c_str());
         return res;
     };
@@ -20710,7 +20961,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     bool                    have_spans  = false;
 
     server_delta_req dreq;
-    dreq.cmpl_id = gen_chatcmplid();
+    dreq.cmpl_id = server_delta_new_id(delta_backend);
     dreq.state   = std::make_shared<json>(json::object());
 
     const bool is_delta = maybe_delta && body.contains("previous_response_id") && !body.at("previous_response_id").is_null();
@@ -20727,8 +20978,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (rec) {
             rec->id        = dreq.cmpl_id;
             rec->body_hash = server_delta_body_hash(raw);
-            // the id is usable once the prompt is in the cache: a cancelled extension leaves the lineage where it was
-            *dreq.on_final = [store = delta_store.get(), rec]() { store->put(rec); };
+            // the id is usable once the response finished and the seat carries it: a cancelled extension leaves the
+            // lineage where it was
+            dreq.link->set_record(rec);
         } else {
             SRV_DBG("[delta] %s gets no record: %s\n", dreq.cmpl_id.c_str(), why.c_str());
         }
@@ -20740,6 +20992,38 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
     };
     double t_render_ms = 0.0, t_tokenize_ms = 0.0, t_probe_ms = 0.0;
+
+    // a prompt with media in its history is tokenized inside the completion path: the record takes its tokens there,
+    // with the chunks, and counts its seam from the end of the prompt, which is text. A delta on it keeps the prefix
+    // with the chunks and appends the tail as text
+    auto record_with_media = [&](std::shared_ptr<const json> messages) {
+        auto mtoks = std::make_shared<std::shared_ptr<const server_tokens>>();
+        dreq.on_tokens = [mtoks](const server_tokens & t) {
+            if (t.has_media()) {
+                *mtoks = std::make_shared<const server_tokens>(t.clone());
+            }
+        };
+        dreq.after_post = [&, mtoks, messages]() {
+            std::string why = "not_text_only";
+            server_delta_record_ptr rec;
+            if (*mtoks && messages && messages->is_array() && !messages->empty() && !server_delta_has_media(json::array({ messages->back() }))) {
+                const llama_tokens view = delta_token_view(**mtoks);
+                const json marked = server_delta_media_to_markers(*messages, session.media_marker());
+                rec = server_delta_record_full(vocab, session, server_delta_chat_prompt(session, params.chat_input_special),
+                                               params.chat_input_special, server_delta_select_window(marked),
+                                               messages->size(), view, nullptr, session.message_spans(), why);
+                if (rec) {
+                    rec->media = *mtoks;
+                    if (delta_verify()) {
+                        rec->history = *messages;
+                    }
+                }
+            } else if (*mtoks) {
+                why = "media_at_the_seam";
+            }
+            finish(rec, why);
+        };
+    };
 
     if (!is_delta && req.ingest != nullptr) {
         // [ingest] the byte-prefix path makes the tokens; the record takes its window from the body bytes and its
@@ -20770,6 +21054,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 finish(rec, why);
             };
             deferred = true;
+        } else if (text_only_server) {
+            json all = json::parse(std::string(raw));
+            record_with_media(std::make_shared<const json>(
+                    all.contains("messages") && all.at("messages").is_array() ? all.at("messages") : json::array()));
+            deferred = true;
         } else {
             next_why = "not_text_only";
         }
@@ -20797,35 +21086,29 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 finish(rec, why);
             };
             deferred = true;
+        } else if (text_only_server) {
+            record_with_media(std::make_shared<const json>(messages));
+            deferred = true;
         } else {
             next_why = "not_text_only";
         }
         t_render_ms = (t1 - t0) / 1000.0;
     } else {
-        if (!body.at("previous_response_id").is_string()) {
-            return miss("unknown_id", "previous_response_id must be a string");
+        server_delta_record_ptr prev;
+        std::string reason, message;
+        json extra = json::object();
+        if (!delta_check(req, body, /*touch*/ true, prev, reason, message, extra)) {
+            if (reason.empty()) {
+                auto res = create_response();
+                res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            return miss(reason, message, extra);
         }
-        const std::string prev_id = body.at("previous_response_id").get<std::string>();
-        auto prev = delta_store->get(prev_id);
-        if (!prev) {
-            return miss("unknown_id", "no state for " + prev_id + " on this server");
-        }
-        const std::string hash = json_value(body, "conversation_hash", std::string());
-        if (hash != prev->body_hash) {
-            return miss("hash_mismatch", "conversation_hash does not match the request that produced " + prev_id);
-        }
-        if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
-            auto res = create_response();
-            res->error(format_error_response("a delta request needs the new messages in 'messages'", ERROR_TYPE_INVALID_REQUEST));
-            return res;
-        }
+        // another continuation of the same id finds it on whatever seat or entry this response leaves
+        dreq.link->set_parent(prev);
+        const std::string prev_id = prev->id;
         const json tail = body.at("messages");
-        if (server_delta_has_media(tail)) {
-            return miss("media", "media in a delta tail is not supported");
-        }
-        if (!text_only_server || prev->single != params.chat_input_special) {
-            return miss("template_unsafe", "this server does not tokenize chat prompts as text");
-        }
 
         json body2 = body;
         body2.erase("previous_response_id");
@@ -20837,7 +21120,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         body2["messages"] = std::move(msgs);
 
         const int64_t t0 = ggml_time_us();
-        llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session, false, /* message_spans */ false);
+        // a record with media keeps its window with marker parts the server made, never ones from the request
+        llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session,
+                                                   /* allow_media_marker_parts */ prev->media != nullptr, /* message_spans */ false);
         if (server_delta_params_key(session.templates_inputs()) != prev->params_key) {
             return miss("params_changed", "tools, template kwargs or reasoning settings differ from the previous request");
         }
@@ -20849,7 +21134,43 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         t_render_ms   = (t1 - t0) / 1000.0 - comp.t_tokenize_ms;
         t_tokenize_ms = comp.t_tokenize_ms;
 
-        if (delta_verify() && !prev->history.is_null()) {
+        // the prompt the task runs: the record's prefix, with its media chunks when it has any, then the tail as text
+        server_tokens dtoks;
+        if (prev->media) {
+            dtoks = prev->media->clone();
+            dtoks.keep_first(prev->n_stable);
+            dtoks.insert(comp.tokens.data() + prev->n_stable, comp.tokens.size() - prev->n_stable);
+            if (comp.next) {
+                comp.next->media = std::make_shared<const server_tokens>(dtoks.clone());
+            }
+        } else {
+            dtoks = server_tokens(comp.tokens, ctx_server.mctx != nullptr);
+        }
+
+        if (delta_verify() && !prev->history.is_null() && prev->media) {
+            json body3 = body;
+            body3.erase("previous_response_id");
+            body3.erase("conversation_hash");
+            json hist = prev->history;
+            for (const auto & m : tail) {
+                hist.push_back(m);
+            }
+            body3["messages"] = hist;
+            std::vector<raw_buffer> files3;
+            common_chat_session     s3;
+            oaicompat_chat_params_parse(vocab, body3, meta->chat_params, files3, s3);
+            const server_tokens full = tokenize_chat_prompt(vocab, ctx_server.mctx, s3, files3, params.chat_input_special,
+                                                            ctx_server.init_opt);
+            const size_t same = full.get_common_prefix(dtoks);
+            if (same != full.size() || full.size() != dtoks.size()) {
+                SRV_WRN("[delta] verify: the delta prompt (%zu tokens) differs from the full render (%zu) at %zu\n",
+                        dtoks.size(), full.size(), same);
+                return miss("verify_mismatch", string_format("the delta prompt differs from the full render at token %zu", same));
+            }
+            if (comp.next) {
+                comp.next->history = std::move(hist);
+            }
+        } else if (delta_verify() && !prev->history.is_null()) {
             json body3 = body;
             body3.erase("previous_response_id");
             body3.erase("conversation_hash");
@@ -20877,7 +21198,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
 
         const int64_t tp0 = ggml_time_us();
-        const json probe = delta_probe(req, comp.tokens);
+        const json probe = delta_probe(req, dtoks.clone());
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
         const int need = delta_need(*prev);
         const auto [tier, depth] = delta_best_tier(probe, need);
@@ -20891,7 +21212,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 
         spans       = comp.spans;
         have_spans  = true;
-        tokens      = server_tokens(comp.tokens, ctx_server.mctx != nullptr);
+        tokens      = std::move(dtoks);
         have_tokens = true;
         next = comp.next;
         if (!next) {
@@ -20926,13 +21247,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const server_http_req & req) {
     auto res = create_response();
     const std::string id = req.get_param("response_id");
-    auto rec = params.delta_turns ? delta_store->get(id, false) : nullptr;
+    auto rec = params.delta_turns ? delta_lookup(req, id) : nullptr;
     if (!rec) {
         res->status = 404;
         res->data = safe_json_to_str({{ "response_id", id }, { "tier", "gone" }});
         return res;
     }
-    const json probe = delta_probe(req, *rec->tokens);
+    const json probe = delta_probe(req, delta_record_tokens(*rec, ctx_server.mctx != nullptr));
     const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec));
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();

@@ -436,6 +436,7 @@ json result_prompt_progress::to_json() const {
         {"cache",     cache},
         {"processed", processed},
         {"time_ms",   time_ms},
+        {"eta_ms",    eta_ms()},
     };
 }
 
@@ -2344,6 +2345,7 @@ static void sse_write_progress(common_json_writer & w, const result_prompt_progr
     w.raw(",").key("cache").i64(p.cache);
     w.raw(",").key("processed").i64(p.processed);
     w.raw(",").key("time_ms").i64(p.time_ms);
+    w.raw(",").key("eta_ms").i64(p.eta_ms());
     w.raw("}");
 }
 

@@ -734,6 +734,15 @@ def test_a_restoring_stream_gets_early_headers_and_progress(tmp_path):
         assert len(progress) >= 2, lines[:first_data + 1]
         done = [d for d, _ in progress]
         assert done == sorted(done) and done[-1] > done[0], progress
+
+        # every restore line keeps the position beside it, and a progress line with an ETA; once the restore has
+        # moved the ETA is its own, not unknown
+        eta = [re.match(r"^: progress restore (\d+)/(\d+) tokens eta_ms (-?\d+)$", l) for l in lines[:first_data]]
+        eta = [(int(m.group(1)), int(m.group(2)), int(m.group(3))) for m in eta if m]
+        assert [(d, t) for d, t, _ in eta] == progress, (eta, progress)
+        assert all(e >= 0 for d, _, e in eta if d > eta[0][0]), eta
+        queued0 = [l for l in lines[:first_data] if re.match(r"^: queued 0/\d+$", l)]
+        assert len(queued0) >= len(progress), lines[:first_data]
         assert lines[first_data - 1] == ": seated", lines[:first_data + 1]
         assert "data: null" not in lines, lines[:first_data + 2]
     finally:
