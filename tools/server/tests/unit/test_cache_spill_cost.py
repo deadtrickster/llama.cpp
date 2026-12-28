@@ -87,6 +87,14 @@ def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
     return res.body
 
 
+def n_tokens(server: ServerProcess, messages: list[dict]) -> int:
+    res = server.make_request("POST", "/apply-template", data={"messages": messages})
+    assert res.status_code == 200, f"/apply-template failed: {res.body}"
+    res = server.make_request("POST", "/tokenize", data={"content": res.body["prompt"], "parse_special": True})
+    assert res.status_code == 200, f"/tokenize failed: {res.body}"
+    return len(res.body["tokens"])
+
+
 def metrics(server: ServerProcess) -> dict:
     res = server.make_request("GET", "/metrics")
     assert res.status_code == 200, f"/metrics failed: {res.body}"
@@ -156,13 +164,21 @@ def test_a_one_shot_request_never_reaches_the_disk(tmp_path):
     server = make_server(cache_dir, log, env=SPILL_COST)
     server.start()
     try:
-        prompt = "Q. " + FOX * 8
+        # a conversation that never returns: one turn, and nothing reaches the disk for it
+        one_shot = [{"role": "user", "content": "A different question. " + SNOW * 4}]
+        chat(server, one_shot)
+        n_one_shot = n_tokens(server, one_shot)
+        assert settle(cache_dir, quiet_s=1.0) == {}, \
+            f"a conversation that never returned wrote to the disk:\n{l2_lines(log)[-3000:]}"
+        assert wait_refused(server, "retention") >= 1, \
+            f"the one-shot's write was not refused by retention: {metrics(server)}"
 
-        # first turn: nothing is written, and the refusal is the retention gate's
+        # first turn of a conversation: still nothing written, refused by the retention gate
+        prompt = "Q. " + FOX * 8
         first = chat(server, [{"role": "user", "content": prompt}])
         assert settle(cache_dir, quiet_s=1.0) == {}, \
             f"a first turn wrote to the disk:\n{l2_lines(log)[-3000:]}"
-        assert wait_refused(server, "retention") >= 1, \
+        assert wait_refused(server, "retention") >= 2, \
             f"the first turn's write was not refused by retention: {metrics(server)}"
 
         # the same conversation comes back: its state goes to disk
@@ -172,16 +188,14 @@ def test_a_one_shot_request_never_reaches_the_disk(tmp_path):
         written = settle(cache_dir)
         assert written, f"the second turn of a conversation was not written:\n{l2_lines(log)[-3000:]}"
         assert metrics(server).get("llamacpp:cache_records_total", 0.0) >= 1
-
-        # a conversation that never returns: one turn, and nothing reaches the disk for it
-        before = records(cache_dir)
-        chat(server, [{"role": "user", "content": "A different question. " + SNOW * 4}])
-        assert settle(cache_dir, quiet_s=1.0) == before, \
-            f"a conversation that never returned wrote to the disk:\n{l2_lines(log)[-3000:]}"
-        assert wait_refused(server, "retention") >= 2, \
-            f"the one-shot's write was not refused by retention: {metrics(server)}"
     finally:
         server.stop()
+
+    # a shutdown writes what the tier holds, and the conversation that never came back is not of them: its state
+    # is at its one turn (plus what it generated), and no record names that
+    spent = [n for n in records(cache_dir) if n_one_shot <= n <= n_one_shot + 16]
+    assert not spent, \
+        f"the never-returning conversation's state reached the disk: {records(cache_dir)} (its turn is {n_one_shot} tokens)"
 
 
 def test_a_record_cheaper_to_repair_than_to_write_is_not_written(tmp_path):
