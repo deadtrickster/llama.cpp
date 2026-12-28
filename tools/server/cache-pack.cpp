@@ -1302,9 +1302,11 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
 // pages. false with `refused` set: this file or range cannot take a direct write, and the caller writes buffered
 namespace {
 struct pack_direct_bufs {
-    static constexpr size_t CAP = 8u << 20;
+    static constexpr size_t CAP = CACHE_DIRECT_BUF_CAP;
     std::mutex             mtx;
     std::vector<uint8_t *> free;
+
+    pack_direct_bufs() { free.reserve(64); } // giving a buffer back must not allocate
 
     uint8_t * take() {
         {
@@ -1329,6 +1331,16 @@ pack_direct_bufs & direct_bufs() {
     static pack_direct_bufs * b = new pack_direct_bufs(); // never destroyed: writers may run at exit
     return *b;
 }
+}
+
+uint8_t * cache_direct_buf_take() {
+    return direct_bufs().take();
+}
+
+void cache_direct_buf_give(uint8_t * b) {
+    if (b != nullptr) {
+        direct_bufs().give(b);
+    }
 }
 
 static bool pack_write_direct(const std::string & path, const void * data, size_t n, uint64_t offset, uint64_t padded,

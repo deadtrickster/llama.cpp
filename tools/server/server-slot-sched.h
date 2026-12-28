@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <iosfwd>
 #include <filesystem>
 #include <list>
 #include <map>
@@ -376,6 +377,11 @@ std::vector<l2_near_superseded_dir> l2_report_near_superseded(const std::vector<
 // they are compared as paths, so a symlink or a "." in one of them does not make two directories out of one.
 // Where neither exists the trimmed names are compared, which is all that can be said
 bool l2_same_directory(const std::string & a, const std::string & b);
+
+// a record written to <path>.tmp, synced and renamed to `path`: after a power loss the name holds all of it or does
+// not exist. Allocates nothing: the names live on the stack, the buffer comes from the direct-write pool
+bool l2_write_durable(const std::string & path, bool direct, std::string & err,
+                      const std::function<bool(std::ostream &)> & body);
 
 // whether an entry is a candidate for a request that shares `lcp` tokens with it: the keep floor (an entry that
 // holds less than a quarter of itself back is not a match) with the recurrent exception a launch makes - a model
