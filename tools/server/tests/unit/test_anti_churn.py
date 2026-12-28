@@ -507,6 +507,16 @@ def test_the_damper_never_holds_a_decoding_seats_step():
     assert all("error" not in v for v in out.values()), {k: v.get("error") for k, v in out.items()}
 
 
+def test_two_damper_waits_never_empty_the_batch():
+    """C's prefill arrives while B is still prefilling. Each was charged the other's growth, both waited, the
+    batch went empty and the stuck-pool check failed one of them with "Context size has been exceeded". A seat
+    that is itself waiting grows nothing and is not charged: one of the two always runs."""
+    text, out = _run_damper()
+    stuck = [l for l in text.splitlines() if "nothing runs: the wait cannot end" in l]
+    assert not stuck, "two damper waits emptied the batch:\n" + "\n".join(stuck[:3])
+    assert all("error" not in v for v in out.values()), {k: v.get("error") for k, v in out.items()}
+
+
 DECAY5_MS = 8000
 
 

@@ -7821,7 +7821,8 @@ private:
 
     // [anti-churn] what new work pays while the damper is raised: a batch of growth for every processing seat
     // (what is left of it, never more than one batch), scaled by the damper. `except` is the asker itself; a
-    // generation's own next step never pays it (pool_admit)
+    // generation's own next step never pays it (pool_admit). A seat already refused grows nothing: charging it
+    // let two prefills hold each other back, the batch went empty and the stuck-pool check failed one of them
     size_t anti_churn_damper_cells(const server_slot * except = nullptr) const {
         const double damper = anti_churn_damper();
         if (damper <= 0.0) {
@@ -7830,7 +7831,7 @@ private:
         const int64_t batch = (int64_t) llama_n_batch(ctx_tgt);
         size_t        growth = 0;
         for (const auto & slot : slots) {
-            if (&slot == except || !slot.is_processing() || !slot.task) {
+            if (&slot == except || !slot.is_processing() || !slot.task || slot.pool_waiting) {
                 continue;
             }
             if (slot.state == SLOT_STATE_GENERATING) {
@@ -15423,8 +15424,11 @@ private:
         // [restore-slice] an install in flight breaks the premise: the loop does have work running - the install
         // is filling its spans - and the wait ends when it claims and the reservation goes. Failing the waiter
         // here would be the fix's own way of killing a seat that was only waiting out a sub-second install
+        // [anti-churn] a pass that moved a victim out ends with nothing admitted by design: the freed cells are the
+        // next pass's, so its empty batch is not a stuck pool
         if (batch.size() == 0 && !(prompt_cache != nullptr && params_base.restore_install_slice_ms > 0 &&
-                                   prompt_cache->install_in_flight()) && !seq_moves_in_flight()) {
+                                   prompt_cache->install_in_flight()) && !seq_moves_in_flight() &&
+                !anti_churn_pass_closed()) {
             batch.slot_batched = nullptr; // set when the generating slots were collected, before admission refused them
 
             server_slot * stuck = nullptr;
