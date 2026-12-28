@@ -380,6 +380,8 @@ public:
     // [shard] a store this one's reads try first: a peer's store over the network prefers this box's own packs,
     // so the part of a conversation this box already holds (a shared preamble) is not fetched. Set before use
     void set_prefer(const cache_pack_store * other) { prefer_ = other; }
+    // [ladder] whether a read of this id finds bytes: the preferred store or this one's index
+    bool readable(const cache_group_id & id) const;
     size_t n_preferred() const { return n_preferred_.load(); }
 
     // where read_many() and stream take their buffers: the process's pool unless a caller gives another, which
