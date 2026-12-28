@@ -531,6 +531,31 @@ struct server_prompt_cache {
     std::vector<std::string> disk_dirs;
     size_t                    record_cursor_ = 0;
 
+    // [dir-caps] bytes per directory of disk_dirs, 0 = read-only: nothing new goes there, its records stay
+    // readable and are evicted with the rest. limit_disk is their sum. Empty = the one budget, as before
+    std::vector<uint64_t> dir_caps;
+    // where the sessions log and the preamble list were before disk_dir moved off a read-only directory: read
+    // from there once, when disk_dir has none yet
+    std::string meta_legacy_dir;
+    // the directory a forwarded record is written to: ingest() runs off the loop, so the loop picks it
+    std::atomic<size_t> ingest_dir {0};
+    // scratch for dir_usage(), kept so the per-device figures allocate nothing once warm
+    std::vector<uint64_t> dir_used_;
+    std::vector<int64_t>  dir_room_;
+    std::vector<std::pair<const std::string *, size_t>> dir_seen_;
+    std::vector<size_t>   foreign_dir_;
+
+    // which of disk_dirs a file of ours is in, or disk_dirs.size()
+    size_t dir_of(const std::string & path) const;
+    // bytes per directory of disk_dirs: records, both stores' packs, and what scan_foreign() charged there
+    void dir_usage(std::vector<uint64_t> & out);
+    // hand each store the room its devices have left, so a new pack goes where there is most of it
+    void publish_dir_room();
+    // whether an entry has its record or any group it names on directory d
+    bool entry_on_dir(const server_prompt_cache_state & state, size_t d) const;
+    // a device over its own cap evicts the oldest entries that hold bytes there
+    void trim_dirs();
+
     // the last reclaim_packs() found a pass being written and left its punch for the next pass. The budget reads
     // it where it used to read "nothing came back" and evicted another conversation for it
     bool reclaim_deferred_ = false;
@@ -552,6 +577,7 @@ struct server_prompt_cache {
     // files of this model under another key whose newest file is older than this are removed; 0 = keep them
     int64_t stale_key_seconds = 3600;
     int     key_lock_fd     = -1;
+    int     key_lock_fd_legacy = -1; // [dir-caps] the same lock in meta_legacy_dir, if one is there already
 
     // rescan the directories for foreign_bytes; with reap, remove stale keys of this model no live server holds
     void scan_foreign(bool reap);

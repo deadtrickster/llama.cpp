@@ -1911,6 +1911,159 @@ static void test_exists_or_pinned(const std::string & dir) {
     printf("\n");
 }
 
+// [dir-caps] placement by the room each device has left under its own cap: the most room wins, what this store
+// placed since the room was set counts against it, equals go to the least written-to, and a read-only device
+// takes nothing
+static void test_dir_room(const std::string & dir_a, const std::string & dir_b) {
+    SECTION("placement by room under per-device caps");
+
+    std::error_code ec;
+
+    std::filesystem::create_directories(dir_b, ec);
+
+    std::string err;
+
+    const auto files_in = [](const std::string & d) {
+        size_t n = 0;
+        for (const auto & item : std::filesystem::directory_iterator(d)) {
+            (void) item;
+            n++;
+        }
+        return n;
+    };
+
+    // a read-only first device: nothing lands there, by either write path
+    {
+        cache_pack_store store({ dir_a, dir_b }, MODEL, WINDOW, 1u << 20);
+
+        if (!store.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        store.set_dir_room({ cache_pack_store::ROOM_READ_ONLY, 1ll << 30 });
+
+        CHECK(!store.dir_takes_writes(0), "a read-only device says it takes writes");
+        CHECK(store.dir_takes_writes(1), "a writable device says it takes none");
+
+        std::vector<cache_group_id> ids;
+
+        for (int i = 0; i < 6; ++i) {
+            const auto payload = make_payload(i * WINDOW, 40);
+
+            cache_group_append res;
+
+            CHECK(store.append(make_key(i * WINDOW), payload.data(), payload.size(), res, err), "append: %s", err.c_str());
+            ids.push_back(res.id);
+        }
+
+        std::vector<std::vector<uint8_t>>          payloads;
+        std::vector<cache_pack_store::group_write> batch;
+
+        for (int i = 6; i < 12; ++i) {
+            payloads.push_back(make_payload(i * WINDOW, 40));
+        }
+        for (int i = 6; i < 12; ++i) {
+            cache_pack_store::group_write g;
+            g.id.key = make_key(i * WINDOW);
+            cache_pack_store::hash128(payloads[i - 6].data(), payloads[i - 6].size(), g.id.hash_hi, g.id.hash_lo);
+            g.data = payloads[i - 6].data();
+            g.n    = payloads[i - 6].size();
+            batch.push_back(g);
+            ids.push_back(g.id);
+        }
+
+        std::vector<char> deduped;
+        std::vector<char> written;
+
+        store.append_groups(batch, deduped, written, err);
+
+        CHECK(std::all_of(written.begin(), written.end(), [](char c) { return c != 0; }), "the batch did not land: %s",
+              err.c_str());
+
+        for (size_t i = 0; i < ids.size(); ++i) {
+            CHECK(!store.any_in_dir({ ids[i] }, 0) && store.any_in_dir({ ids[i] }, 1),
+                  "group %zu is not on the writable device", i);
+        }
+
+        CHECK(files_in(dir_a) == 0, "the read-only device holds %zu file(s)", files_in(dir_a));
+
+        std::vector<uint64_t> by_dir(2, 0);
+        store.add_bytes_by_dir(by_dir);
+        CHECK(by_dir[0] == 0 && by_dir[1] == 12 * 5120ull, "bytes by device %llu / %llu",
+              (unsigned long long) by_dir[0], (unsigned long long) by_dir[1]);
+
+        // every device read-only: the write fails instead of landing somewhere it may not
+        store.set_dir_room({ cache_pack_store::ROOM_READ_ONLY, cache_pack_store::ROOM_READ_ONLY });
+
+        const auto payload = make_payload(99 * WINDOW, 40);
+        cache_group_append res;
+        std::string        werr;
+
+        CHECK(!store.append(make_key(99 * WINDOW), payload.data(), payload.size(), res, werr),
+              "a group landed with every device read-only");
+        CHECK(files_in(dir_a) == 0, "the read-only device holds %zu file(s)", files_in(dir_a));
+    }
+
+    std::filesystem::remove_all(dir_a, ec);
+    std::filesystem::remove_all(dir_b, ec);
+    std::filesystem::create_directories(dir_a, ec);
+    std::filesystem::create_directories(dir_b, ec);
+
+    // the most room under the cap, less what was placed since: 64 and 40 KiB of room and 8 KiB groups go
+    // a a a b a b a b - the tie at 40/40 and every tie after it goes to the device written to less
+    {
+        cache_pack_store store({ dir_a, dir_b }, MODEL, WINDOW, 1u << 20);
+
+        if (!store.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        store.set_dir_room({ 64 << 10, 40 << 10 });
+
+        const int want[8] = { 0, 0, 0, 1, 0, 1, 0, 1 };
+
+        for (int i = 0; i < 8; ++i) {
+            const auto payload = make_payload(i * WINDOW, 41, 8192);
+
+            cache_group_append res;
+
+            if (!store.append(make_key(i * WINDOW), payload.data(), payload.size(), res, err)) {
+                CHECK(false, "append %d: %s", i, err.c_str());
+                return;
+            }
+
+            CHECK(store.any_in_dir({ res.id }, (size_t) want[i]), "group %d went to device %d, expected %d", i,
+                  1 - want[i], want[i]);
+        }
+
+        std::vector<uint64_t> by_dir(2, 0);
+        store.add_bytes_by_dir(by_dir);
+        CHECK(by_dir[0] == 5 * 8192ull && by_dir[1] == 3 * 8192ull, "bytes by device %llu / %llu",
+              (unsigned long long) by_dir[0], (unsigned long long) by_dir[1]);
+
+        // a new figure replaces the old one and what was placed since starts over
+        store.set_dir_room({ 0, 100 << 10 });
+
+        auto payload = make_payload(20 * WINDOW, 41, 8192);
+        cache_group_append res;
+
+        CHECK(store.append(make_key(20 * WINDOW), payload.data(), payload.size(), res, err) &&
+              store.any_in_dir({ res.id }, 1), "the device with room did not take the group");
+
+        // every device over its cap: the one least over takes it, and its own trim evicts afterwards
+        store.set_dir_room({ -(10 << 10), -(5 << 10) });
+
+        payload = make_payload(21 * WINDOW, 41, 8192);
+
+        CHECK(store.append(make_key(21 * WINDOW), payload.data(), payload.size(), res, err) &&
+              store.any_in_dir({ res.id }, 1), "the device least over its cap did not take the group");
+    }
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -1926,6 +2079,7 @@ int main(void) {
     { test_dir d("into");    test_dir e("into-b"); test_read_many_into(d.str(), e.str()); }
     { test_dir d("stream");  test_dir e("stream-b"); test_read_stream(d.str(), e.str()); }
     { test_dir d("pinned");  test_exists_or_pinned(d.str()); }
+    { test_dir d("room");    test_dir e("room-b"); test_dir_room(d.str(), e.str()); }
     { test_dir d("bufpool"); test_buf_pool(d.str()); }
     { test_dir d("ringbytes"); test_ring_bytes(d.str()); }
     { test_read_direct_range(); }

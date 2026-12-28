@@ -786,6 +786,8 @@ struct common_params {
     // [cache-pool] the directories this replica writes its disk cache into, one per device; repeatable. The
     // budget (--cache-tier-disk-mib) is one figure across all of them. Empty = --slot-save-path alone
     std::vector<std::string> cache_dirs;
+    // [dir-caps] per entry of cache_dirs, from PATH@MIB: -1 = no cap of its own, 0 = read-only, N = MiB
+    std::vector<int64_t> cache_dir_caps;
     int32_t cache_spill_seconds =  0;    // [l2-spill] spill resident cache entries to disk every N seconds (0 = only on full/exit/sleep)
     int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
     int32_t cache_reap_seconds   = 0;    // reap spilled entries idle longer than N seconds from disk (0 = size-only)

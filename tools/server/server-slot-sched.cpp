@@ -2667,16 +2667,21 @@ void server_prompt_cache::scan_foreign(bool reap) {
         return name.size() > n && name.compare(name.size() - n, n, suf) == 0;
     };
 
+    const auto own = own_dirs();
+
     struct stale_key {
         std::vector<std::string> paths;
         size_t  bytes  = 0;
         int64_t newest = 0;
+        std::vector<size_t> by_dir; // [dir-caps] the same bytes, per directory
     };
     std::map<std::string, stale_key> stale;
 
     size_t foreign = 0;
+    std::vector<size_t> foreign_by_dir(own.size(), 0);
 
-    for (const auto & dir : own_dirs()) {
+    for (size_t di = 0; di < own.size(); ++di) {
+        const auto & dir = own[di];
         std::error_code ec;
         for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
             const std::string path = entry.path().string();
@@ -2700,11 +2705,14 @@ void server_prompt_cache::scan_foreign(bool reap) {
                 auto & sk = stale[key];
                 sk.paths.push_back(path);
                 sk.bytes += bytes;
+                sk.by_dir.resize(own.size(), 0);
+                sk.by_dir[di] += bytes;
                 sk.newest = std::max<int64_t>(sk.newest, (int64_t) sb.st_mtime);
                 continue;
             }
 
             foreign += bytes;
+            foreign_by_dir[di] += bytes;
         }
     }
 
@@ -2717,14 +2725,26 @@ void server_prompt_cache::scan_foreign(bool reap) {
             // another geometry of this model is unreadable here; it goes once nothing holds its key lock
             const std::string lock_path = l2_join(disk_dir, "lock-" + key);
             const int fd = ::open(lock_path.c_str(), O_RDWR | O_CLOEXEC);
-            const bool free = fd < 0 ? errno == ENOENT : ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+            bool free = fd < 0 ? errno == ENOENT : ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+
+            // [dir-caps] a server of that key may still keep its lock in the read-only directory
+            std::string legacy_lock;
+            int         fd_legacy = -1;
+            if (free && !meta_legacy_dir.empty()) {
+                legacy_lock = l2_join(meta_legacy_dir, "lock-" + key);
+                fd_legacy   = ::open(legacy_lock.c_str(), O_RDWR | O_CLOEXEC);
+                free = fd_legacy < 0 ? errno == ENOENT : ::flock(fd_legacy, LOCK_EX | LOCK_NB) == 0;
+            }
 
             if (free) {
                 size_t n = 0;
                 for (const auto & path : sk.paths) {
-                    n += path != lock_path && unlink_own(path, "a stale key of this model") ? 1 : 0;
+                    n += path != lock_path && path != legacy_lock && unlink_own(path, "a stale key of this model") ? 1 : 0;
                 }
                 unlink_own(lock_path, "a stale key's lock");
+                if (!legacy_lock.empty()) {
+                    unlink_own(legacy_lock, "a stale key's lock");
+                }
                 SRV_WRN(" - L2: removed %zu file(s), %.3f GiB, of %s: this model under another key, unused for %lld s\n",
                         n, sk.bytes / (1024.0 * 1024.0 * 1024.0), key.c_str(), (long long) (now - sk.newest));
                 gone = true;
@@ -2732,12 +2752,20 @@ void server_prompt_cache::scan_foreign(bool reap) {
             if (fd >= 0) {
                 close(fd);
             }
+            if (fd_legacy >= 0) {
+                close(fd_legacy);
+            }
         }
 
         if (!gone) {
             foreign += sk.bytes;
+            for (size_t di = 0; di < sk.by_dir.size(); ++di) {
+                foreign_by_dir[di] += sk.by_dir[di];
+            }
         }
     }
+
+    foreign_dir_ = std::move(foreign_by_dir);
 
     if (foreign_bytes != foreign && (foreign > foreign_bytes + (1ull << 30) || foreign + (1ull << 30) < foreign_bytes)) {
         SRV_INF(" - L2: %.3f GiB in the cache directories are not this key's records or packs; charged to --cache-tier-disk-mib\n",
@@ -7265,6 +7293,11 @@ void server_prompt_cache::load_preamble_list() {
     }
 
     std::ifstream f(path);
+    // [dir-caps] disk_dir moved off a read-only directory: the list it had is read from there, once
+    const bool legacy = !f && !meta_legacy_dir.empty();
+    if (legacy) {
+        f.open(meta_legacy_dir + "/preamble-" + model_key + ".list");
+    }
     std::set<std::string> names;
     for (std::string line; std::getline(f, line);) {
         if (!line.empty()) {
@@ -7282,7 +7315,11 @@ void server_prompt_cache::load_preamble_list() {
     }
 
     if (n > 0) {
-        SRV_INF(" - L2: %d preamble entr%s from %s\n", n, n == 1 ? "y" : "ies", path.c_str());
+        SRV_INF(" - L2: %d preamble entr%s from %s\n", n, n == 1 ? "y" : "ies",
+                legacy ? meta_legacy_dir.c_str() : path.c_str());
+        if (legacy) {
+            save_preamble_list();
+        }
     }
 }
 
@@ -10056,6 +10093,158 @@ void server_prompt_cache::sweep_orphans() {
     }
 }
 
+// [dir-caps] a path is in a directory when the directory, without its trailing separators, is followed by one or
+// more separators and a name: the forms dir + "/" + name and a listing of "dir/" both match
+static bool l2_path_in_dir(const std::string & path, const std::string & dir) {
+    size_t n = dir.size();
+    while (n > 1 && dir[n - 1] == '/') {
+        n--;
+    }
+    if (path.size() <= n || path.compare(0, n, dir, 0, n) != 0 || path[n] != '/') {
+        return false;
+    }
+    size_t k = n;
+    while (k < path.size() && path[k] == '/') {
+        k++;
+    }
+    return k < path.size() && path.find('/', k) == std::string::npos;
+}
+
+size_t server_prompt_cache::dir_of(const std::string & path) const {
+    for (size_t d = 0; d < disk_dirs.size(); ++d) {
+        if (l2_path_in_dir(path, disk_dirs[d])) {
+            return d;
+        }
+    }
+    return disk_dirs.size();
+}
+
+void server_prompt_cache::dir_usage(std::vector<uint64_t> & out) {
+    const size_t n = disk_dirs.size();
+
+    out.assign(n, 0);
+
+    // one file, one charge, as in disk_size(): two entries naming one path count once
+    dir_seen_.clear();
+    for (const auto & state : states) {
+        if (state.spilled() && !state.from_peer) {
+            dir_seen_.emplace_back(&state.spill_path, state.spill_bytes);
+        }
+    }
+    std::sort(dir_seen_.begin(), dir_seen_.end(), [](const auto & a, const auto & b) { return *a.first < *b.first; });
+    for (size_t i = 0; i < dir_seen_.size(); ++i) {
+        if (i > 0 && *dir_seen_[i].first == *dir_seen_[i - 1].first) {
+            continue;
+        }
+        const size_t d = dir_of(*dir_seen_[i].first);
+        if (d < n) {
+            out[d] += dir_seen_[i].second;
+        }
+    }
+
+    if (packs) {
+        packs->add_bytes_by_dir(out);
+    }
+    if (packs_ckpt) {
+        packs_ckpt->add_bytes_by_dir(out);
+    }
+    for (size_t d = 0; d < n && d < foreign_dir_.size(); ++d) {
+        out[d] += foreign_dir_[d];
+    }
+}
+
+void server_prompt_cache::publish_dir_room() {
+    if (dir_caps.empty() || dir_caps.size() != disk_dirs.size()) {
+        return;
+    }
+
+    dir_usage(dir_used_);
+    dir_room_.resize(dir_caps.size());
+
+    size_t best = dir_caps.size();
+    for (size_t d = 0; d < dir_caps.size(); ++d) {
+        if (dir_caps[d] == 0) {
+            dir_room_[d] = cache_pack_store::ROOM_READ_ONLY;
+            continue;
+        }
+        dir_room_[d] = (int64_t) dir_caps[d] - (int64_t) dir_used_[d];
+        if (best == dir_caps.size() || dir_room_[d] > dir_room_[best]) {
+            best = d;
+        }
+    }
+
+    if (packs) {
+        packs->set_dir_room(dir_room_);
+    }
+    if (packs_ckpt) {
+        packs_ckpt->set_dir_room(dir_room_);
+    }
+    if (best < dir_caps.size()) {
+        ingest_dir.store(best);
+    }
+}
+
+bool server_prompt_cache::entry_on_dir(const server_prompt_cache_state & state, size_t d) const {
+    if (d < disk_dirs.size() && l2_path_in_dir(state.spill_path, disk_dirs[d])) {
+        return true;
+    }
+    if (packs && (packs->any_in_dir(state.groups, d) || packs->any_in_dir(state.draft_groups, d) ||
+                  packs->any_in_dir(state.wt_trail, d))) {
+        return true;
+    }
+    if (packs_ckpt && (packs_ckpt->any_in_dir(state.ckpt_groups, d) || packs_ckpt->any_in_dir(state.spilled_ckpt_named, d) ||
+                       packs_ckpt->any_in_dir(state.ckpt_trail, d))) {
+        return true;
+    }
+    return false;
+}
+
+void server_prompt_cache::trim_dirs() {
+    for (size_t d = 0; d < dir_caps.size(); ++d) {
+        if (dir_caps[d] == 0) {
+            continue; // read-only: no cap of its own, its entries go under the total budget and as they go stale
+        }
+
+        dir_usage(dir_used_);
+
+        if (dir_used_[d] <= dir_caps[d]) {
+            continue;
+        }
+
+        // dead rows first, as in trim_disk(): a punch gives bytes back without losing a conversation
+        if (reclaim_packs() > 0) {
+            dir_usage(dir_used_);
+        }
+        if (reclaim_deferred_) {
+            return;
+        }
+
+        while (dir_used_[d] > dir_caps[d]) {
+            auto it = lru_find(states, [this, d](const server_prompt_cache_state & st) {
+                return st.spilled() && !st.resident && !st.from_peer && !st.preamble &&
+                       !entry_held_by_sequence(st.uid) && entry_on_dir(st, d);
+            });
+
+            if (it == states.end()) {
+                break;
+            }
+
+            SRV_WRN(" - L2: device %zu (%s) is over its cap (%.3f / %.3f GiB), removing its oldest spilled entry\n",
+                    d + 1, disk_dirs[d].c_str(), dir_used_[d] / (1024.0 * 1024.0 * 1024.0),
+                    dir_caps[d] / (1024.0 * 1024.0 * 1024.0));
+
+            erase(it);
+            reclaim_packs();
+
+            if (reclaim_deferred_) {
+                return;
+            }
+
+            dir_usage(dir_used_);
+        }
+    }
+}
+
 // the directories this replica writes: the pool's, or the one --slot-save-path names when there is no pool
 std::vector<std::string> server_prompt_cache::own_dirs() const {
     if (disk_dirs.empty()) {
@@ -10091,6 +10280,35 @@ std::vector<std::string> server_prompt_cache::peer_dirs() const {
 // refused the bytes is skipped: a record written to it would fail, and the conversation it describes would be
 // lost for the sake of a directory that cannot take it
 std::string server_prompt_cache::record_dir() {
+    if (!dir_caps.empty() && dir_caps.size() == disk_dirs.size()) {
+        // [dir-caps] the device with the most room under its cap; round-robin only among equals, from the cursor
+        publish_dir_room();
+
+        const size_t n    = disk_dirs.size();
+        size_t       best = n;
+
+        for (size_t k = 0; k < n; ++k) {
+            const size_t d = (record_cursor_ + k) % n;
+
+            if (dir_room_[d] == cache_pack_store::ROOM_READ_ONLY || (packs != nullptr && !packs->dir_takes_writes(d))) {
+                continue;
+            }
+            if (best == n || dir_room_[d] > dir_room_[best]) {
+                best = d;
+            }
+        }
+
+        if (best == n) {
+            // every writable device refused the bytes: the first writable one, and its write says so
+            for (best = 0; best < n && dir_caps[best] == 0; ++best) {
+            }
+        }
+
+        record_cursor_ = best + 1;
+
+        return disk_dirs[best];
+    }
+
     const auto dirs = own_dirs();
 
     for (size_t tries = 0; tries < dirs.size(); ++tries) {
@@ -10236,6 +10454,12 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
 // enforce the disk cap by dropping the least-recently-used spilled entries, file and all.
 // shared by update(), spill_all() and index_disk()
 void server_prompt_cache::trim_disk() {
+    // [dir-caps] whatever this pass removed, the stores place the next groups by the room that is left
+    struct publish_at_exit {
+        server_prompt_cache * c;
+        ~publish_at_exit() { c->publish_dir_room(); }
+    } publish_guard { this };
+
     if (!disk_dir.empty() && ggml_time_us() - t_foreign_scan > 60ll * 1000000) {
         scan_foreign(/*reap*/ true);
     }
@@ -10334,6 +10558,10 @@ void server_prompt_cache::trim_disk() {
             // now would drop a conversation whose neighbour's bytes have not even been asked for yet
             break;
         }
+    }
+
+    if (!dir_caps.empty() && !reclaim_deferred_) {
+        trim_dirs();
     }
 }
 
@@ -10616,6 +10844,15 @@ void server_prompt_cache::index_disk() {
         key_lock_fd = ::open(l2_join(disk_dir, "lock-" + model_key).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (key_lock_fd >= 0 && ::flock(key_lock_fd, LOCK_SH | LOCK_NB) != 0) {
             SRV_WRN(" - L2: cannot share the key lock of %s: %s\n", model_key.c_str(), strerror(errno));
+        }
+    }
+    // [dir-caps] a server that still keeps its lock in the read-only directory looks for ours there: held, never
+    // created, since nothing new is written into that directory
+    if (key_lock_fd_legacy < 0 && !meta_legacy_dir.empty()) {
+        key_lock_fd_legacy = ::open(l2_join(meta_legacy_dir, "lock-" + model_key).c_str(), O_RDWR | O_CLOEXEC);
+        if (key_lock_fd_legacy >= 0 && ::flock(key_lock_fd_legacy, LOCK_SH | LOCK_NB) != 0) {
+            SRV_WRN(" - L2: cannot share the key lock of %s in %s: %s\n", model_key.c_str(), meta_legacy_dir.c_str(),
+                    strerror(errno));
         }
     }
 #endif
@@ -11371,6 +11608,9 @@ server_prompt_cache::~server_prompt_cache() {
 #if !defined(_WIN32)
     if (key_lock_fd >= 0) {
         close(key_lock_fd);
+    }
+    if (key_lock_fd_legacy >= 0) {
+        close(key_lock_fd_legacy);
     }
 #endif
 }
@@ -13275,13 +13515,20 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
         return 409;
     }
 
-    const std::string path = own_dirs()[0] + "/" + name;
+    // [dir-caps] the device the loop last found with the most room; without caps the first, as always
+    const auto own_list = own_dirs();
+    const size_t at_dir = dir_caps.empty() ? 0 : std::min(ingest_dir.load(), own_list.size() - 1);
+    const std::string path = own_list[at_dir] + "/" + name;
 
     // a record is named by its tokens: one already here holds this conversation at this length, and writing it
     // again is wear for nothing
     {
         std::error_code ec;
-        if (std::filesystem::exists(path, ec)) {
+        bool here = std::filesystem::exists(path, ec);
+        for (size_t d = 0; !here && !dir_caps.empty() && d < own_list.size(); ++d) {
+            here = std::filesystem::exists(own_list[d] + "/" + name, ec);
+        }
+        if (here) {
             unpin_all();
             reply = "ok exists rows " + std::to_string(written_rows) + " ckpt " + std::to_string(written_ckpt);
             return 200;
@@ -13641,6 +13888,10 @@ void server_prompt_cache::load_sessions_log() {
     std::map<std::string, std::vector<std::string>> by_name;
     {
         std::ifstream f(path);
+        // [dir-caps] disk_dir moved off a read-only directory: the log it had is read from there and compacted here
+        if (!f && !meta_legacy_dir.empty()) {
+            f.open(meta_legacy_dir + "/sessions-" + model_key + ".log");
+        }
         for (std::string line; std::getline(f, line);) {
             if (line.size() < 3 || line[1] != '\t') {
                 continue;
