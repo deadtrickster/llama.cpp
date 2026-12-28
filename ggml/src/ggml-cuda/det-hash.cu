@@ -1,8 +1,10 @@
 #include "det-hash.cuh"
+#include "fusion.cuh"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -190,5 +192,52 @@ void ggml_cuda_det_hash_group_srcs(ggml_backend_cuda_context & ctx, const ggml_c
             std::string tag = "src(" + std::to_string(j) + "." + std::to_string(k) + ") " + src->name;
             ggml_cuda_det_hash_bytes(ctx, src->data, ggml_nbytes(src), i + n_skip, tag.c_str());
         }
+    }
+}
+
+void ggml_cuda_fusion_overlap_audit(const ggml_cgraph * cgraph, int i, int n_skip) {
+    static const bool on = getenv("GGML_CUDA_FUSION_OVERLAP_AUDIT") != nullptr && atoi(getenv("GGML_CUDA_FUSION_OVERLAP_AUDIT")) != 0;
+    if (!on) {
+        return;
+    }
+    static std::mutex                 mtx;
+    static std::map<std::string, int> seen;
+    auto in_group = [&](const ggml_tensor * t) {
+        for (int j = i; j <= i + n_skip; ++j) {
+            if (cgraph->nodes[j] == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::string sig;
+    for (int j = i; j <= i + n_skip; ++j) {
+        sig += std::string(j > i ? "," : "") + ggml_op_desc(cgraph->nodes[j]);
+    }
+    std::string hits;
+    for (int j = i; j <= i + n_skip; ++j) {
+        const ggml_tensor * w = cgraph->nodes[j];
+        if (w->data == nullptr || w->buffer == nullptr || w->view_src != nullptr) {
+            continue;
+        }
+        for (int q = i; q <= i + n_skip; ++q) {
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * src = cgraph->nodes[q]->src[k];
+                if (src == nullptr || src->data == nullptr || src->buffer == nullptr || in_group(src) ||
+                    !ggml_cuda_tensors_overlap(w, src)) {
+                    continue;
+                }
+                const bool same = src->data == w->data && ggml_nbytes(src) == ggml_nbytes(w);
+                hits += " [" + std::to_string(j - i) + ":" + w->name + (same ? " == " : " ~ ") + std::to_string(q - i) + "." +
+                        std::to_string(k) + ":" + src->name + "]";
+            }
+        }
+    }
+    if (hits.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    if (seen[sig]++ < 3) {
+        GGML_LOG_INFO("fusion-overlap: %s rows %lld:%s\n", sig.c_str(), (long long) cgraph->nodes[i + n_skip]->ne[1], hits.c_str());
     }
 }
