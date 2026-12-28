@@ -2082,6 +2082,205 @@ static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & 
     return true;
 }
 
+// [salvage] a record whose write was killed: the .tmp holds its header - which names the record, its tokens and the
+// row groups it meant to name - and some of those groups are in the packs. Every group is content-hashed, so the
+// salvage keeps the longest prefix of consecutive groups that verify and writes that back as a complete record of
+// its own, under the name the shortened token list gives it; the torn .tmp goes. A hybrid model's recurrent state
+// exists only at a checkpoint, so for one the cut is the deepest checkpoint whose named state verified too: a
+// prefix of its rows alone is another conversation
+static bool l2_salvage_tmp(const std::string & tmp_path, const std::string & dir, const std::string & model_key,
+        bool has_mtmd, bool state_recurrent, cache_pack_store * packs, cache_pack_store * packs_ckpt) {
+    std::ifstream f(tmp_path, std::ios::binary);
+
+    uint32_t              version = 0;
+    l2_spill_index_entry  idx;
+
+    if (!f || !l2_read_header(f, tmp_path, has_mtmd, &idx, &version, nullptr) || idx.tokens.size() == 0) {
+        return false;
+    }
+
+    if (version < L2_SPILL_VERSION_GROUPS || idx.groups.empty() || packs == nullptr) {
+        return false;
+    }
+
+    // the leading groups, each read back and checked against the id the header names: a torn page or a punched
+    // group fails its hash and ends the prefix there
+    std::vector<uint8_t> buf;
+    std::string          err;
+    size_t               n_scan = 0;
+    for (; n_scan < idx.groups.size(); ++n_scan) {
+        const auto & g = idx.groups[n_scan];
+
+        if (g.hash_hi == 0 && g.hash_lo == 0) {
+            continue;   // a window with no rows in it
+        }
+        if (!packs->read(g, buf, /*verify*/ true, err)) {
+            break;
+        }
+    }
+
+    const auto & g0      = idx.groups[std::min(n_scan, idx.groups.size() - 1)];
+    const int    window  = g0.key.n_window;
+    const int    n_whole = n_scan == idx.groups.size() ? l2_list_windows(idx.groups) : (window > 0 ? g0.key.pos_lo / window : 0);
+    const size_t n_keep  = l2_list_ids_for(idx.groups, n_whole);
+
+    if (n_keep == 0 || window <= 0) {
+        return false;
+    }
+
+    const llama_pos pos_keep = (llama_pos) n_whole * window;
+
+    if (pos_keep > idx.tokens.n_pos_of((int) idx.tokens.size())) {
+        return false;
+    }
+
+    const size_t n_tokens = idx.tokens.size();
+    size_t       depth    = idx.tokens.n_tokens_below_pos(pos_keep);
+
+    // the state a hybrid model's salvage ends in, read out of its checkpoint store below
+    std::vector<uint8_t> tip_state;
+
+    // the checkpoints this record can end at: named (in the checkpoint store) and short of the cut. A hybrid model
+    // has to end at one - its recurrent state does not exist between them
+    std::vector<size_t> ckpt_ok;
+
+    for (size_t i = 0; i < idx.checkpoints.size() && i < idx.ckpt_named.size(); ++i) {
+        const auto & id = idx.ckpt_named[i];
+
+        if ((int64_t) idx.checkpoints[i].n_tokens > (int64_t) depth || (id.hash_hi == 0 && id.hash_lo == 0) || packs_ckpt == nullptr) {
+            continue;
+        }
+        if (packs_ckpt->read(id, buf, /*verify*/ true, err)) {
+            ckpt_ok.push_back(i);
+        }
+    }
+
+    if (state_recurrent) {
+        if (ckpt_ok.empty()) {
+            SRV_INF(" - L2: %s: its write was killed and no checkpoint state it names survived - not salvaged\n",
+                    tmp_path.c_str());
+            return false;
+        }
+
+        // the deepest checkpoint the rows reach, and only the windows under it
+        const size_t i = ckpt_ok.back();
+        depth          = (size_t) idx.checkpoints[i].n_tokens;
+
+        const int n_under = (int) depth / window;
+        const size_t keep_under = l2_list_ids_for(idx.groups, n_under);
+
+        idx.groups.resize(std::min(n_keep, keep_under));
+        if (idx.draft_groups.size() > idx.groups.size()) {
+            idx.draft_groups.resize(idx.groups.size());
+        }
+        ckpt_ok.erase(ckpt_ok.begin(), ckpt_ok.end() - 1);
+
+        // the state at the depth the record now ends at is the checkpoint's: a hybrid model has no state between
+        // checkpoints, so the record carries this one as the state it ends in, not as a resume point inside a
+        // longer one
+        if (!packs_ckpt->read(idx.ckpt_named[i], tip_state, /*verify*/ true, err) || tip_state.empty()) {
+            return false;
+        }
+        ckpt_ok.clear();
+    } else {
+        idx.groups.resize(n_keep);
+        if (idx.draft_groups.size() > n_keep) {
+            idx.draft_groups.resize(n_keep);
+        }
+    }
+
+    if (idx.groups.empty() || depth == 0 || depth > n_tokens) {
+        return false;
+    }
+
+    try {
+        idx.tokens.keep_first((int) depth);
+    } catch (const std::exception & e) {
+        SRV_WRN(" - L2: cannot salvage %s to %zu tokens: %s\n", tmp_path.c_str(), depth, e.what());
+        return false;
+    }
+
+    // the record this one is cut down to, written whole: the header for the shorter token list and the groups that
+    // verified, a manifest over no payload sections (the rows are in the packs, the states are named), and the
+    // trailer. l2_write_durable puts it in place with the rename a whole record has
+    const std::vector<char> packed = idx.tokens.serialize();
+    const std::string       path   = (std::filesystem::path(dir) / l2_spill_name(model_key, (int) depth, packed)).string();
+
+    std::error_code ec;
+
+    if (std::filesystem::exists(path, ec)) {
+        // a later write of the same conversation landed already: it is the better record, and the .tmp has said
+        // what it had to say
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+
+    server_prompt_cache_state st;
+    std::vector<uint64_t>        ckpt_sizes;
+    std::vector<cache_group_id>  ckpt_ids;
+
+    st.prompt.deep_reuse = idx.deep_reuse;
+    st.prompt.delta      = idx.delta;
+
+    for (const size_t i : ckpt_ok) {
+        auto c = std::make_shared<common_prompt_checkpoint>();
+
+        c->n_tokens = idx.checkpoints[i].n_tokens;
+        c->id_task  = idx.checkpoints[i].id_task;
+        c->pos_min  = idx.checkpoints[i].pos_min;
+        c->pos_max  = idx.checkpoints[i].pos_max;
+
+        st.prompt.checkpoints.push_back(c);
+        ckpt_sizes.push_back(i < idx.ckpt_state_bytes.size() ? idx.ckpt_state_bytes[i] : 0);
+        ckpt_ids.push_back(idx.ckpt_named[i]);
+    }
+
+    const std::string header = l2_make_header(version, st, packed, ckpt_sizes, &idx.groups,
+                                               ckpt_ids.empty() ? nullptr : &ckpt_ids,
+                                               idx.draft_groups.empty() ? nullptr : &idx.draft_groups);
+
+    std::string werr;
+
+    const bool ok = l2_write_durable(path, /*direct*/ false, werr, [&](std::ostream & out) {
+        out.write(header.data(), (std::streamsize) header.size());
+
+        // the record's payload: the state it ends in, when a hybrid model's checkpoint supplied one, and the empty
+        // draft section a restore always expects. The rows are in the packs and the states it names are in the
+        // checkpoint store, so nothing else travels in the file
+        l2_section_writer sec(out, (uint64_t) header.size());
+        const std::vector<uint8_t> none;
+
+        sec.put(L2_SECTION_MAIN, tip_state.empty() ? none : tip_state);
+        sec.put(L2_SECTION_DRFT, none);
+
+        // a sectioned record names a checkpoint section whether or not it carries one, and this one names none: the
+        // checkpoint state it ends at travelled as the state in MAIN
+        sec.put(L2_SECTION_CKPT, none);
+
+        const std::string manifest = l2_make_manifest(version, sec.refs, sec.offset);
+        const uint64_t    mlen     = manifest.size();
+
+        out.write(manifest.data(), (std::streamsize) manifest.size());
+        out.write(reinterpret_cast<const char *>(&mlen), sizeof(mlen));
+        out.write(reinterpret_cast<const char *>(&L2_TRAILER_MAGIC), sizeof(L2_TRAILER_MAGIC));
+
+        return out.good();
+    });
+
+    if (!ok) {
+        SRV_WRN(" - L2: %s: could not write the salvaged record (%s)\n", tmp_path.c_str(), werr.c_str());
+        return false;
+    }
+
+    std::filesystem::remove(tmp_path, ec);
+
+    SRV_INF(" - L2: salvaged %s into %s: %zu tokens of %zu, %zu row group%s whose bytes verified%s\n",
+            tmp_path.c_str(), path.c_str(), depth, n_tokens, idx.groups.size(), idx.groups.size() == 1 ? "" : "s",
+            state_recurrent ? ", cut back to the deepest checkpoint state that verified" : "");
+
+    return true;
+}
+
 // the aligned scratch a direct read of a record's payload comes through: a section is then a handful of reads, and
 // the bounce is not a second copy of the conversation
 static const size_t L2_SPILL_BOUNCE_BYTES = 8ull << 20;
@@ -10434,14 +10633,39 @@ void server_prompt_cache::index_disk() {
 
     for (const auto & scan_dir : scan_dirs) {
     const bool scan_peer = std::find(own.begin(), own.end(), scan_dir) == own.end();
+    const int64_t L2_TMP_SALVAGE_AGE_S = 10;
 
     std::vector<cache_vfs_entry> listed;
     {
         std::string lerr;
         cache_vfs_list(scan_dir, listed, lerr);
     }
+    // a salvaged record joins the listing, so a pass that used one is run again over the fresh directory
+    const size_t found0 = found.size();
+    for (int pass = 0; pass < 2; ++pass) {
+    bool relist = false;
     for (const auto & entry : listed) {
         const std::string name = entry.name;
+
+        // [salvage] the .tmp of a record whose writer was killed: it holds the header of a record that never got its
+        // name, and the row groups it names are in the packs. A .tmp with no writer behind it is one nobody has
+        // touched for a while - a live write updates its mtime in every block it puts down
+        if (!scan_peer && name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
+            const std::string record = name.substr(0, name.size() - 4);
+            const std::string tmp_path = l2_join(scan_dir, name);
+
+            // the listing's mtime is a filesystem clock, not a unix one: the age this rule is about is asked here
+            struct stat ts {};
+            const int64_t age = ::stat(tmp_path.c_str(), &ts) == 0 ? (int64_t) time(nullptr) - (int64_t) ts.st_mtime : -1;
+
+            if (age >= L2_TMP_SALVAGE_AGE_S && !l2_record_prefix(record, prefix).empty() &&
+                    l2_salvage_tmp(tmp_path, scan_dir, model_key, has_mtmd, state_recurrent,
+                                   packs.get(), packs_ckpt.get())) {
+                relist = true;
+                break;
+            }
+            continue;
+        }
 
         // the model key is part of the name, so entries of another key are never opened - and never removed: a
         // key of another model or of another geometry is somebody else's cache, and it is said out loud instead,
@@ -10473,6 +10697,13 @@ void server_prompt_cache::index_disk() {
         }
         c.from_peer = scan_peer;
         found.push_back(std::move(c));
+    }
+    if (!relist) {
+        break;
+    }
+    found.resize(found0);
+    std::string lerr;
+    cache_vfs_list(scan_dir, listed, lerr);
     }
     }
 

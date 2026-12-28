@@ -758,3 +758,72 @@ def test_a_peer_read_during_the_shutdown_flush_gets_the_record(tmp_path, sidecar
     assert got["timings"]["cache_n"] > 0, \
         (f"a peer read during the shutdown flush missed the record and re-prefilled: {got['timings']}. "
          f"The server said it was writing {[os.path.basename(p) for p in pending]}")
+
+
+# [salvage] a record whose write was killed: the .tmp holds the header, the row groups it names are in the packs,
+# and every group is content-hashed. The next start cuts the record back to the longest prefix of groups that
+# verify (a hybrid model to the deepest checkpoint that verified) and writes that as a record of its own.
+
+
+def longer_prompt(n: int = 6) -> str:
+    return FOX * n
+
+
+def test_a_record_whose_writer_was_killed_is_salvaged_to_the_prefix_that_verified(tmp_path):
+    d = str(tmp_path / "cache")
+    prompt = longer_prompt()
+    groups = 8
+
+    # a conversation with several row groups, written whole once: what the packs hold for the torn write below
+    writer = make_server(d, str(tmp_path / "writer.log"))
+    writer.cache_group_tokens = groups
+    writer.cache_wt_tokens = None
+    writer.start()
+    try:
+        reference = complete(writer, prompt)
+    finally:
+        writer.stop()
+
+    recs = records(d)
+    assert recs, f"precondition: no record in {d}"
+    whole = recs[-1]
+    bytes_whole = open(whole, "rb").read()
+    depth = int(os.path.basename(whole).split("-")[-2])
+    assert depth > 2 * groups, f"precondition: {depth} tokens is too short for more than one row group"
+
+    # what a killed write leaves: the record's header and part of its body under the .tmp name, no record at all
+    os.unlink(whole)
+    torn = whole + ".tmp"
+    with open(torn, "wb") as f:
+        f.write(bytes_whole[: len(bytes_whole) // 3])
+
+    # one group's bytes go bad: the salvage may only keep what verifies, so the cut lands before it
+    pack = packs(d)[-1]
+    size = os.path.getsize(pack)
+    assert size > (2 * groups << 10), f"precondition: the pack is too small: {size}"
+    punch(pack, size - 2048, 2048)   # the group the last write left at the end of the pack
+
+    old = time.time() - 600          # a writer that has not touched its .tmp for this long is gone
+    os.utime(torn, (old, old))
+
+    # the next start: the torn record is cut back and written as a record of its own
+    again = make_server(d, str(tmp_path / "restart.log"))
+    again.cache_group_tokens = groups
+    again.cache_wt_tokens = None
+    again.start()
+    try:
+        got = complete(again, prompt)
+        text = open(str(tmp_path / "restart.log"), errors="replace").read()
+    finally:
+        again.stop()
+
+    assert "salvaged" in text, \
+        ("the torn record was not salvaged at the next start:\n" +
+         "\n".join([l for l in text.splitlines() if "L2:" in l][-6:]))
+    assert not os.path.exists(torn), "the torn .tmp is still there after the salvage"
+    assert got["timings"]["cache_n"] > 0, \
+        f"the salvaged record was not restored from: {got['timings']}"
+    assert got["timings"]["cache_n"] < depth + 4, \
+        f"the turn claims the whole conversation came from a record whose groups do not all verify: {got['timings']}"
+    assert got["content"] == reference["content"], \
+        "a restore from the salvaged prefix answered something else than the cold prefill"
