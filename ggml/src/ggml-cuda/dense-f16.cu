@@ -19,6 +19,7 @@
 #include "common-reduce.cuh"
 #include "common.cuh"
 #include "dense-f16.cuh"
+#include "ctx-state.cuh"
 #include "ssm-conv.cuh"
 #if defined(GGML_USE_HIP)
 #include "w8a8-gufo.cuh"
@@ -907,20 +908,20 @@ static bool dense_w8a8_enabled() {
 
 // GGML_HIP_HC_NORM_XF16: a producer that already holds the activations (the fused HC norm) writes the
 // q8-rounded f16 copy the STRATA_DENSE GEMM would convert, and leaves it here for the next matmul over
-// the same src1. One slot per device; the matmul consumes it or a newer producer replaces it.
+// the same src1. One slot per context; the matmul consumes it or a newer producer replaces it.
 #if DENSE_F16_GFX11_HOST
 struct dense_x_slot {
     const void * src = nullptr;
     int64_t      M   = 0;
     int64_t      K   = 0;
     _Float16 *   buf = nullptr;
-    size_t       cap = 0;
     bool         tiled = false; // GGML_HIP_DENSE_W8A8: buf holds Gufo's tiled Q8 activations, not f16 rows
 };
 
-static dense_x_slot & dense_x_slot_for(int device) {
-    static dense_x_slot slots[GGML_CUDA_MAX_DEVICES];
-    return slots[device];
+static const char dense_x_tag = 0;
+
+static dense_x_slot & dense_x_slot_for(const ggml_backend_cuda_context & ctx) {
+    return ggml_cuda_ctx_state<dense_x_slot>(ctx, &dense_x_tag);
 }
 #endif  // DENSE_F16_GFX11_HOST
 
@@ -938,18 +939,11 @@ void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * s
     if (status != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
-    dense_x_slot & sl = dense_x_slot_for(ctx.device);
+    dense_x_slot & sl = dense_x_slot_for(ctx);
     sl.tiled = dense_w8a8_enabled() && M >= 128;
     *ld = sl.tiled ? 0 : K + 64;
     const size_t need = sl.tiled ? (size_t) w8a8_gufo::tiled_bytes(M, K) : (size_t) M * (size_t) *ld * sizeof(_Float16);
-    if (sl.cap < need) {
-        if (sl.buf) {
-            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-            CUDA_CHECK(cudaFree(sl.buf));
-        }
-        CUDA_CHECK(cudaMalloc((void **) &sl.buf, need));
-        sl.cap = need;
-    }
+    sl.buf = (_Float16 *) ggml_cuda_ctx_scratch(ctx, &dense_x_tag, need);
     sl.src = src;
     sl.M   = M;
     sl.K   = K;
@@ -957,20 +951,20 @@ void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * s
 #endif
 }
 
-void ggml_cuda_dense_x_release(int device) {
+void ggml_cuda_dense_x_release(const ggml_backend_cuda_context & ctx) {
 #if !DENSE_F16_GFX11_HOST
-    GGML_UNUSED(device);
+    GGML_UNUSED(ctx);
 #else
-    dense_x_slot_for(device).src = nullptr;
+    dense_x_slot_for(ctx).src = nullptr;
 #endif
 }
 
-bool ggml_cuda_dense_x_tiled(int device) {
+bool ggml_cuda_dense_x_tiled(const ggml_backend_cuda_context & ctx) {
 #if !DENSE_F16_GFX11_HOST
-    GGML_UNUSED(device);
+    GGML_UNUSED(ctx);
     return false;
 #else
-    return dense_x_slot_for(device).tiled;
+    return dense_x_slot_for(ctx).tiled;
 #endif
 }
 
@@ -989,47 +983,28 @@ int ggml_cuda_hc_upmix_xn_mode() {
     return m;
 }
 
+static const char hc_xn_f16_tag = 0;
+static const char hc_xn_rs_tag   = 0;
+static const char hc_xn_skip_tag = 0;
+
 void * ggml_cuda_hc_xn_f16(ggml_backend_cuda_context & ctx, int64_t nt, int64_t k) {
-    static void * buf[GGML_CUDA_MAX_DEVICES] = {};
-    static size_t cap[GGML_CUDA_MAX_DEVICES] = {};
-    const size_t need = (size_t) nt * (size_t) k * 2;
-    if (cap[ctx.device] < need) {
-        if (buf[ctx.device]) {
-            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-            CUDA_CHECK(cudaFree(buf[ctx.device]));
-        }
-        CUDA_CHECK(cudaMalloc(&buf[ctx.device], need));
-        cap[ctx.device] = need;
-    }
-    return buf[ctx.device];
+    return ggml_cuda_ctx_scratch(ctx, &hc_xn_f16_tag, (size_t) nt * (size_t) k * 2);
 }
 
-static ggml_cuda_hc_xn_skip & hc_xn_slot(int device) {
-    static ggml_cuda_hc_xn_skip slots[GGML_CUDA_MAX_DEVICES];
-    return slots[device];
+static ggml_cuda_hc_xn_skip & hc_xn_slot(const ggml_backend_cuda_context & ctx) {
+    return ggml_cuda_ctx_state<ggml_cuda_hc_xn_skip>(ctx, &hc_xn_skip_tag);
 }
 
 float * ggml_cuda_hc_xn_rs(ggml_backend_cuda_context & ctx, int64_t nt) {
-    static float * buf[GGML_CUDA_MAX_DEVICES] = {};
-    static size_t  cap[GGML_CUDA_MAX_DEVICES] = {};
-    const size_t need = (size_t) nt * 4 * sizeof(float);
-    if (cap[ctx.device] < need) {
-        if (buf[ctx.device]) {
-            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-            CUDA_CHECK(cudaFree(buf[ctx.device]));
-        }
-        CUDA_CHECK(cudaMalloc((void **) &buf[ctx.device], need));
-        cap[ctx.device] = need;
-    }
-    return buf[ctx.device];
+    return (float *) ggml_cuda_ctx_scratch(ctx, &hc_xn_rs_tag, (size_t) nt * 4 * sizeof(float));
 }
 
-void ggml_cuda_hc_xn_set(int device, const ggml_cuda_hc_xn_skip & s) {
-    hc_xn_slot(device) = s;
+void ggml_cuda_hc_xn_set(const ggml_backend_cuda_context & ctx, const ggml_cuda_hc_xn_skip & s) {
+    hc_xn_slot(ctx) = s;
 }
 
-const ggml_cuda_hc_xn_skip * ggml_cuda_hc_xn_find(int device, const void * xn) {
-    const ggml_cuda_hc_xn_skip & s = hc_xn_slot(device);
+const ggml_cuda_hc_xn_skip * ggml_cuda_hc_xn_find(const ggml_backend_cuda_context & ctx, const void * xn) {
+    const ggml_cuda_hc_xn_skip & s = hc_xn_slot(ctx);
     return s.xn != nullptr && s.xn == xn ? &s : nullptr;
 }
 
@@ -1117,7 +1092,7 @@ static bool dense_w8a8_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tenso
     const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
     const int64_t ldx = src1->nb[1] / sizeof(float);
     const int64_t ldy = dst->nb[1] / sizeof(float);
-    dense_x_slot & sl = dense_x_slot_for(ctx.device);
+    dense_x_slot & sl = dense_x_slot_for(ctx);
     const bool from_slot = sl.tiled && sl.src == src1->data && sl.M == M && sl.K == K && ldx == K;
     if (!from_slot && (!dense_w8a8_enabled() || M < 128 || !dense_w8a8_route(N, K))) {
         return false;
@@ -1133,7 +1108,7 @@ static bool dense_w8a8_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tenso
     if (from_slot) {
         sl.src = nullptr;
     } else {
-        GGML_ASSERT(ggml_cuda_hc_xn_find(ctx.device, src1->data) == nullptr && "HC_XN_SKIP: the GEMM over xn has no tiled copy");
+        GGML_ASSERT(ggml_cuda_hc_xn_find(ctx, src1->data) == nullptr && "HC_XN_SKIP: the GEMM over xn has no tiled copy");
         xq.alloc(w8a8_gufo::tiled_bytes(M, K));
         w8a8_gufo::quantize((const float *) src1->data, ldx, xq.get(), M, K, stream);
         x_tiled = xq.get();
@@ -1151,12 +1126,12 @@ static const _Float16 * strata_dense_x(ggml_backend_cuda_context & ctx, const gg
                                        int64_t ldx, int64_t ld, _Float16 * x_f16) {
     cudaStream_t  stream = ctx.stream();
     const int64_t n8     = M * K / 8;
-    dense_x_slot & sl = dense_x_slot_for(ctx.device);
+    dense_x_slot & sl = dense_x_slot_for(ctx);
     if (strata_dense_q8act() && sl.src == src1->data && sl.M == M && sl.K == K && ldx == K) {
         sl.src = nullptr;
         return sl.buf;
     }
-    if (ggml_cuda_hc_xn_find(ctx.device, src1->data) != nullptr) {
+    if (ggml_cuda_hc_xn_find(ctx, src1->data) != nullptr) {
         GGML_ABORT("HC_XN_SKIP: the GEMM over xn did not get the f16 copy");
     }
     if (strata_dense_q8act()) {
@@ -1403,7 +1378,7 @@ bool ggml_cuda_mul_mat_dense_conv(ggml_backend_cuda_context & ctx, const ggml_te
         ggml_cuda_gdn_inproj_conv_decline("the matmul does not take kernel_bk64_q8w");
         return false;
     }
-    dense_x_slot & sl = dense_x_slot_for(ctx.device);
+    dense_x_slot & sl = dense_x_slot_for(ctx);
     static const bool w8a8_all = env_flag_on("GGML_HIP_DENSE_W8A8_ALL");
     if ((sl.tiled && sl.src == src1->data) || (dense_w8a8_enabled() && w8a8_all)) {
         ggml_cuda_gdn_inproj_conv_decline("the matmul takes the W8A8 GEMM");
@@ -1558,19 +1533,16 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
     // buffers onto freshly mapped memory (measured +8% on the dense Q8_0 GEMMs)
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
-    static _Float16 * scratch[GGML_CUDA_MAX_DEVICES] = {};
-    static size_t     scratch_cap[GGML_CUDA_MAX_DEVICES] = {};
+    static const char split_tag = 0;
+    struct split_cap { size_t cap; };
+    split_cap & sc = ggml_cuda_ctx_state<split_cap>(ctx, &split_tag);
     const size_t need = (size_t) (N + M) * (size_t) ld * sizeof(_Float16);
-    if (scratch_cap[ctx.device] < need) {
-        if (status != cudaStreamCaptureStatusNone) {
-            return false;
-        }
-        // the old scratch is never freed: graphs captured before this growth still name it, and a
-        // replay after a free wrote into unmapped memory (illegal access in split_f32_to_f16x3)
-        CUDA_CHECK(cudaMalloc((void **) &scratch[ctx.device], need));
-        scratch_cap[ctx.device] = need;
+    if (sc.cap < need && status != cudaStreamCaptureStatusNone) {
+        return false;
     }
-    _Float16 * w16 = scratch[ctx.device];
+    // old scratch stays mapped until the context goes: graphs captured before a growth still name it
+    _Float16 * w16 = (_Float16 *) ggml_cuda_ctx_scratch(ctx, &split_tag, need, true);
+    sc.cap = sc.cap < need ? need : sc.cap;
     _Float16 * x16 = w16 + N * ld;
     const int64_t nw4 = N * K / 4, nx4 = M * K / 4;
     split_f32_to_f16x3<<<(unsigned) ((nw4 + 255) / 256), 256, 0, stream>>>((const float *) src0->data, ldw, w16, (int) K, ld, nw4, 1);
@@ -1705,7 +1677,7 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
     }();
     const int64_t n_tt = (M + UM_T - 1) / UM_T;
     const dim3 grid((unsigned) (n_embd / UM_D), (unsigned) ((n_tt + tpb - 1) / tpb));
-    const ggml_cuda_hc_xn_skip * sk = ggml_cuda_hc_xn_find(ctx.device, xn->data);
+    const ggml_cuda_hc_xn_skip * sk = ggml_cuda_hc_xn_find(ctx, xn->data);
     dense_log("strata-dense-upmix", N, K, M, sk ? "upmix-rs" : "upmix", grid.x * grid.y);
     if (sk) {
         GGML_ASSERT(sk->nt == M && sk->n_embd == n_embd);
@@ -1729,7 +1701,7 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
                 (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
                 sk->R, sk->sr1, sk->sr2, (float *) pre->data, pre->nb[1] / sizeof(float), (int) M,
                 ggml_get_op_params_f32(pre, 0), sk->rs, sk->w, (const _Float16 *) sk->x16, (const int8_t *) sk->q8t);
-        ggml_cuda_hc_xn_set(ctx.device, {});
+        ggml_cuda_hc_xn_set(ctx, {});
     } else {
         static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
         // GGML_HIP_HC_UPMIX_DIAG=1|2 (timing only, wrong results): no XN reads | no WMMA

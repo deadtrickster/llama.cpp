@@ -3,6 +3,7 @@
 
 #include "common-math.cuh"
 #include "common-reduce.cuh"
+#include "ctx-state.cuh"
 #include "fusion.cuh"
 #include "quantize.cuh"
 #include "topk-moe.cuh"
@@ -521,8 +522,8 @@ bool ggml_cuda_route_fused_on() {
     return on;
 }
 
-// self-resetting arrival counters, one per stream: the last block of a launch puts its counter back to 0
-static __device__ unsigned int sk_route_ticket[GGML_CUDA_MAX_STREAMS];
+// self-resetting arrival counters, one per stream of a context: the last block of a launch puts its counter back to 0
+static const char sk_route_ticket_tag = 0;
 
 bool ggml_cuda_skinny_route(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * weights, ggml_tensor * ids,
         const ggml_tensor * denom, const ggml_tensor * scale, const ggml_cuda_topk_moe_args & args) {
@@ -566,15 +567,9 @@ bool ggml_cuda_skinny_route(ggml_backend_cuda_context & ctx, const ggml_tensor *
     if (route.n_expert_used > ne) {
         return false;
     }
-    static unsigned int * tickets[GGML_CUDA_MAX_DEVICES] = {};
-    if (tickets[ctx.device] == nullptr) {
-#if defined(GGML_USE_HIP)
-        CUDA_CHECK(hipGetSymbolAddress((void **) &tickets[ctx.device], HIP_SYMBOL(sk_route_ticket)));
-#else
-        CUDA_CHECK(cudaGetSymbolAddress((void **) &tickets[ctx.device], sk_route_ticket));
-#endif
-    }
-    route.ticket = tickets[ctx.device] + ctx.curr_stream_no;
+    unsigned int * tickets = (unsigned int *) ggml_cuda_ctx_scratch(ctx, &sk_route_ticket_tag,
+                                                                    GGML_CUDA_MAX_STREAMS * sizeof(unsigned int), false, true);
+    route.ticket = tickets + ctx.curr_stream_no;
 
     cudaStream_t stream = ctx.stream();
     const int nsplit = sk_f_nsplit(w);

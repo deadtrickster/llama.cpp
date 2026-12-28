@@ -3772,7 +3772,7 @@ static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, 
     }
     // lo is converted to f16 before the GEMM, so the output may reuse its buffer; xn is read in the epilogue
     // unless HC_XN_SKIP left it unwritten (then the residual is read instead)
-    if (ggml_cuda_tensors_overlap(pre, pre->src[0]) && ggml_cuda_hc_xn_find(cuda_ctx->device, pre->src[0]->data) == nullptr) {
+    if (ggml_cuda_tensors_overlap(pre, pre->src[0]) && ggml_cuda_hc_xn_find(*cuda_ctx, pre->src[0]->data) == nullptr) {
         return is_hc_up ? hc_pg_fail(6, cgraph, i) : 0;
     }
     if (!ggml_cuda_mul_mat_hc_pre_gemm(*cuda_ctx, mm, pre)) {
@@ -3978,7 +3978,7 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // GGML_HIP_MOE_SUM_IN_POST: the deferred sum is read only by the fused HC post + norm; any other reader gets it
     // materialized first
-    if (const ggml_cuda_moe_sum_pending * pd = ggml_cuda_moe_sum_pending_get(cuda_ctx->device)) {
+    if (const ggml_cuda_moe_sum_pending * pd = ggml_cuda_moe_sum_pending_get(*cuda_ctx)) {
         bool reads = false;
         for (int j = i; j < std::min(cgraph->n_nodes, i + 4) && !reads; ++j) {
             for (int k = 0; k < GGML_MAX_SRC; ++k) {
@@ -3988,7 +3988,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
         if (reads) {
             if (int n = ggml_cuda_try_fuse_hc_norm_inject(cuda_ctx, cgraph, i)) {
-                if (ggml_cuda_moe_sum_pending_get(cuda_ctx->device) == nullptr) {
+                if (ggml_cuda_moe_sum_pending_get(*cuda_ctx) == nullptr) {
                     return n;
                 }
                 GGML_ABORT("moe sum in post: the fused HC post ran without the deferred sum");

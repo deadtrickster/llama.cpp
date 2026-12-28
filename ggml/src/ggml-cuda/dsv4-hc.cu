@@ -3,6 +3,7 @@
 #include "moe-f16.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "ctx-state.cuh"
 #include "common-reduce.cuh"
 #include "common-math.cuh"
 #include "dense-f16.cuh"
@@ -448,7 +449,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
-    if (ggml_cuda_hc_xn_find(ctx.device, dst->src[0]->data) != nullptr) {
+    if (ggml_cuda_hc_xn_find(ctx, dst->src[0]->data) != nullptr) {
         GGML_ABORT("HC_XN_SKIP: HC_PRE reads an xn the fused norm did not write (the upmix declined)");
     }
     // the fused weights chain is F32 only
@@ -539,7 +540,7 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
-    if (dst->src[1]->data != nullptr && dst->src[1]->data == ggml_cuda_hc_res16_get(ctx.device)) {
+    if (dst->src[1]->data != nullptr && dst->src[1]->data == ggml_cuda_hc_res16_get(ctx)) {
         GGML_ABORT("[hc-res] %s reads %s at %p, a BF16 residual, as F32", dst->name, dst->src[1]->name, dst->src[1]->data);
     }
     switch (dst->type) {
@@ -792,9 +793,12 @@ static bool hc_ni_reject(int why) {
 }
 
 namespace {
-const void * & hc_res16_slot(int device) {
-    static const void * slots[GGML_CUDA_MAX_DEVICES] = {};
-    return slots[device];
+const char hc_res16_tag = 0;
+struct hc_res16_state {
+    const void * data;
+};
+const void * & hc_res16_slot(const ggml_backend_cuda_context & ctx) {
+    return ggml_cuda_ctx_state<hc_res16_state>(ctx, &hc_res16_tag).data;
 }
 } // namespace
 
@@ -814,12 +818,12 @@ bool ggml_cuda_hc_res_bf16_on() {
     return on;
 }
 
-const void * ggml_cuda_hc_res16_get(int device) {
-    return hc_res16_slot(device);
+const void * ggml_cuda_hc_res16_get(const ggml_backend_cuda_context & ctx) {
+    return hc_res16_slot(ctx);
 }
 
-void ggml_cuda_hc_res16_reset(int device) {
-    hc_res16_slot(device) = nullptr;
+void ggml_cuda_hc_res16_reset(const ggml_backend_cuda_context & ctx) {
+    hc_res16_slot(ctx) = nullptr;
 }
 
 // 0 when ggml_cuda_op_dsv4_hc_norm_inject can take the group, else the reject reason
@@ -906,7 +910,7 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     const int64_t nt     = res->ne[2];
 
     // [hc-res] a residual a fused combine left as BF16 is read as BF16; only a post reads it
-    const bool in16 = res->data == ggml_cuda_hc_res16_get(ctx.device);
+    const bool in16 = res->data == ggml_cuda_hc_res16_get(ctx);
     if (in16 && !post_node) {
         GGML_ABORT("[hc-res] the norm without a post reads %s at %p, a BF16 residual", res->name, res->data);
     }
@@ -929,7 +933,7 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     // xn_alias: xn shares memory with an input of the post, so the kernel may run only where xn stays unwritten
     if (xn_alias && !(skip_xn && xh != nullptr)) {
         if (xh != nullptr) {
-            ggml_cuda_dense_x_release(ctx.device);
+            ggml_cuda_dense_x_release(ctx);
         }
         return hc_ni_reject(7);
     }
@@ -953,14 +957,14 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
         if (xnm == 1) {
             x16    = (half *) ggml_cuda_hc_xn_f16(ctx, nt, n_embd*hc);
             sk.x16 = x16;
-        } else if (xnm == 2 && ggml_cuda_dense_x_tiled(ctx.device)) {
+        } else if (xnm == 2 && ggml_cuda_dense_x_tiled(ctx)) {
             sk.q8t = xh;
         }
         // the plain upmix recomputes xn from the F32 residual this kernel writes
         upmix_reads_r = sk.x16 == nullptr && sk.q8t == nullptr;
-        ggml_cuda_hc_xn_set(ctx.device, sk);
+        ggml_cuda_hc_xn_set(ctx, sk);
     } else {
-        ggml_cuda_hc_xn_set(ctx.device, {});
+        ggml_cuda_hc_xn_set(ctx, {});
     }
 
     // [hc-res] what is written of the residual: nothing when no node reads it, BF16 when only fused combines do
@@ -969,15 +973,15 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     const int  res_mode  = (def_post ? HC_RES_DEFER : 0) | (in16 ? HC_RES_IN16 : 0) | (out16 ? HC_RES_OUT16 : 0);
 
     const dim3 grid((unsigned) nt, 1, 1);
-    const bool tiled = xh != nullptr && ggml_cuda_dense_x_tiled(ctx.device);
+    const bool tiled = xh != nullptr && ggml_cuda_dense_x_tiled(ctx);
     // GGML_HIP_MOE_SUM_IN_POST: the block output is the deferred MoE sum
-    const ggml_cuda_moe_sum_pending * pd = ggml_cuda_moe_sum_pending_get(ctx.device);
+    const ggml_cuda_moe_sum_pending * pd = ggml_cuda_moe_sum_pending_get(ctx);
     const bool moe = res_mode == 0 && post_node && pd != nullptr && pd->key == x->data && pd->nt == nt &&
                      pd->M == n_embd && x->nb[1] == (size_t) n_embd * sizeof(float);
     ggml_cuda_moe_sum_pending mp;
     if (moe) {
         mp = *pd;
-        ggml_cuda_moe_sum_pending_clear(ctx.device);
+        ggml_cuda_moe_sum_pending_clear(ctx);
     } else if (pd != nullptr && post_node && pd->key == x->data) {
         ggml_cuda_moe_sum_materialize(ctx);
     }
@@ -1024,7 +1028,7 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
 
     // the deferred combine was the last reader of its residual; this kernel's residual is BF16 from here on or not
     if (def_post) {
-        hc_res16_slot(ctx.device) = out16 ? post_node->data : nullptr;
+        hc_res16_slot(ctx) = out16 ? post_node->data : nullptr;
     }
     if (def_post || !write_res || in16) {
         static bool said[8] = {};

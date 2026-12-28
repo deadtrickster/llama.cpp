@@ -48,7 +48,7 @@ bool ggml_cuda_moe_sum_in_post_on();
 void ggml_cuda_moe_f16_reduce_shexp_defer(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
                                           const ggml_tensor * shx, const ggml_tensor * sig, ggml_tensor * out);
 // the pending record of this device, or nullptr
-const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(int device);
-void ggml_cuda_moe_sum_pending_clear(int device);
+const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(const ggml_backend_cuda_context & ctx);
+void ggml_cuda_moe_sum_pending_clear(const ggml_backend_cuda_context & ctx);
 // writes the pending sum into its key (for a reader other than the fused post) and clears the record
 void ggml_cuda_moe_sum_materialize(ggml_backend_cuda_context & ctx);
