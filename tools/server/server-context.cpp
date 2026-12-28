@@ -7820,8 +7820,8 @@ private:
     }
 
     // [anti-churn] what new work pays while the damper is raised: a batch of growth for every processing seat
-    // (what is left of it, never more than one batch), scaled by the damper. `except` is the asker itself and a
-    // generation's own next step never pays it
+    // (what is left of it, never more than one batch), scaled by the damper. `except` is the asker itself; a
+    // generation's own next step never pays it (pool_admit)
     size_t anti_churn_damper_cells(const server_slot * except = nullptr) const {
         const double damper = anti_churn_damper();
         if (damper <= 0.0) {
@@ -8897,14 +8897,21 @@ private:
         if (yield_nested) {
             return (size_t) batch.size() + (size_t) n_need <= pool_cells_free();
         }
-        // [anti-churn] the pass that moved a victim out admits no more work: the cells it freed are the payer's
+        // [anti-churn] a decoding seat's next step is never held by the anti-churn rules: it takes its sampled
+        // token and draft from cells already free, moves nobody, and pays no damper
+        const bool decode_step = slot.state == SLOT_STATE_GENERATING;
+        // [anti-churn] the pass that moved a victim out admits no more new work: the cells it freed are the payer's
         if (anti_churn_pass_closed()) {
+            if (decode_step && (size_t) batch.size() + (size_t) n_need <= pool_cells_free()) {
+                slot.pool_waiting = false;
+                return true;
+            }
             return false;
         }
         for (;;) {
             const size_t need   = (size_t) batch.size() + (size_t) n_need;
             const size_t free   = pool_cells_free();
-            const size_t damper = anti_churn_damper_cells(&slot);
+            const size_t damper = decode_step ? 0 : anti_churn_damper_cells(&slot);
             if (need <= free) {
                 if (need + damper <= free) {
                     slot.pool_waiting = false;

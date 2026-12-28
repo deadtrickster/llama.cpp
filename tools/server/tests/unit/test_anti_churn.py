@@ -462,6 +462,51 @@ def test_the_damper_holds_new_work_back_after_a_suspend():
     assert "error" not in out.get("c", {}), out
 
 
+def test_the_damper_never_holds_a_decoding_seats_step():
+    """The damper charges new work, not a decoding seat. A is suspended for B's growth, which raises the damper;
+    D then starts beside B. B and D decode with each step charged the other's batch of growth, so once the
+    free cells fell under a batch both steps waited for the damper, the batch went empty and the stuck-pool
+    check failed one of them. A decoding seat's step takes cells already free and moves nobody: it is never
+    held, and the pool fills to its real wall."""
+    log = server_log_path()
+    sp = _mk_damper(log)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompt_a = _prompt_of(sp, 0, A5_TOKENS)
+        prompt_b = _prompt_of(sp, 1, 300)
+        prompt_d = _prompt_of(sp, 3, 150)
+        out = {}
+
+        def gen(tag, prompt, n, slot=None):
+            kw = {"id_slot": slot} if slot is not None else {}
+            try:
+                out[tag] = _gen(sp, prompt, n, cache_prompt=False, **kw)
+            except Exception as e:   # noqa: BLE001
+                out[tag] = {"error": str(e)}
+
+        ta = threading.Thread(target=gen, args=("a", prompt_a, 400, 0))
+        ta.start()
+        time.sleep(0.15)
+        tb = threading.Thread(target=gen, args=("b", prompt_b, 500, 1))
+        tb.start()
+        deadline = time.time() + 60
+        while time.time() < deadline and "[anti-churn] pass" not in _log(log):
+            time.sleep(0.01)
+        gen("d", prompt_d, 300)
+        tb.join(timeout=180)
+        ta.join(timeout=180)
+    finally:
+        sp.stop()
+    text = _log(log)
+    assert "[anti-churn] pass" in text, "precondition: no suspend raised the damper"
+    held = [l for l in text.splitlines() if "a generation's next step waits for the damper" in l]
+    assert not held, "a decoding seat's step waited for the damper:\n" + "\n".join(held[:5])
+    stuck = [l for l in text.splitlines() if "nothing runs: the wait cannot end" in l]
+    assert not stuck, "\n".join(stuck[:3])
+    assert all("error" not in v for v in out.values()), {k: v.get("error") for k, v in out.items()}
+
+
 DECAY5_MS = 8000
 
 
