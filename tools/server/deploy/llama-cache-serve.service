@@ -1,7 +1,10 @@
 [Unit]
 Description=llama-cache-serve: this box's disk cache tier served read-only to its peer
 Documentation=file:///home/dead/darwin-fork/deploy/tools/server/CACHE-SERVE.md
-# a box whose peer link comes up late binds what it has and logs what it could not: the restart below is the retry
+# the listeners are llama-cache-serve.socket's: a restart refuses no connect, they wait in its backlog. Started
+# without the socket unit the serve binds the addresses itself, as before
+Requires=llama-cache-serve.socket
+After=llama-cache-serve.socket
 
 [Service]
 Type=simple
