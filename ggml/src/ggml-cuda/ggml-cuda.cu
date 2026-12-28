@@ -3716,6 +3716,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (nodes_to_skip != 0) {
                     if (!use_cuda_graph) {
                         ggml_cuda_det_hash_node(*cuda_ctx, cgraph->nodes[i + nodes_to_skip], i + nodes_to_skip);
+                        ggml_cuda_det_hash_group_srcs(*cuda_ctx, cgraph, i, nodes_to_skip);
                     }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;

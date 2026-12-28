@@ -16,3 +16,7 @@ void ggml_cuda_det_hash_node(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
 // wait for the queued hashes and append them to the file
 void ggml_cuda_det_hash_flush(ggml_backend_cuda_context & ctx);
+
+// GGML_CUDA_DET_HASH_SRCS=1: after a fused group, hash again every input it read from outside the group, so a buffer
+// changed between its producer and the fused kernel shows as a difference here and not at the producer
+void ggml_cuda_det_hash_group_srcs(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int n_skip);

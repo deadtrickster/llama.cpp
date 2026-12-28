@@ -166,3 +166,29 @@ void ggml_cuda_det_hash_flush(ggml_backend_cuda_context & ctx) {
     }
     ++s.graphs;
 }
+
+void ggml_cuda_det_hash_group_srcs(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int n_skip) {
+    static const bool on = getenv("GGML_CUDA_DET_HASH_SRCS") != nullptr && atoi(getenv("GGML_CUDA_DET_HASH_SRCS")) != 0;
+    if (!on || !ggml_cuda_det_hash_on()) {
+        return;
+    }
+    auto in_group = [&](const ggml_tensor * t) {
+        for (int j = i; j <= i + n_skip; ++j) {
+            if (cgraph->nodes[j] == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int j = i; j <= i + n_skip; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor * src = node->src[k];
+            if (src == nullptr || src->data == nullptr || in_group(src)) {
+                continue;
+            }
+            std::string tag = "src(" + std::to_string(j) + "." + std::to_string(k) + ") " + src->name;
+            ggml_cuda_det_hash_bytes(ctx, src->data, ggml_nbytes(src), i + n_skip, tag.c_str());
+        }
+    }
+}
