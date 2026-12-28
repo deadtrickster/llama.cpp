@@ -10530,7 +10530,8 @@ private:
         bool seen_before = false;
         if (prompt_cache != nullptr && prompt_cache->spill_cost) {
             prompt_cache->spill_refusal_forget(slot.task->tokens);
-            seen_before = slot.tr_restored > 0 || slot.task->delta_link != nullptr;
+            seen_before = slot.tr_restored > 0 ||
+                          (slot.task->delta_link != nullptr && slot.task->delta_link->has_parent());
         }
         const bool seen = spill_conv.seen_or_add(slot.task->tokens);
         if (!seen_before && !seen && prompt_cache != nullptr && prompt_cache->spill_cost) {

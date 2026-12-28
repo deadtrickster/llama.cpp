@@ -357,10 +357,11 @@ def test_a_restart_does_not_make_a_conversation_a_first_touch_again(tmp_path):
     try:
         complete(server, first)
         complete(server, second)
-        seeded = settle(cache_dir)
-        assert seeded, f"the second turn was not written:\n{l2_lines(log)[-3000:]}"
+        written = settle(cache_dir)
+        assert written, f"the second turn was not written:\n{l2_lines(log)[-3000:]}"
     finally:
         server.stop()
+    seeded = settle(cache_dir)
 
     # a fresh process: the disk index is the set of conversations the tier has served, so the returning turn is
     # not a first touch and its state reaches the disk
