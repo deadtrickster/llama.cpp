@@ -3213,7 +3213,8 @@ bool server_prompt_cache::evict_batch_one() {
     bool best_idle = false;
 
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (is_keep(*it) || !it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble) {
+        if (is_keep(*it) || !it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble ||
+                entry_held_by_sequence(it->uid)) {
             continue;
         }
         const bool idle = batch_active_ms <= 0 || now - it->t_last_used > batch_active_ms * 1000;
@@ -4152,8 +4153,8 @@ bool server_prompt_cache::spill_budget_take(size_t bytes) {
 // round trip, and the hour's write budget. A refusal is counted by gate and logged at most once a minute, since a
 // boundary the gate just refused is asked for again at the next one
 bool server_prompt_cache::spill_write_ok(int n_tokens, size_t bytes, uint8_t retention) {
-    if (!spill_cost) {
-        return true;
+    if (!spill_cost || shutdown_flush) {
+        return true;   // [shutdown-flush] the gates choose between writes, not whether an exiting process keeps its state
     }
     int gate = -1;
     if ((int) retention < spill_min_retention) {
@@ -4280,6 +4281,14 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
                                                   ckpt_gate > 0 ? stored_ckpt_depth(state.prompt) : 0,
                                                   nullptr, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
+    // [shutdown-flush] a record larger than the whole disk tier can never be kept: writing it would only have
+    // trim_disk drop it again, so say why it is not written instead of spending the shutdown on it
+    if (shutdown_flush && limit_disk > 0 && bytes + l2_sum(ckpt_bytes) > limit_disk) {
+        SRV_WRN(" - L2: [shutdown] %d tokens (%.3f MiB) does not fit the disk tier limit (%.3f MiB): not written\n",
+                (int) state.prompt.tokens.size(), (bytes + l2_sum(ckpt_bytes)) / (1024.0 * 1024.0),
+                limit_disk / (1024.0 * 1024.0));
+        return 0;
+    }
     // [spill-cost] the write gates: an evicted, parked or idle entry that fails one stays in RAM (the caller drops
     // it or keeps it, as it does for any refusal) and is re-prefilled or rewritten later
     if (!spill_write_ok(state.prompt.n_tokens(), bytes + l2_sum(ckpt_bytes), state.prompt.retention)) {
@@ -4533,6 +4542,13 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
                                                    ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                    ckpt_interval_names);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
+
+    // [shutdown-flush] the disk tier has no room for a record this size: say so, the flush reports it
+    if (shutdown_flush && limit_disk > 0 && bytes_all > limit_disk) {
+        SRV_WRN(" - L2: [shutdown] %d tokens (%.3f MiB) does not fit the disk tier limit (%.3f MiB): not written\n",
+                n_tokens, bytes_all / (1024.0 * 1024.0), limit_disk / (1024.0 * 1024.0));
+        return 0;
+    }
 
     // [spill-cost] the write gates: a pass whose snapshot one refuses stages nothing and is asked again at the
     // next boundary, which is what a returned 0 already means here
@@ -5087,6 +5103,15 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const size_t bytes_all = chunk
         ? bytes_span
         : bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span + bytes_tail + bytes_drft_tail;
+
+    // [shutdown-flush] the disk tier has no room for a record this size: say so, the flush reports it
+    if (shutdown_flush && limit_disk > 0 && bytes_all > limit_disk) {
+        SRV_WRN(" - L2: [shutdown] %d tokens (%.3f MiB) does not fit the disk tier limit (%.3f MiB): not written\n",
+                n_tokens, bytes_all / (1024.0 * 1024.0), limit_disk / (1024.0 * 1024.0));
+        groups_out.clear();
+        draft_out.clear();
+        return 0;
+    }
 
     // [spill-cost] the write gates: a chunk carries rows a later record would name, so it answers to the same
     // three gates its record does - a conversation nothing is written for writes no rows either
@@ -7040,7 +7065,8 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
     // and the one its shutdown spill makes for the same tokens do occur, and the survivor would lose that path
     for (auto it = states.begin(); it != states.end();) {
         if (&*it == &state || it->resident || !it->spilled() || it->writing || it->from_peer || it->preamble ||
-            it->prompt.tokens.size() >= state.prompt.tokens.size()) {
+                entry_held_by_sequence(it->uid) ||
+                it->prompt.tokens.size() >= state.prompt.tokens.size()) {
             ++it;
             continue;
         }
@@ -9860,7 +9886,8 @@ void server_prompt_cache::trim_disk() {
         const int64_t now       = ggml_time_us();
         const int64_t threshold = reap_seconds * 1000000;
         for (auto it = states.begin(); it != states.end(); ) {
-            if (it->spilled() && !it->resident && !it->from_peer && !it->preamble && now - it->t_last_used > threshold) {
+            if (it->spilled() && !it->resident && !it->from_peer && !it->preamble &&
+                    !entry_held_by_sequence(it->uid) && now - it->t_last_used > threshold) {
                 SRV_INF(" - L2: reaping spilled entry idle for %.0f s (%d tokens)\n",
                         (now - it->t_last_used) / 1e6, it->prompt.n_tokens());
                 it = erase(it);
@@ -9918,9 +9945,10 @@ void server_prompt_cache::trim_disk() {
     // still over the budget: now a conversation goes, oldest spilled first. Its groups become reclaimable only
     // when its entry is gone, so the punch after each eviction is what the budget actually gets back
     while (disk_size() > limit_disk) {
-        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it
-        auto it = lru_find(states, [](const server_prompt_cache_state & st) {
-            return st.spilled() && !st.resident && !st.from_peer && !st.preamble;
+        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it.
+        // [shutdown-flush] so is an entry a sequence holds by uid: it is that sequence's only copy
+        auto it = lru_find(states, [this](const server_prompt_cache_state & st) {
+            return st.spilled() && !st.resident && !st.from_peer && !st.preamble && !entry_held_by_sequence(st.uid);
         });
 
         if (it == states.end()) {
@@ -9955,15 +9983,25 @@ void server_prompt_cache::spill_all() {
     }
 
     std::vector<uint64_t> uids;
+    size_t n_over_time = 0;
     for (auto & state : states) {
         // [l2-wear] the flush a shutdown pays for, apart from an eviction's: it is the write that keeps a
         // conversation across a restart, and the one an operator should be able to see the price of
         if (ram_first && state.prompt.batch && !batch_shutdown_write) {
             continue; // [ram-first] a batch conversation is not worth the shutdown's write time
         }
+        if (shutdown_flush && state.resident && !state.writing && shutdown_out_of_time()) {
+            n_over_time++;
+            continue;
+        }
         if (state.resident && !state.writing && spill(state, /*release_ram*/ true, L2_WEAR_SHUTDOWN)) {
             uids.push_back(state.uid);
         }
+    }
+
+    if (n_over_time > 0) {
+        SRV_WRN(" - L2: [shutdown] time budget reached: %zu resident entr%s not spilled\n",
+                n_over_time, n_over_time == 1 ? "y" : "ies");
     }
 
     // shutdown and idle sleep: the files must be on disk before the process or the model goes
@@ -10970,6 +11008,29 @@ bool server_prompt_cache::contains(const server_prompt & prompt) const {
     return false;
 }
 
+bool server_prompt_cache::uid_on_disk(uint64_t uid) const {
+    if (uid == 0) {
+        return false;
+    }
+    for (const auto & state : states) {
+        if (state.uid != uid) {
+            continue;
+        }
+        if (state.writing) {
+            return true;   // its write lands in the wait_writes() the spill below does
+        }
+        if (state.dropped || state.broken) {
+            return false;
+        }
+        if (state.spilled()) {
+            std::error_code ec;
+            return std::filesystem::exists(state.spill_path, ec) && !ec;
+        }
+        return state.resident;   // resident and not yet spilled: spill_all() writes it
+    }
+    return false;
+}
+
 // the bytes a fresh buffer of `n` maps: the state-buf pool rounds a new slab to 64 MiB for a big state and to
 // 2 MiB otherwise, so this is what an entry about to be allocated will add to the tier's mapped size
 static size_t l2_slab_bytes(size_t n) {
@@ -11163,6 +11224,12 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt, std:
 
         // the entry a restore is about to read stays whatever this save contains (#34873)
         if (is_keep(*it)) {
+            ++it;
+            continue;
+        }
+
+        // [shutdown-flush] an entry a sequence holds by uid is that sequence's only copy: not superseded
+        if (entry_held_by_sequence(it->uid)) {
             ++it;
             continue;
         }
