@@ -33,7 +33,8 @@
 #    if (CCCL_MAJOR_VERSION > 3 || \
          (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION > 4) || \
          (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION == 4 && CCCL_PATCH_VERSION >= 3))
-#        define CUB_TOP_K_AVAILABLE
+// CUB_TOP_K_AVAILABLE stays undefined: DeviceTopK returns its picks unordered and not deterministically, and the
+// flash attention over row lists sums rows in list order. One and two rows take the radix/argsort paths instead
 #        include <cuda/iterator>
 using namespace cub;
 #    endif  // CCCL >= 3.4.3

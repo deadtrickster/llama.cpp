@@ -1944,8 +1944,8 @@ bool test_top_k::deterministic(ggml_backend_t backend) {
     // TODO: SYCL is not deterministic yet, it gathers the ties with an atomic counter
     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
     if (order) {
-        // the radix path (more rows than cub::DeviceTopK takes) places every pick in column order
-        return (strcmp(name, "ROCm") == 0 || strcmp(name, "CUDA") == 0) && ne[1]*ne[2]*ne[3] > 2;
+        // every route places the picks in column order, ties last: one and two rows included
+        return strcmp(name, "ROCm") == 0 || strcmp(name, "CUDA") == 0;
     }
     // ROCm and Vulkan have no cub::DeviceTopK, every row goes through their own deterministic paths
     if (strcmp(name, "ROCm") == 0 || strcmp(name, "Vulkan") == 0) {
