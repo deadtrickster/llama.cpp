@@ -175,6 +175,7 @@ struct vfs_path {
     double      busy_us    = 0;   // time with at least one request in flight, decayed
     uint64_t    total      = 0;
     uint64_t    wire       = 0;
+    int         max_inflight = 0; // [path-cap] ALT@N: at most N requests at once on this path, 0 = no cap
 };
 
 static std::mutex                                     g_paths_mtx;
@@ -182,20 +183,31 @@ static std::map<std::string, std::vector<vfs_path>>   g_paths;
 static int                                            g_streams  = 1;
 static std::atomic<bool>                              g_compress{false};
 
-void cache_vfs_add_path(const std::string & base, const std::string & alt) {
+// [path-cap] ALT may end in @N: the path carries at most N requests at once (a LAN that also carries client
+// streams). A capped path is taken only while it has room, or when every other path is down
+void cache_vfs_add_path(const std::string & base, const std::string & alt_spec) {
+    std::string alt = alt_spec;
+    int         cap = 0;
+    const size_t at = alt.rfind('@');
+    if (at != std::string::npos && at > alt.find("://") + 3 && alt.find('/', at) == std::string::npos) {
+        cap = std::max(0, std::atoi(alt.c_str() + at + 1));
+        alt = alt.substr(0, at);
+    }
     std::lock_guard<std::mutex> lk(g_paths_mtx);
     auto & v = g_paths[base];
     if (v.empty()) {
         v.push_back(vfs_path{});
         v.back().url = base;
     }
-    for (const auto & p : v) {
+    for (auto & p : v) {
         if (p.url == alt) {
+            p.max_inflight = cap;
             return;
         }
     }
     v.push_back(vfs_path{});
-    v.back().url = alt;
+    v.back().url          = alt;
+    v.back().max_inflight = cap;
 }
 
 void cache_vfs_set_streams(int n) {
@@ -688,8 +700,20 @@ static int vfs_pick(const std::string & base, size_t n, const std::vector<char> 
     int    best = -1;
     double best_t = 0.0;
 
+    // [path-cap] a capped path at its cap is left out while an uncapped path is up
+    bool other_up = false;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].max_inflight == 0 && !(i < skip.size() && skip[i]) && !vfs_is_down(v[i].url)) {
+            other_up = true;
+            break;
+        }
+    }
+
     for (size_t i = 0; i < v.size(); ++i) {
         if ((i < skip.size() && skip[i]) || vfs_is_down(v[i].url)) {
+            continue;
+        }
+        if (v[i].max_inflight > 0 && v[i].n_inflight >= v[i].max_inflight && other_up) {
             continue;
         }
         // a path not measured yet is taken to run at 1 GB/s until 4 MiB have come through it
