@@ -124,6 +124,29 @@ int main(int argc, char ** argv) {
         s.pos += batch.n_tokens;
     }
 
+    // a sequence's state size and bytes, as the server asks for them before a suspend or a write: the per-cell
+    // metadata walk must not allocate per cell
+    uint64_t hs = 1469598103934665603ull;
+    long     n_state = 0;
+    {
+        const size_t n0 = llama_state_seq_get_size(ctx, 0);
+        std::vector<uint8_t> blob(n0);
+#ifdef TEST_COUNT_ALLOCS
+        const long s0 = n_all.load();
+#endif
+        const size_t n1 = llama_state_seq_get_size(ctx, 0);
+#ifdef TEST_COUNT_ALLOCS
+        n_state = n_all.load() - s0;
+#endif
+        CHECK(n1 == n0 && llama_state_seq_get_data(ctx, blob.data(), blob.size(), 0) == n0, "state of seq 0");
+        hs = fnv(hs, blob.data(), blob.size());
+        printf("state of a %d-cell sequence: %zu bytes, %ld allocations to size it; state checksum %016" PRIx64 "\n",
+               seats[0].pos, n0, n_state, hs);
+    }
+#ifdef TEST_COUNT_ALLOCS
+    CHECK(n_state < 1000, "sizing the state of %d cells made %ld allocations", seats[0].pos, n_state);
+#endif
+
     // verify-shaped steps: 4 rows of every seat, all outputs, through the batch the server uses
     llama_batch_ext * bx = llama_batch_ext_init(ctx);
     CHECK(bx, "llama_batch_ext_init");

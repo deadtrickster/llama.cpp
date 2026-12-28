@@ -4210,18 +4210,19 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 
     for (const auto & range : cr.data) {
         for (uint32_t i = range.first; i < range.second; ++i) {
-            std::vector<llama_seq_id> seq_ids;
+            // on the stack: a state write or a size query walks every cell of the sequence
+            llama_seq_id seq_ids[LLAMA_MAX_SEQ];
+            uint32_t     n_seq_id = 0;
 
             for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
                 if (cur == seq_id || seq_id == -1) {
                     if (cells.seq_has(i, cur)) {
-                        seq_ids.push_back(cur);
+                        seq_ids[n_seq_id++] = cur;
                     }
                 }
             }
 
-            const llama_pos pos     = cells.pos_get(i);
-            const uint32_t n_seq_id = seq_ids.size();
+            const llama_pos pos = cells.pos_get(i);
 
             io.write(&pos,      sizeof(pos));
             io.write(&n_seq_id, sizeof(n_seq_id));
@@ -4231,7 +4232,8 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
                 io.write(&ext, sizeof(ext));
             }
 
-            for (const auto & seq_id_cur : seq_ids) {
+            for (uint32_t j = 0; j < n_seq_id; ++j) {
+                const llama_seq_id seq_id_cur = seq_ids[j];
                 // a single sequence's blob is read back by state_read_meta's single-sequence branch, which reads
                 // this field and discards it: the rows join dest_seq_id, whatever id wrote them. So the seat's id
                 // here is not information, it is a stamp - and the disk tier hashes these bytes. The server hands
