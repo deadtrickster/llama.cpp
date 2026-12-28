@@ -99,3 +99,57 @@ def test_a_group_the_owner_punched_is_read_from_another_peers_copy(tmp_path):
     stream takes C's copy of the same group before the window counts as missing."""
     text = _copies_case(tmp_path, punch_owner=True)
     assert "read from another copy" in text, "the restore did not take the other peer's copy"
+
+
+def test_a_local_copy_that_fails_its_hash_is_read_from_the_peer(tmp_path):
+    """B restored X from A once and wrote its own copy of the rows. Its own record is gone and its copy reads back
+    as other bytes (lu2 23:36:38: a local copy punched after a read-ahead located it). B restores A's record of X:
+    the local copy fails its hash, A's copy of the same group is read, the restore is whole."""
+    a_dir = str(tmp_path / "a")
+    b_dir = str(tmp_path / "b")
+
+    a = make_server(a_dir, str(tmp_path / "a.log"))
+    a.start()
+    try:
+        ref = complete(a, LONG)
+        complete(a, "Hi.", n_predict=1)
+    finally:
+        a.stop()
+
+    side_a = Sidecar([a_dir], str(tmp_path / "side-a.log")).start()
+    try:
+        b1 = make_server(b_dir, str(tmp_path / "b1.log"), ["--cache-tier-peer-url", side_a.base,
+                                                           "--restore-install-slice-ms", "5"])
+        b1.start()
+        try:
+            assert complete(b1, LONG)["timings"]["cache_n"] > 0, "precondition: B did not restore X from A"
+            complete(b1, "Hi.", n_predict=1)
+        finally:
+            b1.stop()
+        b_packs = sorted(glob.glob(os.path.join(b_dir, "pkp-*.pack")))
+        assert b_packs and any(os.path.getsize(p) > 0 for p in b_packs), "precondition: B wrote no copy of the rows"
+        for r in records(b_dir):
+            os.unlink(r)
+        # the bytes stay allocated (no hole for the replay to see) and are not the rows any more
+        for p in b_packs:
+            size = os.path.getsize(p)
+            with open(p, "r+b") as f:
+                f.write(b"\x5a" * size)
+
+        log = str(tmp_path / "b2.log")
+        b2 = make_server(b_dir, log, ["--cache-tier-peer-url", side_a.base, "--restore-install-slice-ms", "5"])
+        b2.start()
+        try:
+            got = complete(b2, LONG)
+        finally:
+            b2.stop()
+    finally:
+        side_a.stop()
+
+    text = open(log, errors="replace").read()
+    l2 = "\n".join(l for l in text.splitlines() if "L2:" in l or "cache pack" in l)
+    assert "read from another copy" in text, "the restore did not take the peer's copy:\n" + l2[-3000:]
+    assert "processed in full" not in text, "a bad local copy cost a prefill the peer could have saved:\n" + l2[-3000:]
+    assert "rung 4" not in text, "the restore was cut at a group the peer holds:\n" + l2[-3000:]
+    assert got["timings"]["cache_n"] > 0
+    assert got["content"] == ref["content"]

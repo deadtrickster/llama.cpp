@@ -8664,14 +8664,12 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
 
                     // [ladder] a group the peer answered no for (punched, gone) or that does not verify: the groups
                     // before it are in, so the restore keeps that prefix (rung 4) instead of throwing it away
-                    // the group the read stopped at is remembered as unreadable: the next restore of this record cuts
-                    // before it at once, with the checkpoint below the cut asked for, instead of failing on it again
-                    bool marked_bad = false;
-                    if (!l2_peer_unreachable(why) && job.next < job.it->groups.size() &&
-                        (why.find("status ") != std::string::npos || why.find("does not hash") != std::string::npos)) {
-                        bad_groups.insert(job.it->groups[job.next]);
-                        marked_bad = true;
-                    }
+                    // the stream already dropped every copy that failed from its store's index, so the next restore of
+                    // this record cuts before the group at once when no copy is left. Not a set of ids kept here: one
+                    // box's punched copy says nothing of another's (lu2 23:42:59 cut a second record at a group lu1
+                    // and lu3 held, because a local copy had failed its hash)
+                    const bool marked_bad = !l2_peer_unreachable(why) && job.next < job.it->groups.size() &&
+                        (why.find("status ") != std::string::npos || why.find("does not hash") != std::string::npos);
                     if (job.next > 0 && !l2_peer_unreachable(why)) {
                         SRV_WRN(" - L2: [ladder] a row group did not read (%s): rung 4 at the %zu groups before it\n",
                                 why.c_str(), job.next);
@@ -9174,7 +9172,7 @@ size_t server_prompt_cache::rows_held_prefix(server_prompt_cache_state & st, cac
 
     const auto first_missing = [&]() {
         size_t k = 0;
-        while (k < st.groups.size() && store->readable(st.groups[k]) && bad_groups.count(st.groups[k]) == 0) {
+        while (k < st.groups.size() && store->readable(st.groups[k])) {
             k++;
         }
         return k;
@@ -9182,8 +9180,7 @@ size_t server_prompt_cache::rows_held_prefix(server_prompt_cache_state & st, cac
 
     size_t k = first_missing();
 
-    // a group the peer answered no for stays gone: a refresh re-lists every peer and brings nothing back for it
-    if (k < st.groups.size() && st.from_peer && bad_groups.count(st.groups[k]) == 0) {
+    if (k < st.groups.size() && st.from_peer) {
         size_t n_groups = 0;
         refresh_peer_stores(n_groups);
         const size_t again = first_missing();
@@ -10006,6 +10003,19 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
             SRV_WRN(" - L2: [ladder] row group %s is missing and nothing before it can be kept - rung 5, the prompt "
                     "is processed in full\n", miss.key.to_string().c_str());
             return 0;
+        }
+        // a hybrid model resumes the cut only from a checkpoint at or below it: without one the rows before it are
+        // read for nothing and the prompt is prefilled anyway (lu2 23:36:44, 132 groups read, then a prefill)
+        if (state_recurrent) {
+            const bool any = std::any_of(it->prompt.checkpoints.begin(), it->prompt.checkpoints.end(),
+                [&](const std::shared_ptr<const common_prompt_checkpoint> & c) {
+                    return c && c->n_tokens > 0 && c->n_tokens <= miss.key.pos_lo && !c->data_tgt.empty();
+                });
+            if (!any) {
+                SRV_WRN(" - L2: [ladder] row group %s is missing and the record holds no checkpoint at or below it - "
+                        "rung 5, the prompt is processed in full\n", miss.key.to_string().c_str());
+                return 0;
+            }
         }
 
         job->n_limit = keep;

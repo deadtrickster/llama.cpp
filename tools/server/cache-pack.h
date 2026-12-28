@@ -361,6 +361,10 @@ public:
     // index, and the next copy takes its place. False when it was the last one: the group is gone from this store
     bool drop_copy(const cache_group_id & id, const std::string & path, uint64_t offset);
 
+    // [copies] the copy of `id` at `path`/`offset` in this (local, writable) store read back as other bytes: it
+    // leaves the index. Never punches: whatever made it zeros already gave the space back
+    void drop_local(const cache_group_id & id, const std::string & path, uint64_t offset);
+
     // [copies] how many copies of `id` the index knows, for tests and logs
     size_t n_copies(const cache_group_id & id) const;
 
@@ -403,7 +407,7 @@ public:
 
     // [shard] a store this one's reads try first: a peer's store over the network prefers this box's own packs,
     // so the part of a conversation this box already holds (a shared preamble) is not fetched. Set before use
-    void set_prefer(const cache_pack_store * other) { prefer_ = other; }
+    void set_prefer(cache_pack_store * other) { prefer_ = other; }
     // [ladder] whether a read of this id finds bytes: the preferred store or this one's index
     bool readable(const cache_group_id & id) const;
     size_t n_preferred() const { return n_preferred_.load(); }
@@ -738,7 +742,7 @@ private:
     void index_put(entry e);
     bool parse_pack_name_any(const std::string & name, uint64_t & seq, std::string & key) const;
     std::vector<std::string> aliases_;
-    const cache_pack_store * prefer_ = nullptr;
+    cache_pack_store *       prefer_ = nullptr;
     cache_buf_pool *         buf_pool_ = &cache_buf_pool::shared();
     mutable std::atomic<size_t> n_preferred_ {0};
 

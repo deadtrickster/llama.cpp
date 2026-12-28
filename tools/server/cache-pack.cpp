@@ -1969,6 +1969,20 @@ bool cache_pack_store::locate(const std::vector<cache_group_id> & ids, std::vect
             if (prefer_->locate_one(key, l)) {
                 l.i = i;
                 l.dir = (int) dirs_.size() + l.dir;
+                // [copies] the peers' copies of the same bytes stand behind the local one: a local copy punched
+                // after it was located reads as zeros (lu2 23:36:38), and the peer's copy is the same group
+                const auto itp = index_.find(key);
+                if (itp != index_.end()) {
+                    const auto add = [&](int pk, uint64_t off, uint64_t sz) {
+                        if (pk >= 0 && (size_t) pk < packs_.size()) {
+                            l.alts.push_back(located_group::copy_at{ packs_[pk].dir, packs_[pk].path, off, (size_t) sz });
+                        }
+                    };
+                    add(itp->second.pack, itp->second.offset, itp->second.size);
+                    for (const auto & c : itp->second.more) {
+                        add(c.pack, c.offset, c.size);
+                    }
+                }
                 out.push_back(l);
                 n_preferred_++;
                 continue;
@@ -2088,7 +2102,11 @@ bool cache_pack_store::drop_copy(const cache_group_id & id, const std::string & 
         }
     }
     if (pi < 0) {
-        return true;   // not a pack of this store: nothing of it to drop
+        // the local copy a peer store prefers: its bytes are gone too (punched under a located read)
+        if (prefer_ != nullptr && prefer_ != this) {
+            prefer_->drop_local(id, path, offset);
+        }
+        return true;
     }
 
     if (!drop_copy_locked(it, pi, offset)) {
@@ -2098,6 +2116,23 @@ bool cache_pack_store::drop_copy(const cache_group_id & id, const std::string & 
     }
 
     return true;
+}
+
+void cache_pack_store::drop_local(const cache_group_id & id, const std::string & path, uint64_t offset) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const auto it = index_.find(own(id));
+    if (it == index_.end() || it->second.pack < 0 || (size_t) it->second.pack >= packs_.size()) {
+        return;
+    }
+    if (packs_[it->second.pack].path == path && it->second.offset == offset) {
+        // a group whose bytes read back as something else: reading it again gives the same zeros, so it leaves the
+        // index and the next restore cuts or reads another copy
+        LOG_WRN("cache pack: group %s at %s:%llu failed its read: it leaves the index\n",
+                it->first.key.to_string().c_str(), path.c_str(), (unsigned long long) offset);
+        index_.erase(it);
+        drops_++;
+    }
 }
 
 size_t cache_pack_store::n_copies(const cache_group_id & id) const {

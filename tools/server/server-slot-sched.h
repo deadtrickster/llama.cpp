@@ -1652,7 +1652,7 @@ struct server_prompt_cache {
     std::atomic<uint64_t> n_peer_waits{0};
     std::atomic<uint64_t> n_ladder_salvaged{0};
     std::atomic<uint64_t> n_groups_installed{0};
-    std::set<cache_group_id> bad_groups;   // [ladder] groups a read was answered no for (punched, gone, bad hash)   // [stall] row groups installed, progress for /health   // [ladder] restores cut to rung 4 at a missing group
+    // [stall] row groups installed, progress for /health
 
     //
     // [restore-priced-exit] the wait a restore is given is priced: the prefill it replaces, not a flat cap.
