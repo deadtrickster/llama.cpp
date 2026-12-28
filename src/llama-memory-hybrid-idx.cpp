@@ -1111,7 +1111,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     };
 
     // Sequences present in this ubatch, only their pools are scored.
-    std::vector<uint8_t> seq_in_ub(LLAMA_MAX_SEQ, 0);
+    // the per-step arrays below are kept across steps like cell_state: assign() and clear() reuse their capacity
+    static thread_local std::vector<uint8_t> seq_in_ub;
+    seq_in_ub.assign(LLAMA_MAX_SEQ, 0);
     for (uint32_t i = 0; i < n_tokens; ++i) {
         for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
             seq_in_ub[ubatch->seq_id[i][k]] = 1;
@@ -1129,7 +1131,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // in order mode a token sees the pools and the tail up to its own rank in the sequence, which its cell pins down
-    std::vector<int64_t> rank;
+    static thread_local std::vector<int64_t> rank;
     if (by_order) {
         const auto &   sinfo = sinfos_kpool[i_cur];
         const uint32_t n_tps = (uint32_t) sinfo.size();
@@ -1159,11 +1161,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // pools are laid out per sequence
-    std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
-    std::vector<llama_pos> pool_end;
+    static thread_local std::vector<uint32_t>  seq_pool_start;
+    static thread_local std::vector<llama_pos> pool_end;
+    seq_pool_start.assign(LLAMA_MAX_SEQ, 0);
+    pool_end.clear();
     pool_end.reserve(n_pool);
 
-    std::vector<int32_t> pcell_tmp, pidx_tmp;
+    static thread_local std::vector<int32_t> pcell_tmp, pidx_tmp;
     if (!sel_inputs) {
         pcell_tmp.resize(n_pool);
         pidx_tmp.resize((size_t) n_pool*kpool);
@@ -1266,7 +1270,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (n_new_g > n_new) {
         const size_t n_pad = n_new_g - n_new;
 
-        std::vector<int64_t> pad;
+        static thread_local std::vector<int64_t> pad;
+        pad.clear();
         pad.reserve(n_pad);
 
         for (int stage = 0; stage < 2 && pad.size() < n_pad; ++stage) {
