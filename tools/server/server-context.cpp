@@ -12607,9 +12607,6 @@ private:
             for (size_t i = std::max<size_t>(1, queue_tasks.n_deferred()); i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
-            // a launch waiting for pool cells may have been the one waiting for this write: pop_deferred_task
-            // skips it until its bound, and the head of the line it is holds every later arrival
-            queue_tasks.pop_restore_waits();
         }
     }
 
