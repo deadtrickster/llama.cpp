@@ -3045,11 +3045,11 @@ private:
 
     // [anti-churn] one victim per scheduling pass: the pass id is bumped at the end of every update_slots(), so a
     // pass covers the launches before it and the batch it then builds; a preemption in it ends the pass. The
-    // damper is raised by a suspend and decays over anti_churn_decay_passes passes, and the waiting-prefix touch
+    // damper is raised by a suspend and decays over anti_churn_decay_ms() of wall time, and the waiting-prefix touch
     // runs on the events that can evict a queued request's entry (a defer, a save), not on every pass
     int64_t anti_churn_pass        = 1;
     int64_t anti_churn_victim_pass = -1;
-    double  anti_churn_damper      = 0.0;
+    int64_t anti_churn_raised_ms   = 0;   // when the damper was last raised, 0 once it has decayed
 
     // [wait-event] passes of the loop so far, the priced-exit stall detector's clock, and what one pass spent on
     // relaunching waiting restores (a test reads it; a wait must cost nothing on a pass with no event)
@@ -7826,13 +7826,30 @@ private:
 
     // [anti-churn] one victim per scheduling pass: the preemption ends the pass, the freed cells are the payer's
     // next pass, and the damper is raised (SGLang's new_token_ratio, raised after a retraction)
-    static constexpr int64_t anti_churn_decay_passes = 600;
+    // The decay is wall time, not passes: a pass is a 100 ms decode step or a 1 ms empty one, so a pass count
+    // made the damper's life depend on what the loop happened to be doing. 60 s is 600 passes of a 64k decode
+    static int64_t anti_churn_decay_ms() {
+        static const int64_t ms = [] {
+            const char * v = std::getenv("LLAMA_SERVER_ANTI_CHURN_DECAY_MS");
+            const int64_t n = v != nullptr ? std::strtoll(v, nullptr, 10) : 0;
+            return n > 0 ? n : (int64_t) 60000;
+        }();
+        return ms;
+    }
+
+    double anti_churn_damper() const {
+        if (anti_churn_raised_ms == 0) {
+            return 0.0;
+        }
+        const double d = 1.0 - (double) (ggml_time_ms() - anti_churn_raised_ms) / (double) anti_churn_decay_ms();
+        return d > 0.0 ? d : 0.0;
+    }
 
     void anti_churn_note_victim(const char * what) {
         anti_churn_victim_pass = anti_churn_pass;
-        anti_churn_damper      = 1.0;
+        anti_churn_raised_ms   = std::max<int64_t>(1, ggml_time_ms());
         SRV_INF("[anti-churn] pass %" PRId64 ": %s moved a sequence out of the pool; the pass ends, later askers wait "
-                "(damper %.2f)\n", anti_churn_pass, what, anti_churn_damper);
+                "(damper %.2f)\n", anti_churn_pass, what, anti_churn_damper());
     }
 
     bool anti_churn_pass_closed() const {
@@ -7840,16 +7857,18 @@ private:
     }
 
     // [anti-churn] what new work pays while the damper is raised: a batch of growth for every processing seat
-    // (what is left of it, never more than one batch), scaled by the damper. `except` is the asker itself and a
-    // generation's own next step never pays it
+    // (what is left of it, never more than one batch), scaled by the damper. `except` is the asker itself; a
+    // generation's own next step never pays it (pool_admit). A seat already refused grows nothing: charging it
+    // let two prefills hold each other back, the batch went empty and the stuck-pool check failed one of them
     size_t anti_churn_damper_cells(const server_slot * except = nullptr) const {
-        if (anti_churn_damper <= 0.0) {
+        const double damper = anti_churn_damper();
+        if (damper <= 0.0) {
             return 0;
         }
         const int64_t batch = (int64_t) llama_n_batch(ctx_tgt);
         size_t        growth = 0;
         for (const auto & slot : slots) {
-            if (&slot == except || !slot.is_processing() || !slot.task) {
+            if (&slot == except || !slot.is_processing() || !slot.task || slot.pool_waiting) {
                 continue;
             }
             if (slot.state == SLOT_STATE_GENERATING) {
@@ -7859,7 +7878,7 @@ private:
                 growth += (size_t) std::min<int64_t>(left, batch);
             }
         }
-        return (size_t) (anti_churn_damper * (double) growth);
+        return (size_t) (damper * (double) growth);
     }
 
     // [anti-churn] the whole of what a moved sequence needs when it comes back: its state and the prompt its task
@@ -7872,17 +7891,14 @@ private:
         return n + pool_resume_margin();
     }
 
-    // [anti-churn] the pass is over: the damper decays one step, and the next pass begins
+    // [anti-churn] the pass is over and the next one begins
     void anti_churn_end_pass() {
         if (!anti_churn_enabled()) {
             return;
         }
-        if (anti_churn_damper > 0.0) {
-            anti_churn_damper -= 1.0 / (double) anti_churn_decay_passes;
-            if (anti_churn_damper <= 0.0) {
-                anti_churn_damper = 0.0;
-                SRV_INF("%s", "[anti-churn] the damper has decayed to 0\n");
-            }
+        if (anti_churn_raised_ms != 0 && anti_churn_damper() <= 0.0) {
+            anti_churn_raised_ms = 0;
+            SRV_INF("%s", "[anti-churn] the damper has decayed to 0\n");
         }
         anti_churn_pass++;
     }
@@ -8933,14 +8949,21 @@ private:
         if (yield_nested) {
             return (size_t) batch.size() + (size_t) n_need <= pool_cells_free();
         }
-        // [anti-churn] the pass that moved a victim out admits no more work: the cells it freed are the payer's
+        // [anti-churn] a decoding seat's next step is never held by the anti-churn rules: it takes its sampled
+        // token and draft from cells already free, moves nobody, and pays no damper
+        const bool decode_step = slot.state == SLOT_STATE_GENERATING;
+        // [anti-churn] the pass that moved a victim out admits no more new work: the cells it freed are the payer's
         if (anti_churn_pass_closed()) {
+            if (decode_step && (size_t) batch.size() + (size_t) n_need <= pool_cells_free()) {
+                slot.pool_waiting = false;
+                return true;
+            }
             return false;
         }
         for (;;) {
             const size_t need   = (size_t) batch.size() + (size_t) n_need;
             const size_t free   = pool_cells_free();
-            const size_t damper = anti_churn_damper_cells(&slot);
+            const size_t damper = decode_step ? 0 : anti_churn_damper_cells(&slot);
             if (need <= free) {
                 if (need + damper <= free) {
                     slot.pool_waiting = false;
@@ -8949,7 +8972,7 @@ private:
                 // [anti-churn] the cells are there but the damper's headroom is not: wait a pass, move nothing
                 if (!slot.pool_waiting) {
                     SLT_INF(slot, "[anti-churn] %s waits for the damper (%.2f): %d cells needed, %zu free, "
-                            "%zu charged to the other seats\n", why, anti_churn_damper, n_need, free, damper);
+                            "%zu charged to the other seats\n", why, anti_churn_damper(), n_need, free, damper);
                 }
                 slot.pool_waiting = true;
                 return false;
@@ -15652,8 +15675,11 @@ private:
         // [restore-slice] an install in flight breaks the premise: the loop does have work running - the install
         // is filling its spans - and the wait ends when it claims and the reservation goes. Failing the waiter
         // here would be the fix's own way of killing a seat that was only waiting out a sub-second install
+        // [anti-churn] a pass that moved a victim out ends with nothing admitted by design: the freed cells are the
+        // next pass's, so its empty batch is not a stuck pool
         if (batch.size() == 0 && !(prompt_cache != nullptr && params_base.restore_install_slice_ms > 0 &&
-                                   prompt_cache->install_in_flight()) && !seq_moves_in_flight()) {
+                                   prompt_cache->install_in_flight()) && !seq_moves_in_flight() &&
+                !anti_churn_pass_closed()) {
             batch.slot_batched = nullptr; // set when the generating slots were collected, before admission refused them
 
             server_slot * stuck = nullptr;
