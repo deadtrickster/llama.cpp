@@ -10409,7 +10409,10 @@ private:
                 // it replaces, and a record whose room comes back later than that prefill is not worth the turn's
                 // TTFT. The flat cap stays the ceiling above the price
                 int64_t cap_ms = params_base.pool_restore_wait_ms;
-                if (restore_priced_exit()) {
+                if (restore_priced_exit() && task.arena_wait_started_ms != 0) {
+                    // priced once, when the wait was armed: a relaunch on a write or arena event looks nothing up
+                    cap_ms = task.arena_wait_cap_ms;
+                } else if (restore_priced_exit()) {
                     const double tps = metrics.prompt.time > 0
                         ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                         : 0.0;
@@ -10429,6 +10432,7 @@ private:
                 }
                 if (task.arena_wait_started_ms == 0) {
                     task.arena_wait_started_ms = now;
+                    task.arena_wait_cap_ms     = cap_ms;
                     n_restore_arena_waits++;
                     SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
                             "to %lld ms\n", (long long) cap_ms);
