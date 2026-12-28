@@ -3058,6 +3058,10 @@ private:
     int64_t  pass_wait_relaunch_us = 0;
     // [wait-event] a release drain finished or gave up: the launches waiting on their write ask again
     uint64_t n_release_wake = 0;
+    // [io-wait] prompt cache lookups LLAMA_SERVER_IO_WAIT_SKIP made in one loop iteration, and their time
+    size_t   pass_io_lookups   = 0;
+    int64_t  pass_io_lookup_us = 0;
+    uint64_t n_io_probes       = 0;   // of them, the lookups of the read started when a task is seen
 
     // [pool-drop] the "not now" answers of a full pool, for the [mem] line
     uint64_t n_pool_move_refused = 0;   // a move out of the pool (disk, then copy) was refused
@@ -10340,7 +10344,10 @@ private:
             if (!prompt_cache) {
                 return false;
             }
+            const int64_t t0 = ggml_time_us();
             const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
+            pass_io_lookups++;
+            pass_io_lookup_us += ggml_time_us() - t0;
             return cur != nullptr && cur->spilled() && !cur->resident;
         };
         if (!resuming) {
@@ -12388,9 +12395,10 @@ private:
 
     // [io-wait] the read a launch would need for its record, started before a seat is handed to it: it holds no
     // seat and no cells while the bytes are on the mover. One read per record - submit_fetch_key reuses a live one
-    void io_prefetch(server_task & task) {
+    // Returns whether it looked the record up
+    bool io_prefetch(server_task & task) {
         if (!prompt_cache || task.type != SERVER_TASK_TYPE_COMPLETION || task.tokens.empty() || task.fetch_key != 0) {
-            return;
+            return false;
         }
         const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
         if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
@@ -12398,6 +12406,7 @@ private:
             task.fetch_key = prompt_cache->submit_fetch_key(*st);
             prompt_cache->watch_next.reset();
         }
+        return true;
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -12483,12 +12492,17 @@ private:
                     } wait_relaunch_probe(this, was_waiting ? ggml_time_us() : 0);
 
                     // [io-wait] the read a record on disk needs starts when the task is seen, not when it is handed a
-                    // seat: the launch may wait for cells, for a write or for the seat, and the read holds no seat and
-                    // no cells meanwhile (SGLang issues its prefetch at queue entry, not at the head)
-                    if (io_wait_skip() &&
+                    // seat (SGLang prefetches at queue entry). First sight only: every defer_task() repeats the lookup,
+                    // so a relaunch needs none
+                    if (io_wait_skip() && task.defer_seq < 0 &&
                             (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
                             task.params.cache_prompt) {
-                        io_prefetch(task);
+                        const int64_t t0 = ggml_time_us();
+                        if (io_prefetch(task)) {
+                            n_io_probes++;
+                            pass_io_lookups++;
+                            pass_io_lookup_us += ggml_time_us() - t0;
+                        }
                     }
 
                     // [backfill] a launch waiting for pool cells holds a reservation. A later arrival of no better class
@@ -14824,6 +14838,16 @@ private:
                 // cleared at the end of the pass: the relaunches are made by process_new_tasks(), before the next one
                 self->pass_wait_relaunched  = 0;
                 self->pass_wait_relaunch_us = 0;
+                // [io-wait] the same, for the lookups LLAMA_SERVER_IO_WAIT_SKIP adds: counted from the tasks processed
+                // before this pass through its end, then cleared
+                if (wait_pass_profile) {
+                    SRV_DBG("%s", string_format("__TEST_TAG_IO_PASS__ pass %llu deferred %zu io_lookups %zu io_lookup_us %lld probes %llu\n",
+                            (unsigned long long) self->loop_pass, self->queue_tasks.n_deferred(),
+                            self->pass_io_lookups, (long long) self->pass_io_lookup_us,
+                            (unsigned long long) self->n_io_probes).c_str());
+                }
+                self->pass_io_lookups   = 0;
+                self->pass_io_lookup_us = 0;
             }
         } busy_guard(metrics, this, ggml_time_us());
 
