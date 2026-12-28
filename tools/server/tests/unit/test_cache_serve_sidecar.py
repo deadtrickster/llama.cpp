@@ -142,7 +142,7 @@ class Sidecar:
             args += ["--dir", d]
         return args + ["--listen", f"127.0.0.1:{port}"] + self.extra
 
-    def start(self, timeout_s: float = 20.0, port_attempts: int = 5) -> "Sidecar":
+    def start(self, timeout_s: float = 20.0, port_attempts: int = 20) -> "Sidecar":
         # a port that turns out to be taken is not this process's problem: take another one, as the test harness
         # does for a server
         for attempt in range(port_attempts):
@@ -208,7 +208,7 @@ class ServerServe:
         self.base = ""
         self.sp = None
 
-    def start(self, timeout_s: float = 60.0, port_attempts: int = 5) -> "ServerServe":
+    def start(self, timeout_s: float = 60.0, port_attempts: int = 20) -> "ServerServe":
         for attempt in range(port_attempts):
             self.port = claim_port()
             self.base = f"http://127.0.0.1:{self.port}"
