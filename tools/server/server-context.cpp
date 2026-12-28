@@ -7723,8 +7723,8 @@ private:
     }
 
     // [park] a prefill that may be parked: its prompt is in the KV (a fresh launch holds none, and parking it
-    // would free nothing) and its state is one the prompt loop sits in. Never the asker under --pool-admit
-    // wait: its own cells are what it is asking for
+    // would free nothing) and its state is one the prompt loop sits in. The asker only where pool_asker_may_go()
+    // says so: its own cells are what it is asking for
     bool pool_parkable(const server_slot & slot, const server_slot * keep, const server_slot * asker) const {
         if (&slot == keep || !slot.is_processing() || !slot.task || !slot.bound() || slot.prompt.n_tokens() <= 0) {
             return false;
@@ -7740,10 +7740,25 @@ private:
         if (slot.task->is_parent() || slot.task->is_child()) {
             return false;
         }
-        if (params_base.pool_admit_policy == 0 && &slot == asker) {
+        if (&slot == asker && !pool_asker_may_go(asker)) {
             return false;
         }
         return true;
+    }
+
+    // [pool-admit] may the asker be moved for room? Never under `wait`: it waits for the runners. Under `quantum`
+    // the largest goes, the asker included, but only while another slot runs: alone, its move frees cells nobody
+    // uses and it resumes into the same wall, moved again on every resume
+    bool pool_asker_may_go(const server_slot * asker) const {
+        if (asker == nullptr || params_base.pool_admit_policy == 0) {
+            return false;
+        }
+        for (const auto & s : slots) {
+            if (&s != asker && s.is_processing()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // [scheduler] make `n_more` cells free for `keep` before a batch is built: grow, then move the cheapest
@@ -7798,15 +7813,16 @@ private:
             }
         }
 
-        // [pool-admit] the rungs that move a computing slot. `quantum` keeps the order it always had: any running
-        // generation, the asker included, largest first, then a parked prefill. `wait` takes no runner for another
-        // job's room at all - it parks a prefill, and only then moves the asker itself, which cannot help but is
-        // the alternative to an empty batch.
-        const bool wait_policy = params_base.pool_admit_policy == 0;
+        // [pool-admit] the rungs that move a computing slot. `quantum`: any running generation, largest first, then
+        // a parked prefill; the asker among them only beside another runner (pool_asker_may_go). `wait` takes no
+        // runner for another job's room and never the asker - it parks a prefill, and only then moves a
+        // generation the pool already stalled, which is not running either.
+        const bool wait_policy  = params_base.pool_admit_policy == 0;
+        const bool asker_may_go = pool_asker_may_go(asker);
 
-        // `others`: any generation but the asker, whatever the policy says - the protected asker's drop rung.
-        // `movable`: only a victim whose move may succeed now (none refused since the last change)
-        const auto pick_running = [&](bool self, bool others, bool movable) -> server_slot * {
+        // `stalled`: only a generation refused cells itself. `others`: any generation but the asker, whatever the
+        // policy says - the protected asker's drop rung. `movable`: only a victim whose move may succeed now
+        const auto pick_running = [&](bool stalled, bool others, bool movable) -> server_slot * {
             if (no_suspend) {
                 return nullptr;
             }
@@ -7822,7 +7838,8 @@ private:
                     if (&slot == asker || &slot == keep || slot.prompt.tokens.has_media()) {
                         continue;
                     }
-                } else if (self ? (&slot != asker) : (&slot == keep || !pool_may_take_runner(slot, asker))) {
+                } else if (&slot == keep || (&slot == asker && !asker_may_go) ||
+                           (stalled ? !slot.pool_waiting : !pool_may_take_runner(slot, asker))) {
                     continue;
                 }
                 if (movable && !pool_changed_since(slot.seq->move_mark)) {
@@ -7856,14 +7873,14 @@ private:
 
         // the moves, in the order the policy has always taken them; a victim that cannot leave keeps its seat. The
         // protected asker drops a victim other than itself whose move was refused
-        server_slot * victim  = wait_policy ? nullptr : pick_running(/*self*/ false, /*others*/ false, /*movable*/ true);
+        server_slot * victim  = wait_policy ? nullptr : pick_running(/*stalled*/ false, /*others*/ false, /*movable*/ true);
         bool          parking = false;
         if (!victim) {
             victim  = pick_prefill(/*movable*/ true);
             parking = victim != nullptr;
         }
         if (!victim) {
-            victim = pick_running(/*self*/ true, /*others*/ false, /*movable*/ true);
+            victim = pick_running(/*stalled*/ true, /*others*/ false, /*movable*/ true);
         }
         if (victim && pool_move_victim(*victim, parking, n_more, why, may_drop && victim != asker)) {
             return true;
@@ -7878,7 +7895,7 @@ private:
         victim  = pick_prefill(/*movable*/ false);
         parking = victim != nullptr;
         if (!victim) {
-            victim = pick_running(/*self*/ false, /*others*/ true, /*movable*/ false);
+            victim = pick_running(/*stalled*/ false, /*others*/ true, /*movable*/ false);
         }
         if (victim) {
             return pool_move_victim(*victim, parking, n_more, why, /*may_drop*/ true);
@@ -8079,8 +8096,8 @@ private:
                 slot.pool_waiting = false;
                 return true;
             }
-            // the victim is chosen by cost alone (POOL-SCHEDULER.md: the largest C_j), the asking slot included:
-            // a deep generation asking for its next cell beside a shallow one is the one to move out
+            // the victim is chosen by cost (POOL-SCHEDULER.md: the largest C_j), the asking slot included only
+            // under `quantum` beside another runner (pool_asker_may_go): moved alone, it resumes into the same wall
             if (!pool_make_room(need - free, nullptr, why, &slot)) {
                 // once per wait, not per tick: a slot refused every tick beside a running decode is normal,
                 // and the line per tick was measured at 49 GB of log in one test (2026-09-18)
