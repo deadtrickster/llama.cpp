@@ -1648,7 +1648,8 @@ struct server_prompt_cache {
     std::unique_ptr<cache_pack_store::stream> take_row_prefetch(const server_prompt_cache_state & st);
     void prune_row_prefetches();
     std::atomic<uint64_t> n_peer_waits{0};
-    std::atomic<uint64_t> n_ladder_salvaged{0};   // [ladder] restores cut to rung 4 at a missing group
+    std::atomic<uint64_t> n_ladder_salvaged{0};
+    std::atomic<uint64_t> n_groups_installed{0};   // [stall] row groups installed, progress for /health   // [ladder] restores cut to rung 4 at a missing group
 
     //
     // [restore-priced-exit] the wait a restore is given is priced: the prefill it replaces, not a flat cap.

@@ -62,6 +62,7 @@
 #include <random>
 #include <regex>
 #include <utility>
+#include <tuple>
 #include <fstream>
 
 // fix problem with std::min and std::max
@@ -594,6 +595,15 @@ static server_stall server_stall_now() {
 
     // slow is healthy; owing work and making none is not, whether the work waits or sits on a seat
     st.stalled = health_stall_ms() > 0 && t > 0 && st.n_waiting + st.n_running > 0 && st.age_ms >= health_stall_ms();
+    // [stall] work waiting while no seat computes is not slow, it is stuck: the shorter bound applies (lu3 21:34, 47 s
+    // with 0 seats busy and 9-11 waiting stayed under the 60 s bound)
+    static const int64_t idle_stall_ms = [] {
+        const char * e = std::getenv("LLAMA_SERVER_HEALTH_IDLE_STALL_MS");
+        return e != nullptr ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 10000;
+    }();
+    if (!st.stalled && idle_stall_ms > 0 && t > 0 && st.n_running == 0 && st.n_waiting > 0 && st.age_ms >= idle_stall_ms) {
+        st.stalled = true;
+    }
     return st;
 }
 
@@ -1055,6 +1065,9 @@ struct server_sequence {
     // [pool-drop] its cells were dropped for a re-prefill: the resume installs nothing. A generation decodes
     // `recompute` again and continues; a prefill starts over. `n_cells_owed` is what it holds once back
     bool         dropped      = false;
+    // [stall] when a launch last found this resident sequence's save refused ("not now"): another conversation does
+    // not take it over for a while, it takes a free id instead of waiting on a write it does not need
+    int64_t      t_save_refused_ms = 0;
     llama_tokens recompute;
     size_t       n_cells_owed = 0;
 
@@ -3068,6 +3081,7 @@ private:
     uint64_t n_pool_move_waited  = 0;   // a move not tried again: nothing changed since its refusal
     uint64_t n_pool_kept         = 0;   // a victim that could not leave kept its seat
     uint64_t n_pool_drop_prefill = 0;   // dropped for a re-prefill
+    uint64_t n_pool_drop_relaunched = 0;   // [ladder] dropped prefills launched again through the cache
     uint64_t n_pool_drop_gen     = 0;   // dropped for a recompute
     uint64_t n_pool_no_id        = 0;   // a launch found no sequence id
     uint64_t no_id_release_seen  = 0;
@@ -8654,10 +8668,23 @@ private:
             return pick;
         };
 
+        // [ladder] the prefill whose re-entry costs least: the smallest one that frees what is asked, and never one
+        // that has just paid for a restore while another will do. Before, the largest was taken: lu3 21:24 parked a
+        // 162087-token prefill that had restored for 25 s, for 2 cells
         const auto pick_prefill = [&](bool movable) -> server_slot * {
             if (no_park) {
                 return nullptr;
             }
+            const int64_t now_us = ggml_time_us();
+            const auto fresh_restore = [&](const server_slot & slot) {
+                return slot.tr_restored > 0 && now_us - slot.t_seated_us < 60ll * 1000 * 1000;
+            };
+            const auto rank = [&](const server_slot & slot) {
+                // lower is better: enough cells first, then not a fresh restore, then the fewest tokens
+                const bool enough = (size_t) slot.prompt.n_tokens() >= n_more;
+                return std::make_tuple(enough ? 0 : 1, fresh_restore(slot) ? 1 : 0,
+                                       enough ? slot.prompt.n_tokens() : -slot.prompt.n_tokens());
+            };
             server_slot * pick = nullptr;
             for (auto & slot : slots) {
                 if (!pool_parkable(slot, keep, asker) || (!movable && &slot == asker)) {
@@ -8666,7 +8693,7 @@ private:
                 if (movable && !pool_changed_since(slot.seq->move_mark)) {
                     continue;
                 }
-                if (!pick || slot.prompt.n_tokens() > pick->prompt.n_tokens()) {
+                if (!pick || rank(slot) < rank(*pick)) {
                     pick = &slot;
                 }
             }
@@ -9994,6 +10021,13 @@ private:
 
                 // fraction of the Longest Common Prefix length with respect to the input prompt length
                 const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+
+                // [stall] its save was refused a moment ago and this conversation would discard part of it: taking it
+                // means waiting on that write, while a free id costs only the shared prefix (lu3 21:34: 47 s of
+                // newcomers re-seating one 163240-token resident, 0 seats busy, 365k cells free)
+                if (s.t_save_refused_ms > 0 && ggml_time_ms() - s.t_save_refused_ms < 30000 && lcp_len < tokens.size()) {
+                    continue;
+                }
                 const float f_sim_cur = float(lcp_len) / task.tokens.size();
 
                 SRV_TRC(" - sequence %d: checking sim = %.3f (%zu/%zu) > %.3f\n", s.seq_id, f_sim_cur, lcp_len, task.tokens.size(), params_base.slot_prompt_similarity);
@@ -10457,7 +10491,11 @@ private:
                 // the cells go to this task only once the conversation that holds them is kept somewhere. A save the
                 // tier cannot take now (arena, permit, a record over the stage cap) is "not now": the task waits for
                 // its seat while the sequence is written in pieces, and nothing is dropped
-                if (!slot.prompt_save(*prompt_cache, /*must_save*/ true) && !prompt_cache->contains(slot.prompt) &&
+                const bool saved = slot.prompt_save(*prompt_cache, /*must_save*/ true);
+                if (!saved && slot.seq != nullptr && !prompt_cache->contains(slot.prompt)) {
+                    slot.seq->t_save_refused_ms = ggml_time_ms();
+                }
+                if (!saved && !prompt_cache->contains(slot.prompt) &&
                         !prompt_cache->keep_refused_save && slot.seq != nullptr && !slot.seq->release_free &&
                         seq_drain_possible(*slot.seq)) {
                     server_sequence & owed = *slot.seq;
@@ -14974,6 +15012,7 @@ private:
             // restore. A job whose seat or task went away ends here, and a job that ended wakes the task waiting for
             // it - the queue answers that key as "not before the install is over"
             if (prompt_cache->install_in_flight()) {
+                const uint64_t groups0 = prompt_cache->n_groups_installed.load();
                 prompt_cache->install_slices(prompt_cache->install_slice_us,
                     [this](llama_seq_id sid) {
                         const server_sequence * sq = seq_by_id(sid);
@@ -14996,6 +15035,11 @@ private:
 
                         seq_mem.seq_rm(sid, -1, -1);
                     });
+
+                // [stall] an install that put groups in this pass is progress, with no seat computing
+                if (prompt_cache->n_groups_installed.load() != groups0) {
+                    progress_mark();
+                }
 
                 metrics.n_restore_dropped   = prompt_cache->install_dropped_total;
                 metrics.n_restore_cancelled = prompt_cache->install_cancelled_total;
@@ -15437,6 +15481,25 @@ private:
             const auto bf_head = params_base.kv_unified ? queue_tasks.cell_head() : server_queue::cell_head_info{};
             for (auto * sp : seq_mid_flight(/*resident_only*/ false)) {
                 server_sequence & s = *sp;
+
+                // [ladder] a prefill whose cells were dropped does not start again at token 0: it is launched again, and
+                // the launch asks the cache for the longest prefix it holds (rungs 0-4) like any arrival. Its record is
+                // where its rows still are; the drop only gave the cells back
+                if (s.dropped && s.in_prefill && s.task && prompt_cache != nullptr && !s.task->is_parent() &&
+                        !s.task->is_child()) {
+                    // the task leaves the sequence whole: it is still being served, so it is not released
+                    server_task again = std::move(const_cast<server_task &>(*s.task));
+                    s.task.reset();
+                    SRV_WRN("[ladder] task %d's prefill was dropped from the pool: it is launched again and restores the "
+                            "longest prefix the cache holds instead of starting at token 0\n", again.id);
+                    SRV_DBG("%s", "__TEST_TAG_DROP_RELAUNCH__\n");
+                    n_pool_drop_relaunched++;
+                    seq_erase(s, /*rm_cells*/ false);
+                    defer_task(std::move(again));
+                    queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+                    progressed = true;
+                    break; // the list changed: start over
+                }
 
                 // [move] its record is being written so its cells can go: seated now it would only be suspended again.
                 // Once the record landed the move completes here, so a staged sequence never waits for pressure that

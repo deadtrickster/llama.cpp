@@ -8669,6 +8669,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             }
 
             job.n_fetched++;
+            n_groups_installed.fetch_add(1, std::memory_order_relaxed);
             job.bytes += buf.size();
             job.next   = job.stream_base + i + 1;
 
@@ -8699,6 +8700,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     }
 
                     job.n_fetched++;
+                    n_groups_installed.fetch_add(1, std::memory_order_relaxed);
                     l2_add_dev(job.row_devs, dir);
 
                     if (const int64_t delay = l2_install_test_delay_us()) {
@@ -8749,6 +8751,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     }
 
                     job.n_fetched++;
+                    n_groups_installed.fetch_add(1, std::memory_order_relaxed);
                     job.bytes += buf.size();
 
                     job.bufs[job.next].release();
