@@ -251,7 +251,7 @@ server_queue::cell_head_info server_queue::cell_head() {
     cell_head_info h;
     for (const auto * q : { &queue_tasks_deferred, &queue_tasks }) {
         for (const auto & w : *q) {
-            if (w.restore_wait_deadline_ms == 0) {
+            if (w.restore_wait_deadline_ms == 0 || w.io_wait) {
                 continue;
             }
             const int lane = std::max(0, w.lane);

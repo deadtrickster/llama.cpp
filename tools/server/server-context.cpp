@@ -73,6 +73,17 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// [io-wait] LLAMA_SERVER_IO_WAIT_SKIP: a launch that waits on bytes moving (a read on the mover, or a write it owes
+// landing) is a queue state, not the head of the line. Only a memory refusal holds the reservation a head holds.
+// Off unless the deploy asks for it
+static bool io_wait_skip() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_SERVER_IO_WAIT_SKIP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // [hint] the harness's private hint, out of the completion body (docs/HARNESS-HINTS.md). Every field is
 // optional and anything this server does not recognise is ignored, so a request without one, or with a
 // newer shape, is served exactly as it was before the hint existed.
@@ -9568,6 +9579,18 @@ private:
             bool * seat_held = nullptr, bool resuming = false) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
+        // [io-wait] the flag states what THIS attempt waits on, so it is decided again every time the launch is asked
+        task.io_wait = false;
+
+        // [io-wait] the record this launch would restore is on a tier below RAM: its bytes have to be read before the
+        // cells it asks for can be of any use, whatever the pool does meanwhile
+        const auto record_not_in_ram = [&]() {
+            if (!prompt_cache) {
+                return false;
+            }
+            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
+            return cur != nullptr && cur->spilled() && !cur->resident;
+        };
         if (!resuming) {
             slot.tr_restored = 0;
             slot.tr_peer     = false;
@@ -9659,6 +9682,12 @@ private:
                         SLT_INF(slot, "sequence %d holds %d tokens that are not on disk yet: the task waits while they "
                                 "are written\n", owed.seq_id, slot.prompt.n_tokens());
                     }
+                    // [io-wait] what holds this launch is the seat's own sequence landing on disk, not cells. A cell wait
+                    // left standing as the head holds the line through it, and every later arrival is then held behind
+                    // a write it does not need (lu1 06:01: 20 min of the queue behind one restore)
+                    if (io_wait_skip()) {
+                        io_wait_note(task);
+                    }
                     return false;
                 }
             }
@@ -9696,6 +9725,12 @@ private:
                 }
                 if (!load_now && restore_wait_ms != 0) {
                     sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_CELLS, restore_wait_ms - ggml_time_ms());
+                    // [io-wait] the bytes are not in RAM, so what this launch waits for is a read and not cells. It
+                    // leaves the head and holds no reservation: the reservation predicts when cells come free, and a
+                    // launch could not use them before its read lands anyway. The read is already on the mover
+                    if (io_wait_skip() && record_not_in_ram()) {
+                        io_wait_note(task);
+                    }
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
                     // the bound passes, and restores or prefills then depending on whether the room came
@@ -9777,6 +9812,13 @@ private:
                     if (seat_held != nullptr) {
                         *seat_held = true;
                     }
+                }
+
+                // [io-wait] what holds this launch is the read on the mover (or the install taking the record in),
+                // not cells: left standing as the head, its reservation holds the later arrivals for cells it could
+                // not use before its bytes are here
+                if (io_wait_skip()) {
+                    io_wait_note(task);
                 }
 
                 return false;
@@ -11431,16 +11473,34 @@ private:
             // [mover] start this task's read now, not when a seat is next handed over: a deferred task whose
             // record is on disk reads while it waits, and two of them read in parallel instead of one per seat
             // release. load() finds the fetch already there when the task is finally launched
-            if (task.type == SERVER_TASK_TYPE_COMPLETION && !task.tokens.empty() && task.fetch_key == 0) {
-                const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
-                if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
-                    prompt_cache->watch_next = task.watch;
-                    task.fetch_key = prompt_cache->submit_fetch_key(*st);
-                    prompt_cache->watch_next.reset();
-                }
-            }
+            io_prefetch(task);
         }
         queue_tasks.defer(std::move(task));
+    }
+
+    // [io-wait] LLAMA_SERVER_IO_WAIT_SKIP: this launch waits on bytes moving (a read on the mover, or a write landing),
+    // not on pool cells. The bound stays armed as the wait's retry schedule, but the launch holds no reservation:
+    // cell_head() reads io_wait as "not the head", so the arrivals behind it are no longer held for cells it could
+    // not use until its bytes are here
+    void io_wait_note(server_task & task) {
+        task.io_wait = true;
+        if (task.restore_wait_deadline_ms != 0) {
+            SRV_DBG("%s", "__TEST_TAG_IO_WAIT_SKIP__\n");
+        }
+    }
+
+    // [io-wait] the read a launch would need for its record, started before a seat is handed to it: it holds no
+    // seat and no cells while the bytes are on the mover. One read per record - submit_fetch_key reuses a live one
+    void io_prefetch(server_task & task) {
+        if (!prompt_cache || task.type != SERVER_TASK_TYPE_COMPLETION || task.tokens.empty() || task.fetch_key != 0) {
+            return;
+        }
+        const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
+        if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
+            prompt_cache->watch_next = task.watch;
+            task.fetch_key = prompt_cache->submit_fetch_key(*st);
+            prompt_cache->watch_next.reset();
+        }
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -11499,6 +11559,15 @@ private:
                             seq_offloaded_aged()) {
                         defer_task(std::move(task));
                         break;
+                    }
+
+                    // [io-wait] the read a record on disk needs starts when the task is seen, not when it is handed a
+                    // seat: the launch may wait for cells, for a write or for the seat, and the read holds no seat and
+                    // no cells meanwhile (SGLang issues its prefetch at queue entry, not at the head)
+                    if (io_wait_skip() &&
+                            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                            task.params.cache_prompt) {
+                        io_prefetch(task);
                     }
 
                     // [backfill] a launch waiting for pool cells holds a reservation. A later arrival of no better class
@@ -11603,7 +11672,13 @@ private:
                         }
                         sched_explain_admit(task, SA_DEFER_FETCH, slot);
                         task.fetch_key = fetch_key;
+                        // [io-wait] a head that left the line for an I/O wait leaves nothing behind it: the arrivals
+                        // that were held for the head it no longer is ask again now
+                        const bool left_the_head = was_cell_waiter && task.io_wait;
                         defer_task(std::move(task));
+                        if (left_the_head) {
+                            queue_tasks.pop_all_deferred();
+                        }
                         break;
                     }
 
@@ -13827,6 +13902,11 @@ private:
             }
             for (size_t i = n_fetched; i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+            }
+            // [io-wait] a restore waiting for cells was not a candidate for that pop until its bound passed, and the
+            // read it was waiting for is the event it needed: its bytes are here, so it asks for the cells again now
+            if (io_wait_skip() && n_fetched > 0 && queue_tasks.has_restore_waits()) {
+                queue_tasks.pop_restore_waits();
             }
 
             // [restore-slice] a grouped install is owed the loop between its slices: one pass installs at most the
