@@ -9213,6 +9213,16 @@ private:
         return on;
     }
 
+    // [restore-priced-exit] passes of the loop a priced cell wait may go without its shortfall closing
+    static uint64_t restore_stall_passes() {
+        static const uint64_t n = []() -> uint64_t {
+            const char * v = std::getenv("LLAMA_SERVER_TEST_RESTORE_STALL_PASSES");   // test only
+            return v != nullptr && std::atoll(v) > 0 ? (uint64_t) std::atoll(v) : 4000;
+        }();
+
+        return n;
+    }
+
     // [pool-restore] a cached conversation coming back into `slot` for a prompt `tokens_new`: room for the entry
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
@@ -9336,7 +9346,7 @@ private:
                 // have run twenty times over
                 const bool    priced       = restore_priced_exit();
                 const size_t  short_now    = priced ? need_more() : 0;
-                const int64_t stall_limit  = 4000;   // passes of the loop without the shortfall closing
+                const int64_t stall_limit  = (int64_t) restore_stall_passes();
                 bool          stalled      = false;
                 if (priced && stall_passes != nullptr && stall_pass0 != nullptr) {
                     // a wait that closes nothing ages on the loop's own clock, so a wait that is not relaunched
@@ -9421,6 +9431,7 @@ private:
                             (long long) (wait_started_ms != nullptr && *wait_started_ms != 0
                                          ? now_ms - *wait_started_ms : 0), n_tokens);
                     SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__\n");
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_STALL_EXIT__\n");
                     *wait_deadline_ms = 0;
                     if (wait_started_ms != nullptr) {
                         *wait_started_ms = 0;
