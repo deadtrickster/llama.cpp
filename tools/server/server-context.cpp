@@ -610,6 +610,24 @@ static std::string server_stall_metrics(server_queue & queue_tasks) {
     int n_in = 0, n_wait = 0;
     size_t b_in = 0, b_wait = 0;
     server_http_admit_stats(n_in, b_in, n_wait, b_wait);
+    {
+        char buf[768];
+        snprintf(buf, sizeof(buf),
+                 "# HELP llamacpp:http_admitted Requests past the HTTP admission gate whose work is not posted yet\n"
+                 "# TYPE llamacpp:http_admitted gauge\n"
+                 "llamacpp:http_admitted %d\n"
+                 "# HELP llamacpp:http_admitted_bytes Their raw body bytes, counted against --http-admit-mib\n"
+                 "# TYPE llamacpp:http_admitted_bytes gauge\n"
+                 "llamacpp:http_admitted_bytes %zu\n"
+                 "# HELP llamacpp:http_gate_waiting Requests waiting at the HTTP admission gate\n"
+                 "# TYPE llamacpp:http_gate_waiting gauge\n"
+                 "llamacpp:http_gate_waiting %d\n"
+                 "# HELP llamacpp:http_gate_waiting_bytes Their raw body bytes\n"
+                 "# TYPE llamacpp:http_gate_waiting_bytes gauge\n"
+                 "llamacpp:http_gate_waiting_bytes %zu\n",
+                 n_in, b_in, n_wait, b_wait);
+        out += buf;
+    }
     if (const sched_observer * o = sched_observer_get(); o != nullptr) {
         out += o->metrics(ggml_time_ms());
     }
@@ -11032,6 +11050,7 @@ private:
         slot.t_seated_us = ggml_time_us();
 
         // [queue-pos] the wait ends here: the timings carry it, the histogram counts it, the stream says so
+        slot.stats.t_gate_us = slot.task->t_gate_us;
         if (slot.task->t_arrive_us > 0) {
             slot.stats.t_queued_us = slot.t_seated_us - slot.task->t_arrive_us;
             if (!slot.task->is_child()) {
@@ -20567,7 +20586,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             read_hint(data, task);
             read_priority(req.headers, data, task);
             read_queue_since(req.headers, task);
-            task.t_arrive_us = ggml_time_us();
+            task.t_arrive_us = req.t_arrive_us > 0 ? req.t_arrive_us : ggml_time_us();
+            task.t_gate_us   = req.t_gate_us;
             for (const auto & h : req.headers) {
                 std::string k = h.first;
                 std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
@@ -20614,6 +20634,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 SRV_WRN("[delta] the record for %s failed: %s\n", completion_id.c_str(), e.what());
             }
         }
+        // [admit] the record above was the last read of the raw body
+        req.posted();
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;

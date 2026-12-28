@@ -577,8 +577,9 @@ struct server_slot_stats {
     int64_t t_prompt_last = 0;
     int64_t t_gen_last    = 0;
 
-    // [queue-pos] from the request's arrival to its seat, a duration
+    // [queue-pos] from the request's arrival to its seat, a duration; t_gate_us is the part at the HTTP gate
     int64_t t_queued_us   = 0;
+    int64_t t_gate_us     = 0;
 
     // can only move one direction: start -> prompt -> gen
     void update_prompt_start() {
