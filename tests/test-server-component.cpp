@@ -333,6 +333,25 @@ static void test_prompt_cache_commit_allocs(testing & t) {
         t.assert_equal("no allocation", (uint64_t) 0, n);
     });
 
+    t.test("spilled, the seat held a longer prompt", [&](testing & t) {
+        server_prompt_cache cache(64, 0);
+
+        cache.states.emplace_back();
+        auto it = std::prev(cache.states.end());
+        it->prompt.tokens = conversation(2048, 3, 1);
+        it->spill_path    = "/nonexistent/l2p-commit.spill";
+        it->resident      = true;
+
+        server_prompt seat;
+        seat.tokens = conversation(65536, 5, 1);
+
+        const auto [n, b] = count([&] { cache.install_commit_entry(it, seat); });
+        t.log("spilled commit over a longer seat: " + std::to_string(n) + " allocations, " + std::to_string(b) + " bytes");
+
+        t.assert_true("the index holds at most twice its tokens", it->prompt.tokens.capacity() <= 2 * it->prompt.tokens.size());
+        t.assert_true("one exact copy of the tokens", n <= 2 && b < 4 * (it->prompt.tokens.size() + 64) * sizeof(llama_token));
+    });
+
     t.test("preamble", [&](testing & t) {
         server_prompt_cache cache(64, 0);
 

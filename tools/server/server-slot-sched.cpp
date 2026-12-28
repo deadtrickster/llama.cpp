@@ -8082,8 +8082,13 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         // takes the entry's prompt whole and the index is written into the buffers of the prompt the seat held
         std::swap(prompt, it->prompt);
 
+        // the index lives as long as the file: a buffer more than twice its tokens is given back for an exact one
         server_prompt & stub = it->prompt;
-        stub.tokens.assign(prompt.tokens);
+        if (stub.tokens.capacity() <= 2 * prompt.tokens.size()) {
+            stub.tokens.assign(prompt.tokens);
+        } else {
+            stub.tokens = prompt.tokens.clone();
+        }
         stub.checkpoints.clear();
         stub.lora.clear();
         stub.pinned_n_tokens.clear();
