@@ -8739,6 +8739,12 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                 if (job.n_limit > 0) {
                     job.rows->cancel();
                     if (!install_salvage_commit(job)) {
+                        // the group went missing after the record was read for its tip: the checkpoint below the
+                        // cut is in the record, and a restore asked again reads it
+                        const llama_pos cut = job.it->groups[std::min(job.n_limit, job.it->groups.size() - 1)].key.pos_lo;
+                        job.ladder_retry = job.it->spilled() && std::any_of(job.it->spilled_checkpoints.begin(),
+                            job.it->spilled_checkpoints.end(),
+                            [&](const common_prompt_checkpoint & c) { return c.n_tokens > 0 && c.n_tokens <= cut; });
                         rollback("the prefix before a missing row group has no state to resume from");
                     }
                     return true;
@@ -10053,7 +10059,8 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
             const bool any = std::any_of(it->prompt.checkpoints.begin(), it->prompt.checkpoints.end(),
                 [&](const std::shared_ptr<const common_prompt_checkpoint> & c) {
                     return c && c->n_tokens > 0 && c->n_tokens <= miss.key.pos_lo && !c->data_tgt.empty();
-                });
+                }) || std::any_of(it->spilled_checkpoints.begin(), it->spilled_checkpoints.end(),
+                [&](const common_prompt_checkpoint & c) { return c.n_tokens > 0 && c.n_tokens <= miss.key.pos_lo; });
             if (!any) {
                 SRV_WRN(" - L2: [ladder] row group %s is missing and the record holds no checkpoint at or below it - "
                         "rung 5, the prompt is processed in full\n", miss.key.to_string().c_str());
