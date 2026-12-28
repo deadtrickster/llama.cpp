@@ -28,10 +28,7 @@ def _punch_all(path: str):
         os.close(fd)
 
 
-def test_a_group_punched_on_one_peer_is_read_from_the_other(tmp_path):
-    """A writes conversation X. C restores X from A and writes it through (its own copy of the same bytes), then
-    its record goes and its packs are punched. B, with peers [A, C], restores A's record of X: whole, from A's
-    copy, no prefill of the restored part."""
+def _copies_case(tmp_path, punch_owner: bool):
     a_dir = str(tmp_path / "a")
     c_dir = str(tmp_path / "c")
 
@@ -58,10 +55,11 @@ def test_a_group_punched_on_one_peer_is_read_from_the_other(tmp_path):
         c_packs = sorted(glob.glob(os.path.join(c_dir, "pkp-*.pack")))
         assert c_packs and any(os.path.getsize(p) > 0 for p in c_packs), "precondition: C wrote no copy of the rows"
 
-        # C's record goes (its disk budget took it) and its packs are punched; its journals still name the groups
+        # C's record goes (its disk budget took it); its journals still name the groups. Then one box's packs
+        # are punched: C's (tonight: lu3 punched, lu1 held the bytes) or the owner's own
         for r in records(c_dir):
             os.unlink(r)
-        for p in c_packs:
+        for p in (sorted(glob.glob(os.path.join(a_dir, "pkp-*.pack"))) if punch_owner else c_packs):
             _punch_all(p)
 
         side_c = Sidecar([c_dir], str(tmp_path / "side-c.log")).start()
@@ -86,3 +84,18 @@ def test_a_group_punched_on_one_peer_is_read_from_the_other(tmp_path):
     assert "rung 4" not in text, "the restore was cut at a group A still holds:\n" + l2[-3000:]
     assert got["timings"]["cache_n"] > 0, f"B restored nothing: {got['timings']}\n" + l2[-3000:]
     assert got["content"] == ref["content"]
+    return text
+
+
+def test_a_group_punched_on_one_peer_is_read_from_the_other(tmp_path):
+    """A writes conversation X. C restores X from A and writes it through (its own copy of the same bytes), then
+    its record goes and its packs are punched. B, with peers [A, C], restores A's record of X: whole, from A's
+    copy, no prefill of the restored part."""
+    _copies_case(tmp_path, punch_owner=False)
+
+
+def test_a_group_the_owner_punched_is_read_from_another_peers_copy(tmp_path):
+    """The same, with the owner's packs punched and C's copy intact: the read of A's copy is answered 410 and the
+    stream takes C's copy of the same group before the window counts as missing."""
+    text = _copies_case(tmp_path, punch_owner=True)
+    assert "read from another copy" in text, "the restore did not take the other peer's copy"
