@@ -1533,6 +1533,7 @@ struct server_slot {
 
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
+    mutable int64_t t_pp_print_last = 0; // print_timings_pp(): its own 3 s cadence
     int32_t n_gen_last = 0;
 
     // [preempt] n_gen at which the --slot-quantum trigger next considers
@@ -2330,6 +2331,14 @@ struct server_slot {
         if (t_prompt_total < 3000.0) {
             return;
         }
+
+        // once per 3 s: the call runs every loop pass, and a prefill waiting for cells sits through a pass per
+        // install slice (lu3: 145 identical lines in 1.2 s)
+        const int64_t t_now = ggml_time_us();
+        if (t_now - t_pp_print_last < 3*1000*1000) {
+            return;
+        }
+        t_pp_print_last = t_now;
 
         const double n_prompt_second = stats.n_prompt_tps();
         const double f_progress = task->n_tokens() > 0 ? (double) prompt.n_tokens() / task->n_tokens() : 0.0;
