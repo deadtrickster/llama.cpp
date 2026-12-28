@@ -8244,6 +8244,20 @@ private:
         return false;
     }
 
+    // [restore-priced-exit] the cells a prefill for `keep` can have without parking or moving anybody: the free
+    // ones, its own seat's, and those of idle residents (no task, not mid-flight, not being installed)
+    size_t pool_cells_for_prefill(const server_slot & keep) const {
+        size_t n = pool_cells_free() + (keep.bound() ? (size_t) keep.prompt.n_tokens() : 0);
+        for (const auto & s : seqs) {
+            if (s.seq_id < 0 || s.offloaded() || s.slot == &keep || s.mid_flight() || seq_running(s) ||
+                    seq_installing(s)) {
+                continue;
+            }
+            n += seq_prompt(s).tokens.size();
+        }
+        return n;
+    }
+
     // [pool-restore] the prompt-cache restore side of the ladder, defect (b) of the 2026-09-07 incident: a cached
     // conversation about to be loaded into `slot` (prompt_load -> state_seq_set_data -> state_read_meta) needs
     // its cells BEFORE state_read_meta asks for them - it finds them all or fails, and the fallback is a full
@@ -9238,7 +9252,8 @@ private:
     // attempted as before
     bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
                                int64_t * wait_started_ms, size_t * stall_passes = nullptr,
-                               size_t * stall_need = nullptr, uint64_t * stall_pass0 = nullptr) {
+                               size_t * stall_need = nullptr, uint64_t * stall_pass0 = nullptr,
+                               bool * priced_out = nullptr) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -9296,6 +9311,12 @@ private:
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
             restore_need_seen = need;
             return need > have ? need - have : 0;
+        };
+
+        // [restore-priced-exit] the prefill a priced exit switches to can run now: its cells are free, or held by
+        // this seat or by idle residents, without parking or moving any generation
+        const auto prefill_runs_now = [&]() -> bool {
+            return tokens_new.size() <= pool_cells_for_prefill(slot);
         };
 
         // [restore-wait] a static pool smaller than what the admission asks for never admits it: waiting is a hang
@@ -9407,6 +9428,10 @@ private:
                             if (wait_started_ms != nullptr) {
                                 *wait_started_ms = now_ms;
                             }
+                            // a wait armed already stalled is not held past its bound: the backstop is unchanged
+                            if (priced_out != nullptr) {
+                                *priced_out = stalled;
+                            }
                             // a fresh wait counts its stall from now
                             if (stall_pass0 != nullptr) {
                                 *stall_pass0 = std::max<uint64_t>(loop_pass, 1);
@@ -9445,9 +9470,24 @@ private:
                     if (wait_started_ms != nullptr) {
                         *wait_started_ms = 0;
                     }
-                } else if (now_ms < *wait_deadline_ms) {
+                } else if (now_ms < *wait_deadline_ms && !(priced && priced_out != nullptr && *priced_out &&
+                                                          prefill_runs_now())) {
                     SRV_DBG("[pool] restore still waiting for pool cells, %lld ms left\n",
                             (long long) (*wait_deadline_ms - now_ms));
+                    return false;
+                } else if (priced && priced_out != nullptr && !*priced_out && wait_started_ms != nullptr &&
+                           *wait_started_ms != 0 && *wait_deadline_ms < *wait_started_ms + cap_ms &&
+                           !prefill_runs_now()) {
+                    // [restore-priced-exit] the price passed, but the prefill it would switch to needs the same
+                    // cells and cannot have them without parking or moving a generation: it would only be parked
+                    // and restored again. The wait goes on to the cap; freed cells ask again
+                    *priced_out       = true;
+                    *wait_deadline_ms = *wait_started_ms + cap_ms;
+                    SRV_WRN("[pool] restore wait passed its price after %lld ms, but a prefill of %zu tokens has no "
+                            "room either (%zu cells for it): the wait goes on, up to %lld ms more\n",
+                            (long long) (now_ms - *wait_started_ms), tokens_new.size(), pool_cells_for_prefill(slot),
+                            (long long) (*wait_deadline_ms - now_ms));
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_PRICED_HELD__\n");
                     return false;
                 } else {
                     // the bound passed: the wait is over and the prefill starts now
@@ -10342,7 +10382,8 @@ private:
                 restore_asker_id  = task.id;
                 restore_asker_arrival = task.arrival_key();
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
-                        &task.restore_wait_stall_passes, &task.restore_wait_stall_need, &task.restore_wait_stall_pass0);
+                        &task.restore_wait_stall_passes, &task.restore_wait_stall_need, &task.restore_wait_stall_pass0,
+                        &task.restore_wait_priced_out);
                 restore_asker_id  = -1;
                 task.restore_wait_deadline_ms = restore_wait_ms;
                 task.restore_wait_started_ms  = restore_wait_started_ms;

@@ -333,3 +333,121 @@ def test_a_priced_cell_wait_no_event_touches_ends_at_its_stall_bound(tmp_path):
     waited = [int(x) for x in STALL.findall(text)]
     assert waited and waited[0] < bound_ms / 2, f"B waited {waited} ms against a {bound_ms} ms price"
     assert b["content"] == ref["content"], f"{b['content']!r} vs {ref['content']!r}"
+
+
+# [restore-priced-exit] A priced exit from a cell wait switches to a prefill that needs the same cells. In a full
+# static pool that prefill cannot run without parking or moving a generation: it was parked, written to disk and
+# restored again, every one of it inside the decoding seat's steps. The exit now fires only when the prefill can run
+# on free cells, its own seat's or idle residents'; else the wait goes on to its cap. Here one seat decodes while N
+# conversations whose records do not fit come back: no priced exit may cause a park, a move or a restore, and the
+# decoding seat's mean step stays where it is with the flag off.
+N_HELD = 8
+
+
+def _held_arm(tmp_path, cache: str, texts: list, flag: bool) -> tuple:
+    import json as _json
+    import statistics
+    import threading
+    import requests
+
+    log = str(tmp_path / f"held-{int(flag)}.log")
+    sp = ServerPreset.tinyllama2()
+    sp.n_slots = 2
+    sp.n_ctx = POOL
+    sp.n_batch = 256
+    sp.kv_unified = True
+    sp.kv_unified_per_slot = 2048
+    sp.n_predict = None
+    sp.temperature = 0.0
+    sp.seed = 42
+    sp.cache_ram = 0
+    sp.cache_tier_disk_mib = 1024
+    sp.cache_group_tokens = GROUP_TOKENS
+    sp.cache_record_shape = "grouped"
+    sp.pool_admit = "wait"
+    sp.pool_static = True
+    sp.pool_restore_wait_ms = PRICED_CAP_MS
+    sp.spec_type = "none"
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.slot_save_path = cache
+    sp.extra_args = ["--cache-tier-tip-records"]
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    if flag:
+        sp.env["LLAMA_SERVER_RESTORE_PRICED_EXIT"] = "1"
+    sp.log_path = log
+    sp.start()
+    try:
+        _gen(sp, _prompt_of(sp, OTHER, 200), 4, cache_prompt=False)
+        a_text = _prompt_of(sp, OTHER, 1200)
+
+        def waiter(t):
+            try:
+                _gen(sp, t + " And then? ", 4)
+            except Exception:
+                pass
+
+        stamps = []
+        r = requests.post(sp.make_url("/completion"), json={
+            "prompt": a_text, "n_predict": 840, "temperature": 0.0, "seed": 42, "top_k": 1, "cache_prompt": False,
+            "ignore_eos": True, "stream": True}, stream=True, timeout=600)
+        for line in r.iter_lines():
+            if not line.startswith(b"data: "):
+                continue
+            d = _json.loads(line[6:])
+            stamps.append(time.perf_counter())
+            if len(stamps) == 100:
+                for t in texts:
+                    threading.Thread(target=waiter, args=(t,), daemon=True).start()
+            if d.get("stop"):
+                break
+        a_log = _log(log)
+    finally:
+        sp.stop()
+    dts = [stamps[i] - stamps[i - 1] for i in range(300, len(stamps))]
+    return statistics.mean(dts) * 1e6, a_log
+
+
+def test_a_priced_exit_waits_while_its_prefill_has_no_room(tmp_path):
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache, exist_ok=True)
+
+    sp = ServerPreset.tinyllama2()
+    sp.n_slots = 2
+    sp.n_ctx = POOL
+    sp.n_batch = 256
+    sp.kv_unified = True
+    sp.kv_unified_per_slot = 2048
+    sp.n_predict = None
+    sp.cache_ram = 0
+    sp.cache_tier_disk_mib = 1024
+    sp.cache_group_tokens = GROUP_TOKENS
+    sp.cache_record_shape = "grouped"
+    sp.spec_type = "none"
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.slot_save_path = cache
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    sp.log_path = str(tmp_path / "write.log")
+    sp.start()
+    try:
+        texts = [_prompt_of(sp, f"Chapter {i} of the long book, part {i * 7 + 3}. " + SENT, 1900)
+                 for i in range(N_HELD)]
+        for t in texts:
+            _gen(sp, t, 4)
+        time.sleep(1.0)
+    finally:
+        sp.stop()
+
+    off_us, _ = _held_arm(tmp_path, cache, texts, flag=False)
+    on_us, text = _held_arm(tmp_path, cache, texts, flag=True)
+
+    assert text.count("the restore waits") >= N_HELD, "precondition: the restores did not wait for cells"
+    assert "parking the largest prefill" not in text, "a prefill was parked for room"
+    assert "went to disk as record" not in text, "a sequence was moved to disk for room"
+    assert "restore wait timed out" not in text, "a priced exit fired with no room for its prefill"
+    assert text.count("restore wait passed its price") >= 1, (
+        "no priced wait was held: the case proves nothing\n" + "\n".join(
+            l for l in text.splitlines() if "restore" in l)[-3000:])
+    assert on_us <= off_us * 1.3 + 100, (
+        f"the decoding seat's mean step is {on_us:.0f} us with the flag on, {off_us:.0f} us with it off")

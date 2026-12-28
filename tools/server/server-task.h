@@ -350,6 +350,7 @@ struct server_task {
     uint64_t restore_wait_stall_pass0 = 0;    // [restore-priced-exit] pass the shortfall last shrank
     uint64_t restore_wait_stall_due   = 0;    // [restore-priced-exit] pass the stall bound falls due, 0 = none
     bool     restore_wait_stall_fired = false; // [restore-priced-exit] popped at its stall bound, not relaunched yet
+    bool     restore_wait_priced_out  = false; // [restore-priced-exit] price passed, held: its prefill had no room
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
