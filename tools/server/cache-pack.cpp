@@ -843,6 +843,14 @@ bool cache_pack_store::open(std::string & err) {
 
             replay(p, 0, (int) packs_.size(), /*quiet*/ false);
 
+            // [copies] a peer's punches are in its .holes: a reader over the network cannot see the hole itself
+            if (read_only_) {
+                const auto it_h = sizes.find(std::filesystem::path(holes_path(p.path)).filename().string());
+                if (it_h != sizes.end() && it_h->second > 0) {
+                    apply_holes(p, (int) packs_.size());
+                }
+            }
+
             packs_.push_back(std::move(p));
             // the packs found here are not added to appended_[d]: the placement figure is what this run wrote, so
             // a device added to an existing pool starts level with the others. Seeded from the packs' lifetimes,
@@ -1021,6 +1029,11 @@ size_t cache_pack_store::replay(pack & p, uint64_t from, int pack_index, bool qu
         if (it == index_.end()) {
             index_.emplace(id, e);
             n_added++;
+        } else if (read_only_) {
+            // [copies] in a peer's store the same id in another pack is another box's copy of the same bytes: the
+            // newest stays first, the others are kept to read when it fails. One copy hid the other before, and a
+            // punch on the box that was read cost a group the other box still had
+            add_copy_locked(it->second, e);
         } else {
             it->second = e;
         }
@@ -1096,6 +1109,11 @@ size_t cache_pack_store::refresh(std::string & err) {
 
             n_added += replay(p, 0, (int) packs_.size(), /*quiet*/ false);
 
+            const auto it_h = sizes.find(holes_path(p.path));
+            if (it_h != sizes.end() && it_h->second > 0) {
+                apply_holes(p, (int) packs_.size());
+            }
+
             packs_.push_back(std::move(p));
         }
     }
@@ -1117,6 +1135,12 @@ size_t cache_pack_store::refresh(std::string & err) {
         }
 
         p.file = it_file->second;
+
+        // [copies] punches the peer made since the last look
+        const auto it_h = sizes.find(holes_path(p.path));
+        if (it_h != sizes.end() && it_h->second > p.holes_pos) {
+            apply_holes(p, (int) i);
+        }
 
         if (it_j == sizes.end()) {
             continue;
@@ -1926,7 +1950,7 @@ bool cache_pack_store::locate_one(const cache_group_id & id, located_group & out
 }
 
 bool cache_pack_store::locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out,
-                             std::string & err) const {
+                             std::string & err, const std::string & owner) const {
     out.clear();
     out.reserve(ids.size());
 
@@ -1963,12 +1987,210 @@ bool cache_pack_store::locate(const std::vector<cache_group_id> & ids, std::vect
             return false;
         }
 
-        const pack & p = packs_[it->second.pack];
+        // [copies] every copy the index knows, the record's owner's first
+        struct cand {
+            int      pack;
+            uint64_t offset;
+            uint64_t size;
+        };
+        std::vector<cand> all;
+        all.push_back(cand{ it->second.pack, it->second.offset, it->second.size });
+        for (const auto & c : it->second.more) {
+            if (c.pack >= 0 && (size_t) c.pack < packs_.size()) {
+                all.push_back(cand{ c.pack, c.offset, c.size });
+            }
+        }
+        if (!owner.empty() && all.size() > 1) {
+            const std::string pre = owner.back() == '/' ? owner : owner + "/";
+            std::stable_partition(all.begin(), all.end(), [&](const cand & c) {
+                return packs_[c.pack].path.rfind(pre, 0) == 0;
+            });
+        }
 
-        out.push_back(located_group{ i, p.dir, p.path, it->second.offset, (size_t) it->second.size, key });
+        const pack & p = packs_[all[0].pack];
+
+        located_group l{ i, p.dir, p.path, all[0].offset, (size_t) all[0].size, key, {} };
+        for (size_t k = 1; k < all.size(); ++k) {
+            const pack & q = packs_[all[k].pack];
+            l.alts.push_back(located_group::copy_at{ q.dir, q.path, all[k].offset, (size_t) all[k].size });
+        }
+        out.push_back(std::move(l));
     }
 
     return true;
+}
+
+std::string cache_pack_store::holes_path(const std::string & pack_path) {
+    const std::string suf = ".pack";
+    if (pack_path.size() > suf.size() && pack_path.compare(pack_path.size() - suf.size(), suf.size(), suf) == 0) {
+        return pack_path.substr(0, pack_path.size() - suf.size()) + ".holes";
+    }
+    return pack_path + ".holes";
+}
+
+void cache_pack_store::add_copy_locked(entry & have, const entry & e) {
+    const auto same = [&](int pk, uint64_t off) { return pk == e.pack && off == e.offset; };
+
+    if (same(have.pack, have.offset)) {
+        return;
+    }
+    for (const auto & c : have.more) {
+        if (same(c.pack, c.offset)) {
+            return;
+        }
+    }
+
+    // the newest first, as before; the one it replaces is kept behind it
+    have.more.insert(have.more.begin(), entry::copy{ have.pack, have.offset, have.size });
+    if (have.more.size() > 3) {
+        have.more.pop_back();
+    }
+    have.pack   = e.pack;
+    have.offset = e.offset;
+    have.size   = e.size;
+    have.alias  = e.alias;
+}
+
+bool cache_pack_store::drop_copy_locked(std::map<cache_group_id, entry>::iterator it, int pi, uint64_t offset) {
+    entry & e = it->second;
+
+    if (e.pack == pi && e.offset == offset) {
+        if (e.more.empty()) {
+            return false;
+        }
+        e.pack   = e.more.front().pack;
+        e.offset = e.more.front().offset;
+        e.size   = e.more.front().size;
+        e.more.erase(e.more.begin());
+        return true;
+    }
+
+    e.more.erase(std::remove_if(e.more.begin(), e.more.end(), [&](const entry::copy & c) {
+        return c.pack == pi && c.offset == offset;
+    }), e.more.end());
+
+    return true;
+}
+
+bool cache_pack_store::drop_copy(const cache_group_id & id, const std::string & path, uint64_t offset) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const auto it = index_.find(own(id));
+    if (it == index_.end()) {
+        return false;
+    }
+
+    int pi = -1;
+    for (size_t k = 0; k < packs_.size(); ++k) {
+        if (packs_[k].path == path) {
+            pi = (int) k;
+            break;
+        }
+    }
+    if (pi < 0) {
+        return true;   // not a pack of this store: nothing of it to drop
+    }
+
+    if (!drop_copy_locked(it, pi, offset)) {
+        index_.erase(it);
+        drops_++;
+        return false;
+    }
+
+    return true;
+}
+
+size_t cache_pack_store::n_copies(const cache_group_id & id) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const auto it = index_.find(own(id));
+    return it == index_.end() ? 0 : 1 + it->second.more.size();
+}
+
+size_t cache_pack_store::apply_holes(pack & p, int pack_index) {
+    const auto fp = cache_vfs_istream(holes_path(p.path));
+    if (!fp || !*fp) {
+        return 0;
+    }
+    std::istream & f = *fp;
+
+    if (p.holes_pos > 0) {
+        f.seekg((std::streampos) p.holes_pos);
+        if (!f) {
+            return 0;
+        }
+    }
+
+    size_t n = 0;
+    record rec;
+
+    while (f.read(reinterpret_cast<char *>(&rec), sizeof(rec))) {
+        const uint64_t crc = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
+
+        if (rec.magic != REC_MAGIC || rec.type != TYPE_HOLE || rec.crc != crc ||
+                rec.model_hash != XXH64(p.key.data(), p.key.size(), 0)) {
+            break;   // a torn tail is the writer mid-append: the next look reads it whole
+        }
+        p.holes_pos += sizeof(rec);
+
+        cache_group_id id;
+        id.key     = cache_group_key { model_key_, rec.pos_lo, rec.n_window };
+        id.hash_hi = rec.hash_hi;
+        id.hash_lo = rec.hash_lo;
+
+        const auto it = index_.find(id);
+        if (it == index_.end()) {
+            continue;
+        }
+        if (!drop_copy_locked(it, pack_index, rec.offset)) {
+            index_.erase(it);
+            drops_++;
+        }
+        n++;
+    }
+
+    if (n > 0) {
+        LOG_INF("cache pack: %s: %zu punched group(s) from its .holes left the index\n", p.path.c_str(), n);
+    }
+
+    return n;
+}
+
+void cache_pack_store::note_holes(const pack & p,
+        const std::vector<std::pair<cache_group_id, std::pair<uint64_t, uint64_t>>> & punched) {
+    if (punched.empty() || cache_vfs_remote(p.path)) {
+        return;
+    }
+
+    std::vector<record> recs;
+    recs.reserve(punched.size());
+    for (const auto & [id, at] : punched) {
+        record rec{};
+        rec.magic      = REC_MAGIC;
+        rec.type       = TYPE_HOLE;
+        rec.pos_lo     = id.key.pos_lo;
+        rec.n_window   = id.key.n_window;
+        rec.model_hash = XXH64(p.key.data(), p.key.size(), 0);
+        rec.hash_hi    = id.hash_hi;
+        rec.hash_lo    = id.hash_lo;
+        rec.offset     = at.first;
+        rec.size       = at.second;
+        rec.crc        = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
+        recs.push_back(rec);
+    }
+
+    const std::string path = holes_path(p.path);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        LOG_WRN("cache pack: cannot open %s to record %zu punch(es)\n", path.c_str(), recs.size());
+        return;
+    }
+    const size_t want = recs.size() * sizeof(record);
+    const ssize_t got = ::write(fd, recs.data(), want);
+    if (got != (ssize_t) want) {
+        LOG_WRN("cache pack: %s: wrote %zd of %zu bytes of punch records\n", path.c_str(), got, want);
+    }
+    ::close(fd);
 }
 
 bool cache_pack_store::piece_reader::open(const cache_pack_store & store, const cache_group_id & id, std::string & err) {
@@ -2345,7 +2567,8 @@ size_t cache_pack_store::stream::drop_kept_locked(size_t except) {
 }
 
 bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring,
-                                     cache_buf_pool * pool, bool no_wait, size_t ring_bytes) {
+                                     cache_buf_pool * pool, bool no_wait, size_t ring_bytes,
+                                     const std::string & owner) {
     cancel();
 
     want_.clear();
@@ -2370,7 +2593,9 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     pool_    = pool != nullptr ? pool : store.buf_pool();
     no_wait_ = no_wait;
 
-    if (!store.locate(ids, want_, err_)) {
+    store_ = &store;
+
+    if (!store.locate(ids, want_, err_, owner)) {
         failed_ = true;
         return false;
     }
@@ -2674,6 +2899,55 @@ bool cache_pack_store::stream::read_turn(size_t turn, int fd, bool direct) {
             ok  = false;
             why = "group " + l.id.key.to_string()
                 + " does not hash to what the journal says - it is not this conversation's rows";
+        }
+    }
+
+    // [copies] the copy failed its read or its hash: the same bytes in another pack (another peer's) are read
+    // before the window counts as missing, and the failed copy leaves the index so the next read skips it
+    if (!ok && have && !l.alts.empty()) {
+        if (store_ != nullptr) {
+            store_->drop_copy(l.id, l.path, l.offset);
+        }
+        for (const auto & c : l.alts) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (stop_) {
+                    break;
+                }
+            }
+            bool        d2     = false;
+            const bool  remote = cache_vfs_remote(c.path);
+            const int   fd2    = remote ? -1 : l2_open_pack(c.path, d2);
+            std::string why2;
+
+            if (!remote && fd2 < 0) {
+                why2 = "cannot open " + c.path;
+            } else if (buf.capacity() < (size_t) cache_pack_store::align_up(c.size)) {
+                why2 = "the copy in " + c.path + " is larger than the slot's buffer";
+            } else if (l2_read_group_into(fd2, d2, c.path, c.offset, c.size,
+                                          l2_group_dst{ buf.data(), buf.capacity() }, why2)) {
+                buf.commit(c.size);
+                uint64_t hi = 0;
+                uint64_t lo = 0;
+                hash128(buf.data(), c.size, hi, lo);
+                if (hi == l.id.hash_hi && lo == l.id.hash_lo) {
+                    ok = true;
+                } else {
+                    why2 = "the copy in " + c.path + " does not hash to the group";
+                }
+            }
+            if (fd2 >= 0) {
+                l2_close_pack(fd2);
+            }
+            if (ok) {
+                LOG_INF("cache pack: group %s read from another copy (%s) after: %s\n",
+                        l.id.key.to_string().c_str(), c.path.c_str(), why.c_str());
+                break;
+            }
+            if (store_ != nullptr) {
+                store_->drop_copy(l.id, c.path, c.offset);
+            }
+            why += "; then " + why2;
         }
     }
 
@@ -3125,6 +3399,9 @@ size_t cache_pack_store::reclaim(std::string & err) {
     std::vector<cache_group_id> gone;
 
     for (size_t i = 0; i < by_pack.size(); ++i) {
+        // [copies] what this pack gave back, for the readers of it over the network
+        std::vector<std::pair<cache_group_id, std::pair<uint64_t, uint64_t>>> noted;
+
         for (const auto & id : by_pack[i]) {
             const auto it = index_.find(id);
 
@@ -3140,6 +3417,7 @@ size_t cache_pack_store::reclaim(std::string & err) {
                 // punched by an earlier process, whose journal record outlived the punch: counting it again would
                 // report space that was already given back, and the bytes are not ours to count twice
                 gone.push_back(id);
+                noted.emplace_back(id, std::make_pair(it->second.offset, it->second.size));
                 continue;
             }
 
@@ -3162,7 +3440,10 @@ size_t cache_pack_store::reclaim(std::string & err) {
                 }
             }
             gone.push_back(id);
+            noted.emplace_back(id, std::make_pair(it->second.offset, it->second.size));
         }
+
+        note_holes(packs_[i], noted);
 
         // the dead tail: bytes a crash left after the last record the index trusts. truncating returns them on
         // every platform that has it, punch or no punch, and the next append extends the file again

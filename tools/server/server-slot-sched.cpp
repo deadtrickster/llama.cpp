@@ -8260,12 +8260,21 @@ void server_prompt_cache::begin_group_read(const server_prompt_cache_state & sta
         ring = (size_t) std::max(1, std::atoi(env));
     }
 
+    // [copies] a peer record's groups are read from the record's own box first: the box that wrote it holds them
+    std::string owner;
+    if (state.from_peer) {
+        const size_t slash = state.spill_path.rfind('/');
+        if (slash != std::string::npos) {
+            owner = state.spill_path.substr(0, slash);
+        }
+    }
+
     if (reserve && reserve_pool != nullptr) {
-        out.begin(*rows, ids, ring, reserve_pool.get(), /*no_wait =*/ true, reserve_pool->max_idle_bytes());
+        out.begin(*rows, ids, ring, reserve_pool.get(), /*no_wait =*/ true, reserve_pool->max_idle_bytes(), owner);
         return;
     }
 
-    out.begin(*rows, ids, ring);
+    out.begin(*rows, ids, ring, nullptr, false, 0, owner);
 }
 
 // [restore-slice] a test hook, to make an install slow enough to see against a generating seat: a delay on every

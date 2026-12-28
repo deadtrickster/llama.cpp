@@ -1,0 +1,88 @@
+import glob
+import os
+
+from utils import *
+
+from test_cache_serve_sidecar import FOX, Sidecar, complete, make_server, records
+
+# [copies] the same row group, content-addressed, can sit in several boxes' packs. A reader indexed one location per
+# group and the last peer it replayed won, so a punch on that box cost a group another box still held (lu2 12-28
+# 22:00: lu1's record restored from lu3's copy, 410, full prefill; lu1 had the bytes). The reader keeps every copy,
+# reads the record's own box first, and takes the next copy when one is gone.
+
+LONG = FOX * 8
+
+
+def _punch_all(path: str):
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong]
+    size = os.path.getsize(path)
+    fd = os.open(path, os.O_RDWR)
+    try:
+        # FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE: every group of the pack is gone, the journal still names them
+        if libc.fallocate(fd, 0x02 | 0x01, 0, size) != 0:
+            pytest.skip(f"fallocate punch not supported here: errno {ctypes.get_errno()}")
+    finally:
+        os.close(fd)
+
+
+def test_a_group_punched_on_one_peer_is_read_from_the_other(tmp_path):
+    """A writes conversation X. C restores X from A and writes it through (its own copy of the same bytes), then
+    its record goes and its packs are punched. B, with peers [A, C], restores A's record of X: whole, from A's
+    copy, no prefill of the restored part."""
+    a_dir = str(tmp_path / "a")
+    c_dir = str(tmp_path / "c")
+
+    a = make_server(a_dir, str(tmp_path / "a.log"))
+    a.start()
+    try:
+        ref = complete(a, LONG)
+        complete(a, "Hi.", n_predict=1)
+    finally:
+        a.stop()
+    assert records(a_dir), "precondition: A wrote no record"
+
+    side_a = Sidecar([a_dir], str(tmp_path / "side-a.log")).start()
+    try:
+        c_log = str(tmp_path / "c.log")
+        c = make_server(c_dir, c_log, ["--cache-tier-peer-url", side_a.base, "--restore-install-slice-ms", "5"])
+        c.start()
+        try:
+            got_c = complete(c, LONG)
+            complete(c, "Hi.", n_predict=1)
+        finally:
+            c.stop()
+        assert got_c["timings"]["cache_n"] > 0, "precondition: C did not restore X from A"
+        c_packs = sorted(glob.glob(os.path.join(c_dir, "pkp-*.pack")))
+        assert c_packs and any(os.path.getsize(p) > 0 for p in c_packs), "precondition: C wrote no copy of the rows"
+
+        # C's record goes (its disk budget took it) and its packs are punched; its journals still name the groups
+        for r in records(c_dir):
+            os.unlink(r)
+        for p in c_packs:
+            _punch_all(p)
+
+        side_c = Sidecar([c_dir], str(tmp_path / "side-c.log")).start()
+        try:
+            b_log = str(tmp_path / "b.log")
+            b = make_server(str(tmp_path / "b"), b_log,
+                            ["--cache-tier-peer-url", side_a.base, "--cache-tier-peer-url", side_c.base,
+                             "--restore-install-slice-ms", "5"])
+            b.start()
+            try:
+                got = complete(b, LONG)
+            finally:
+                b.stop()
+        finally:
+            side_c.stop()
+    finally:
+        side_a.stop()
+
+    text = open(b_log, errors="replace").read()
+    l2 = "\n".join(l for l in text.splitlines() if "L2:" in l or "cache pack" in l)
+    assert "processed in full" not in text, "a group C punched cost a prefill A could have saved:\n" + l2[-3000:]
+    assert "rung 4" not in text, "the restore was cut at a group A still holds:\n" + l2[-3000:]
+    assert got["timings"]["cache_n"] > 0, f"B restored nothing: {got['timings']}\n" + l2[-3000:]
+    assert got["content"] == ref["content"]

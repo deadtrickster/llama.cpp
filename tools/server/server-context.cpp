@@ -3678,7 +3678,7 @@ private:
             for (const auto & k : keys) {
                 if ((name.rfind("l2p-" + k + "-", 0) == 0 && ends(".spill")) ||
                     ((name.rfind("pkp-" + k + "-", 0) == 0 || name.rfind("pkc-" + k + "-", 0) == 0) &&
-                     (ends(".pack") || ends(".log")))) {
+                     (ends(".pack") || ends(".log") || ends(".holes")))) {
                     return true;
                 }
             }

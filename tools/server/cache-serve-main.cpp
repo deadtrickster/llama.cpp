@@ -75,7 +75,7 @@ bool tier_name(const std::string & name, const std::vector<std::string> & keys) 
     const auto any = [&](const std::string & lead) {
         return (name.rfind("l2p-" + lead, 0) == 0 && ends(".spill")) ||
                ((name.rfind("pkp-" + lead, 0) == 0 || name.rfind("pkc-" + lead, 0) == 0) &&
-                (ends(".pack") || ends(".log")));
+                (ends(".pack") || ends(".log") || ends(".holes")));
     };
 
     if (keys.empty()) {

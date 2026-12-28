@@ -341,9 +341,33 @@ public:
         uint64_t       offset = 0;
         size_t         size   = 0;
         cache_group_id id;
+
+        // [copies] the same bytes in other packs (another peer's): read in order when this one fails
+        struct copy_at {
+            int         dir    = 0;
+            std::string path;
+            uint64_t    offset = 0;
+            size_t      size   = 0;
+        };
+        std::vector<copy_at> alts;
     };
 
-    bool locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out, std::string & err) const;
+    // `owner`: the directory of the record being read (a peer's base URL and dir). Its copy of a group is read
+    // first, the others after it
+    bool locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out, std::string & err,
+                const std::string & owner = std::string()) const;
+
+    // [copies] the copy of `id` at `path`/`offset` failed its read (punched, gone, short, bad hash): it leaves the
+    // index, and the next copy takes its place. False when it was the last one: the group is gone from this store
+    bool drop_copy(const cache_group_id & id, const std::string & path, uint64_t offset);
+
+    // [copies] how many copies of `id` the index knows, for tests and logs
+    size_t n_copies(const cache_group_id & id) const;
+
+    // [copies] a punch is recorded next to its pack in pkp-<key>-<seq>.holes, a file of journal-shaped records:
+    // a reader of the pack over the network cannot see a hole, and a new record type in the journal would make an
+    // older reader drop every record after it
+    static std::string holes_path(const std::string & pack_path);
     bool locate_one(const cache_group_id & id, located_group & out) const;
 
     // [l2-reserve] one group read in pieces through memory the caller owns, for a group larger than the caller's
@@ -408,8 +432,10 @@ public:
         // stream instead of waiting for a buffer to come back (a caller that holds the loop cannot wait on others)
         // Buffers are taken in group order, so a stream waiting for its first group's buffer holds none: a stream
         // takes memory only once its first group fits, and cannot wait on its own later groups
+        // `owner`: the record's directory, whose copy of each group is read first (see locate())
         bool begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring,
-                   cache_buf_pool * pool = nullptr, bool no_wait = false, size_t ring_bytes = 0);
+                   cache_buf_pool * pool = nullptr, bool no_wait = false, size_t ring_bytes = 0,
+                   const std::string & owner = std::string());
 
         // the next group in the order the ids were given: `i` is its index among them. False when the stream is
         // finished or failed, and then `err` says which. The bytes stay the stream's: `buf` is valid until the next
@@ -469,6 +495,7 @@ public:
         bool admit_ok_locked(size_t turn) const;
 
         cache_buf_pool *           pool_ = nullptr;
+        cache_pack_store *         store_ = nullptr; // [copies] told which copy failed, so the next read skips it
         bool                       no_wait_ = false;
         bool                       held_      = false;
         size_t                     held_slot_ = 0;
@@ -622,6 +649,14 @@ private:
         // this run wrote to each device, so only those bytes may be credited back when a punch gives them up: an
         // id replayed from a journal was never in the figure, and subtracting it pins that device near zero
         bool ours = false;
+
+        // [copies] a read-only store's other copies of the same bytes, in other packs: up to three
+        struct copy {
+            int      pack   = -1;
+            uint64_t offset = 0;
+            uint64_t size   = 0;
+        };
+        std::vector<copy> more;
     };
 
     struct pack {
@@ -635,6 +670,8 @@ private:
 
         // journal bytes already read into the index: what refresh() continues from, so a record is replayed once
         uint64_t    journal_pos = 0;
+        // [copies] .holes bytes already applied to the index
+        uint64_t    holes_pos   = 0;
 
         // the file is gone - its first write failed and the pack it was created for holds nothing. The slot stays
         // (an index entry may name it) but it is never chosen again, and it is not a sequence number: the next
@@ -663,6 +700,17 @@ private:
 
     static constexpr uint32_t REC_MAGIC   = 0x4C4A5043; // "CJPL"
     static constexpr uint32_t TYPE_APPEND = 1;
+    static constexpr uint32_t TYPE_HOLE   = 2;   // only ever in a .holes file
+
+    // [copies] the copies of the entry at `it` without the one at pack `pi`, `offset`: the next copy is promoted.
+    // False when no copy is left (the caller erases the entry). Under mtx_
+    bool drop_copy_locked(std::map<cache_group_id, entry>::iterator it, int pi, uint64_t offset);
+    // [copies] a newly replayed copy of an id the index has: kept as another copy (read-only stores), up to four
+    void add_copy_locked(entry & have, const entry & e);
+    // [copies] apply a pack's .holes past holes_pos. Under mtx_
+    size_t apply_holes(pack & p, int pack_index);
+    // [copies] append the punched ids of one pack to its .holes. Under mtx_
+    void note_holes(const pack & p, const std::vector<std::pair<cache_group_id, std::pair<uint64_t, uint64_t>>> & punched);
 
     uint64_t model_hash() const;
 
