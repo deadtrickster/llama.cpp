@@ -12300,9 +12300,9 @@ private:
                     } wait_relaunch_probe(this, was_waiting ? ggml_time_us() : 0);
 
                     // [io-wait] the read a record on disk needs starts when the task is seen, not when it is handed a
-                    // seat: the launch may wait for cells, for a write or for the seat, and the read holds no seat and
-                    // no cells meanwhile (SGLang issues its prefetch at queue entry, not at the head)
-                    if (io_wait_skip() &&
+                    // seat (SGLang prefetches at queue entry). First sight only: every defer_task() asks the same
+                    // lookup, so a relaunch that asked it again paid an LCP walk over the cache per waiter per event
+                    if (io_wait_skip() && task.defer_seq < 0 &&
                             (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
                             task.params.cache_prompt) {
                         const int64_t t0 = ggml_time_us();
