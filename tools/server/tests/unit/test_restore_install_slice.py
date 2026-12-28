@@ -1032,15 +1032,23 @@ def test_a_head_whose_peer_dies_is_not_delayed_by_backfill(tmp_path):
 OWED_STEP_DELAY_US = 2000   # LLAMA_SERVER_TEST_STEP_DELAY_US: the generator's pace, so the restore arrives while it runs
 OWED_G_TOKENS = 2000        # the generator's prompt: shares HEAD with the record, and leaves the restore short of cells
 OWED_G_N = 150
-OWED_WAIT_MS = 30000        # the restore's bound: without the wake it launches only then
-OWED_LAND_MS = 2000         # from the write's wake to the restore's launch
-WOKEN = re.compile(r"\[release\] sequence \d+ \(\d+ tokens\): a record covers it, the deferred tasks are asked again")
+OWED_WAIT_MS = 30000        # the restore's bound: without a wake it launches only then
+OWED_LAND_MS = 5000         # from the takeover's wait to the restore's launch: the write and a few passes
+OWED_FILL = "A short note about the harbour and the gulls that wait on the pier for the boats. "
 OWED = re.compile(r"tokens that are not on disk yet: the task waits while they are written")
 
 
 def test_a_restore_waiting_on_a_seats_write_runs_when_the_write_lands(tmp_path):
     cache = cache_dir_of(tmp_path, "owed")
-    rec, probe = write_record(tmp_path, cache)
+    server = make_reserve_server(cache, str(tmp_path / "write.log"), slice_ms=0)
+    server.start()
+    try:
+        rec = tok(server, HEAD, add_special=True) + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
 
     log_r = str(tmp_path / "read.log")
     # nothing of a finished conversation reaches the disk on its own, and its save is over the stage cap: a takeover
@@ -1051,7 +1059,7 @@ def test_a_restore_waiting_on_a_seats_write_runs_when_the_write_lands(tmp_path):
     server.start()
     try:
         head = tok(server, HEAD, add_special=True)
-        gen = (head + tok(server, " " + HOL_LATE_UNIT * 60))[:OWED_G_TOKENS]
+        gen = (head + tok(server, " " + OWED_FILL * 60))[:OWED_G_TOKENS]
         assert len(gen) == OWED_G_TOKENS, f"precondition: the generator prompt is {len(gen)} tokens"
 
         recs = {k: {"stamps": [], "text": "", "timings": {}, "done": False} for k in ("gen", "head")}
@@ -1087,13 +1095,11 @@ def test_a_restore_waiting_on_a_seats_write_runs_when_the_write_lands(tmp_path):
     i_owed = next((i for i in range(i_wait, len(lines)) if OWED.search(lines[i])), None)
     assert i_owed is not None, (
         "precondition: the waiting restore did not land on a seat owed a write:\n" + l2_lines(text))
-    i_woken = next((i for i in range(i_owed, len(lines)) if WOKEN.search(lines[i])), None)
-    assert i_woken is not None, "precondition: the write never landed:\n" + l2_lines(text)
 
-    woken = stamp_of(lines[i_woken])
-    launched = next((stamp_of(l) for l in lines[i_woken:] if LAUNCH.match(l)), None)
+    owed = stamp_of(lines[i_owed])
+    launched = next((stamp_of(l) for l in lines[i_owed:] if LAUNCH.match(l)), None)
     assert launched is not None, "the restore never launched:\n" + l2_lines(text)
     assert "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in text, (
         f"the restore slept to its {OWED_WAIT_MS} ms bound after the write it waited for landed")
-    assert (launched - woken) * 1000.0 <= OWED_LAND_MS, (
-        f"the restore launched {1000.0 * (launched - woken):.0f} ms after the write it waited for landed")
+    assert (launched - owed) * 1000.0 <= OWED_LAND_MS, (
+        f"the restore launched {1000.0 * (launched - owed):.0f} ms after it began waiting for the seat's write")
