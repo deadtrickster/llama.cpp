@@ -514,6 +514,59 @@ static void test_punch(const std::string & dir) {
 }
 
 //
+// [copies] a punch is told to readers over the network through the pack's .holes
+//
+static void test_holes_reach_a_reader(const std::string & dir) {
+    SECTION("a punched group leaves a reader's index through the pack's .holes");
+
+    cache_pack_store store(dir, MODEL, WINDOW);
+    std::string err;
+
+    if (!store.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    std::vector<cache_group_id> ids;
+    for (const llama_pos pos : { 0, WINDOW }) {
+        const auto payload = make_payload(pos, 3);
+        cache_group_append res;
+        if (!store.append(make_key(pos), payload.data(), payload.size(), res, err)) {
+            CHECK(false, "append %d: %s", pos, err.c_str());
+            return;
+        }
+        ids.push_back(res.id);
+    }
+    CHECK(store.ref(ids[0]), "ref of the first group failed");
+
+    // the reader indexed both groups before the punch: a reader over the network cannot ask the pack for holes
+    cache_pack_store peer(dir, MODEL, WINDOW, 1ull << 30, "pkp-", /*read_only*/ true);
+    if (!peer.open(err)) {
+        CHECK(false, "peer open: %s", err.c_str());
+        return;
+    }
+    CHECK(peer.n_copies(ids[1]) == 1, "the reader does not hold the second group before the punch");
+
+    store.mark_seeded();
+    if (store.reclaim(err) == 0) {
+        printf("skipped (%s)\n", err.empty() ? "punching not supported here" : err.c_str());
+        return;
+    }
+
+    bool holes = false;
+    for (const auto & e : std::filesystem::directory_iterator(dir)) {
+        holes = holes || e.path().extension() == ".holes";
+    }
+    CHECK(holes, "the punch left no .holes file next to its pack");
+
+    peer.refresh(err);
+    CHECK(peer.n_copies(ids[1]) == 0, "the reader still lists the punched group after a refresh");
+    CHECK(peer.n_copies(ids[0]) == 1, "the refresh took the group a record holds");
+
+    printf("\n");
+}
+
+//
 // a dead tail is returned, then reused
 //
 static void test_dead_tail(const std::string & dir) {
@@ -2138,6 +2191,7 @@ int main(void) {
     { test_vfs_range_resumes(); }
     { test_dir d("peerlist"); test_peer_listing_behind_its_journal(d.str()); }
     { test_vfs_capped_path(); }
+    { test_dir d("holes");   test_holes_reach_a_reader(d.str()); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
 
