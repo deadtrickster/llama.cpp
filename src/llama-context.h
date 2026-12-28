@@ -199,6 +199,16 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
+    // [pf-group] LLAMA_DSV4_PF_GROUP=N: how many ubatches from the current one of mctx on share one graph (0 = none)
+    uint32_t pf_group_plan(const llama_memory_context_i * mctx, llm_graph_type gtype, int64_t n_outputs_all, int64_t n_tokens_all) const;
+
+    // builds, allocates and computes the group: applies mctx to each piece and leaves it on the last
+    llm_graph_result * process_pf_group(uint32_t n, llm_graph_type gtype, llama_memory_context_i * mctx,
+            int64_t n_outputs_all, int64_t n_tokens_all, ggml_status & ret);
+
+    // points the group result's outputs at those of piece p
+    void pf_group_select(size_t p);
+
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
@@ -578,6 +588,31 @@ private:
     // the graph whose input tensors the bound samplers point at: building a graph re-points them, so a graph built
     // before another one with samplers cannot be reused (main and lane alternate across a pause)
     const llm_graph_result * sampling_res = nullptr;
+    // [pf-group] see process_pf_group
+    struct pf_piece {
+        llama_ubatch ubatch;
+        int32_t n_outputs = 0;
+        ggml_tensor * t_logits      = nullptr;
+        ggml_tensor * t_embd        = nullptr;
+        ggml_tensor * t_embd_pooled = nullptr;
+        ggml_tensor * t_embd_span   = nullptr;
+        ggml_tensor * t_h_nextn     = nullptr;
+        std::vector<ggml_tensor *> t_layer_inp;
+        bool sampling_bound = false;
+        std::vector<ggml_tensor *> t_sampled, t_sampled_probs, t_sampled_logits, t_candidates;
+    };
+    int32_t                              pf_group_n = 0;
+    double                               pf_group_floor_gib = 2.0;
+    llm_graph_pf_group                   pf_group;
+    std::vector<pf_piece>                pf_pieces;
+    llm_graph_result_ptr                 gf_res_group;
+    ggml_backend_sched_ptr               sched_group;
+    // host buffers of the pieces' inputs, two sets used in turn
+    std::vector<ggml_backend_buffer_ptr> pf_input_bufs[2];
+    int32_t                              pf_input_set = 0;
+    // per backend: how much the last group grew the shared compute buffer
+    std::vector<size_t>                  pf_group_grow;
+
     ggml_backend_sched_ptr               sched_lane;
     llm_graph_result_ptr                 gf_res_lane;
     bool                                 gf_res_lane_alloc = false;

@@ -1213,8 +1213,10 @@ static std::vector<float> get_logits(
     const uint32_t n_tokens = tokens.size();
     common_batch batch(lctx);
     GGML_ASSERT(n_tokens <= n_ctx);
+    // LLAMA_ARCHS_OUT_LAST=1: logits of the last token only, as a prompt prefill asks for them
+    static const bool out_last = getenv("LLAMA_ARCHS_OUT_LAST") != nullptr && atoi(getenv("LLAMA_ARCHS_OUT_LAST")) != 0;
     for (uint32_t pos = 0; pos < n_tokens; pos++) {
-        batch.add(tokens[pos], pos, 0, true);
+        batch.add(tokens[pos], pos, 0, !out_last || encode || pos + 1 == n_tokens);
     }
     if (encode) {
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get())) {
@@ -1227,7 +1229,7 @@ static std::vector<float> get_logits(
 
     std::vector<float> ret;
     ret.reserve(n_tokens*n_vocab);
-    for (uint32_t i = 0; i < n_tokens; i++) {
+    for (uint32_t i = out_last && !encode ? n_tokens - 1 : 0; i < n_tokens; i++) {
         const float * logits_ith = llama_get_logits_ith(lctx, i);
         for (uint32_t j = 0; j < n_vocab; j++) {
             ret.push_back(logits_ith[j]);

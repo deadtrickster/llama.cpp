@@ -1366,6 +1366,31 @@ ggml_tensor * llama_model_deepseek41::graph::gap_rows(const llm_graph_input_dsv4
     return v;
 }
 
+ggml_tensor * llama_model_deepseek41::graph::build_shexp41(int il, ggml_tensor * cur) const {
+    const auto & layer = static_cast<const llama_model_deepseek41 &>(this->model).layers[il];
+    return build_ffn(cur,
+            layer.ffn_up_shexp, nullptr,
+            layer.ffn_gate_shexp, nullptr,
+            layer.ffn_down_shexp, nullptr,
+            nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+}
+
+ggml_tensor * llama_model_deepseek41::graph::build_moe41(int il, ggml_tensor * cur, ggml_tensor * logits, ggml_tensor * exp_probs_b) const {
+    const auto & layer = static_cast<const llama_model_deepseek41 &>(this->model).layers[il];
+    // the reference normalizes only when it routes to more than one expert
+    return build_moe_ffn(cur,
+            layer.ffn_gate_inp,
+            layer.ffn_up_exps,
+            layer.ffn_gate_exps,
+            layer.ffn_down_exps,
+            exp_probs_b,
+            n_expert, hparams.n_expert_used(),
+            LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
+            hparams.expert_weights_scale,
+            (llama_expert_gating_func_type) hparams.expert_gating_func,
+            il, logits);
+}
+
 llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     llama_model_deepseek4::graph(params, no_build{}) {
     const auto & model = static_cast<const llama_model_deepseek41 &>(this->model);
@@ -1656,33 +1681,47 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             exp_probs_b = layer.ffn_exp_probs_b_vl;
         }
 
-        // the reference normalizes only when it routes to more than one expert
-        ggml_tensor * moe_out = build_moe_ffn(cur,
-                layer.ffn_gate_inp,
-                layer.ffn_up_exps,
-                layer.ffn_gate_exps,
-                layer.ffn_down_exps,
-                exp_probs_b,
-                n_expert, hparams.n_expert_used(),
-                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
-                hparams.expert_weights_scale,
-                (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il, logits);
-        cb(moe_out, "ffn_moe_out", il);
+        if (params.pf_group) {
+            // [pf-group] the FFN of all pieces runs once per layer, in build_ffn41_group
+            cur = params.pf_group->defer(ctx0, gf, il, cur, logits, exp_probs_b);
+        } else {
+            ggml_tensor * moe_out = build_moe41(il, cur, logits, exp_probs_b);
+            cb(moe_out, "ffn_moe_out", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+            ggml_tensor * ffn_shexp = build_shexp41(il, cur);
+            cb(ffn_shexp, "ffn_shexp", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        }
         cb(cur, "ffn_out", il);
 
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
+    }
+
+    if (params.pf_group && params.pf_group->last()) {
+        params.pf_group->finish(ctx0, gf, [this](int32_t il, ggml_tensor * x, ggml_tensor * logits, ggml_tensor * probs_b,
+                    const std::vector<ggml_tensor *> & curs) {
+            // the routed experts over all rows; the shared expert per piece, right after them and summed in one add,
+            // so a tensor-parallel backend reduces the sum once, as it does for a lone ubatch
+            ggml_tensor * moe_out = build_moe41(il, x, logits, probs_b);
+            cb(moe_out, "ffn_moe_out", il);
+            ggml_build_forward_expand(gf, moe_out);
+            ggml_tensor * sh = nullptr;
+            std::vector<ggml_tensor *> shs;
+            for (ggml_tensor * c : curs) {
+                ggml_tensor * s = build_shexp41(il, c);
+                cb(s, "ffn_shexp", il);
+                ggml_build_forward_expand(gf, s);
+                shs.push_back(s);
+            }
+            for (ggml_tensor * s : shs) {
+                sh = sh ? ggml_concat(ctx0, sh, s, 1) : s;
+                ggml_build_forward_expand(gf, sh);
+            }
+            return ggml_add(ctx0, moe_out, sh);
+        });
     }
 
     ggml_tensor * out_ids = inp41_ptr->inp_prune_keep ? inp41_ptr->inp_prune_keep : inp_out_ids;

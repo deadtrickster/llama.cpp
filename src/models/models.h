@@ -1662,6 +1662,10 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         // pins once per graph
         ggml_tensor * gap_rows(const llm_graph_input_dsv4 * inp_dsv4, ggml_tensor * t);
         std::map<ggml_tensor *, ggml_tensor *> gap_rows_of;
+        // the routed experts of layer il
+        ggml_tensor * build_moe41(int il, ggml_tensor * cur, ggml_tensor * logits, ggml_tensor * exp_probs_b) const;
+        // the shared expert of layer il
+        ggml_tensor * build_shexp41(int il, ggml_tensor * cur) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

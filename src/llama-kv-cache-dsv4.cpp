@@ -2482,6 +2482,14 @@ const llama_ubatch & llama_kv_cache_dsv4_context::get_ubatch() const {
     return ubatches[i_next];
 }
 
+const llama_ubatch * llama_kv_cache_dsv4_context::peek_ubatch(uint32_t ahead) const {
+    if (status != LLAMA_MEMORY_STATUS_SUCCESS || i_next + ahead >= ubatches.size()) {
+        return nullptr;
+    }
+
+    return &ubatches[i_next + ahead];
+}
+
 const llama_kv_cache_dsv4_raw_context * llama_kv_cache_dsv4_context::get_raw() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 

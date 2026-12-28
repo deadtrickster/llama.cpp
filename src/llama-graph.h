@@ -913,6 +913,38 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// [pf-group] LLAMA_DSV4_PF_GROUP: consecutive ubatches of one prompt built into one graph. Every op of a piece keeps
+// the shapes of a lone ubatch, except the routed experts, which run once per layer over the rows of all pieces
+struct llm_graph_pf_group {
+    struct site {
+        int32_t       il;
+        ggml_tensor * cur;     // FFN input of the piece
+        ggml_tensor * logits;  // router logits of the piece
+        ggml_tensor * probs_b; // routing bias
+        ggml_tensor * out;     // placeholder, becomes a view of the piece's rows of the layer's FFN output
+        int32_t       node;    // graph nodes when the placeholder was made
+    };
+
+    // the FFN of layer il over the pieces' rows: x and logits are the pieces' rows concatenated, curs the pieces' inputs
+    using ffn_fn = std::function<ggml_tensor * (int32_t il, ggml_tensor * x, ggml_tensor * logits, ggml_tensor * probs_b,
+            const std::vector<ggml_tensor *> & curs)>;
+
+    void begin(int32_t n);
+
+    // the piece's FFN output at layer il, computed by finish()
+    ggml_tensor * defer(ggml_context * ctx, ggml_cgraph * gf, int32_t il, ggml_tensor * cur, ggml_tensor * logits, ggml_tensor * probs_b);
+
+    // builds each layer's FFN over all pieces and orders the graph: per layer, every piece up to its FFN, then the FFN
+    void finish(ggml_context * ctx, ggml_cgraph * gf, const ffn_fn & ffn);
+
+    bool last() const { return piece == n_pieces - 1; }
+
+    int32_t n_pieces = 0;
+    int32_t piece    = 0;              // the piece being built
+    std::vector<int32_t> piece_node0;  // [n_pieces] first graph node of each piece
+    std::vector<std::vector<site>> sites; // [n_pieces] in build order
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -964,6 +996,8 @@ struct llm_graph_params {
     // snap_base + i (llama_snapshot_request)
     std::vector<int32_t> snap_at = {};
     int32_t              snap_base = 0;
+
+    llm_graph_pf_group * pf_group = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases

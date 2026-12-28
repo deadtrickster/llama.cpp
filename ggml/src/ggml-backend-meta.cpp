@@ -2984,10 +2984,90 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 return idr;
             };
 
+            // The same when b is a concat of PARTIAL rows that are all computed between a and the sum (llama pf-group:
+            // the routed experts of several prompt pieces, then each piece's shared expert, summed in one add)
+            auto get_i_concat_sum = [&](const int i, const int i_delayed) -> int {
+                ggml_tensor * node = cgraph->nodes[i_delayed];
+                if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
+                    return -1;
+                }
+                int i_sum = -1;
+                for (int id = i_delayed + 1; id < cgraph->n_nodes && i_sum < 0; id++) {
+                    ggml_tensor * next = cgraph->nodes[id];
+                    bool uses = next->view_src == node;
+                    for (int s = 0; s < GGML_MAX_SRC; s++) {
+                        uses = uses || next->src[s] == node;
+                    }
+                    if (uses) {
+                        i_sum = id;
+                    }
+                }
+                if (i_sum < 0) {
+                    return -1;
+                }
+                ggml_tensor * sum = cgraph->nodes[i_sum];
+                ggml_tensor * cat = sum->src[1];
+                if (sum->op != GGML_OP_ADD || sum->src[0] != node || cat == nullptr || cat->op != GGML_OP_CONCAT ||
+                        !ggml_are_same_shape(node, cat) || node->type != cat->type || sum->type != node->type ||
+                        ggml_backend_meta_get_split_state(sum, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    return -1;
+                }
+                // the concat tree, and its leaves
+                std::set<const ggml_tensor *> tree;
+                std::set<const ggml_tensor *> leaves;
+                std::vector<const ggml_tensor *> todo = { cat };
+                while (!todo.empty()) {
+                    const ggml_tensor * t = todo.back();
+                    todo.pop_back();
+                    if (t->op == GGML_OP_CONCAT && ggml_get_op_params_i32(t, 0) == 1) {
+                        tree.insert(t);
+                        todo.push_back(t->src[0]);
+                        todo.push_back(t->src[1]);
+                    } else {
+                        leaves.insert(t);
+                    }
+                }
+                // in between: the concats (on each backend a concat of its partial rows) and the leaves, PARTIAL
+                for (int id = i_delayed + 1; id < i_sum; id++) {
+                    ggml_tensor * next = cgraph->nodes[id];
+                    const bool in_tree = tree.count(next) > 0;
+                    const bool leaf    = leaves.count(next) > 0;
+                    if (in_tree) {
+                        if (ggml_node_get_use_count(cgraph, id) != 1) {
+                            return -1;
+                        }
+                        continue;
+                    }
+                    const bool partial = ggml_backend_meta_get_split_state(next, false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
+                    if (!partial) {
+                        if (leaf) {
+                            return -1;
+                        }
+                        continue;
+                    }
+                    if (!leaf || ggml_node_get_use_count(cgraph, id) != 1) {
+                        return -1;
+                    }
+                    leaves.erase(next);
+                    for (size_t j = 0; j < n_backends; j++) {
+                        auto & bcj = backend_ctx->backend_configs[j];
+                        if ((bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != (bcj.nodes[id]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                            return -1;
+                        }
+                    }
+                }
+                // every leaf was computed in between
+                return leaves.empty() ? i_sum : -1;
+            };
+
             // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
             auto get_i_delayed = [&](const int i) -> int {
                 const int i_delayed = get_i_delayed_branch(i);
                 ggml_tensor * node = cgraph->nodes[i_delayed];
+
+                if (const int i_sum = get_i_concat_sum(i, i_delayed); i_sum >= 0) {
+                    return i_sum;
+                }
 
                 if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
                     return i_delayed;
@@ -3057,6 +3137,12 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 entry->reduce_last = split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
 
                 const int i_delayed = get_i_delayed(i);
+                // GGML_META_REDUCE_LOG=1: where each reduce of a graph goes (debug)
+                static const bool reduce_log = getenv("GGML_META_REDUCE_LOG") != nullptr;
+                if (reduce_log && entry->reduce_last) {
+                    GGML_LOG_INFO("meta-reduce: %d %s %s -> %d %s %s\n", i, ggml_op_desc(node), node->name, i_delayed,
+                            ggml_op_desc(cgraph->nodes[i_delayed]), cgraph->nodes[i_delayed]->name);
+                }
 
                 // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                 // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has

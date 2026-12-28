@@ -1762,6 +1762,129 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
     this->max_nodes = max_nodes;
 }
 
+//
+// llm_graph_pf_group
+//
+
+void llm_graph_pf_group::begin(int32_t n) {
+    n_pieces = n;
+    piece    = 0;
+    piece_node0.assign(n, 0);
+    sites.assign(n, {});
+}
+
+ggml_tensor * llm_graph_pf_group::defer(ggml_context * ctx, ggml_cgraph * gf, int32_t il, ggml_tensor * cur, ggml_tensor * logits, ggml_tensor * probs_b) {
+    GGML_ASSERT(piece >= 0 && piece < n_pieces);
+    GGML_ASSERT(ggml_is_contiguous(cur) && cur->type == GGML_TYPE_F32 && ggml_nrows(cur) == cur->ne[1]);
+    ggml_build_forward_expand(gf, cur);
+    ggml_build_forward_expand(gf, logits);
+    // a node of the output's shape and type; finish() turns it into a view of the group output. Nodes added from
+    // here on read it, so they run after the group's MoE
+    ggml_tensor * out = ggml_scale(ctx, cur, 1.0f);
+    sites[piece].push_back({ il, cur, logits, probs_b, out, ggml_graph_n_nodes(gf) });
+    return out;
+}
+
+void llm_graph_pf_group::finish(ggml_context * ctx, ggml_cgraph * gf, const ffn_fn & ffn) {
+    const int32_t n_end = ggml_graph_n_nodes(gf);
+
+    std::vector<int32_t> layers;
+    for (const auto & ps : sites) {
+        for (const auto & st : ps) {
+            layers.push_back(st.il);
+        }
+    }
+    std::sort(layers.begin(), layers.end());
+    layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+
+    // the MoE of each layer over the rows of its pieces, appended after the pieces
+    std::vector<std::pair<int32_t, int32_t>> moe_nodes(layers.size());
+    for (size_t k = 0; k < layers.size(); ++k) {
+        const int32_t il = layers[k];
+        std::vector<site *> ls;
+        for (auto & ps : sites) {
+            for (auto & st : ps) {
+                if (st.il == il) {
+                    ls.push_back(&st);
+                }
+            }
+        }
+        ggml_tensor * x = ls[0]->cur;
+        ggml_tensor * l = ls[0]->logits;
+        std::vector<ggml_tensor *> curs = { ls[0]->cur };
+        for (size_t i = 1; i < ls.size(); ++i) {
+            GGML_ASSERT(ls[i]->probs_b == ls[0]->probs_b);
+            x = ggml_concat(ctx, x, ls[i]->cur, 1);
+            l = ggml_concat(ctx, l, ls[i]->logits, 1);
+            curs.push_back(ls[i]->cur);
+        }
+        const int32_t n0 = ggml_graph_n_nodes(gf);
+        ggml_tensor * r = ffn(il, x, l, ls[0]->probs_b, curs);
+        GGML_ASSERT(r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && r->ne[0] == x->ne[0] && r->ne[1] == x->ne[1]);
+        ggml_build_forward_expand(gf, r);
+
+        // the placeholders become views of r; they are already graph nodes, ordered after this layer's MoE below
+        int64_t row = 0;
+        for (site * st : ls) {
+            ggml_tensor * o = st->out;
+            GGML_ASSERT(o->ne[0] == r->ne[0] && o->type == r->type);
+            const size_t offs = (size_t) row * r->nb[1];
+            o->op        = GGML_OP_VIEW;
+            o->src[0]    = r;
+            o->view_src  = r;
+            o->view_offs = offs;
+            o->nb[1]     = r->nb[1];
+            o->nb[2]     = o->nb[1] * o->ne[1];
+            o->nb[3]     = o->nb[2] * o->ne[2];
+            memset(o->op_params, 0, sizeof(o->op_params));
+            memcpy(o->op_params, &offs, sizeof(offs));
+            row += o->ne[1];
+        }
+        moe_nodes[k] = { n0, ggml_graph_n_nodes(gf) };
+    }
+
+    // a placeholder sits in its piece after the layer's site, so it lands after the layer's MoE
+    ggml_tensor ** nodes = ggml_graph_nodes(gf);
+    const int32_t n_all = ggml_graph_n_nodes(gf);
+    std::vector<ggml_tensor *> order;
+    order.reserve(n_all);
+    std::vector<int32_t> cursor(piece_node0);
+    std::vector<size_t>  next_site(n_pieces, 0);
+    std::vector<bool>    done(n_pieces, false);
+    auto piece_end = [&](int32_t p) { return p + 1 < n_pieces ? piece_node0[p + 1] : n_end; };
+    for (size_t k = 0; k < layers.size(); ++k) {
+        for (int32_t p = 0; p < n_pieces; ++p) {
+            if (done[p]) {
+                continue;
+            }
+            int32_t upto;
+            if (next_site[p] < sites[p].size() && sites[p][next_site[p]].il == layers[k]) {
+                upto = sites[p][next_site[p]++].node;
+            } else if (next_site[p] >= sites[p].size()) {
+                // past its last MoE: the rest of the piece goes before the later layers of the pieces after it
+                upto = piece_end(p);
+                done[p] = true;
+            } else {
+                continue;
+            }
+            for (int32_t i = cursor[p]; i < upto; ++i) {
+                order.push_back(nodes[i]);
+            }
+            cursor[p] = upto;
+        }
+        for (int32_t i = moe_nodes[k].first; i < moe_nodes[k].second; ++i) {
+            order.push_back(nodes[i]);
+        }
+    }
+    for (int32_t p = 0; p < n_pieces; ++p) {
+        for (int32_t i = cursor[p]; i < piece_end(p); ++i) {
+            order.push_back(nodes[i]);
+        }
+    }
+    GGML_ASSERT((int32_t) order.size() == n_all);
+    std::copy(order.begin(), order.end(), nodes);
+}
+
 void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
