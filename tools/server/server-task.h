@@ -347,6 +347,7 @@ struct server_task {
     uint64_t wait_seen_peer         = 0;
     uint64_t wait_seen_release_done = 0;
     uint64_t restore_wait_stall_pass0 = 0;    // [restore-priced-exit] pass the shortfall last shrank
+    uint64_t wait_seen_rescan       = 0;      // [wait-event] the idle rescan generation at defer time
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a

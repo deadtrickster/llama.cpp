@@ -9508,6 +9508,7 @@ void server_prompt_cache::install_slices(int64_t budget_us,
             install_end(job, /*rollback*/ false);
 
             install_live.erase(install_live.begin() + i);
+            install_done++;   // the task waiting for it relaunches from the top: a wake of its own
             continue;
         }
 
@@ -9734,6 +9735,12 @@ size_t server_prompt_cache::poll_installs() {
     const size_t n = install_done;
 
     install_done = 0;
+
+    // test only: an install's landing posts no wake, the missed wake the idle rescan is there for
+    static const bool test_drop_wake = std::getenv("LLAMA_SERVER_TEST_DROP_INSTALL_WAKE") != nullptr;
+    if (test_drop_wake) {
+        return 0;
+    }
 
     return n;
 }

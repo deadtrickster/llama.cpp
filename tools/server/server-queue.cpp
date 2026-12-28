@@ -157,7 +157,8 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
                 if (t.restore_wait_deadline_ms != 0) {
                     return now >= t.restore_wait_deadline_ms;
                 }
-                return true;
+                // [wait-event] a waiter whose event did not move would go straight back and the wake would be lost
+                return !t.wait_armed || !wait_ready || wait_ready(t);
             };
 
             // asked once per task, outside the comparison, so a ranking function that is not free cannot
@@ -254,6 +255,32 @@ size_t server_queue::pop_restore_waits(uint8_t events) {
         n++;
     }
     for (auto it = heads.rbegin(); it != heads.rend(); ++it) {
+        queue_tasks.push_front(std::move(*it));
+    }
+    if (n > 0) {
+        invalidate_cell_head_locked();
+        recompute_restore_wait_locked();
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+    return n;
+}
+
+size_t server_queue::pop_deferred_if(const std::function<bool(const server_task &)> & pred) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    size_t n = 0;
+    std::deque<server_task> picked;
+    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
+        if (!pred(*it)) {
+            ++it;
+            continue;
+        }
+        server_req_task_queued(*it);
+        picked.push_back(std::move(*it));
+        it = queue_tasks_deferred.erase(it);
+        n++;
+    }
+    for (auto it = picked.rbegin(); it != picked.rend(); ++it) {
         queue_tasks.push_front(std::move(*it));
     }
     if (n > 0) {

@@ -4743,6 +4743,7 @@ private:
         queue_tasks.deferred_aging_ms = params_base.slot_defer_aging_ms;
         // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
         queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
+        queue_tasks.wait_ready  = [this](const server_task & t) { return wait_changed(t); };
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
@@ -7615,6 +7616,11 @@ private:
             if (slot.is_processing()) {
                 break;
             }
+            // an install fills this seat's sequence and its task claims the seat next: the task may already be
+            // out of the deferred list and in line, so an empty deferred list does not make the seat idle
+            if (slot.installing_restore || (slot.seq != nullptr && slot.seq->installing)) {
+                break;
+            }
             if (slot.bound() && !slot.seat_release()) {
                 break; // an idle seat always releases; if it ever does not, keep it rather than lose its sequence
             }
@@ -9151,6 +9157,39 @@ private:
     uint64_t restore_wait_landed_seen = UINT64_MAX; // [arena] writes landed when the loop last looked
     uint64_t restore_wait_peer_seen   = 0;   // [hol] cache_vfs_peer_epoch() when the loop last looked
 
+    // [wait-event] the idle rescan: with every seat idle and work deferred, the waiters are asked again on a bounded
+    // timer, so a wake that was never posted costs at most this long instead of the server
+    static constexpr int64_t wait_rescan_ms = 1000;
+    uint64_t wait_rescan_gen     = 0;
+    int64_t  wait_rescan_last_ms = 0;
+    uint64_t n_wait_rescans      = 0;
+
+    bool wait_rescan_due() {
+        if (queue_tasks.n_deferred() == 0) {
+            return false;
+        }
+        const int64_t now = ggml_time_ms();
+        if (now - wait_rescan_last_ms < wait_rescan_ms || now - g_progress_ms.load(std::memory_order_relaxed) < wait_rescan_ms) {
+            return false;
+        }
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // [wait-event] the deferred tasks whose read or install has ended, popped by name
+    size_t pop_fetch_ready() {
+        if (!prompt_cache) {
+            return 0;
+        }
+        return queue_tasks.pop_deferred_if([this](const server_task & t) {
+            return t.fetch_key != 0 && prompt_cache->fetch_ready(t.fetch_key);
+        });
+    }
+
     // [wait-event] state arena bytes in use now, the room an arena wait asks about
     static size_t wait_arena_used() {
         size_t size = 0, used = 0, n_fallback = 0;
@@ -9168,6 +9207,14 @@ private:
         if (task.fetch_key != 0) {
             // the read (or the sliced install) this launch waits for: only its landing asks again
             return prompt_cache == nullptr || prompt_cache->fetch_ready(task.fetch_key);
+        }
+        // the read or install it waited for is gone (given up, dropped): no event will ever name it again
+        if (task.wait_events & WAIT_EV_FETCH) {
+            return true;
+        }
+        // an idle rescan asks every waiter again, whatever it waits on
+        if (task.wait_seen_rescan != wait_rescan_gen) {
+            return true;
         }
         if (task.wait_events == 0) {
             return false;
@@ -12153,9 +12200,13 @@ private:
         }
         if (task.fetch_key != 0) {
             task.wait_events |= WAIT_EV_FETCH;
+        } else {
+            // a read or install that ended without a launch names nothing a landing will ever pop
+            task.wait_events &= (uint8_t) ~WAIT_EV_FETCH;
         }
         task.wait_armed = task.wait_events != 0 || task.fetch_key != 0;
         if (task.wait_armed) {
+            task.wait_seen_rescan = wait_rescan_gen;
             if (task.wait_events & WAIT_EV_RELEASE) {
                 task.wait_seen_release = n_slot_release;
             }
@@ -14655,10 +14706,14 @@ private:
             // [defer-wake-all] tasks that share one read are all ready when it lands; a task that still finds no
             // seat is deferred again, so the extra pops cost a defer each and nothing else
             size_t n_fetched = prompt_cache->poll_fetches();
+            // [wait-event] the tasks whose read landed go back by name; a pop by count can pick another task
+            // first, and the one whose bytes are here is then left with no wake at all
+            const size_t n_fetch_popped = n_fetched > 0 ? pop_fetch_ready() : 0;
+            size_t n_pop = n_fetched > n_fetch_popped ? n_fetched - n_fetch_popped : 0;
             if (n_fetched > 0 && params_base.defer_wake_all) {
-                n_fetched = std::max(n_fetched, queue_tasks.n_deferred());
+                n_pop = std::max(n_pop, queue_tasks.n_deferred());
             }
-            for (size_t i = n_fetched; i > 0; --i) {
+            for (size_t i = n_pop; i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
             // [io-wait] a restore waiting for cells was not a candidate for that pop until its bound passed, and the
@@ -14703,7 +14758,10 @@ private:
                 metrics.n_restore_dropped   = prompt_cache->install_dropped_total;
                 metrics.n_restore_cancelled = prompt_cache->install_cancelled_total;
 
-                for (size_t i = prompt_cache->poll_installs(); i > 0; --i) {
+                // [wait-event] an install that ended wakes its own task by name, then the rest by count
+                const size_t n_installed = prompt_cache->poll_installs();
+                const size_t n_named     = n_installed > 0 ? pop_fetch_ready() : 0;
+                for (size_t i = n_installed > n_named ? n_installed - n_named : 0; i > 0; --i) {
                     queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
                 }
 
@@ -14720,6 +14778,18 @@ private:
         // passes even if no seat freed and no read landed since it last asked: the expiry is the event
         if (queue_tasks.restore_wait_expired(ggml_time_ms())) {
             queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+        }
+
+        // [wait-event] every seat idle, work deferred and no progress for wait_rescan_ms: a wake was missed or
+        // never posted. Every waiter asks again once; a task still waiting for its read stays where it is
+        if (wait_rescan_due()) {
+            wait_rescan_last_ms = ggml_time_ms();
+            wait_rescan_gen++;
+            n_wait_rescans++;
+            const size_t n = queue_tasks.pop_deferred_if([this](const server_task & t) {
+                return t.fetch_key == 0 || !prompt_cache || prompt_cache->fetch_ready(t.fetch_key);
+            });
+            SRV_DBG("__TEST_TAG_WAIT_RESCAN__ %zu deferred asked again with every seat idle\n", n);
         }
 
         // [wait-event] cells freed by any path (an eviction, a park, a sequence dropped) are a reason to ask again;
@@ -14988,10 +15058,10 @@ private:
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
-                        "%llu waited for state arena room, %llu launches skipped with no event\n",
+                        "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
                         (unsigned long long) n_install_lost, (unsigned long long) n_restore_arena_waits,
-                        (unsigned long long) n_restore_wait_unchanged);
+                        (unsigned long long) n_restore_wait_unchanged, (unsigned long long) n_wait_rescans);
                 SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
                         "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
                         "tier waits skipped for a busy seat: %llu, moves staged %llu (completed %llu), write-downs staged "
@@ -19860,6 +19930,9 @@ void server_context::start_loop() {
     }
     // [release] a record owed its pieces: a refused piece has no landing to wake the loop
     periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->release_drain_due() || periodic_wake(); };
+    // [wait-event] deferred work with every seat idle: the rescan is asked from update_slots(), which a quiet
+    // server only runs on a wake
+    periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->wait_rescan_due() || periodic_wake(); };
     // [tip] an idle seated conversation is due its tip record on a quiet server: nothing else runs the loop
     if (params.cache_tip_records) {
         periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->tip_idle_due() || periodic_wake(); };
