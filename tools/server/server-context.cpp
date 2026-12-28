@@ -932,11 +932,11 @@ struct server_sequence {
     // [shard] the length of a tip record a takeover or a fallback wrote here: a release at that length adopts it
     int wt_tip_at = 0;
 
-    // [spill-cost] the gates' last refusal of this sequence's idle walk or drain and the inputs it was priced from.
-    // While none of them moves and the refusal holds, a pass skips the write without sizing a window
+    // [spill-cost] the gates' last refusal of each of this sequence's repeated writes and the inputs it was priced
+    // from. While none of them moves and the refusal holds, a pass skips the write without sizing a window
     struct walk_refusal {
         uint64_t  key       = 0;   // 0 = none
-        int       kind      = 0;   // 0 the idle walk, 1 a drain's walk, 2 a drain's record
+        int       kind      = 0;   // 0 the idle walk, 1 a drain's walk, 2 a drain's record, 3 a fallback record
         int       n_prompt  = 0;
         llama_pos pos_max   = -1;
         int       written   = 0;
@@ -945,13 +945,14 @@ struct server_sequence {
         int       recorded  = 0;
         uint8_t   retention = 0;
         uint64_t  drops     = 0;
+        llama_token tail[2] = { LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL };   // a reused sequence's new prompt differs here
 
         bool same(const walk_refusal & o) const {
             return kind == o.kind && n_prompt == o.n_prompt && pos_max == o.pos_max && written == o.written &&
                    n_groups == o.n_groups && n_draft == o.n_draft && recorded == o.recorded &&
-                   retention == o.retention && drops == o.drops;
+                   retention == o.retention && drops == o.drops && tail[0] == o.tail[0] && tail[1] == o.tail[1];
         }
-    } walk_refused;
+    } walk_refused[4];
 
     // mid-flight generation: non-null while a yielded task waits for a seat
     std::unique_ptr<const server_task> task;
@@ -13578,15 +13579,25 @@ private:
                 continue;
             }
 
-            bool rec = false;
-            prompt_cache->next_tip_adoptable = true;
-            const size_t staged = seq_write_tip(*s, L2_WEAR_TIP, &rec);
-            prompt_cache->next_tip_adoptable = false;
-            int &        recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+            int & recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+
+            bool   rec    = false;
+            size_t staged = 0;
+            // [spill-cost] a record the gates refused last pass, priced from the same inputs, is refused again
+            const bool held = walk_refusal_holds(*s, 3);
+            if (!held) {
+                server_prompt_cache::spill_refused_key_take();
+                prompt_cache->next_tip_adoptable = true;
+                staged = seq_write_tip(*s, L2_WEAR_TIP, &rec);
+                prompt_cache->next_tip_adoptable = false;
+            }
 
             if (staged == 0) {
                 // the writer refused it this pass (a full permit): asked again, never left only in RAM unsaid
                 recorded = 0;
+                if (!held) {
+                    walk_refusal_note(*s, 3, staged);
+                }
                 if (++fwd_fallback_tries[*it] == 200) {
                     SRV_WRN(" - L2: the fallback record of %d tokens is still refused after 200 passes\n",
                             prompt.n_tokens());
@@ -13595,6 +13606,7 @@ private:
                 continue;
             }
 
+            walk_refusal_note(*s, 3, staged);
             if (!rec) {
                 ++it;   // a rows-only piece of a record over the stage cap: the next pass continues it
                 continue;
@@ -13991,26 +14003,30 @@ private:
         w.recorded  = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
         w.retention = prompt.retention;
         w.drops     = prompt_cache->packs ? prompt_cache->packs->drop_epoch() : 0;
+        const size_t n = prompt.tokens.size();
+        w.tail[0] = n > 0 ? prompt.tokens[n - 1] : LLAMA_TOKEN_NULL;
+        w.tail[1] = n > 1 ? prompt.tokens[n - 2] : LLAMA_TOKEN_NULL;
         return w;
     }
 
     // true: the write this pass would make is the one the gates refused last time, and the refusal still holds
     bool walk_refusal_holds(const server_sequence & s, int kind) const {
-        if (s.walk_refused.key == 0 || !prompt_cache->spill_cost || prompt_cache->wt_chunk_failure_pending(s.seq_id)) {
+        const auto & w = s.walk_refused[kind];
+        if (w.key == 0 || !prompt_cache->spill_cost || prompt_cache->wt_chunk_failure_pending(s.seq_id)) {
             return false;
         }
-        return s.walk_refused.same(walk_refusal_of(s, kind)) &&
-               prompt_cache->spill_key_refused(s.walk_refused.key, s.walk_refused.retention);
+        return w.same(walk_refusal_of(s, kind)) && prompt_cache->spill_key_refused(w.key, w.retention);
     }
 
     // after a write of `s` that staged nothing: keep the refusal if the gates made one, else forget the last
     void walk_refusal_note(server_sequence & s, int kind, size_t staged) {
         const uint64_t key = server_prompt_cache::spill_refused_key_take();
+        auto & w = s.walk_refused[kind];
         if (staged == 0 && key != 0) {
-            s.walk_refused     = walk_refusal_of(s, kind);
-            s.walk_refused.key = key;
+            w     = walk_refusal_of(s, kind);
+            w.key = key;
         } else {
-            s.walk_refused.key = 0;
+            w.key = 0;
         }
     }
 
