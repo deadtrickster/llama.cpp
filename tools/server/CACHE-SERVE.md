@@ -1,0 +1,85 @@
+# Serving the disk tier from a process that has no model: `llama-cache-serve`
+
+Two darwin boxes read each other's disk tier over Thunderbolt (`--cache-tier-serve`,
+`--cache-tier-peer-url`, [CACHE-PEERS.md](CACHE-PEERS.md)). The serve endpoint lived inside llama-server, so
+the 60-100 s a box spends restarting was 60-100 s in which its peer could read nothing of it: a conversation
+that moved there re-prefilled in full (53k tokens at 16:04).
+
+`llama-cache-serve` is a second binary, no model loaded, that serves **the same directories, the same routes and
+the same bytes** on the **same addresses**. llama-server goes on being the only writer of the directory. A peer
+cannot tell which of the two answered, and while the model server is down the sidecar answers alone.
+
+## What it serves
+
+`/cache/v1/dirs`, `/list/N`, `/stat/N/name`, `/file/N/name?off=&len=` — the routes and the byte ranges the
+in-process endpoint has, from the same `cache_vfs_server` code. Nothing is opened for writing:
+
+- **Only whole records.** A record is written to `<name>.tmp`, fsynced and renamed; a name the sidecar lists is
+  one that ends as a record or a pack, and a `.tmp` of a record still being written matches nothing - not the
+  listing, not the stat, not the file route.
+- **Never a punched group.** A group the owner's disk budget punched is a hole, not the zero page: a range that
+  crosses one is refused with `410` (SEEK_HOLE, one syscall) instead of being answered with zeros a reader would
+  have to hash to find out about.
+- **A record reaped mid-read is a miss.** Every response is tied to the inode it was opened on. The name stops
+  naming it (reaped, superseded, replaced) and the body ends short there; a short body is a miss on the reader,
+  never a range stitched out of two files. A range past the end of a file is `416`, as it always was.
+- **The two write routes are not this process's.** `POST /cache/v1/ingest` and `/cache/v1/release` are streamed to
+  llama-server when `--forward` names it (a bounded 16 MiB queue between the two, so a forwarded record of any
+  size costs the same). With no server behind it (a restart, or no `--forward`) they answer `503` and the
+  directory is untouched.
+
+## Flags
+
+| flag | meaning |
+|---|---|
+| `--dir DIR` | one of the server's own cache directories, **in the server's order**: `d0` is the first, and a record's directory index is part of the name a peer indexes. Repeatable. |
+| `--listen HOST:PORT` | the address to serve on. Repeatable. |
+| `--key KEY` | serve only this model key's records and packs. Repeatable; absent, every tier name is served (the reader opens only the key it reads). |
+| `--forward URL` | the llama-server that owns the store, e.g. `http://127.0.0.1:18100`. Its two write routes are proxied there. |
+| `--zstd` | answer the compressed fetch (`--cache-tier-wire-zstd`). |
+
+The directories must be listed the way the server pools them: `--slot-save-path` first, then each
+`--cache-tier-dir` in order, deduplicated. On darwin that is one directory (`$DARWIN_CACHE_DIR`), so `d0` is it.
+
+## Ports and the launcher
+
+The sidecar takes the addresses llama-server had; llama-server keeps a listener on loopback for the writes.
+
+- sidecar: `--listen 10.99.13.1:18099 --listen 10.99.12.1:18099` (lu1's values; the launcher's two `--cache-serve`
+  addresses on the other box), `--forward http://127.0.0.1:18100`.
+- llama-server: `--cache-serve 127.0.0.1:18100 --cache-serve-ingest --cache-serve-advertise http://10.99.13.1:18099`.
+
+`--cache-peer-url`, `--cache-peer-alt` and the router's `[pool.shard.peer_urls]` are **unchanged**: they name
+`10.99.x.y:18099`, which is now the sidecar. `--cache-serve-advertise` is what keeps `X-Cache-Owner-Now` naming
+the address a peer reaches (`:18099`) and not the loopback listener it can no longer see.
+
+In `darwin-fork-server`, the `DARWIN_SHARD` block: replace
+
+```
+--cache-serve 10.99.13.1:18099 --cache-serve 10.99.12.1:18099
+```
+
+with
+
+```
+--cache-serve 127.0.0.1:18100 --cache-serve-advertise http://10.99.13.1:18099
+```
+
+and leave `--cache-serve-ingest`, `--cache-peer-forward`, `--cache-peer-fallback`, `--cache-peer-url`,
+`--cache-peer-alt` and `--cache-wire-zstd` exactly as they are. (The launcher spells the flags `--cache-*`; the
+aliases in `common/arg.cpp` map them to `--cache-tier-*`.) The same two addresses go to the sidecar's `--listen`,
+and `--zstd` matches `--cache-wire-zstd`.
+
+## Running it
+
+`tools/server/deploy/llama-cache-serve.service` is the user unit: `Restart=always`, `MemoryMax=1G`, an address
+that is not up yet is logged and retried, and it is `WantedBy=default.target` beside `darwin-fork.service`. Copy
+the binary beside `llama-server` in the deploy directory. Nothing in it needs the model, the GPU or the GTT
+budget.
+
+While the model server restarts, reads keep working; a forwarded record gets `503` from the sidecar and the peer's
+`--cache-tier-peer-fallback` makes that box the writer for the conversation, which is what it does when a forward
+fails for any other reason.
+
+`llama-server` may still be given `--cache-serve` on loopback without a sidecar: the two are independent, and the
+advertise flag defaults to the first `--cache-serve` address as before.

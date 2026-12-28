@@ -1381,6 +1381,7 @@ static const std::pair<const char *, const char *> common_cache_tier_renamed_fla
     { "--cache-restore-min-tokens", "--cache-tier-restore-min-tokens" },
     { "--cache-restore-unit-mib", "--cache-tier-restore-unit-mib" },
     { "--cache-serve", "--cache-tier-serve" },
+    { "--cache-serve-advertise", "--cache-tier-serve-advertise" },
     { "--cache-serve-ingest", "--cache-tier-serve-ingest" },
     { "--cache-shed-unwritten-ckpt", "--cache-tier-shed-unwritten-ckpt" },
     { "--cache-spill-checkpoint-mib", "--cache-tier-spill-checkpoint-mib" },
@@ -2844,6 +2845,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "from here, so this box stays their only writer (default: disabled)",
         [](common_params & params) {
             params.cache_serve_ingest = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tier-serve-advertise"}, "URL",
+        "[shard] the URL another box reaches this box's records on when the listener is not the address to tell it: "
+        "llama-cache-serve holds the public address and this server keeps the writes on loopback. Names "
+        "X-Cache-Owner-Now (default: the first --cache-tier-serve address)",
+        [](common_params & params, const std::string & value) {
+            params.cache_serve_advertise = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

@@ -910,6 +910,9 @@ struct common_params {
     std::vector<std::string> cache_serve;
     // [shard] the endpoints also take records forwarded by a reader that restored a conversation from here
     bool cache_serve_ingest = false;
+    // [shard] the URL peers are told to reach this box's records on, when that is not the listener's address (a
+    // llama-cache-serve holds the public one and this server keeps the writes on loopback)
+    std::string cache_serve_advertise;
     // [shard] another box's --cache-tier-serve endpoint: its records are matched on a miss and streamed into RAM
     std::vector<std::string> cache_peer_url;
     // [shard] a conversation restored from a --cache-tier-peer-url box is written by that box: this one forwards

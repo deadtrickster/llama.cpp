@@ -4462,6 +4462,11 @@ private:
             if (!params_base.cache_serve.empty()) {
                 prompt_cache->serve_url = "http://" + params_base.cache_serve[0];
             }
+            // [serve] the address a peer reaches this box's records on is the one it is told: llama-cache-serve may
+            // hold it while this server keeps the reads and writes on loopback
+            if (!params_base.cache_serve_advertise.empty()) {
+                prompt_cache->serve_url = params_base.cache_serve_advertise;
+            }
             if (params_base.cache_wire_zstd) {
                 if (cache_vfs_set_compress(true)) {
                     SRV_INF("%s", " - L2: wire compression on: byte-shuffle + zstd-1 on fetches, asked and served\n");
