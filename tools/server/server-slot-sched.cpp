@@ -9161,7 +9161,8 @@ size_t server_prompt_cache::rows_held_prefix(server_prompt_cache_state & st, cac
 
     size_t k = first_missing();
 
-    if (k < st.groups.size() && st.from_peer) {
+    // a group the peer answered no for stays gone: a refresh re-lists every peer and brings nothing back for it
+    if (k < st.groups.size() && st.from_peer && bad_groups.count(st.groups[k]) == 0) {
         size_t n_groups = 0;
         refresh_peer_stores(n_groups);
         const size_t again = first_missing();
