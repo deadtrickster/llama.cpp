@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <dlfcn.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -225,6 +227,144 @@ static void test_server_tokens(testing & t) {
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("get_hash", test_server_tokens_get_hash);
+}
+
+//
+// server_prompt_cache: the install hold and the restore commit
+//
+
+// a sliced install holds its entry `loading` across passes; a resume reading the same record by uid must leave that
+// hold standing, or the next erase() frees the entry under the install's iterator
+static void test_prompt_cache_unspill_keeps_install_hold(testing & t) {
+    const auto dir = std::filesystem::temp_directory_path() / ("test-server-component-hold-" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+
+    server_prompt_cache cache(64, 0, dir.string(), 0);
+
+    cache.states.emplace_back();
+    auto it = std::prev(cache.states.end());
+    it->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
+    it->spill_path    = (dir / "l2p-missing.spill").string();
+    it->uid           = 1;
+    it->loading       = true;   // install_begin()'s hold
+
+    cache.unspill(*it);
+    t.assert_true("the install's hold survives a read of the same entry", it->loading);
+
+    cache.erase(it);
+    const bool kept = cache.states.size() == 1;
+    t.assert_true("erase() marks a held entry instead of freeing it", kept);
+
+    if (kept) {
+        t.assert_true("marked dropped", it->dropped);
+
+        // what install_claim() does once the install is done
+        server_prompt seat;
+        it->loading = false;
+        cache.install_commit_entry(it, seat);
+        t.assert_equal("the seat took the conversation", (size_t) 64, seat.tokens.size());
+        t.assert_equal("the entry stays as the file's index", (size_t) 64, it->prompt.tokens.size());
+
+        cache.sweep_dropped();
+        t.assert_equal("swept once the install let go", (size_t) 0, cache.states.size());
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+// [alloc-count] heap calls of one restore commit, counted when tools/server/bench/alloc-count.c is preloaded: the
+// seat's buffers are reused and media chunks shared, so nothing scales with the prompt
+static void test_prompt_cache_commit_allocs(testing & t) {
+    using fn_t = void (*)(uint64_t *, uint64_t *);
+    const auto fn = (fn_t) dlsym(RTLD_DEFAULT, "llama_alloc_counts");
+    if (fn == nullptr) {
+        t.skip("LD_PRELOAD=libllama-alloc-count.so to count");
+        return;
+    }
+
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    const mtmd_input_chunk * image = chunks[1];
+
+    auto conversation = [&](size_t n_text, llama_token tok, int n_images) {
+        server_tokens res(llama_tokens(n_text, tok), true);
+        for (int i = 0; i < n_images; ++i) {
+            res.push_back(image);
+            res.insert(llama_tokens(16, tok));
+        }
+        return res;
+    };
+
+    auto checkpoint = [](int64_t n) {
+        auto c      = std::make_shared<common_prompt_checkpoint>();
+        c->n_tokens = n;
+        return std::shared_ptr<const common_prompt_checkpoint>(c);
+    };
+
+    auto count = [&](const std::function<void()> & f) {
+        uint64_t n0 = 0, b0 = 0, n1 = 0, b1 = 0;
+        fn(&n0, &b0);
+        f();
+        fn(&n1, &b1);
+        return std::make_pair(n1 - n0, b1 - b0);
+    };
+
+    t.test("spilled", [&](testing & t) {
+        server_prompt_cache cache(64, 0);
+
+        cache.states.emplace_back();
+        auto it = std::prev(cache.states.end());
+        it->prompt.tokens = conversation(8192, 3, 2);
+        it->prompt.checkpoints.push_back(checkpoint(4096));
+        it->spill_path    = "/nonexistent/l2p-commit.spill";
+        it->resident      = true;
+
+        // the seat held another conversation of the same size before the restore
+        server_prompt seat;
+        seat.tokens = conversation(8192, 5, 2);
+        seat.checkpoints.push_back(checkpoint(2048));
+
+        const auto [n, b] = count([&] { cache.install_commit_entry(it, seat); });
+        t.log("spilled commit: " + std::to_string(n) + " allocations, " + std::to_string(b) + " bytes");
+
+        t.assert_equal("the seat has the conversation", it->prompt.tokens.size(), seat.tokens.size());
+        t.assert_true("same tokens", seat.tokens.get_common_prefix(it->prompt.tokens) == seat.tokens.size());
+        t.assert_equal("the seat has the entry's checkpoint", (size_t) 1, seat.checkpoints.size());
+        t.assert_true("the index holds no checkpoint", it->prompt.checkpoints.empty());
+        t.assert_equal("no allocation", (uint64_t) 0, n);
+    });
+
+    t.test("preamble", [&](testing & t) {
+        server_prompt_cache cache(64, 0);
+
+        cache.states.emplace_back();
+        auto it = std::prev(cache.states.end());
+        it->prompt.tokens = conversation(4096, 3, 1);
+        it->prompt.checkpoints.push_back(checkpoint(1024));
+        it->prompt.checkpoints.push_back(checkpoint(2048));
+        it->prompt.pinned_n_tokens = { 2048 };
+        it->preamble = true;
+        it->resident = true;
+
+        server_prompt seat;
+        seat.tokens = conversation(8192, 5, 1);
+        seat.checkpoints.push_back(checkpoint(512));
+        seat.checkpoints.push_back(checkpoint(768));
+        seat.pinned_n_tokens = { 768 };
+
+        const auto [n, b] = count([&] { cache.install_commit_entry(it, seat); });
+        t.log("preamble commit: " + std::to_string(n) + " allocations, " + std::to_string(b) + " bytes");
+
+        t.assert_true("same tokens", seat.tokens.size() == it->prompt.tokens.size() &&
+                      seat.tokens.get_common_prefix(it->prompt.tokens) == seat.tokens.size());
+        t.assert_equal("checkpoints", (size_t) 2, seat.checkpoints.size());
+        t.assert_true("the entry keeps its prompt", it->resident && it->prompt.tokens.size() == 4096 + 16 + mtmd_input_chunk_get_n_tokens(image));
+        t.assert_equal("no allocation", (uint64_t) 0, n);
+    });
+}
+
+static void test_prompt_cache_commit(testing & t) {
+    t.test("unspill_keeps_install_hold", test_prompt_cache_unspill_keeps_install_hold);
+    t.test("commit_allocs",              test_prompt_cache_commit_allocs);
 }
 
 //
@@ -1515,6 +1655,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
+    t.test("prompt_cache_commit",             test_prompt_cache_commit);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("decision_escape",                 test_decision_escape);
