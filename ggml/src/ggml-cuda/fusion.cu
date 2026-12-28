@@ -2886,7 +2886,7 @@ static bool ggml_cuda_match_slice_mean(const ggml_cgraph * cgraph, int node_idx,
         static const bool dbg = getenv("GGML_CUDA_SLICE_MEAN_DEBUG") != nullptr;
         static int        n   = 0;
         if (dbg && n++ < 3) {
-            GGML_LOG_INFO("slice_mean: output overlaps an input, not fused (%s)\n", scale->name);
+            fprintf(stderr, "slice_mean: output overlaps an input, not fused (%s)\n", scale->name);
         }
         return false;
     }
