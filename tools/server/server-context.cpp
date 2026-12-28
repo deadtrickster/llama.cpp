@@ -739,17 +739,6 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
         return true;
     }
 
-    // [rewrite-loop] a record of this conversation at this depth, its checkpoints carried, is on disk already: the
-    // save would write the same bytes again. A restore waiting for cells re-seated and saved its neighbour on every
-    // pass, 489 writes of one record in 100 s on lu3
-    if (prompt_cache.record_holds(prompt)) {
-        prompt_cache.wear_rewrites_skipped++;
-        SRV_DBG(" - L2: %d tokens of this conversation are on disk as they are, the save writes nothing\n",
-                (int) prompt.tokens.size());
-        SRV_DBG("%s", "__TEST_TAG_REWRITE_SKIPPED__\n");
-        return true;
-    }
-
     // the seat's rows are already in the packs up to the last whole window; the tip record names those groups
     // and carries the rows past the boundary itself, so the release copies nothing a group already holds.
     // 0 = nothing to write this way and the whole state below is saved exactly as it always was.
@@ -9639,6 +9628,7 @@ private:
         bool  update_cache = false;   // the seat is about to lose context worth keeping
         float f_keep_sel   = -1.0f;   // carried out only so the decision can be logged
         float f_sim_sel    = -1.0f;
+        bool  reseated     = false;   // [rewrite-loop] a resident sequence was put back on this seat, zero copy
     };
 
     // [admission] what serving this deferred task costs, from where its conversation's state lives. The queue
@@ -9918,6 +9908,9 @@ private:
                 }
                 ret->seat_acquire(*match);
                 SLT_INF(*ret, "re-seated resident sequence %d (%d tokens, zero copy)\n", ret->seq_id, ret->prompt.n_tokens());
+                if (io != nullptr) {
+                    io->reseated = true;
+                }
             }
         } else if (!bound_here && seq_new_for(*ret, "new conversation") == nullptr) {
             // [pool-drop] a normal wait while the pool is full: counted in [mem], logged once per release
@@ -10135,7 +10128,18 @@ private:
         // consulting is unconditionally safe: load() seeds its comparison with
         // the slot's OWN f_keep/f_sim and only replaces the prompt if some
         // entry strictly beats it on both.
-        const bool do_save = cache_usable && io.update_cache;
+        bool do_save = cache_usable && io.update_cache;
+
+        // [rewrite-loop] a resident sequence put back on its seat is what it was when it left it, and a record of it
+        // at this depth, its checkpoints carried, is on disk: the save would write the same bytes again. A restore
+        // waiting for cells re-seated and saved its neighbour on every pass, 489 writes of one record on lu3
+        if (do_save && io.reseated && slot.prompt.n_tokens() > 0 && prompt_cache->record_holds(slot.prompt)) {
+            prompt_cache->wear_rewrites_skipped++;
+            SLT_DBG(slot, "%d tokens of the re-seated sequence are on disk as they are: the save writes nothing\n",
+                    slot.prompt.n_tokens());
+            SRV_DBG("%s", "__TEST_TAG_REWRITE_SKIPPED__\n");
+            do_save = false;
+        }
         // a request that asked for no caching prefills from the top: a restore would be read and then dropped
         const bool do_load = cache_usable && task.params.cache_prompt;
 
