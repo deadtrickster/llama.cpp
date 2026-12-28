@@ -6345,6 +6345,11 @@ std::unique_ptr<cache_pack_store::stream> server_prompt_cache::take_row_prefetch
             return nullptr;
         }
         n_row_prefetch_used++;
+        // the groups still to read come from the shared read pool: the arena's buffers are held by restores that
+        // wait for cells, and an install waiting on them held its seat while they waited for it (lu2 12-28 22:53)
+        if (cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get()) {
+            s->use_pool(store->buf_pool());
+        }
         SRV_INF(" - L2: [row-prefetch] the install starts on rows read ahead for %lld ms\n", (long long) age);
         SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_USED__\n");
         return s;

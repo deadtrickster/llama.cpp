@@ -459,6 +459,11 @@ public:
 
         size_t n_devices() const { return n_dev_; }
         bool   started()   const { return started_; }
+        // [row-prefetch] the groups not read yet come from `pool` from now on. An install that claims a read-ahead
+        // must not wait for arena buffers that restores still waiting for cells hold: what was read ahead stays
+        // in the arena until it is installed, the rest is read through the shared pool like any restore
+        void use_pool(cache_buf_pool * pool);
+
         // [row-prefetch] the read stopped on an error: a stream kept for later is not handed to an install then
         bool   failed_now() { std::lock_guard<std::mutex> lk(mtx_); return failed_; }
         // the largest group this stream reads, in bytes as read (ALIGN rounded)
@@ -494,7 +499,7 @@ public:
         // under mtx_: whether `turn` may take a buffer now (the ring's order, slots and bytes)
         bool admit_ok_locked(size_t turn) const;
 
-        cache_buf_pool *           pool_ = nullptr;
+        std::atomic<cache_buf_pool *> pool_ {nullptr};   // [row-prefetch] swapped once when an install claims a read-ahead
         cache_pack_store *         store_ = nullptr; // [copies] told which copy failed, so the next read skips it
         bool                       no_wait_ = false;
         bool                       held_      = false;

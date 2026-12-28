@@ -20282,6 +20282,11 @@ void server_context::start_loop() {
     // [wait-event] deferred work with every seat idle: the rescan is asked from update_slots(), which a quiet
     // server only runs on a wake
     periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->wait_rescan_due() || periodic_wake(); };
+    // [restore-slice] an install whose next group is still on its way: the stream posts no wake when it lands, so
+    // the loop asks once a second, which is also what stops a stuck install from hiding behind install_working()
+    periodic_wake = [impl = impl.get(), periodic_wake]() {
+        return (impl->prompt_cache && impl->prompt_cache->install_working()) || periodic_wake();
+    };
     // [tip] an idle seated conversation is due its tip record on a quiet server: nothing else runs the loop
     if (params.cache_tip_records) {
         periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->tip_idle_due() || periodic_wake(); };

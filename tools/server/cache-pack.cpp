@@ -2521,7 +2521,7 @@ void cache_pack_store::stream::release_held() {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         // a fixed pool (the reserve) has one buffer: the next group takes it, so keeping it is a not-now every group
-        const bool keep = pool_->max_idle_bytes() > 0 && !pool_->fixed() && next < want_.size() &&
+        const bool keep = pool_.load()->max_idle_bytes() > 0 && !pool_.load()->fixed() && next < want_.size() &&
                           buf_fits(sl.bytes, need_[next]) && held_bytes_ <= ring_bytes_;
         if (!keep) {
             sl.buf.release();
@@ -2544,7 +2544,7 @@ void cache_pack_store::stream::drop_bufs() {
 }
 
 bool cache_pack_store::stream::buf_fits(size_t cap, size_t need) const {
-    return cap >= need && (pool_->fixed() || cap - need <= need / 8);
+    return cap >= need && (pool_.load()->fixed() || cap - need <= need / 8);
 }
 
 size_t cache_pack_store::stream::drop_kept_locked(size_t except) {
@@ -2611,7 +2611,7 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     }
 
     // a fixed pool (the reserve) can never serve a group larger than its buffers: refuse before any worker starts
-    if (pool_->fixed() && max_group_ > pool_->max_idle_bytes()) {
+    if (pool_.load()->fixed() && max_group_ > pool_.load()->max_idle_bytes()) {
         too_big_ = true;
         err_     = "a group of " + std::to_string(max_group_ >> 20) + " MiB is larger than the reserve";
         return false;
@@ -2796,6 +2796,18 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
 // a slot is the read's to fill only once the caller has taken the group that held it, and groups take buffers in
 // order within the ring's bytes. The group the caller waits for is always let in, so a group larger than the ring
 // is read alone
+void cache_pack_store::stream::use_pool(cache_buf_pool * pool) {
+    if (pool == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        pool_.store(pool);
+        no_wait_ = false;
+    }
+    cv_.notify_all();
+}
+
 bool cache_pack_store::stream::admit_ok_locked(size_t turn) const {
     const size_t s = turn % slots_.size();
 
@@ -2816,7 +2828,7 @@ bool cache_pack_store::stream::read_turn(size_t turn, int fd, bool direct) {
 
     // a slot keeps its buffer from group to group of one size class and trades it in on a change.
     // A pool capped at 0 is the unpooled path: a fresh buffer per group
-    if (pool_->max_idle_bytes() == 0 || !buf_fits(buf.capacity(), need)) {
+    if (pool_.load()->max_idle_bytes() == 0 || !buf_fits(buf.capacity(), need)) {
         buf.release();
 
         std::lock_guard<std::mutex> lk(mtx_);
@@ -2828,7 +2840,7 @@ bool cache_pack_store::stream::read_turn(size_t turn, int fd, bool direct) {
     bool stopped = false;
     while (!have) {
         bool not_now = false;
-        have = buf.reserve(need, pool_, &not_now);
+        have = buf.reserve(need, pool_.load(), &not_now);
         if (have) {
             std::lock_guard<std::mutex> lk(mtx_);
             slots_[s].bytes  = buf.capacity();
@@ -2853,7 +2865,7 @@ bool cache_pack_store::stream::read_turn(size_t turn, int fd, bool direct) {
         if (no_wait_) {
             break;
         }
-        pool_->wait_give_back(20);
+        pool_.load()->wait_give_back(20);
     }
 
     {
@@ -2869,10 +2881,10 @@ bool cache_pack_store::stream::read_turn(size_t turn, int fd, bool direct) {
     if (have) {
         ok = l2_read_group_into(fd, direct, l.path, l.offset, l.size,
                                 l2_group_dst{ buf.data(), buf.capacity() }, why);
-    } else if (pool_->max_out_bytes() > 0 && !pool_->fixed() &&
-               cache_buf_pool::size_class(need) > pool_->max_out_bytes()) {
+    } else if (pool_.load()->max_out_bytes() > 0 && !pool_.load()->fixed() &&
+               cache_buf_pool::size_class(need) > pool_.load()->max_out_bytes()) {
         why = "a group of " + std::to_string(need >> 20) + " MiB in " + l.path +
-              " is larger than the readers' cap of " + std::to_string(pool_->max_out_bytes() >> 20) +
+              " is larger than the readers' cap of " + std::to_string(pool_.load()->max_out_bytes() >> 20) +
               " MiB";
     } else if (no_wait_) {
         why = "the reserve has no buffer a group of " + std::to_string(need >> 20) + " MiB in " +
