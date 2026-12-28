@@ -1937,12 +1937,16 @@ void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip) {
 
 test_top_k::test_top_k(ggml_type type,
         std::array<int64_t, 4> ne,
-        int k, bool ties)
-    : type(type), ne(ne), k(k), ties(ties) {}
+        int k, bool ties, bool order)
+    : type(type), ne(ne), k(k), ties(ties), order(order) {}
 
 bool test_top_k::deterministic(ggml_backend_t backend) {
     // TODO: SYCL is not deterministic yet, it gathers the ties with an atomic counter
     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+    if (order) {
+        // the radix path (more rows than cub::DeviceTopK takes) places every pick in column order
+        return (strcmp(name, "ROCm") == 0 || strcmp(name, "CUDA") == 0) && ne[1]*ne[2]*ne[3] > 2;
+    }
     // ROCm and Vulkan have no cub::DeviceTopK, every row goes through their own deterministic paths
     if (strcmp(name, "ROCm") == 0 || strcmp(name, "Vulkan") == 0) {
         return ties;
@@ -1959,6 +1963,9 @@ bool test_top_k::same_output(ggml_tensor * t1, ggml_tensor * t2) {
     std::vector<int32_t> i2(ggml_nelements(t2));
     ggml_backend_tensor_get(t1, i1.data(), 0, ggml_nbytes(t1));
     ggml_backend_tensor_get(t2, i2.data(), 0, ggml_nbytes(t2));
+    if (order) {
+        return i1 == i2;
+    }
     for (size_t r = 0; r < i1.size(); r += k) {
         std::sort(i1.begin() + r, i1.begin() + r + k);
         std::sort(i2.begin() + r, i2.begin() + r + k);
