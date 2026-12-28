@@ -1,0 +1,294 @@
+import glob
+import os
+import re
+import shutil
+import time
+
+import pytest
+from utils import *
+
+# [spill-cost] LLAMA_SERVER_SPILL_COST=1: the disk tier writes only what is worth its wear.
+#
+# Three gates, all cache contents only - what is written restores exactly as before:
+#   1. retention: an entry whose priority is under the offload threshold (30, TRT-LLM's evictionPolicy scale) is
+#      dropped rather than written. A chat request of one user message and no tools is a one-shot: nothing a
+#      later turn extends, so it is never offloaded (FastAsFuck found 251 of 279 disk entries were such prompts).
+#   2. worth: re-prefilling the entry has to cost more than 1.25x the measured disk round trip (Strata's
+#      SpillCost). The rates are our own runs': prefill tokens/ms (prompt passes of >= 512 tokens), record bytes/ms
+#      written and bytes/ms read back. A record whose re-prefill is cheaper than its round trip is not written.
+#   3. budget: LLAMA_SERVER_SPILL_BUDGET_MIB_H caps the bytes the tier writes in an hour.
+# Every refusal is counted, by gate, in the wear snapshot and /metrics (llamacpp:cache_write_refused_total).
+
+MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+TEMPLATE = "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}assistant:"
+
+SYSTEM = "You are a careful assistant with a long and detailed set of instructions. " * 4
+FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
+SNOW = "Snow fell on the mountain pass and the road closed for the night before the trucks came. "
+
+SPILL_NAME = re.compile(r"l2p-.+-([0-9]+)-[0-9a-f]{16}\.spill$")
+
+
+def make_server(cache_dir: str, log: str, env: dict | None = None, **kw) -> ServerProcess:
+    if not os.path.exists(MODEL):
+        pytest.skip(f"test model not available: {MODEL}")
+    sp = ServerProcess()
+    sp.model_file = MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 512
+    # the dummy is trained at 256 tokens and the server caps a seat at that, which is too short for the records
+    # and restore checks these tests make
+    sp.override_kv = "qwen4exp.context_length=int:2048"
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.temperature = 0.0
+    sp.n_predict = 4
+    sp.cache_ram = 16
+    sp.slot_save_path = cache_dir
+    sp.cache_tier_disk_mib = 256
+    # no write-through chunks: the only writer a turn has is its reply-end record, which is what these tests price
+    sp.cache_wt_tokens = 0
+    sp.cache_group_tokens = 32
+    sp.checkpoint_min_step = 32
+    sp.kv_unified = True
+    sp.jinja = True
+    sp.chat_template = TEMPLATE
+    sp.server_metrics = True
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", **(env or {})}
+    for k, v in kw.items():
+        setattr(sp, k, v)
+    return sp
+
+
+SPILL_COST = {"LLAMA_SERVER_SPILL_COST": "1"}
+
+
+def chat(server: ServerProcess, messages: list[dict]) -> dict:
+    res = server.make_request("POST", "/v1/chat/completions", data={
+        "messages": messages, "n_predict": 4, "cache_prompt": True})
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body
+
+
+def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "n_predict": n_predict, "cache_prompt": True})
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body
+
+
+def metrics(server: ServerProcess) -> dict:
+    res = server.make_request("GET", "/metrics")
+    assert res.status_code == 200, f"/metrics failed: {res.body}"
+    out = {}
+    for line in res.body.splitlines():
+        if line.startswith("llamacpp:cache_"):
+            name, value = line.rsplit(" ", 1)
+            out[name] = float(value)
+    return out
+
+
+def records(cache_dir: str) -> dict[int, str]:
+    """token count -> path, for every record on disk"""
+    out = {}
+    for path in glob.glob(os.path.join(cache_dir, "l2p-*")):
+        m = SPILL_NAME.search(os.path.basename(path))
+        if m:
+            out[int(m.group(1))] = path
+    return out
+
+
+def settle(cache_dir: str, quiet_s: float = 0.4, timeout_s: float = 20.0) -> dict[int, str]:
+    """the records once the writer has stopped: a snapshot is handed to the L2 thread and the reply goes out first"""
+    deadline = time.time() + timeout_s
+    prev = records(cache_dir)
+    quiet = time.time() + quiet_s
+    while time.time() < deadline:
+        time.sleep(0.05)
+        cur = records(cache_dir)
+        if cur != prev:
+            prev, quiet = cur, time.time() + quiet_s
+        elif time.time() >= quiet:
+            return cur
+    return prev
+
+
+def read_log(path: str) -> str:
+    with open(path) as f:
+        return f.read()
+
+
+def l2_lines(log: str) -> str:
+    return "".join(l for l in read_log(log).splitlines(True) if "L2:" in l or "[spill-cost]" in l)
+
+
+def refused(server: ServerProcess, gate: str) -> int:
+    return int(metrics(server).get(f"llamacpp:cache_write_refused_total{{gate=\"{gate}\"}}", 0.0))
+
+
+def wait_refused(server: ServerProcess, gate: str, timeout_s: float = 10.0) -> int:
+    """a refusal is counted on the server thread after the reply has gone out, so it can trail the response"""
+    deadline = time.time() + timeout_s
+    n = refused(server, gate)
+    while n == 0 and time.time() < deadline:
+        time.sleep(0.1)
+        n = refused(server, gate)
+    return n
+
+
+def test_a_one_shot_request_never_reaches_the_disk(tmp_path):
+    """One user message and no tools is a one-shot: its state is never offloaded, and the refusal is counted. The
+    same prompt with a system message in front is a conversation and is written."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, env=SPILL_COST)
+    server.start()
+    try:
+        prompt = "Q. " + FOX * 8
+
+        chat(server, [{"role": "user", "content": prompt}])
+        assert settle(cache_dir, quiet_s=1.0) == {}, \
+            f"a one-shot request wrote to the disk:\n{l2_lines(log)[-3000:]}"
+        assert wait_refused(server, "retention") >= 1, \
+            f"the one-shot write was not refused by retention: {metrics(server)}"
+
+        # a system prompt in front makes it a conversation: nothing a later turn extends is what a one-shot is
+        chat(server, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}])
+        written = settle(cache_dir)
+        assert written, f"a conversation's record was not written:\n{l2_lines(log)[-3000:]}"
+        assert metrics(server).get("llamacpp:cache_records_total", 0.0) >= 1
+    finally:
+        server.stop()
+
+
+def test_a_record_cheaper_to_repair_than_to_write_is_not_written(tmp_path):
+    """Turn 1 is written. A fresh process restores it from a slow disk (the read is what the worth gate learns the
+    round trip from): turn 2's record would re-prefill cheaper than that round trip, so it is refused. The same
+    sequence on a fast disk writes turn 2's record."""
+    def run(restore_delay_ms: int, cache_dir: str, log: str) -> tuple[dict, int]:
+        os.makedirs(cache_dir)
+        env = dict(SPILL_COST)
+        if restore_delay_ms > 0:
+            env["LLAMA_SERVER_RESTORE_DELAY_MS"] = str(restore_delay_ms)
+
+        first = "Once upon a time there was a fox. " + FOX * 12
+        server = make_server(cache_dir, log, env=env)
+        server.start()
+        try:
+            complete(server, first)
+            written = settle(cache_dir)
+            assert written, f"turn 1 was not written:\n{l2_lines(log)[-3000:]}"
+        finally:
+            server.stop()
+
+        server = make_server(cache_dir, log + ".2", env=env)
+        server.start()
+        try:
+            complete(server, first + " And then? " + SNOW * 4)
+            m = metrics(server)
+            return m, wait_refused(server, "worth")
+        finally:
+            server.stop()
+
+    slow_dir = str(tmp_path / "slow")
+    slow_metrics, slow_refused = run(250, slow_dir, str(tmp_path / "slow.log"))
+    # the restore ran hot enough to measure: the record was read from the disk
+    assert slow_metrics.get("llamacpp:cache_restores_total{source=\"disk\"}", 0.0) >= 1 or \
+        "restored" in l2_lines(str(tmp_path / "slow.log") + ".2"), \
+        f"the second turn did not restore from the disk:\n{l2_lines(str(tmp_path / 'slow.log') + '.2')[-3000:]}"
+    assert slow_refused >= 1, \
+        f"the record was written although its re-prefill was cheaper than the slow round trip: {slow_metrics}"
+
+    fast_dir = str(tmp_path / "fast")
+    fast_metrics, fast_refused = run(0, fast_dir, str(tmp_path / "fast.log"))
+    assert fast_refused == 0, f"a fast disk refused a write for its worth: {fast_metrics}"
+    assert len(records(fast_dir)) >= 2, \
+        f"turn 2's record was not written on the fast disk: {records(fast_dir)}\n{l2_lines(str(tmp_path / 'fast.log') + '.2')[-3000:]}"
+
+
+def test_the_hourly_budget_stops_writes_and_counts_them(tmp_path):
+    """A budget smaller than one record refuses every write, names the gate, and counts the bytes it kept off."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, env={**SPILL_COST, "LLAMA_SERVER_SPILL_BUDGET_MIB_H": "0.01"})
+    server.start()
+    try:
+        complete(server, "The quick brown fox " + FOX * 8)
+        assert settle(cache_dir, quiet_s=1.0) == {}, \
+            f"a write went past the budget:\n{l2_lines(log)[-3000:]}"
+
+        m = metrics(server)
+        n_budget = wait_refused(server, "budget")
+        assert n_budget >= 1, f"the budget refusal was not counted: {m}"
+        m = metrics(server)
+        assert m.get("llamacpp:cache_write_refused_bytes_total{gate=\"budget\"}", 0.0) > 0, \
+            f"the bytes the budget kept off were not counted: {m}"
+        assert "hourly write budget spent" in l2_lines(log), \
+            f"the refusal line does not name the budget:\n{l2_lines(log)[-2000:]}"
+    finally:
+        server.stop()
+
+    # the same request with a budget that covers it is written
+    ok_dir = str(tmp_path / "ok")
+    os.makedirs(ok_dir)
+    log_ok = str(tmp_path / "server.log.ok")
+    server = make_server(ok_dir, log_ok, env={**SPILL_COST, "LLAMA_SERVER_SPILL_BUDGET_MIB_H": "64"})
+    server.start()
+    try:
+        complete(server, "The quick brown fox " + FOX * 8)
+        assert settle(ok_dir), f"a write under the budget was refused:\n{l2_lines(log_ok)[-3000:]}"
+        assert refused(server, "budget") == 0
+    finally:
+        server.stop()
+
+
+def test_what_is_written_restores_the_same_with_the_gates(tmp_path):
+    """A record the gates let through restores exactly as it does with them off: the same restored depth and the
+    same reply. The gates are cache contents only."""
+    first = "Once upon a time there was a fox. " + FOX * 12
+    second = first + " And then? " + SNOW * 4
+
+    def run(env: dict, cache_dir: str, log: str) -> tuple[int, str]:
+        server = make_server(cache_dir, log, env=env)
+        server.start()
+        try:
+            body = complete(server, second, n_predict=8)
+            return int(body["timings"]["cache_n"]), body["content"]
+        finally:
+            server.stop()
+
+    def seed(cache_dir: str, log: str) -> None:
+        os.makedirs(cache_dir)
+        server = make_server(cache_dir, log)  # no gates: this is the record both runs restore
+        server.start()
+        try:
+            complete(server, first)
+            assert settle(cache_dir), f"the seed record was not written:\n{l2_lines(log)[-3000:]}"
+        finally:
+            server.stop()
+
+    gated_dir = str(tmp_path / "gated")
+    seed(gated_dir, str(tmp_path / "seed-gated.log"))
+    plain_dir = str(tmp_path / "plain")
+    shutil.copytree(gated_dir, plain_dir)
+
+    gated_cache_n, gated_text = run(SPILL_COST, gated_dir, str(tmp_path / "gated.log"))
+    plain_cache_n, plain_text = run({}, plain_dir, str(tmp_path / "plain.log"))
+
+    assert gated_cache_n == plain_cache_n, \
+        f"the gate changed what the restore installed: {gated_cache_n} vs {plain_cache_n}"
+    assert gated_cache_n > 0, "the second turn restored nothing from the disk"
+    assert gated_text == plain_text, f"the gate changed the reply:\n{gated_text!r}\n{plain_text!r}"
