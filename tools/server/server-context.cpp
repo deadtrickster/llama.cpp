@@ -9157,7 +9157,7 @@ private:
     uint64_t restore_wait_landed_seen = UINT64_MAX; // [arena] writes landed when the loop last looked
     uint64_t restore_wait_peer_seen   = 0;   // [hol] cache_vfs_peer_epoch() when the loop last looked
 
-    // [wait-event] the idle rescan: with every seat idle and work deferred, the waiters are asked again on a bounded
+    // [wait-event] the idle rescan: with nothing in flight and work deferred, the waiters are asked again on a bounded
     // timer, so a wake that was never posted costs at most this long instead of the server
     static constexpr int64_t wait_rescan_ms = 1000;
     uint64_t wait_rescan_gen     = 0;
@@ -9176,6 +9176,15 @@ private:
             if (slot.is_processing()) {
                 return false;
             }
+        }
+        // a suspended generation, an install or a move still owes progress and has a wake of its own
+        for (const auto & sq : seqs) {
+            if (sq.mid_flight() && !sq.seated()) {
+                return false;
+            }
+        }
+        if ((prompt_cache && prompt_cache->install_working()) || seq_moves_in_flight()) {
+            return false;
         }
         return true;
     }

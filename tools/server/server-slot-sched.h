@@ -1581,6 +1581,9 @@ struct server_prompt_cache {
         return !install_live.empty();
     }
 
+    // [wait-event] an install still filling its sequence; one at an end waits for its task's claim
+    bool install_working() const;
+
     // [restore-slice] the cells the installs in flight still mean to fill: each job's claim minus what its
     // sequence already holds (the spans fill it pass by pass, so this shrinks by itself and needs no per-span
     // counting). The server subtracts it from its one answer to "how many cells are free", so between two

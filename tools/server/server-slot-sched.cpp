@@ -9731,6 +9731,15 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
     return -1;
 }
 
+bool server_prompt_cache::install_working() const {
+    for (const auto & job : install_live) {
+        if (job->stage != L2_INSTALL_DONE && job->stage != L2_INSTALL_FAILED) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t server_prompt_cache::poll_installs() {
     const size_t n = install_done;
 
