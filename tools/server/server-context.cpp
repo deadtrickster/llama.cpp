@@ -5413,6 +5413,9 @@ private:
             }
 
             if (prompt_cache) {
+                // [anti-churn] #12: this eviction is about to save an entry and evict the LRU one; the queued
+                // head's entry is touched last so it stays the freshest for that eviction
+                anti_churn_touch_waiting();
                 // the seat's written point travels with the save: rows already on disk are adopted, not copied
                 // out of the pool a second time
                 // a forced eviction loses the conversation unless the save lands, so it waits for its pieces - on an
@@ -9648,6 +9651,10 @@ private:
                 continue;
             }
 
+            // [anti-churn] #12: the launch this save displaces is about to insert an entry; the queued head's
+            // entry is touched last so it stays the freshest for that eviction
+            anti_churn_touch_waiting();
+
             // evicting it now would walk what is left in one call on the server thread, at the launch of the
             // next request; its cells are worth less than that until the pool needs them
             if (!for_cells && seq_walk_pending(*s)) {
@@ -10526,6 +10533,7 @@ private:
 
         // the KV holds everything up to the pending tokens. spill that, do not destroy it.
         if (prompt_cache && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+            anti_churn_touch_waiting();
             const int n_kv = slot.prompt.n_tokens() - n_pending;
             try {
                 slot.prompt.tokens.keep_first(n_kv);
@@ -13093,6 +13101,9 @@ private:
             // groups write-through would have written; with the whole shape the edge that drops it writes it
             return;
         }
+        // [anti-churn] #12: a snapshot about to be staged is a chance for an entry to be inserted or superseded;
+        // the queued head's entry is touched last so it stays the freshest for that eviction
+        anti_churn_touch_waiting();
 
         // the prefix the state covers: positions run 0..n-1 through a prefill, and the prompt is the shorter
         // of the two when the seat's KV holds rows past what it has been asked to write
