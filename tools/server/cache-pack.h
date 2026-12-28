@@ -424,6 +424,11 @@ public:
         // the same, waiting up to `us` for it: a loop with nothing else to do sleeps here instead of spinning
         bool wait_ready(int64_t us);
 
+        // [read-workers] N > 0: the groups are read by N threads that take the next turn whatever its pack, instead
+        // of one thread per pack file. A record spread over many packs otherwise reads about one group at a time
+        static void set_workers(int n);
+        static int  workers();
+
         size_t n_devices() const { return n_dev_; }
         bool   started()   const { return started_; }
         // the largest group this stream reads, in bytes as read (ALIGN rounded)
@@ -454,6 +459,10 @@ public:
         // under mtx_: the buffers free slots kept for later groups go back to the pool. A slot told not-now
         // calls this first, so a stream never waits on bytes it holds itself
         size_t drop_kept_locked(size_t except);
+        // one admitted turn: its buffer, the read and the verify. False when the worker should stop
+        bool read_turn(size_t turn, int fd, bool direct);
+        // under mtx_: whether `turn` may take a buffer now (the ring's order, slots and bytes)
+        bool admit_ok_locked(size_t turn) const;
 
         cache_buf_pool *           pool_ = nullptr;
         bool                       no_wait_ = false;
@@ -476,6 +485,7 @@ public:
         bool                       too_big_   = false;
         size_t                     n_dev_     = 0;
         size_t                     n_jobs_    = 0;
+        size_t                     claim_     = 0; // [read-workers] the next turn a worker takes, under mtx_
         bool                       started_   = false;
         bool                       stop_      = false;
         bool                       failed_    = false;

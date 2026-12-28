@@ -4475,6 +4475,7 @@ private:
                 }
             }
             cache_vfs_set_streams(params_base.cache_peer_streams);
+            cache_pack_store::stream::set_workers(params_base.cache_read_workers);
             for (const auto & spec : params_base.cache_peer_alt) {
                 std::vector<std::string> urls;
                 std::string cur;
