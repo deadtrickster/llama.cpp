@@ -7301,7 +7301,10 @@ private:
             return true;
         }
 
-        return pool_cells_held() + seq_resume_cells(s) + pool_resume_margin() <= (size_t) llama_n_ctx(ctx_tgt);
+        // the free count, not only the held one: cells an install in flight was granted are held by no prompt
+        // until it commits, and a resume seated in them leaves the install's next span with no cells
+        const size_t need = seq_resume_cells(s) + pool_resume_margin();
+        return pool_cells_held() + need <= (size_t) llama_n_ctx(ctx_tgt) && need <= pool_cells_free();
     }
 
     // the cells a sequence holds once it is back. [pool-drop] A dropped one comes back for all of it at once, or it
@@ -7448,7 +7451,8 @@ private:
             }
         }
 
-        may_wait = false;
+        // an install in flight gives its reservation back when it commits or aborts
+        may_wait = prompt_cache != nullptr && prompt_cache->install_in_flight();
         for (const auto & slot : slots) {
             may_wait |= slot.is_processing();
         }
