@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_set>
 #include <list>
+#include <limits>
 #include <map>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
@@ -219,6 +220,20 @@ struct server_task_watch {
     }
 };
 
+// [queue-since] the arrival key the queue orders arrivals by: the effective arrival time, then the defer sequence
+// as a tie-break that survives a re-defer. An undeferred task (seq -1) is the newest arrival of its millisecond
+struct server_task_arrival {
+    int64_t ms  = 0;
+    int     seq = -1;
+
+    int seq_key() const { return seq < 0 ? std::numeric_limits<int>::max() : seq; }
+
+    bool operator<(const server_task_arrival & o) const {
+        return ms != o.ms ? ms < o.ms : seq_key() < o.seq_key();
+    }
+    bool operator<=(const server_task_arrival & o) const { return !(o < *this); }
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -278,7 +293,9 @@ struct server_task {
     // [admission] what serving this task costs, from where its conversation's state lives. -1 is unstamped:
     // a server that is not ranking does not price anything (see server_queue::pop_deferred_task)
     int     residency     = -1;
-    int64_t t_deferred_ms = 0;   // the FIRST defer: the aging bound is counted from it, not from the last
+    // [queue-since] the arrival the queue orders by and counts age from: the FIRST defer stamps it (server_queue::defer),
+    // and a request resent with X-Queue-Since carries its original enqueue time here instead
+    int64_t t_deferred_ms = 0;
     int     defer_seq     = -1;  // arrival order among deferred tasks, kept across a re-defer
     // [mover] the record this task is waiting to have read (0 = none). The queue will not move it to the main
     // queue until that read is done, so the task that was popped is the task whose bytes arrived
@@ -400,6 +417,15 @@ struct server_task {
 
     int32_t n_tokens() const {
         return tokens.size();
+    }
+
+    // [queue-since] the arrival time ordering reads; a task not yet deferred is a fresh arrival
+    int64_t arrive_ms() const {
+        return t_deferred_ms > 0 ? t_deferred_ms : ggml_time_ms();
+    }
+
+    server_task_arrival arrival_key() const {
+        return { arrive_ms(), defer_seq };
     }
 
     bool need_embd() const {
