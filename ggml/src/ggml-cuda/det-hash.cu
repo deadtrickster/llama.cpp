@@ -238,6 +238,6 @@ void ggml_cuda_fusion_overlap_audit(const ggml_cgraph * cgraph, int i, int n_ski
     }
     std::lock_guard<std::mutex> lock(mtx);
     if (seen[sig]++ < 3) {
-        GGML_LOG_INFO("fusion-overlap: %s rows %lld:%s\n", sig.c_str(), (long long) cgraph->nodes[i + n_skip]->ne[1], hits.c_str());
+        fprintf(stderr, "fusion-overlap: %s rows %lld:%s\n", sig.c_str(), (long long) cgraph->nodes[i + n_skip]->ne[1], hits.c_str());
     }
 }
