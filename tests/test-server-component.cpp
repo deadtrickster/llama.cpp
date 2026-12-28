@@ -25,6 +25,13 @@
 #include <utility>
 #include <vector>
 
+// a media chunk as server_tokens holds it once its data is in the KV: the chunk without the store's data reference
+static server_media_ref media_ref_of(const mtmd_input_chunk * chunk) {
+    server_media_ref ref;
+    ref.meta = server_media_chunk(mtmd_input_chunk_copy(chunk), mtmd_input_chunk_free);
+    return ref;
+}
+
 // unit tests for server internal components, no model required
 // upstream's disk prompt cache and deferred-queue order are not used by this fork (its own cache tier and ranked
 // admission replace them), so their cases are left out
@@ -191,13 +198,14 @@ static void test_server_tokens_get_hash(testing & t) {
     {
         mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
         const mtmd_input_chunk * image = chunks[1];
+        const server_media_ref   image_ref = media_ref_of(image);
         const size_t n_image = mtmd_input_chunk_get_n_tokens(image);
         const size_t i_image = 10;
 
         auto make_mtmd = [&](bool with_image, llama_token last) {
             server_tokens res(make_tokens(i_image), true);
             if (with_image) {
-                res.push_back(image);
+                res.push_back(image_ref);
             }
             while (res.size() < i_image + n_image) {
                 res.push_back(5);
@@ -283,12 +291,12 @@ static void test_prompt_cache_commit_allocs(testing & t) {
     }
 
     mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
-    const mtmd_input_chunk * image = chunks[1];
+    const server_media_ref image_ref = media_ref_of(chunks[1]);
 
     auto conversation = [&](size_t n_text, llama_token tok, int n_images) {
         server_tokens res(llama_tokens(n_text, tok), true);
         for (int i = 0; i < n_images; ++i) {
-            res.push_back(image);
+            res.push_back(image_ref);
             res.insert(llama_tokens(16, tok));
         }
         return res;
@@ -363,6 +371,7 @@ static void test_prompt_cache_commit_allocs(testing & t) {
         it->prompt.pinned_n_tokens = { 2048 };
         it->preamble = true;
         it->resident = true;
+        it->sessions = { "*" };   // a preamble already read by a conversation without a session
 
         server_prompt seat;
         seat.tokens = conversation(8192, 5, 1);
@@ -376,7 +385,7 @@ static void test_prompt_cache_commit_allocs(testing & t) {
         t.assert_true("same tokens", seat.tokens.size() == it->prompt.tokens.size() &&
                       seat.tokens.get_common_prefix(it->prompt.tokens) == seat.tokens.size());
         t.assert_equal("checkpoints", (size_t) 2, seat.checkpoints.size());
-        t.assert_true("the entry keeps its prompt", it->resident && it->prompt.tokens.size() == 4096 + 16 + mtmd_input_chunk_get_n_tokens(image));
+        t.assert_true("the entry keeps its prompt", it->resident && it->prompt.tokens.size() == 4096 + 16 + mtmd_input_chunk_get_n_tokens(chunks[1]));
         t.assert_equal("no allocation", (uint64_t) 0, n);
     });
 }

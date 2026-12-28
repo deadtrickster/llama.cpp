@@ -8150,7 +8150,8 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         prompt.assign(it->prompt);
         it->t_last_used = ggml_time_us();
         // [session-release] the reader shares it now; one the launch did not name is "*", which nothing releases
-        entry_add_sessions(*it, { session_next_set && !session_next.empty() ? session_next : std::string("*") });
+        static const std::string any_session = "*";
+        entry_add_session(*it, session_next_set && !session_next.empty() ? session_next : any_session);
         return;
     }
 
@@ -12393,6 +12394,14 @@ void server_prompt_cache::log_sessions(const server_prompt_cache_state & state, 
         side_log.insert(side_log.end(), lines.begin(), lines.end());
     }
     side_kick();
+}
+
+void server_prompt_cache::entry_add_session(server_prompt_cache_state & state, const std::string & id) {
+    if (id.empty() || std::find(state.sessions.begin(), state.sessions.end(), id) != state.sessions.end()) {
+        return;
+    }
+    state.sessions.push_back(id);
+    log_sessions(state, '+', { id });
 }
 
 void server_prompt_cache::entry_add_sessions(server_prompt_cache_state & state, const std::vector<std::string> & add) {

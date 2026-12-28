@@ -1581,6 +1581,8 @@ struct server_prompt_cache {
 
     // union `add` into the entry's sessions and log what is new for an entry that has a record
     void entry_add_sessions(server_prompt_cache_state & state, const std::vector<std::string> & add);
+    // the same for one session: nothing is allocated when the entry already names it
+    void entry_add_session(server_prompt_cache_state & state, const std::string & id);
 
     // sessions released while a write of theirs was in flight: what lands for them is dropped in poll_writes(),
     // before a restore can pick it. Kept by the server until the release is done
