@@ -2302,7 +2302,7 @@ static bool l2_salvage_tmp(const std::string & tmp_path, const std::string & dir
 
 // the aligned scratch a direct read of a record's payload comes through: a section is then a handful of reads, and
 // the bounce is not a second copy of the conversation
-static const size_t L2_SPILL_BOUNCE_BYTES = 8ull << 20;
+static constexpr size_t L2_SPILL_BOUNCE_BYTES = 8ull << 20;
 
 // a record read with a direct descriptor alongside the buffered stream: the framing - the length prefixes, the
 // checksums, the manifest - is a few hundred bytes and stays on the stream, while the payload blocks, which are
@@ -2313,14 +2313,23 @@ struct l2_direct_read {
     uint8_t *         bounce   = nullptr;
     size_t            bounce_n = 0;
     uint64_t          size     = 0;
-    cache_group_bytes buf; // the aligned scratch the blocks land in, for a payload that is not on the block grid
+    // the aligned scratch the blocks land in, for a payload that is not on the block grid: borrowed from the
+    // direct-write pool, so a restore allocates no bounce of its own
+    uint8_t *         borrowed = nullptr;
 
     l2_direct_read() = default;
+
+    bool take_bounce() {
+        static_assert(L2_SPILL_BOUNCE_BYTES == CACHE_DIRECT_BUF_CAP, "the bounce is one direct-write buffer");
+        borrowed = cache_direct_buf_take();
+        return borrowed != nullptr;
+    }
 
     ~l2_direct_read() {
         if (fd >= 0) {
             cache_close_read(fd);
         }
+        cache_direct_buf_give(borrowed);
     }
 
     l2_direct_read(const l2_direct_read &) = delete;
@@ -7825,10 +7834,10 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         std::error_code  ec;
         const uint64_t   size        = fd >= 0 ? std::filesystem::file_size(meta.spill_path, ec) : 0;
 
-        if (fd >= 0 && gave_direct && !ec && direct.buf.reserve(L2_SPILL_BOUNCE_BYTES)) {
+        if (fd >= 0 && gave_direct && !ec && direct.take_bounce()) {
             direct.fd       = fd;
-            direct.bounce   = direct.buf.data();
-            direct.bounce_n = direct.buf.capacity();
+            direct.bounce   = direct.borrowed;
+            direct.bounce_n = CACHE_DIRECT_BUF_CAP;
             direct.size     = size;
         } else if (fd >= 0) {
             cache_close_read(fd);

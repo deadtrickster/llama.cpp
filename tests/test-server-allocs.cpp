@@ -92,12 +92,36 @@ static void test_l2_write_durable(const std::string & dir) {
     unlink(path.c_str());
 }
 
+// the bounce a restore reads its blocks through, and the buffer of a record write: taken and given back
+static void test_direct_bufs() {
+    uint8_t * a = cache_direct_buf_take();
+    uint8_t * b = cache_direct_buf_take();
+    cache_direct_buf_give(a);
+    cache_direct_buf_give(b);
+    const long a0 = allocs();
+    bool       ok = true;
+    for (int i = 0; i < 64; ++i) {
+        uint8_t * x = cache_direct_buf_take();
+        uint8_t * y = cache_direct_buf_take();
+        ok = ok && x != nullptr && y != nullptr && x != y && ((uintptr_t) x % 4096) == 0;
+        cache_direct_buf_give(y);
+        cache_direct_buf_give(x);
+    }
+    const long n = allocs() - a0;
+    printf("direct buffers: %ld allocations in 64 rounds of two readers after warm-up\n", n);
+    check(ok, "two distinct aligned buffers per round");
+#ifdef TEST_COUNT_ALLOCS
+    check(n == 0, "the direct buffer pool allocates nothing after warm-up");
+#endif
+}
+
 int main(int argc, char ** argv) {
     std::string dir = argc > 1 ? argv[1] : "";
     if (dir.empty()) {
         char tmpl[] = "/tmp/test-server-allocs-XXXXXX";
         dir         = mkdtemp(tmpl) ? tmpl : ".";
     }
+    test_direct_bufs();
     test_l2_write_durable(dir);
     if (argc <= 1) {
         rmdir(dir.c_str());
