@@ -11,6 +11,8 @@ add_library(${TARGET} STATIC
     server-task.h
     server-queue.cpp
     server-queue.h
+    server-req-metrics.cpp
+    server-req-metrics.h
     server-common.cpp
     server-media.cpp
     server-media.h

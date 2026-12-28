@@ -3,6 +3,7 @@
 #include "server-http.h"
 #include "server-common.h"
 #include "server-ingest.h"
+#include "server-req-metrics.h"
 #include "ui.h"
 
 #include <cpp-httplib/httplib.h>
@@ -22,6 +23,22 @@
 //
 // HTTP implementation using cpp-httplib
 //
+
+// [req-metrics] one account per POST request; its destructor fires when the Response is destroyed, after the
+// response has been written and the connection flushed
+struct req_account_guard {
+    std::shared_ptr<server_req_account> acct;
+    explicit req_account_guard(std::shared_ptr<server_req_account> a) : acct(std::move(a)) {}
+    req_account_guard(const req_account_guard &) : acct(nullptr) {}
+    req_account_guard &operator=(const req_account_guard &) { return *this; }
+    req_account_guard(req_account_guard && o) noexcept : acct(std::move(o.acct)) {}
+    req_account_guard &operator=(req_account_guard && o) noexcept { acct = std::move(o.acct); return *this; }
+    ~req_account_guard() {
+        if (acct) {
+            server_req_metrics_http_response_done(acct);
+        }
+    }
+};
 
 // [admit] --http-admit: a large POST is parsed, rendered and tokenized only once admitted, so the requests waiting
 // for a seat hold their raw body and nothing else. Interactive requests are admitted before batch ones (the
@@ -599,6 +616,10 @@ bool server_http_context::init_listener(const common_params & params) {
 
     // register server middlewares
     srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+        if (req.method == "POST") {
+            auto acct = server_req_metrics_http_begin();
+            res.user_data.set("llamacpp_req_account", req_account_guard(std::move(acct)));
+        }
         if (managed_by_router && (req.has_header("Origin") || req.has_header("Sec-Fetch-Site") || req.has_header("Sec-Fetch-Mode"))) {
             SRV_WRN("rejected browser request on router child: %s %s\n", req.method.c_str(), req.path.c_str());
             res.status = 403;
@@ -1046,6 +1067,7 @@ static void set_admit_refusal(httplib::Response & res, int status) {
 static void run_handler(const server_http_context::handler_t & handler, const httplib::Request & req,
                         std::string body, std::map<std::string, uploaded_file> files, std::shared_ptr<void> admit,
                         ingest_slot * slot, server_http_req_ptr & request, server_http_res_ptr & response) {
+    server_req_metrics_handler_start();
     if (slot == nullptr && req.is_multipart_form_data()) {
         // translate text fields to a JSON object and use it as the body
         json form_json = json::object();

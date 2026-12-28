@@ -1,5 +1,6 @@
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-req-metrics.h"
 
 #include "log.h"
 
@@ -100,6 +101,7 @@ void server_queue::defer(server_task && task) {
             && (restore_wait_earliest_ms == 0 || task.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
         restore_wait_earliest_ms = task.restore_wait_deadline_ms;
     }
+    server_req_task_deferred(task);
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -213,6 +215,7 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
         QUE_DBG("pop deferred task, id_task = %d, state rank %d, waited %lld ms, %zu deferred\n",
                 pick->id, pick->residency, (long long) (ggml_time_ms() - pick->t_deferred_ms),
                 queue_tasks_deferred.size());
+        server_req_task_queued(*pick);
         queue_tasks.emplace_front(std::move(*pick));
         queue_tasks_deferred.erase(pick);
         recompute_restore_wait_locked();
@@ -233,6 +236,7 @@ size_t server_queue::pop_restore_waits() {
             ++it;
             continue;
         }
+        server_req_task_queued(*it);
         heads.push_back(std::move(*it));
         it = queue_tasks_deferred.erase(it);
         n++;
@@ -275,6 +279,7 @@ size_t server_queue::pop_all_deferred() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     const size_t n = queue_tasks_deferred.size();
     for (auto & t : queue_tasks_deferred) {
+        server_req_task_queued(t);
         queue_tasks.push_back(std::move(t));
     }
     queue_tasks_deferred.clear();
@@ -610,6 +615,14 @@ void server_queue::cleanup_pending_task(int id_target) {
             head_gone |= t.id == id_target && t.restore_wait_deadline_ms != 0;
         }
     }
+    // [req-metrics] a removed task's request is done being served here: its unit enters the response tail
+    for (const auto * q : { &queue_tasks, &queue_tasks_unhandled, &queue_tasks_deferred }) {
+        for (const auto & t : *q) {
+            if (t.id == id_target) {
+                server_req_task_released(t);
+            }
+        }
+    }
     queue_tasks.erase(
         std::remove_if(queue_tasks.begin(),           queue_tasks.end(),           rm_func),
         queue_tasks.end());
@@ -622,6 +635,7 @@ void server_queue::cleanup_pending_task(int id_target) {
         queue_tasks_deferred.end());
     if (head_gone) {
         for (auto & t : queue_tasks_deferred) {
+            server_req_task_queued(t);
             queue_tasks.push_back(std::move(t));
         }
         queue_tasks_deferred.clear();
@@ -901,6 +915,7 @@ void server_response_reader::post_task(server_task && task, bool front) {
     GGML_ASSERT(id_tasks.empty() && "post_task() can only be called once per reader");
     GGML_ASSERT(!task.is_parent() && "not supported, use post_tasks() instead");
     task.index = 0;
+    server_req_metrics_attach_task(task);
     id_tasks.insert(task.id);
     states.push_back(task_result_state());
     queue_results.add_waiting_task_id(task.id);
@@ -922,6 +937,7 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
         }
     }
     GGML_ASSERT(states.size() == id_tasks.size());
+    server_req_metrics_attach_tasks(tasks);
     queue_results.add_waiting_task_ids(id_tasks);
     queue_tasks.post(std::move(tasks), front);
 }
