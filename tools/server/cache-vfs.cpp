@@ -1424,7 +1424,9 @@ bool cache_vfs_server::start(const std::string & host_port, std::string & err) {
 
     auto s = std::make_unique<httplib::Server>();
 
-    s->new_task_queue = [] { return new httplib::ThreadPool(8); };
+    // a keep-alive connection holds its thread until the peer closes it or it idles out: a fixed pool smaller than the
+    // readers' connections stalls every request past it for the keep-alive timeout
+    s->new_task_queue = [] { return new httplib::ThreadPool(8, 128); };
     s->set_read_timeout(30, 0);
     s->set_write_timeout(30, 0);
     s->set_tcp_nodelay(true);
