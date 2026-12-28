@@ -5,6 +5,7 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -17,6 +18,7 @@
 #if !defined(_WIN32)
 #  include <fcntl.h>
 #  include <sys/resource.h>
+#  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <sys/syscall.h>
 #  include <unistd.h>
@@ -462,6 +464,38 @@ static void vfs_unshuffle(const char * src, char * dst, size_t n, size_t w) {
         }
     }
     std::memcpy(dst + m * w, src + m * w, n - m * w);
+}
+
+// a range of a file whose blocks were punched is a hole, not zeros. SEEK_HOLE names the first hole in a range in
+// one syscall; a filesystem that cannot answer says EINVAL and the range is served as it always was
+static bool vfs_range_has_hole(int fd, uint64_t off, uint64_t len) {
+#if defined(SEEK_HOLE) && defined(SEEK_DATA)
+    if (len == 0) {
+        return false;
+    }
+
+    const off_t h = ::lseek(fd, (off_t) off, SEEK_HOLE);
+
+    if (h < 0) {
+        return errno == ENXIO;
+    }
+
+    return (uint64_t) h < off + len;
+#else
+    (void) fd;
+    (void) off;
+    (void) len;
+
+    return false;
+#endif
+}
+
+// the name still holds the inode this response was opened on: a record reaped, superseded or replaced under its
+// name mid-read is a miss for the whole read, never a body stitched out of two files
+static bool vfs_names_inode(const std::string & path, uint64_t dev, uint64_t ino) {
+    struct stat st {};
+
+    return ::stat(path.c_str(), &st) == 0 && (uint64_t) st.st_dev == dev && (uint64_t) st.st_ino == ino;
 }
 
 // the compression work runs below the decode threads: a fetch must not take cycles from a box's own requests
@@ -1106,6 +1140,8 @@ struct cache_vfs_server::impl {
             }
 
             const uint64_t size = (uint64_t) st.st_size;
+            const uint64_t dev  = (uint64_t) st.st_dev;
+            const uint64_t ino  = (uint64_t) st.st_ino;
             const uint64_t off  = req.has_param("off") ? std::strtoull(req.get_param_value("off").c_str(), nullptr, 10) : 0;
             const uint64_t len  = req.has_param("len") ? std::strtoull(req.get_param_value("len").c_str(), nullptr, 10)
                                                        : (off <= size ? size - off : 0);
@@ -1116,6 +1152,22 @@ struct cache_vfs_server::impl {
                 return;
             }
 
+            // the record was replaced under its name between the open and now: this request is a miss, not a
+            // range of one file answered from another
+            if (!vfs_names_inode(path, dev, ino)) {
+                ::close(fd);
+                res.status = 404;
+                return;
+            }
+
+            // a group the owner punched: its bytes are gone for every reader of this directory, and the zero page
+            // is not them. 410, so the reader prices a prefill instead of verifying a group it cannot get
+            if (vfs_range_has_hole(fd, off, len)) {
+                ::close(fd);
+                res.status = 410;
+                return;
+            }
+
 #if defined(LLAMA_CACHE_ZSTD)
             // [wire] the reader asked and this box is willing: frames of shuffled zstd-1. Rows are f16, states f32
             if (g_compress.load() && req.get_header_value("X-Cache-Z") == "1") {
@@ -1123,10 +1175,14 @@ struct cache_vfs_server::impl {
 
                 res.set_header("X-Cache-Z", "1");
                 res.set_chunked_content_provider("application/octet-stream",
-                    [fd, off, len, width, at = (uint64_t) 0](size_t, httplib::DataSink & sink) mutable {
+                    [fd, off, len, width, path, dev, ino, at = (uint64_t) 0](size_t, httplib::DataSink & sink) mutable {
                         if (at >= len) {
                             sink.done();
                             return true;
+                        }
+
+                        if (!vfs_names_inode(path, dev, ino)) {
+                            return false;
                         }
 
                         vfs_nice_thread();
@@ -1139,6 +1195,13 @@ struct cache_vfs_server::impl {
                         // a few frames per call: one write of each keeps the socket fed while the next compresses
                         for (int k = 0; k < 4 && at < len; ++k) {
                             const size_t n = (size_t) std::min<uint64_t>(VFS_Z_FRAME, len - at);
+
+                            // a hole under this frame is a group the owner no longer has: the body ends here and the
+                            // reader sees the short read, not zeros it would have to hash to find out
+                            if (vfs_range_has_hole(fd, off + at, n)) {
+                                return false;
+                            }
+
                             raw.resize(n);
 
                             size_t have = 0;
@@ -1197,10 +1260,15 @@ struct cache_vfs_server::impl {
 #endif
 
             res.set_content_provider((size_t) len, "application/octet-stream",
-                [fd, off](size_t offset, size_t length, httplib::DataSink & sink) {
+                [fd, off, path, dev, ino](size_t offset, size_t length, httplib::DataSink & sink) {
                     thread_local std::vector<char> buf;
 
                     const size_t n = std::min<size_t>(length, 8u << 20);
+
+                    if (!vfs_names_inode(path, dev, ino) || vfs_range_has_hole(fd, off + offset, n)) {
+                        return false;
+                    }
+
                     buf.resize(n);
 
                     const ssize_t got = ::pread(fd, buf.data(), n, (off_t) (off + offset));
@@ -1277,8 +1345,15 @@ bool cache_vfs_server::start(const std::string & host_port, std::string & err) {
 
     p->routes(*s);
 
+    // a restart must not wait out the TIME_WAIT sockets of the listener before it, and two processes must never
+    // end up serving one address: SO_REUSEADDR on its own, never SO_REUSEPORT, which is what httplib takes
+    s->set_socket_options([](socket_t sock) {
+        const int yes = 1;
+        ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    });
+
     if (!s->bind_to_port(host, port)) {
-        err = "cannot bind " + host_port;
+        err = "cannot bind " + host_port + ": " + strerror(errno);
         return false;
     }
 
