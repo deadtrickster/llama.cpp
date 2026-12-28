@@ -216,3 +216,15 @@ def test_a_resume_waits_for_the_cells_an_install_was_granted(tmp_path):
     assert not lost, "a sliced install lost its cells to a resume:\n" + "\n".join(lost)
     assert res.get("alive"), "the server died:\n" + "\n".join(lines[-60:])
     _all_answered(res)
+
+
+# [pool] the crumb rule frees a finished conversation instead of a small grow. Those cells are the room P's prefill
+# asked for: answered "not grown", P waited with nothing else running and was failed with the cells free
+def test_a_crumb_freed_conversation_is_room_for_the_prefill_that_asked(tmp_path):
+    res, text, lines = _scenario(tmp_path, SELFTEST_WIDE)
+    assert "freed a finished conversation's cells instead of growing" in text, "no crumb was freed: nothing was tested"
+
+    failed = [l for l in lines if "Context size has been exceeded" in l or "the wait cannot end" in l]
+    assert not failed, "a prefill was failed beside the cells freed for it:\n" + "\n".join(failed)
+    assert res.get("alive"), "the server died:\n" + "\n".join(lines[-60:])
+    _all_answered(res)

@@ -6482,7 +6482,8 @@ private:
     }
 
     // cells are short by n_more: grow the pool if the device (after idle ids are given back) can pay for it and
-    // the reserve stays. `urgent` may spend the reserve (RULE 1). false: not grown, nothing changed
+    // the reserve stays. `urgent` may spend the reserve (RULE 1). true: room was made, by a grow or by a finished
+    // conversation's cells freed in place of a crumb. false: nothing changed
     bool pool_grow(size_t n_more, bool urgent, const char * why) {
         if (!pool_elastic() || n_more == 0) {
             return false;
@@ -6554,7 +6555,8 @@ private:
                         SRV_INF("[pool] stays at %u cells: freed a finished conversation's cells instead of growing "
                                 "%u -> %u by a crumb (%s)\n", n_cur, n_cur, n_new, why);
                         SRV_DBG("%s", "__TEST_TAG_POOL_CRUMB_FREED__\n");
-                        return false;
+                        // the freed cells are the room: a false here sent the asker to wait with nothing running
+                        return true;
                     }
                     if (pool_resize(n_new, why)) {
                         SRV_INF("[pool] grew for %zu more cells: %s\n", n_more, str.c_str());
