@@ -3054,6 +3054,8 @@ bool cache_pack_store::stream::read_turn(size_t turn, int fd, bool direct) {
         return w.find("status 4") != std::string::npos || w.find("does not hash") != std::string::npos;
     };
     if (!ok && have && store_ != nullptr && is_gone(why)) {
+        LOG_WRN("cache pack: group %s is gone from %s (%s): that copy leaves the index\n",
+                l.id.key.to_string().c_str(), l.path.c_str(), why.c_str());
         store_->drop_copy(l.id, l.path, l.offset);
     }
     if (!ok && have && !l.alts.empty()) {
