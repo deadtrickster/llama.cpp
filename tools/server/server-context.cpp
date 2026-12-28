@@ -5520,8 +5520,12 @@ private:
         return true;
     }
 
-    // a mid-flight generation off its seat and its id for longer than --slot-resume-after. `skip_batch_prefill`:
-    // [seat-priority] a batch prefill parked for an interactive request does not hold another one back
+    // a mid-flight generation off its seat and its id for longer than --slot-resume-after: the gate that holds
+    // new work behind it holds only while it can actually resume. Its cells and its id both come from the free
+    // pool and the idle resident conversations the restore ladder evicts, and it may not be in a retry backoff
+    // (its own attempt just failed). A moved generation the pool cannot bring back must not stop new work.
+    // `skip_batch_prefill`: [seat-priority] a batch prefill parked for an interactive request does not hold
+    // another one back
     bool seq_offloaded_aged(bool skip_batch_prefill = false) const {
         if (params_base.slot_resume_after_ms < 0) {
             return false;
@@ -5531,9 +5535,28 @@ private:
             if (skip_batch_prefill && s.mid_flight() && s.in_prefill && s.task->priority != 0) {
                 continue;
             }
-            if (s.mid_flight() && s.offloaded() && now - s.t_suspended_ms >= params_base.slot_resume_after_ms) {
-                return true;
+            if (!(s.mid_flight() && s.offloaded() && now - s.t_suspended_ms >= params_base.slot_resume_after_ms)) {
+                continue;
             }
+            if (s.t_next_resume_ms > now) {
+                continue;   // backed off from a failed attempt: new work is not held for it until it tries again
+            }
+            const size_t need = seq_resume_cells(s) + pool_resume_margin();
+            size_t       reach = pool_cells_free();
+            size_t       n_evictable = 0;
+            for (const auto & o : seqs) {
+                if (o.seq_id >= 0 && !o.offloaded() && !o.mid_flight() && !seq_running(o)) {
+                    reach += seq_prompt(o).tokens.size();
+                    n_evictable++;
+                }
+            }
+            if (need > reach) {
+                continue;   // its cells are not there to be had, even after the idle residents go
+            }
+            if (seq_ids_free() == 0 && n_evictable == 0 && seq_ceiling() >= seq_ceiling_cap()) {
+                continue;   // and neither is an id
+            }
+            return true;
         }
         return false;
     }
@@ -13814,6 +13837,17 @@ private:
                         }
                     }
                     if (id < 0) {
+                        // the pool could not give it an id now (an eviction is written in pieces, no ceiling
+                        // room): back it off like a failed restore, and let the work held behind its deadline
+                        // go - new work must not wait for a generation the pool cannot bring back
+                        if (!force) {
+                            s.n_resume_failures++;
+                            s.t_next_resume_ms = ggml_time_ms() + std::min<int64_t>(
+                                    200LL << std::min(s.n_resume_failures, 7), 30000);
+                            if (aged && queue_tasks.n_deferred() > 0) {
+                                queue_tasks.pop_all_deferred();
+                            }
+                        }
                         continue;
                     }
 
@@ -13847,6 +13881,9 @@ private:
                             }
                             s.t_next_resume_ms = ggml_time_ms() + std::min<int64_t>(
                                     200LL << std::min(s.n_resume_failures, 7), 30000);
+                            if (aged && queue_tasks.n_deferred() > 0) {
+                                queue_tasks.pop_all_deferred();
+                            }
                             continue;
                         }
 
