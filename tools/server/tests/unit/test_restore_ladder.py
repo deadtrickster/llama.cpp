@@ -107,3 +107,65 @@ def test_a_missing_group_restores_the_prefix_before_it(tmp_path):
     assert "rung 4" in text, "the restore did not keep the prefix before the missing group:\n" + l2[-3000:]
     assert got["timings"]["cache_n"] > 0, f"nothing was restored: {got['timings']}"
     assert got["content"] == ref["content"]
+
+
+def _punch(path: str, off: int, length: int):
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong]
+    fd = os.open(path, os.O_RDWR)
+    try:
+        # FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, the call the owner's reclaim makes
+        if libc.fallocate(fd, 0x02 | 0x01, off, length) != 0:
+            pytest.skip(f"fallocate punch not supported here: errno {ctypes.get_errno()}")
+    finally:
+        os.close(fd)
+
+
+def test_a_punched_group_restores_the_prefix_before_it(tmp_path):
+    """The owner punched a group its journal still names (lu2 22:00:52: lu3's sidecar answered 410 for a group of a
+    record lu1 had forwarded). The reader's view lists the group, the read of it is answered 410, and the restore
+    keeps the windows before it: the record is read again for the checkpoint below the cut, rung 4, never a full
+    prefill. The first read brought only the tip's checkpoint, which sits above the cut."""
+    from test_cache_serve_sidecar import Sidecar
+
+    owner_dir = str(tmp_path / "owner")
+    w = make_server(owner_dir, str(tmp_path / "writer.log"), ["--checkpoint-grid", "32"])
+    w.start()
+    try:
+        ref = complete(w, LONG)
+        complete(w, "Hi.", n_predict=1)
+    finally:
+        w.stop()
+    assert records(owner_dir), "precondition: the owner wrote no record"
+
+    packs = sorted(glob.glob(os.path.join(owner_dir, "pkp-*.pack")), key=os.path.getsize)
+    assert packs, "precondition: no row pack"
+    pack = packs[-1]
+    size = os.path.getsize(pack)
+    # a page past the middle of the pack: a group in the second half of the conversation, above the first windows
+    off = (size * 5 // 8) & ~4095
+    _punch(pack, off, 4096)
+
+    side = Sidecar([owner_dir], str(tmp_path / "sidecar.log")).start()
+    log = str(tmp_path / "reader.log")
+    try:
+        reader = make_server(str(tmp_path / "reader"), log,
+                             ["--cache-tier-peer-url", side.base, "--restore-install-slice-ms", "5"])
+        reader.start()
+        try:
+            got = complete(reader, LONG)
+        finally:
+            reader.stop()
+    finally:
+        side.stop()
+
+    text = open(log, errors="replace").read()
+    l2 = "\n".join(l for l in text.splitlines() if "L2:" in l)
+    assert "status 410" in text, "precondition: no read was answered 410:\n" + l2[-3000:]
+    assert "Connection handling canceled" not in text, "a 410 was logged as a dropped connection:\n" + l2[-3000:]
+    assert "the prompt will be processed in full" not in text, "a punched group fell to a full prefill:\n" + l2[-3000:]
+    assert "rung 4" in text, "the restore did not keep the prefix before the punched group:\n" + l2[-3000:]
+    assert got["timings"]["cache_n"] > 0, f"nothing was restored: {got['timings']}"
+    assert got["content"] == ref["content"]

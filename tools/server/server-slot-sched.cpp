@@ -8367,6 +8367,10 @@ struct server_prompt_cache::l2_install_job {
     // restore keeps that prefix (a hybrid model: down to the deepest checkpoint below it). 0 = the whole record
     size_t      n_limit            = 0;
     std::string peer_why;
+
+    // [ladder] a group read was answered no for and the state the cut needs (a checkpoint below it) was not read
+    // with the record: the restore is asked again, cut before that group, instead of prefilling in full
+    bool        ladder_retry       = false;
 };
 
 // [peer-wait] a read that failed because the peer did not answer, not because it answered no: a restart, a link
@@ -8500,8 +8504,13 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             SRV_INF(" - L2: the restore failed: dropped the seat's draft KV for sequence %d\n", (int) job.seq_id);
         }
 
-        SRV_WRN(" - L2: cannot restore %d tokens from %zu row groups: %s - the prompt will be processed in full\n",
-                (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
+        if (job.ladder_retry) {
+            SRV_WRN(" - L2: [ladder] cannot restore %d tokens from %zu row groups: %s - the restore is asked again, "
+                    "cut before that group\n", (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
+        } else {
+            SRV_WRN(" - L2: cannot restore %d tokens from %zu row groups: %s - the prompt will be processed in full\n",
+                    (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
+        }
 
         job.stage = L2_INSTALL_FAILED;
     };
@@ -8636,9 +8645,11 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     // before it are in, so the restore keeps that prefix (rung 4) instead of throwing it away
                     // the group the read stopped at is remembered as unreadable: the next restore of this record cuts
                     // before it at once, with the checkpoint below the cut asked for, instead of failing on it again
+                    bool marked_bad = false;
                     if (!l2_peer_unreachable(why) && job.next < job.it->groups.size() &&
                         (why.find("status ") != std::string::npos || why.find("does not hash") != std::string::npos)) {
                         bad_groups.insert(job.it->groups[job.next]);
+                        marked_bad = true;
                     }
                     if (job.next > 0 && !l2_peer_unreachable(why)) {
                         SRV_WRN(" - L2: [ladder] a row group did not read (%s): rung 4 at the %zu groups before it\n",
@@ -8646,6 +8657,13 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                         if (install_salvage_commit(job)) {
                             return true;
                         }
+                    }
+                    // the record read brought only the state its tip needs: a hybrid cut below that has nothing to
+                    // resume from here, but the record may hold a checkpoint below the cut. Asked again, the restore
+                    // cuts before the bad group at once and its read fetches that checkpoint
+                    if (marked_bad && job.next > 0 && job.it->spilled() && job.it->groups[0].key.pos_lo == 0 &&
+                        !job.it->prompt.tokens.has_media()) {
+                        job.ladder_retry = true;
                     }
 
                     rollback(why.c_str());
@@ -10317,9 +10335,23 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
         if (job.stage == L2_INSTALL_FAILED) {
             install_end(job, false);   // the machine rolled the sequence back when it failed
 
+            // [ladder] the entry goes back to the stub it was before the read, so the next read is asked for the
+            // depth of the cut and brings the checkpoint below it. The file is still there to read it from
+            const bool retry = job.ladder_retry && !job.it->writing && job.it->spilled();
+            if (retry) {
+                server_prompt_cache_state & st = *job.it;
+                st.data            = server_prompt_data();
+                st.drft_tail       = common_state_buf();
+                st.resident        = false;
+                st.main_is_partial = false;
+                st.prompt.checkpoints.remove_if([](const std::shared_ptr<const common_prompt_checkpoint> & c) {
+                    return c && !c->data_tgt.empty();
+                });
+            }
+
             install_live.erase(install_live.begin() + i);
 
-            return -1;
+            return retry ? -2 : -1;
         }
 
         // what committing does to the entry has to be read before committing does it
@@ -12493,15 +12525,41 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // discard-and-prefill behaviour
     load_arena_refused = false;
     load_peer_down     = false;
+    bool ladder_retried = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
         bool peer_dead = false;
+
+        load_ladder_retry = false;
 
         // only a retry is capped by the cells free right now: the entry the caller priced decides the first
         // attempt exactly as it did before
         const bool untouched = load_once(prompt, tokens_new, lora_new, ctx_tgt, ctx_dft, id_slot, not_ready, fetch_key, &peer_dead,
                                          attempt == 0 ? 0 : cells_avail, n_seqs);
 
+        // [ladder] the install stopped at a group its peer answered no for, with no state to resume below it: the
+        // seat's sequence is empty, and the restore is asked again from the top, cut before that group
+        if (load_ladder_retry && !ladder_retried) {
+            ladder_retried    = true;
+            load_ladder_retry = false;
+            prompt.clear();
+            if (fetch_key != nullptr) {
+                *fetch_key = 0;
+            }
+            if (not_ready != nullptr) {
+                *not_ready = false;
+            }
+            n_ladder_retries++;
+            SRV_DBG("%s", "__TEST_TAG_RESTORE_LADDER_RETRY__\n");
+            attempt--;
+            continue;
+        }
+
         if (!peer_dead) {
+            // after a retry that restored nothing the seat's sequence is still the empty one the failed install
+            // left, so the caller has to drop the seat's prompt with it
+            if (ladder_retried && !loaded_state && !(not_ready != nullptr && *not_ready)) {
+                return false;
+            }
             return untouched;
         }
 
@@ -12529,6 +12587,10 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             // still filling: the seat is the install's, and the task waits on it another pass
             *not_ready = true;
             return true;
+        }
+        if (res == -2) {
+            load_ladder_retry = true;
+            return false;
         }
 
         // -1 = rolled back: the sequence holds nothing of this prompt, so the seat's prompt has to go with it
@@ -12746,6 +12808,10 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                             *fetch_key = key;
                         }
                         return true;
+                    }
+                    if (res == -2) {
+                        load_ladder_retry = true;
+                        return false;
                     }
 
                     return res > 0;

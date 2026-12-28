@@ -1506,6 +1506,8 @@ struct server_prompt_cache {
     // [arena] the last load() read nothing because the state arena had no room: the launch waits for room instead
     bool load_arena_refused = false;
     bool load_peer_down     = false;   // [peer-wait] the record's peer did not answer: the caller waits for it
+    bool load_ladder_retry  = false;   // [ladder] a claim failed on a group answered no for: load() asks again, cut before it
+    uint64_t n_ladder_retries = 0;   // [ladder] restores asked again below a bad group instead of prefilling
     uint64_t n_writes_landed = 0;   // write results applied: each can give state arena room back
     bool unspill_meta_inner(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt);
 
