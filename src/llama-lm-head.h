@@ -23,3 +23,8 @@ ggml_tensor * llama_lm_head_2stage_build(ggml_context * ctx, ggml_cgraph * gf, g
 
 // after a compute: fold the check tensor of gf, if it has one, into the running counts
 void llama_lm_head_2stage_collect(ggml_cgraph * gf);
+
+// [draft-vocab] a draft head's logits over a token subset, scattered into full rows: sub F32 [n_sub, n], ids I32
+// [n_sub] (each subset row's token id), neg F32 [n_vocab] of -1e30. Returns F32 [n_vocab, n]; tokens outside the
+// subset read -1e30, so the sampler is unchanged
+ggml_tensor * llama_draft_vocab_scatter(ggml_context * ctx, ggml_tensor * sub, ggml_tensor * ids, ggml_tensor * neg);

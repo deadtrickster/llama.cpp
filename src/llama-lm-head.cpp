@@ -340,3 +340,17 @@ void llama_lm_head_2stage_collect(ggml_cgraph * gf) {
         }
     }
 }
+
+ggml_tensor * llama_draft_vocab_scatter(ggml_context * ctx, ggml_tensor * sub, ggml_tensor * ids, ggml_tensor * neg) {
+    const int64_t n_vocab = neg->ne[0];
+    const int64_t n       = sub->ne[1];
+    if (n == 1) {
+        ggml_tensor * full = ggml_reshape_2d(ctx, ggml_dup(ctx, neg), 1, n_vocab);
+        full = ggml_set_rows(ctx, full, ggml_reshape_2d(ctx, sub, 1, sub->ne[0]), ids);
+        return ggml_reshape_2d(ctx, full, n_vocab, 1);
+    }
+    // the token axis becomes the row axis, so one set_rows places every draft row's logits
+    ggml_tensor * full = ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, neg, 1, n_vocab), n, n_vocab, 1, 1);
+    full = ggml_set_rows(ctx, full, ggml_cont(ctx, ggml_transpose(ctx, sub)), ids);
+    return ggml_cont(ctx, ggml_transpose(ctx, full));
+}
