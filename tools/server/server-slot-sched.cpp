@@ -11491,6 +11491,51 @@ const server_prompt_cache_state * server_prompt_cache::find(const server_prompt 
     return it == states.end() ? nullptr : &*it;
 }
 
+// [anti-churn] the waiting-prefix touch: the ranking find_better applies to an empty seat (a request that has
+// not landed yet), without its trace lines - this is asked for every queued request
+bool server_prompt_cache::touch_for(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) {
+    if (tokens_new.empty() || states.empty()) {
+        return false;
+    }
+
+    float f_keep_best     = -1.0f;
+    float f_sim_best      = 0.0f;
+    int   restorable_best = -1;
+    auto  best            = states.end();
+
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->dropped || it->broken || it->loading || lora_should_clear_cache(it->prompt.lora, lora_new)) {
+            continue;
+        }
+        const int   lcp        = it->prompt.tokens.get_common_prefix(tokens_new);
+        const float f_keep_cur = float(lcp) / it->prompt.tokens.size();
+        const float f_sim_cur  = float(lcp) / tokens_new.size();
+        const int   restorable = l2_restorable_depth(*it, lcp, state_recurrent);
+        if (!l2_keep_candidate(it->prompt.tokens.size(), lcp, restorable, state_recurrent) ||
+                restorable < restore_min_tokens) {
+            continue;
+        }
+        if (state_recurrent) {
+            if (restorable > restorable_best) {
+                restorable_best = restorable;
+                best            = it;
+            }
+            continue;
+        }
+        if (f_keep_best <= f_keep_cur && f_sim_best < f_sim_cur) {
+            f_keep_best = f_keep_cur;
+            f_sim_best  = f_sim_cur;
+            best        = it;
+        }
+    }
+
+    if (best == states.end()) {
+        return false;
+    }
+    best->t_last_used = ggml_time_us();
+    return true;
+}
+
 // a model whose sequence state is one position rather than per-token rows: recurrent or hybrid. the same
 // predicate the server uses to set n_swa_reuse to 0 (server-context.cpp), and the reason an entry of one can
 // resume only at the tip its state was written at

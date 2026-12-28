@@ -1836,6 +1836,11 @@ struct server_prompt_cache {
     // the cells (state_read_meta finds them all or fails, and then the conversation is prefilled)
     const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
+    // [anti-churn] make the entry a launch would restore for `tokens_new` the most recently used one, so it is the
+    // last LRU victim while the request waits for its seat. Same ranking as find_better with an empty seat, quiet:
+    // this runs for every queued request of every refresh pass. false: no entry of this cache matches it
+    bool touch_for(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new);
+
     // restore the result of find_better into the slot `id_slot`. A from_peer entry whose file the peer reaped
     // under a deeper record is dropped and the match retried after a forced listing, a few times at most.
     // `cells_avail`/`n_seqs`: the cells free now and the sequence count - what a retry may install into
