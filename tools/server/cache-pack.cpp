@@ -1019,6 +1019,11 @@ size_t cache_pack_store::replay(pack & p, uint64_t from, int pack_index, bool qu
             continue;
         }
 
+        if (!dead_locs_.empty() && dead_locs_.count({ p.path, rec.offset }) > 0) {
+            n_holes++;   // [copies] a read found this copy gone earlier: the journal still names it
+            continue;
+        }
+
         entry e;
 
         e.id     = id;
@@ -2180,6 +2185,7 @@ bool cache_pack_store::drop_copy(const cache_group_id & id, const std::string & 
 
     const auto it = index_.find(own(id));
     if (it == index_.end()) {
+        dead_locs_.insert({ path, offset });
         return false;
     }
 
@@ -2197,6 +2203,8 @@ bool cache_pack_store::drop_copy(const cache_group_id & id, const std::string & 
         }
         return true;
     }
+
+    dead_locs_.insert({ path, offset });
 
     if (!drop_copy_locked(it, pi, offset)) {
         index_.erase(it);
@@ -3040,10 +3048,15 @@ bool cache_pack_store::stream::read_turn(size_t turn, int fd, bool direct) {
 
     // [copies] the copy failed its read or its hash: the same bytes in another pack (another peer's) are read
     // before the window counts as missing, and the failed copy leaves the index so the next read skips it
+    // a copy is dropped only on an answer that it is gone (a 4xx status, zeros or other bytes), never on a link
+    // that did not answer
+    const auto is_gone = [](const std::string & w) {
+        return w.find("status 4") != std::string::npos || w.find("does not hash") != std::string::npos;
+    };
+    if (!ok && have && store_ != nullptr && is_gone(why)) {
+        store_->drop_copy(l.id, l.path, l.offset);
+    }
     if (!ok && have && !l.alts.empty()) {
-        if (store_ != nullptr) {
-            store_->drop_copy(l.id, l.path, l.offset);
-        }
         for (const auto & c : l.alts) {
             {
                 std::lock_guard<std::mutex> lk(mtx_);
@@ -3080,7 +3093,7 @@ bool cache_pack_store::stream::read_turn(size_t turn, int fd, bool direct) {
                         l.id.key.to_string().c_str(), c.path.c_str(), why.c_str());
                 break;
             }
-            if (store_ != nullptr) {
+            if (store_ != nullptr && is_gone(why2)) {
                 store_->drop_copy(l.id, c.path, c.offset);
             }
             why += "; then " + why2;

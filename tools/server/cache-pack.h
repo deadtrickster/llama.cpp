@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -778,6 +779,10 @@ private:
     std::map<cache_group_id, int> pinned_;
 
     std::vector<pack> packs_;
+    // [copies] locations a read found gone (410, zeros, another hash): kept across open() and refresh(), which
+    // replay journals that still name them, so a copy that failed once is never located again. By location, not by
+    // id: another box's copy of the same bytes stays readable
+    std::set<std::pair<std::string, uint64_t>> dead_locs_;
     std::vector<int> current_;   // the pack being appended to, per directory
     std::vector<char> dead_;     // 1 while a device is out of placement: it refused the bytes and its wait has not run out
     std::vector<int64_t> dead_until_; // when a refused device is tried again

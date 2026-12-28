@@ -102,16 +102,20 @@ def test_a_group_the_owner_punched_is_read_from_another_peers_copy(tmp_path):
 
 
 def test_a_local_copy_that_fails_its_hash_is_read_from_the_peer(tmp_path):
-    """B restored X from A once and wrote its own copy of the rows. Its own record is gone and its copy reads back
-    as other bytes (lu2 23:36:38: a local copy punched after a read-ahead located it). B restores A's record of X:
-    the local copy fails its hash, A's copy of the same group is read, the restore is whole."""
+    """B restored X from A once and wrote its own copy of the rows. A holds a deeper record of X. B's copy reads
+    back as other bytes (lu2 23:36:38: a local copy punched after a read-ahead located it). B restores A's deeper
+    record: the local copy B prefers fails its hash, A's copy of the same group is read, the restore is whole."""
+    from test_cache_serve_sidecar import MORE
+
     a_dir = str(tmp_path / "a")
     b_dir = str(tmp_path / "b")
 
     a = make_server(a_dir, str(tmp_path / "a.log"))
     a.start()
     try:
-        ref = complete(a, LONG)
+        complete(a, LONG)
+        complete(a, "Hi.", n_predict=1)
+        ref = complete(a, LONG + MORE)
         complete(a, "Hi.", n_predict=1)
     finally:
         a.stop()
@@ -128,9 +132,8 @@ def test_a_local_copy_that_fails_its_hash_is_read_from_the_peer(tmp_path):
             b1.stop()
         b_packs = sorted(glob.glob(os.path.join(b_dir, "pkp-*.pack")))
         assert b_packs and any(os.path.getsize(p) > 0 for p in b_packs), "precondition: B wrote no copy of the rows"
-        for r in records(b_dir):
-            os.unlink(r)
-        # the bytes stay allocated (no hole for the replay to see) and are not the rows any more
+        # the bytes stay allocated (no hole for the replay to see) and are not the rows any more; B's record stays,
+        # so its groups stay indexed and are the copy B prefers
         for p in b_packs:
             size = os.path.getsize(p)
             with open(p, "r+b") as f:
@@ -140,7 +143,7 @@ def test_a_local_copy_that_fails_its_hash_is_read_from_the_peer(tmp_path):
         b2 = make_server(b_dir, log, ["--cache-tier-peer-url", side_a.base, "--restore-install-slice-ms", "5"])
         b2.start()
         try:
-            got = complete(b2, LONG)
+            got = complete(b2, LONG + MORE)
         finally:
             b2.stop()
     finally:
