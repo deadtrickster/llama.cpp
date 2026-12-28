@@ -1471,6 +1471,30 @@ struct server_prompt_cache {
     // the slice budget in microseconds (0 = install in one call)
     int64_t install_slice_us = 0;
 
+    //
+    // [restore-priced-exit] the wait a restore is given is priced: the prefill it replaces, not a flat cap.
+    //
+    // `restore_price_us_per_token` is the measured cost of one prompt token (the server refreshes it from its own
+    // prompt metrics; 0 = nothing measured yet, and then no install is priced). A sliced install is cut at its
+    // price with the row groups that already landed kept - the seat prefills only the rest of the prompt instead
+    // of all of it - and a job that stops landing groups for `install_stall_passes` passes ends the same way. Both
+    // are the backstop of the same rule, so neither needs the flat cap to be right
+    bool   restore_priced_exit      = false;
+    double restore_price_us_per_token = 0.0;
+    int64_t restore_price_cap_ms    = 0;      // the hard cap the priced bound may not pass (0 = the price alone)
+    size_t install_stall_passes     = 4000;   // passes of the loop a job may go without landing a group
+    uint64_t restores_partial       = 0;
+
+    // [restore-priced-exit] end an install at its price with what landed kept: the sequence holds the record's
+    // positions [0, covered) and the seat is handed a prompt that says so, so it prefills the rest. False when
+    // nothing landed, or the shape cannot be cut there (a recurrent state, a media prompt), and the caller rolls
+    // the sequence back as a failed install always has
+    bool install_partial_commit(l2_install_job & job);
+
+    // the tokens a job's installed groups cover, from its own group list: 0 when they do not cover the record's
+    // first positions or the state is one that cannot be split (a recurrent state at a depth below its tip)
+    int install_covered_tokens(const l2_install_job & job) const;
+
     // one step of a grouped install: run to the end with no deadline (what install_groups() always did), or install
     // until the deadline and return with the job open. True once the job has reached an end
     bool install_step(l2_install_job & job, const int64_t * deadline_us);
@@ -1481,6 +1505,10 @@ struct server_prompt_cache {
     // [restore-slice] end a job that will never be claimed: its sequence goes back to empty and the entry it was
     // holding is released
     void install_end(l2_install_job & job, bool rollback);
+
+    // [restore-priced-exit] what a job that was cut at its price has to say: how far it got, and that the rest of
+    // the prompt is prefilled. One line, once, whoever claimed it
+    void install_report_partial(l2_install_job & job);
 
     // a restore went into a sequence: the seat takes the record's group list as its write cursor, and the entry
     // keeps standing for the file its bytes came from, or leaves with them. Both the one-call install and a
