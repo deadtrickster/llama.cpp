@@ -4067,6 +4067,130 @@ static size_t l2_sum(const std::vector<uint64_t> & sizes) {
     return res;
 }
 
+// [spill-cost] the worth rule's constants, from Strata's SpillCost: a re-prefill has to cost more than this
+// multiple of the disk round trip to be worth writing, the rates blend this far toward each new sample, and a
+// prompt pass shorter than this is not a prefill rate (too much of it is fixed cost)
+static constexpr double SPILL_COST_MARGIN       = 1.25;
+static constexpr double SPILL_COST_ALPHA        = 0.3;
+static constexpr int    SPILL_COST_MIN_PREFILL  = 512;
+// a read or write shorter than this is not a rate: most of it is the call's own overhead
+static constexpr size_t SPILL_COST_MIN_BYTES    = 4096;
+static constexpr int64_t SPILL_BUDGET_WINDOW_US = 3600ll * 1000 * 1000;
+
+static void spill_cost_blend(double & avg, uint64_t & n, double sample) {
+    if (sample > 0.0 && sample < 1.0e300) {
+        avg = n == 0 ? sample : avg * (1.0 - SPILL_COST_ALPHA) + sample * SPILL_COST_ALPHA;
+        n++;
+    }
+}
+
+// [spill-cost] the rates the worth gate prices a round trip with, learned from our own runs: prompt tokens per
+// ms of prefill, and the bytes per ms a record write or a restore read took
+void server_prompt_cache::spill_cost_saw_prefill(int n_tokens, double ms) {
+    if (!spill_cost || n_tokens < SPILL_COST_MIN_PREFILL || ms <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    spill_cost_blend(spill_pref_tok_per_ms, spill_n_pref, (double) n_tokens / ms);
+}
+
+void server_prompt_cache::spill_cost_saw_write(size_t bytes, double ms) {
+    if (!spill_cost || bytes < SPILL_COST_MIN_BYTES || ms <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    spill_cost_blend(spill_write_bytes_per_ms, spill_n_write, (double) bytes / ms);
+}
+
+void server_prompt_cache::spill_cost_saw_read(size_t bytes, double ms) {
+    if (!spill_cost || bytes < SPILL_COST_MIN_BYTES || ms <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    spill_cost_blend(spill_read_bytes_per_ms, spill_n_read, (double) bytes / ms);
+}
+
+// true when re-prefilling the entry costs more than SPILL_COST_MARGIN times the disk round trip of its bytes
+bool server_prompt_cache::spill_cost_worth(int n_tokens, size_t bytes) {
+    double pref = 0.0;
+    double wr   = 0.0;
+    double rd   = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(spill_cost_mtx);
+        pref = spill_pref_tok_per_ms;
+        wr   = spill_write_bytes_per_ms;
+        rd   = spill_read_bytes_per_ms;
+    }
+    if (pref <= 0.0 || wr <= 0.0 || rd <= 0.0) {
+        return true;
+    }
+    const double reread_ms = (double) n_tokens / pref;
+    const double trip_ms   = (double) bytes / wr + (double) bytes / rd;
+    return reread_ms > SPILL_COST_MARGIN * trip_ms;
+}
+
+// charge a granted write against the hour's budget. 0 = no budget. A write the remaining hour cannot hold is
+// refused, as FastAsFuck's budget refuses rather than overspends
+bool server_prompt_cache::spill_budget_take(size_t bytes) {
+    if (spill_budget_bytes_h == 0) {
+        return true;
+    }
+    const int64_t now = ggml_time_us();
+    while (!spill_budget_hist.empty() && now - spill_budget_hist.front().first >= SPILL_BUDGET_WINDOW_US) {
+        spill_budget_used -= std::min<uint64_t>(spill_budget_used, spill_budget_hist.front().second);
+        spill_budget_hist.pop_front();
+    }
+    if (spill_budget_used + bytes > spill_budget_bytes_h) {
+        return false;
+    }
+    spill_budget_hist.emplace_back(now, (uint64_t) bytes);
+    spill_budget_used += bytes;
+    return true;
+}
+
+// [spill-cost] the three gates in one place: retention priority, the price of a re-prefill against the measured
+// round trip, and the hour's write budget. A refusal is counted by gate and logged at most once a minute, since a
+// boundary the gate just refused is asked for again at the next one
+bool server_prompt_cache::spill_write_ok(int n_tokens, size_t bytes, uint8_t retention) {
+    if (!spill_cost) {
+        return true;
+    }
+    int gate = -1;
+    if ((int) retention < spill_min_retention) {
+        gate = L2_GATE_RETENTION;
+    } else if (n_tokens > 0 && bytes > 0 && !spill_cost_worth(n_tokens, bytes)) {
+        gate = L2_GATE_WORTH;
+    } else if (bytes > 0) {
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(spill_cost_mtx);
+            ok = spill_budget_take(bytes);
+        }
+        if (!ok) {
+            gate = L2_GATE_BUDGET;
+        }
+    }
+    if (gate < 0) {
+        return true;
+    }
+
+    spill_refused[gate]   += bytes;
+    spill_refused_n[gate] += 1;
+
+    const int64_t now_us = ggml_time_us();
+    if (spill_refused_log_us[gate] == 0 || now_us - spill_refused_log_us[gate] >= 60ll * 1000 * 1000) {
+        spill_refused_log_us[gate] = now_us;
+        static const char * const gates[] = { "retention below the offload threshold", "re-prefill cheaper than the round trip",
+                                              "hourly write budget spent" };
+        static_assert(sizeof(gates) / sizeof(gates[0]) == L2_GATE_COUNT, "a gate without a name");
+        SRV_INF(" - L2: [spill-cost] %d tokens (%.3f MiB) not written (%s): %llu refused, %.3f MiB kept off the disk\n",
+                n_tokens, bytes / (1024.0 * 1024.0), gates[gate],
+                (unsigned long long) spill_refused_n[gate].load(), spill_refused[gate].load() / (1024.0 * 1024.0));
+    }
+
+    return false;
+}
+
 size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram, int trigger) {
     if (disk_dir.empty()) {
         return 0;
@@ -4156,6 +4280,11 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
                                                   ckpt_gate > 0 ? stored_ckpt_depth(state.prompt) : 0,
                                                   nullptr, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
+    // [spill-cost] the write gates: an evicted, parked or idle entry that fails one stays in RAM (the caller drops
+    // it or keeps it, as it does for any refusal) and is re-prefilled or rewritten later
+    if (!spill_write_ok(state.prompt.n_tokens(), bytes + l2_sum(ckpt_bytes), state.prompt.retention)) {
+        return 0;
+    }
     const uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
@@ -4404,6 +4533,12 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
                                                    ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                    ckpt_interval_names);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
+
+    // [spill-cost] the write gates: a pass whose snapshot one refuses stages nothing and is asked again at the
+    // next boundary, which is what a returned 0 already means here
+    if (!spill_write_ok(n_tokens, bytes_all, prompt.retention)) {
+        return 0;
+    }
 
     // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
     // nothing else is staged - refusing it would switch write-through off for exactly the conversations it
@@ -4952,6 +5087,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const size_t bytes_all = chunk
         ? bytes_span
         : bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span + bytes_tail + bytes_drft_tail;
+
+    // [spill-cost] the write gates: a chunk carries rows a later record would name, so it answers to the same
+    // three gates its record does - a conversation nothing is written for writes no rows either
+    if (!spill_write_ok(n_tokens, bytes_all, prompt.retention)) {
+        groups_out.clear();
+        draft_out.clear();
+        return 0;
+    }
 
     if (wt_staged_bytes > 0 && wt_permit_bytes > 0 && wt_staged_bytes + bytes_all > wt_permit_bytes) {
         SRV_INF(" - L2: grouped write-through skipped for %d tokens (%.3f MiB), permit full (%.3f / %.3f MiB staged)\n",
@@ -5912,6 +6055,9 @@ void server_prompt_cache::l2_worker() {
         }
 
         l2_wear_batch = job->batch;
+        // [spill-cost] the job's own wall time and the bytes it put on the disk are the write rate the worth gate
+        // prices a round trip with. Taken here, on the writer thread, so a queue wait is not counted as a slow disk
+        const int64_t t_spill_cost_us = ggml_time_us();
 
         if (job->split_tgt && !l2_split(*job)) {
             job->status = -1;
@@ -6027,6 +6173,13 @@ void server_prompt_cache::l2_worker() {
         // between jobs, with no batch in flight and before the result is visible to the server thread: a punch
         // the request thread had to leave runs here, where nothing waits for it. Done before the job is handed
         // back, so the server thread cannot see the finished pass and take the punch itself
+        // [spill-cost] what this job wrote and how long it took, for the worth gate's write rate
+        if (job->status == 1) {
+            const size_t bytes_done = job->bytes + job->ckpt.size() + job->bytes_groups_written + job->bytes_draft_written +
+                                      job->bytes_ckpt_written + job->bytes_drft_tail;
+            spill_cost_saw_write(bytes_done, (ggml_time_us() - t_spill_cost_us) / 1000.0);
+        }
+
         punch_pending_now();
 
         // the buffers go back with the result: the server thread decides what stays resident
@@ -6081,7 +6234,12 @@ std::string server_prompt_cache::wear_line() const {
             (unsigned long long) w.ram_dropped, w.ram_dropped_bytes / M, (unsigned long long) w.ram_evicted_written,
             (unsigned long long) w.periodic_writes,
             w.tokens_processed > 0 ? w.written() / M / (double) w.tokens_processed : 0.0,
-            (unsigned long long) w.tokens_processed) + wire_line();
+            (unsigned long long) w.tokens_processed) +
+         // [spill-cost] what the write gates kept off the disk, by gate, on the same line as everything they kept
+         string_format(" | refused: retention %llu (%.1f MiB), worth %llu (%.1f MiB), budget %llu (%.1f MiB)",
+             (unsigned long long) w.refused_n[L2_GATE_RETENTION], w.refused[L2_GATE_RETENTION] / M,
+             (unsigned long long) w.refused_n[L2_GATE_WORTH], w.refused[L2_GATE_WORTH] / M,
+             (unsigned long long) w.refused_n[L2_GATE_BUDGET], w.refused[L2_GATE_BUDGET] / M) + wire_line();
 }
 
 // [wire] [stripe] what fetches cost on the wire and which paths carried them; empty unless a fetch was compressed,
@@ -6996,6 +7154,12 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     }
 
     state.read_ms = (ggml_time_us() - t_read) / 1000; // what the restore's phase line prices
+
+    // [spill-cost] a whole-state restore is a read-rate sample: every byte of the state came out of the file. A
+    // grouped record's file is only its partial (install_groups() samples that restore as a whole instead)
+    if (ok && state.groups.empty()) {
+        spill_cost_saw_read(bytes_to_restore(state), (double) state.read_ms);
+    }
 
     if (!ok) {
         // whatever the read managed to write before it failed goes: the entry is a stub again and the caller
@@ -9001,6 +9165,10 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
     // [l2-wear] the record's rows and its partial went into a sequence: it has been read
     state.read_by_restore = true;
 
+    // [spill-cost] a grouped restore is a read-rate sample: the record's own read plus this install, over the bytes
+    // the restore took in (its payload and its rows). The worth gate prices the write's round trip with it
+    spill_cost_saw_read(bytes_to_restore(state), (double) state.read_ms + t_ms);
+
     return true;
 }
 
@@ -10938,6 +11106,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     });
 
     states.back().prompt.batch        = prompt.batch;
+    states.back().prompt.retention    = prompt.retention;
     states.back().prompt.t_unsaved_ms = prompt.t_unsaved_ms > 0 ? prompt.t_unsaved_ms : ggml_time_ms();
     states.back().prompt.delta        = prompt.delta;
     states.back().sessions            = std::move(sessions);

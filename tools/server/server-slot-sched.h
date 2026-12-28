@@ -70,6 +70,11 @@ struct server_prompt {
     // [ram-first] the last request on this conversation asked for batch/background priority
     bool batch = false;
 
+    // [spill-cost] retention priority for the disk tier, 0..100: under the offload threshold (30, the scale
+    // TRT-LLM's evictionPolicy uses) the entry is dropped rather than written - a one-shot request's state
+    static constexpr uint8_t RETENTION_DEFAULT = 100;
+    uint8_t retention = RETENTION_DEFAULT;
+
     // [ram-first] since when this conversation has state the disk does not hold (ms), 0 = none known
     int64_t t_unsaved_ms = 0;
 
@@ -110,6 +115,7 @@ struct server_prompt {
             deep_reuse,
             owner,
             batch,
+            retention,
             t_unsaved_ms,
             n_system,
             last_user_pos,
@@ -132,6 +138,7 @@ struct server_prompt {
         deep_reuse          = o.deep_reuse;
         owner               = o.owner;
         batch               = o.batch;
+        retention           = o.retention;
         t_unsaved_ms        = o.t_unsaved_ms;
         n_system            = o.n_system;
         last_user_pos       = o.last_user_pos;
@@ -689,6 +696,42 @@ struct server_prompt_cache {
         return res;
     }
 
+    //
+    // [spill-cost] LLAMA_SERVER_SPILL_COST=1: three gates on every write to the disk tier, from Strata's SpillCost,
+    // TRT-LLM's retention priority and FastAsFuck's write budget. (1) An entry whose retention priority is under the
+    // offload threshold never goes down: a one-shot request's state stays RAM-only. (2) A write whose entry would
+    // re-prefill cheaper than 1.25x the measured disk round trip is cheaper to lose than to write. (3) An hourly
+    // budget on the bytes the tier writes (LLAMA_SERVER_SPILL_BUDGET_MIB_H, 0 = none). Every refusal is counted
+    // here and in the wear snapshot. Cache contents only: what is written restores exactly as before
+    //
+    bool     spill_cost           = false;
+    uint64_t spill_budget_bytes_h = 0;    // 0 = no budget
+    int      spill_min_retention  = 30;   // 0..100: the offload threshold
+    // the measured rates, blended toward each sample as SpillCost does: prompt tokens per ms of prefill (learned
+    // from passes of at least SPILL_COST_MIN_PREFILL tokens), bytes per ms of record write, bytes per ms of read
+    double   spill_pref_tok_per_ms    = 2.0;
+    double   spill_write_bytes_per_ms = 1.0e6;
+    double   spill_read_bytes_per_ms  = 1.0e6;
+    // samples behind each rate: the first one replaces the default outright, later ones blend into it
+    uint64_t spill_n_pref  = 0;
+    uint64_t spill_n_write = 0;
+    uint64_t spill_n_read  = 0;
+    mutable std::mutex spill_cost_mtx;
+    std::deque<std::pair<int64_t, uint64_t>> spill_budget_hist;   // (t_us, bytes granted), the last hour
+    uint64_t spill_budget_used = 0;
+    std::atomic<uint64_t> spill_refused[L2_GATE_COUNT]   = {};
+    std::atomic<uint64_t> spill_refused_n[L2_GATE_COUNT] = {};
+    int64_t  spill_refused_log_us[L2_GATE_COUNT] = {};
+
+    // [spill-cost] the measurements the gates learn from. Each is ignored until the flag is on
+    void spill_cost_saw_prefill(int n_tokens, double ms);
+    void spill_cost_saw_write(size_t bytes, double ms);
+    void spill_cost_saw_read(size_t bytes, double ms);
+    // true: the write may go down. false: one gate refused it, counted and (now and then) logged
+    bool spill_write_ok(int n_tokens, size_t bytes, uint8_t retention);
+    bool spill_cost_worth(int n_tokens, size_t bytes);
+    bool spill_budget_take(size_t bytes);
+
     // may a tip record be written now? Logs the first refusal of a run of them
     bool tip_allowed();
     std::atomic<uint64_t> wear_records_never_read{0};
@@ -736,6 +779,10 @@ struct server_prompt_cache {
         }
         for (int i = 0; i < L2_WEAR_CKPT_DEPTH_COUNT; i++) {
             w.ckpt_uses[i] = wear_ckpt_uses[i].load(std::memory_order_relaxed);
+        }
+        for (int i = 0; i < L2_GATE_COUNT; i++) {
+            w.refused[i]   = spill_refused[i].load(std::memory_order_relaxed);
+            w.refused_n[i] = spill_refused_n[i].load(std::memory_order_relaxed);
         }
         w.records            = wear_records.load(std::memory_order_relaxed);
         w.records_never_read = wear_records_never_read.load(std::memory_order_relaxed);

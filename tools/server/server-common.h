@@ -687,10 +687,23 @@ enum server_l2_wear_ckpt_depth : int {
     L2_WEAR_CKPT_DEPTH_COUNT,
 };
 
+// [spill-cost] why a write the tier was asked for never reached the disk: the entry's retention priority was under
+// the offload threshold, re-prefilling it costs no more than the disk round trip, or the hourly budget is spent
+enum server_l2_wear_gate : int {
+    L2_GATE_RETENTION = 0,
+    L2_GATE_WORTH,
+    L2_GATE_BUDGET,
+    L2_GATE_COUNT,
+};
+
 struct server_l2_wear {
     uint64_t kind[L2_WEAR_KIND_COUNT]            = {};
     uint64_t trigger[L2_WEAR_TRIGGER_COUNT]      = {};
     uint64_t ckpt_uses[L2_WEAR_CKPT_DEPTH_COUNT] = {};
+
+    // [spill-cost] the bytes and the count of the writes the gates refused
+    uint64_t refused[L2_GATE_COUNT]   = {};
+    uint64_t refused_n[L2_GATE_COUNT] = {};
 
     // records (not chunks) whose bytes reached the disk, and of those the ones unlinked without a restore ever
     // reading them: the bytes that bought nothing
