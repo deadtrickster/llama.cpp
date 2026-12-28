@@ -7690,6 +7690,14 @@ struct server_prompt_cache::l2_install_job {
     size_t  claim_dft   = 0;
 
     std::shared_ptr<server_task_watch> watch;   // [queue-pos] the stream waiting on this install
+
+    // [restore-priced-exit] the price of the prefill this install replaces, from install_begin (0 = not priced),
+    // the groups the last pass had in, and what the install covered when it was cut at that price
+    int64_t priced_deadline_ms = 0;
+    size_t  last_next          = 0;
+    size_t  stall_passes       = 0;
+    int     partial_tokens     = 0;   // >0: cut at its price, this many positions are in the sequence and stand
+    bool    draft_prefix_ok    = false; // the draft's own rows for those positions went into the draft context
 };
 
 // one device a group was read from, counted once for the phase line
@@ -8222,6 +8230,183 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
     }
 
     return job.stage == L2_INSTALL_DONE || job.stage == L2_INSTALL_FAILED;
+}
+
+// [restore-priced-exit] the record's prompt as far as the sequence holds it: the tokens the rows stand for, and
+// nothing above them - a checkpoint past the cut is a state of positions the seat does not have, and a pin or a
+// turn boundary there would keep or name one
+static void l2_prompt_trim_to(server_prompt & p, int covered) {
+    const llama_tokens & all      = p.tokens.get_tokens();
+    const bool           has_mtmd = p.tokens.has_mtmd;
+    llama_tokens         head(all.begin(), all.begin() + std::min<size_t>((size_t) covered, all.size()));
+
+    p.tokens = server_tokens(head, false);
+    p.tokens.has_mtmd = has_mtmd;
+
+    // the list is deepest first
+    while (!p.checkpoints.empty() && p.checkpoints.front()->n_tokens > covered) {
+        p.checkpoints.pop_front();
+    }
+
+    const auto drop_above = [covered](std::vector<int64_t> & v) {
+        v.erase(std::remove_if(v.begin(), v.end(), [covered](int64_t t) { return t > covered; }), v.end());
+    };
+
+    drop_above(p.pinned_n_tokens);
+    drop_above(p.turn_start_n_tokens);
+
+    if (p.preamble_pin >= covered) {
+        p.preamble_pin = -1;
+    }
+    if (p.n_system >= covered) {
+        p.n_system = -1;
+    }
+    if (p.last_user_pos >= covered) {
+        p.last_user_pos = -1;
+    }
+}
+
+// [restore-priced-exit] how far the row groups a job has put in go, in tokens. The record's groups are the windows
+// of its span in order, so a prefix of them covers the positions from zero up to the end of the last whole one.
+// Nothing covers a recurrent or hybrid model (its state lives at the record's tip, one place, and has no depth to
+// resume from) or a media prompt (positions are not tokens there), and a list that does not start at window zero
+// is not a prefix at all: those are rolled back, not cut
+int server_prompt_cache::install_covered_tokens(const l2_install_job & job) const {
+    const std::vector<cache_group_id> & ids = job.it->groups;
+
+    if (state_recurrent || ids.empty() || job.next == 0 || job.next > ids.size()) {
+        return 0;
+    }
+    if (job.it->prompt.tokens.has_media() || ids[0].key.n_window <= 0 || ids[0].key.pos_lo != 0) {
+        return 0;
+    }
+
+    const std::vector<cache_group_id> head(ids.begin(), ids.begin() + (ptrdiff_t) job.next);
+    int covered = l2_list_windows(head) * ids[job.next - 1].key.n_window;
+    const int n = (int) job.it->prompt.n_tokens();
+
+    if (covered > n) {
+        covered = n;   // the record's span ends inside its last window
+    }
+
+    return covered > 0 ? covered : 0;
+}
+
+// [restore-priced-exit] the restore has cost the prefill it was saving: stop reading groups and keep what landed.
+// The sequence holds the record's positions [0, covered) and nothing above them, because the cut only ever happens
+// in the ROWS stage, before the tail rows and the draft. The seat is handed a prompt of that length and prefills
+// the remainder - exact, because those rows are this conversation's own, not an approximation of them
+bool server_prompt_cache::install_partial_commit(l2_install_job & job) {
+    const int covered = install_covered_tokens(job);
+
+    if (covered <= 0) {
+        return false;
+    }
+
+    job.partial_tokens = covered;
+    job.stage          = L2_INSTALL_DONE;
+    job.it->read_by_restore = true;   // the rows it did read went into a sequence
+
+    // the draft's half of the same prefix goes in with it: a seat whose draft is shorter than its target drafts
+    // nothing the target accepts, and after the cut nothing decodes the prefix again to build it
+    job.draft_prefix_ok = install_draft_prefix(job, covered);
+
+    if (job.rows_own != nullptr) {
+        job.rows_own->cancel();   // nothing past the group it stopped at is wanted
+    }
+    if (job.rows_dft != nullptr) {
+        job.rows_dft->cancel();
+    }
+
+    install_report_partial(job);
+
+    return true;
+}
+
+bool server_prompt_cache::install_draft_prefix(l2_install_job & job, int covered) {
+    if (job.ctx_dft == nullptr || job.it->draft_groups.empty() || covered <= 0) {
+        return false;
+    }
+
+    llama_memory_t mem_dft = llama_get_memory(job.ctx_dft);
+
+    if (mem_dft == llama_get_memory(job.ctx)) {
+        return true;   // one memory between the two: the draft is as deep as its target by construction
+    }
+
+    // the draft's list is window for window with the target's, so the windows the target kept name a prefix of it
+    const int wsize  = job.it->groups[job.next - 1].key.n_window > 0 ? job.it->groups[job.next - 1].key.n_window : 1;
+    const int n_win  = covered / wsize;
+    const int n_ids  = (int) l2_list_ids_for(job.it->draft_groups, n_win);
+
+    if (n_ids <= 0) {
+        return false;
+    }
+
+    // the non-row half first and PARTIAL_ONLY, as the draft's stage in a whole install does: it empties the
+    // sequence before the spans fill it
+    llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+
+    if (!job.it->data.drft.empty()) {
+        const size_t size = job.it->data.drft.size();
+
+        if (llama_state_seq_set_data_ext(job.ctx_dft, reinterpret_cast<const uint8_t *>(job.it->data.drft.data()),
+                size, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
+            llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+            return false;
+        }
+    }
+
+    if (job.rows_dft == nullptr || !job.rows_dft->started()) {
+        llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+        return false;
+    }
+
+    int installed = 0;
+
+    while (installed < n_ids) {
+        size_t            i = 0;
+        cache_group_view  buf;
+        std::string       why;
+
+        // the stream was opened with the install, so its groups are read already; a group still on its way is
+        // waited for here because the cut is over and the rest of the prompt needs this one
+        if (!job.rows_dft->wait_ready(1000000)) {
+            break;
+        }
+        if (!job.rows_dft->next(i, buf, why) || (int) i != installed) {
+            break;
+        }
+        if (llama_state_seq_set_data_span(job.ctx_dft, buf.data(), buf.size(), job.seq_id) != buf.size()) {
+            break;
+        }
+
+        installed++;
+    }
+
+    if (installed < n_ids) {
+        // the mask matches the target's own rule: a draft that could not be built for the whole prefix is no
+        // draft at all, rather than one that is a window short
+        job.rows_dft->cancel();
+        llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+        SRV_WRN(" - L2: the draft's rows for the %d kept windows did not install (%d of %d) - the seat drafts "
+                "nothing until this sequence is prefilled again\n", n_win, installed, n_ids);
+        return false;
+    }
+
+    return true;
+}
+
+void server_prompt_cache::install_report_partial(l2_install_job & job) {
+    const double t_ms = (ggml_time_us() - job.t_begin_us) / 1000.0;
+    const int    n    = (int) job.it->prompt.n_tokens();
+
+    SRV_WRN(" - L2: the restore of %d tokens stopped at the price of the prefill it replaces: %zu of %zu row "
+            "groups landed (%.3f MiB of rows) in %.0f ms over %zu slices, so %d tokens stay in the sequence and the "
+            "other %d are prefilled\n",
+            n, job.next, job.it->groups.size(), job.bytes / (1024.0 * 1024.0), t_ms, job.slices,
+            job.partial_tokens, n - job.partial_tokens);
+    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_PARTIAL__\n");
 }
 
 // what a finished install says about itself. The entry's data.main is the partial, and was marked so when unspill()
@@ -8883,6 +9068,19 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
         job->claim_dft = claim_of(*it, it->draft_groups);
     }
 
+    // [restore-priced-exit] the install is given the price of the prefill it replaces: an install that outlasts
+    // that has already cost more than prefilling the conversation again, so it is cut there with the groups that
+    // landed kept (see install_partial_commit). No measured prompt rate, no price, and the install runs whole
+    if (restore_priced_exit && restore_price_us_per_token > 0.0) {
+        const int64_t est_ms = (int64_t) ((double) std::max(0, (int) it->prompt.n_tokens()) *
+                restore_price_us_per_token / 1000.0);
+        int64_t bound_ms = est_ms > 0 ? est_ms : 1;
+        if (restore_price_cap_ms > 0) {
+            bound_ms = std::min(bound_ms, restore_price_cap_ms);
+        }
+        job->priced_deadline_ms = ggml_time_ms() + bound_ms;
+    }
+
     // the draft's rows start being read now rather than at the slice that reaches them, so the last part of the
     // install is not one blocking read of a whole draft. Its failure costs speculation, never the conversation, and
     // the read costs nothing while the target's rows are still going in
@@ -9047,6 +9245,29 @@ void server_prompt_cache::install_slices(int64_t budget_us,
         install_step(job, &deadline);
         job.slices++;
 
+        // [restore-priced-exit] the install has outlasted the prefill it replaces, or has stopped landing groups:
+        // cut it where its row groups stand. What landed stays in the sequence and the seat prefills only the rest;
+        // with nothing landed there is nothing to keep and the sequence goes back to empty as a failed install has
+        // always left it. The stall count is the backstop: a job whose price could not be computed - no prompt rate
+        // measured yet - still ends, just on passes rather than on the clock
+        if (restore_priced_exit && job.stage == L2_INSTALL_ROWS) {
+            if (job.next == job.last_next) {
+                job.stall_passes++;
+            } else {
+                job.stall_passes = 0;
+            }
+            job.last_next = job.next;
+
+            const bool priced_out = job.priced_deadline_ms != 0 && ggml_time_ms() >= job.priced_deadline_ms;
+            const bool stalled    = job.stall_passes >= install_stall_passes;
+
+            // only a shape that can be cut here: a prefix of the record's own row groups, nothing above it. A
+            // recurrent state or a media prompt keeps the install whole, as it always ran
+            if ((priced_out || stalled) && job.next > 0 && install_covered_tokens(job) > 0) {
+                install_partial_commit(job);
+            }
+        }
+
         if (job.watch) {
             // groups in, as tokens of the record: a progress figure, not a cell count
             const int64_t n = job.watch->total.load(std::memory_order_relaxed);
@@ -9115,6 +9336,51 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
         const size_t n_tokens     = job.it->prompt.n_tokens();
         const bool   draft_hollow = job.it->data.drft.empty() && job.it->draft_groups.empty()
                                     && job.it->drft_tail.empty();
+
+        if (job.partial_tokens > 0) {
+            // [restore-priced-exit] the install was cut at the price of the prefill it was saving: the seat gets
+            // the record's own prompt as far as the sequence holds it and prefills the rest. The entry is NOT
+            // consumed - a record the seat restored part of still stands for the whole conversation, so the next
+            // turn may bring the rest back - and the draft is dropped, since the seat drafts nothing over a hole
+            server_prompt head = job.it->prompt.clone();
+
+            l2_prompt_trim_to(head, job.partial_tokens);
+            prompt.assign(head);
+
+            if (job.ctx_dft != nullptr && !job.draft_prefix_ok) {
+                llama_memory_seq_rm(llama_get_memory(job.ctx_dft), job.seq_id, -1, -1);
+            }
+            // [draft-state] a draft that could not be built for the kept prefix is dropped and this seat drafts
+            // nothing until the sequence is prefilled again - never a draft that is a window short of its target
+            loaded_no_draft = !job.draft_prefix_ok;
+
+            loaded_spill_path = job.it->spill_path;
+            loaded_groups.assign(job.it->groups.begin(), job.it->groups.begin() + (ptrdiff_t) job.next);
+            loaded_draft_groups.clear();
+            if (job.draft_prefix_ok) {
+                const int    wsize = job.it->groups[job.next - 1].key.n_window > 0
+                                         ? job.it->groups[job.next - 1].key.n_window : 1;
+                const size_t n_ids = l2_list_ids_for(job.it->draft_groups, job.partial_tokens / wsize);
+
+                loaded_draft_groups.assign(job.it->draft_groups.begin(), job.it->draft_groups.begin() + (ptrdiff_t) n_ids);
+            }
+            loaded_state = true;
+
+            // a peer's rows are the peer's: a seat's write cursor names its own windows only
+            loaded_from_peer = job.it->from_peer && forward_of(job.it->prompt).empty();
+            if (loaded_from_peer) {
+                loaded_groups.clear();
+            }
+
+            (job.it->resident && job.it->groups.empty() && !job.it->main_is_partial ? restores_ram : restores_disk)++;
+            restores_partial++;
+
+            entry_release(*job.it);
+
+            install_live.erase(install_live.begin() + i);
+
+            return 1;
+        }
 
         if (job.no_draft) {
             loaded_no_draft = true;

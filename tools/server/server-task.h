@@ -301,6 +301,11 @@ struct server_task {
     // [io-wait] LLAMA_SERVER_IO_WAIT_SKIP: what holds this launch is bytes moving - a read on the mover, or a write
     // it owes landing - not pool cells. It is not the head of the line and holds no reservation while it waits
     bool io_wait = false;
+    // [restore-priced-exit] the passes of the loop this wait has gone without the shortfall shrinking, and the
+    // shortfall it saw last time. The stall detector behind the priced bound: a wait that is not closing is over
+    // whatever the clock says, and a wait whose price could not be computed still ends here
+    size_t  restore_wait_stall_passes = 0;
+    size_t  restore_wait_stall_need   = 0;
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a

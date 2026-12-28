@@ -4371,6 +4371,10 @@ private:
             // [restore-slice] the budget one pass of the loop spends installing a restore. With it the install runs
             // between decode steps instead of holding the loop; 0 is the one blocking call it has always been
             prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
+            // [restore-priced-exit] a sliced install is given the price of the prefill it replaces too: cut at that
+            // price, the groups that landed stay in the sequence and the seat prefills only the rest
+            prompt_cache->restore_priced_exit = restore_priced_exit();
+            prompt_cache->restore_price_cap_ms = params_base.pool_restore_wait_ms;
             if (prompt_cache->install_slice_us > 0) {
                 SRV_INF(" - L2: %s", "a restore is installed in slices between the decode steps, so the seats that "
                         "are generating keep generating while one seat is being filled\n");
@@ -8705,12 +8709,26 @@ private:
         return std::min<size_t>(2048, std::max<size_t>(16, pool_size() / 8)) + 1 + slots.size();
     }
 
+    // [restore-priced-exit] LLAMA_SERVER_RESTORE_PRICED_EXIT=1: a waiting restore is given the price of the
+    // prefill it replaces rather than the flat --pool-restore-wait-ms cap. Waiting longer than that prefill costs
+    // more than giving the wait up and computing the tokens, and it is what turns a stuck restore's TTFT tail
+    // from the cap into about one prefill
+    static bool restore_priced_exit() {
+        static const bool on = []() {
+            const char * v = std::getenv("LLAMA_SERVER_RESTORE_PRICED_EXIT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+
+        return on;
+    }
+
     // [pool-restore] a cached conversation coming back into `slot` for a prompt `tokens_new`: room for the entry
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
     // attempted as before
     bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
-                               int64_t * wait_started_ms) {
+                               int64_t * wait_started_ms, size_t * stall_passes = nullptr,
+                               size_t * stall_need = nullptr) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -8820,6 +8838,24 @@ private:
                 }
             } else if (cap_ms > 0 && wait_deadline_ms != nullptr) {
                 const int64_t now_ms = ggml_time_ms();
+                // [restore-priced-exit] the wait is priced, not merely capped: the wait exists for the prefill it
+                // replaces, so waiting longer than that prefill costs more than giving the wait up and computing
+                // the tokens. One flat cap (30 min) let a stuck restore sit on its seat for a prefill it could
+                // have run twenty times over
+                const bool    priced       = restore_priced_exit();
+                const size_t  short_now    = priced ? need_more() : 0;
+                const int64_t stall_limit  = 4000;   // passes of the loop without the shortfall closing
+                bool          stalled      = false;
+                if (priced && stall_passes != nullptr) {
+                    // a pass that closes nothing: the cells the wait wants did not come, whatever the clock says
+                    if (short_now >= *stall_need) {
+                        (*stall_passes)++;
+                    } else {
+                        *stall_passes = 0;
+                    }
+                    *stall_need = short_now;
+                    stalled     = (int64_t) *stall_passes >= stall_limit;
+                }
                 if (*wait_deadline_ms == 0) {
                     // [pool-restore-wait] the budget belongs to the CONVERSATION, not the task: a resend is a
                     // new task, and a per-task budget would arm a fresh wait every time, so the prefill the
@@ -8834,8 +8870,21 @@ private:
                             ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                             : 0.0;
                         const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
-                        (void) est_ms;
-                        const int64_t bound_ms = cap_ms;
+                        int64_t       bound_ms = cap_ms;
+                        if (priced && tps > 0.0) {
+                            bound_ms = std::max<int64_t>(1, std::min<int64_t>(est_ms, cap_ms));
+                        }
+                        if (stalled && bound_ms > 1) {
+                            SRV_WRN("[pool] restore wait stalled: %zu cells short for %zu passes with the pool at %u "
+                                    "cells (%zu held, %zu free); prefilling %zu tokens now\n",
+                                    short_now, *stall_passes, pool_size(), pool_cells_held(), pool_cells_free(),
+                                    n_tokens);
+                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_STALLED__\n");
+                            bound_ms = 1;
+                            if (stall_passes != nullptr) {
+                                *stall_passes = 0;
+                            }
+                        }
                         if (bound_ms > 0) {
                             if (live != nullptr) {
                                 live->restore_wait_spent = true;
@@ -8844,7 +8893,12 @@ private:
                             if (wait_started_ms != nullptr) {
                                 *wait_started_ms = now_ms;
                             }
-                            if (tps > 0.0) {
+                            if (priced && tps > 0.0 && bound_ms < cap_ms) {
+                                SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms - the priced bound, the prefill it replaces at %.1f t/s (~%.1f s) - instead of %lld ms\n",
+                                        n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
+                                        (long long) bound_ms, tps, n_tokens / tps, (long long) cap_ms);
+                                SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_PRICED__\n");
+                            } else if (tps > 0.0) {
                                 SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms instead of prefilling at %.1f t/s (~%.1f s)\n",
                                         n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
                                         (long long) bound_ms, tps, n_tokens / tps);
@@ -8856,6 +8910,17 @@ private:
                             n_restore_waits++;
                             return false;
                         }
+                    }
+                } else if (stalled) {
+                    // the wait is not closing: the bound it was given is not the thing to wait for any more
+                    n_restore_timeouts++;
+                    SRV_WRN("[pool] restore wait timed out after %lld ms: prefilling %zu tokens now\n",
+                            (long long) (wait_started_ms != nullptr && *wait_started_ms != 0
+                                         ? now_ms - *wait_started_ms : 0), n_tokens);
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__\n");
+                    *wait_deadline_ms = 0;
+                    if (wait_started_ms != nullptr) {
+                        *wait_started_ms = 0;
                     }
                 } else if (now_ms < *wait_deadline_ms) {
                     SRV_DBG("[pool] restore still waiting for pool cells, %lld ms left\n",
@@ -9597,6 +9662,12 @@ private:
             const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
             return cur != nullptr && cur->spilled() && !cur->resident;
         };
+        if (cache_usable && restore_priced_exit()) {
+            // [restore-priced-exit] what a prompt token costs here, measured: the price a restore's install bound
+            // is set from. Kept on the cache because the installs are priced there and the measurement is here
+            prompt_cache->restore_price_us_per_token = metrics.prompt.time > 0
+                ? metrics.prompt.time / (double) std::max<uint64_t>(1, metrics.prompt.count) : 0.0;
+        }
         if (!resuming) {
             slot.tr_restored = 0;
             slot.tr_peer     = false;
@@ -9722,7 +9793,8 @@ private:
                 int64_t restore_wait_started_ms = task.restore_wait_started_ms;
                 restore_need_seen = 0;
                 restore_asker_id  = task.id;
-                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms);
+                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
+                        &task.restore_wait_stall_passes, &task.restore_wait_stall_need);
                 restore_asker_id  = -1;
                 task.restore_wait_deadline_ms = restore_wait_ms;
                 task.restore_wait_started_ms  = restore_wait_started_ms;
@@ -9775,13 +9847,35 @@ private:
             // room back, bounded by the restore wait from the first refusal. Only past the bound does it prefill
             if (load_now && !not_ready && prompt_cache->load_arena_refused && params_base.pool_restore_wait_ms > 0) {
                 const int64_t now = ggml_time_ms();
+                // [restore-priced-exit] the same price the cell wait is given: this wait too exists for the prefill
+                // it replaces, and a record whose room comes back later than that prefill is not worth the turn's
+                // TTFT. The flat cap stays the ceiling above the price
+                int64_t cap_ms = params_base.pool_restore_wait_ms;
+                if (restore_priced_exit()) {
+                    const double tps = metrics.prompt.time > 0
+                        ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
+                        : 0.0;
+                    const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
+                    const size_t n_rec = cur != nullptr ? cur->prompt.tokens.size() : 0;
+                    if (tps > 0.0 && n_rec > 0) {
+                        cap_ms = std::max<int64_t>(1, std::min<int64_t>(cap_ms,
+                                (int64_t) (n_rec / tps * 1000.0)));
+                        if (task.arena_wait_started_ms == 0) {
+                            SLT_WRN(slot, "[restore-wait] no room in the state arena for the record of %zu tokens: the "
+                                    "task waits for it up to %lld ms - the price of the prefill it replaces at %.1f "
+                                    "t/s - instead of %d ms\n", n_rec, (long long) cap_ms, tps,
+                                    params_base.pool_restore_wait_ms);
+                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_ARENA_PRICED__\n");
+                        }
+                    }
+                }
                 if (task.arena_wait_started_ms == 0) {
                     task.arena_wait_started_ms = now;
                     n_restore_arena_waits++;
                     SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
-                            "to %d ms\n", params_base.pool_restore_wait_ms);
+                            "to %lld ms\n", (long long) cap_ms);
                 }
-                const int64_t deadline = task.arena_wait_started_ms + params_base.pool_restore_wait_ms;
+                const int64_t deadline = task.arena_wait_started_ms + cap_ms;
                 if (now < deadline) {
                     task.restore_wait_deadline_ms = deadline;
                     task.restore_wait_started_ms  = task.arena_wait_started_ms;
@@ -13930,6 +14024,11 @@ private:
             // restore. A job whose seat or task went away ends here, and a job that ended wakes the task waiting for
             // it - the queue answers that key as "not before the install is over"
             if (prompt_cache->install_in_flight()) {
+                // [restore-priced-exit] what one prompt token costs on this box right now: the price a sliced
+                // install's bound is set from, refreshed here because the installs are priced in the cache and
+                // the measurement is the server's
+                prompt_cache->restore_price_us_per_token = metrics.prompt.time > 0
+                    ? metrics.prompt.time / (double) std::max<uint64_t>(1, metrics.prompt.count) : 0.0;
                 prompt_cache->install_slices(prompt_cache->install_slice_us,
                     [this](llama_seq_id sid) {
                         const server_sequence * sq = seq_by_id(sid);
