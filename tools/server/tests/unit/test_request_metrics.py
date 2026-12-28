@@ -12,13 +12,12 @@ import pytest
 from utils import *
 
 # [req-metrics] every accepted request is in exactly one state until its response finishes:
-#   received = processing + deferred + receiving + parsing + queued + io_wait + restoring + suspended + streaming_tail
+#   received = processing + deferred + parsing + queued + io_wait + restoring + suspended + streaming_tail
 
 STATE_GAUGES = [
     "requests_received",
     "requests_processing",
     "requests_deferred",
-    "requests_receiving",
     "requests_parsing",
     "requests_queued",
     "requests_io_wait",
@@ -89,10 +88,9 @@ def test_request_receiving_its_body_is_counted():
         s.sendall(
             b"POST /completion HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
             b"Content-Length: 4096\r\n\r\n{")
-        m = wait_for(lambda m: m["requests_receiving"] >= 1, 10, "a request receiving its body")
+        m = wait_for(lambda m: m["requests_parsing"] >= 1, 10, "a request receiving its body")
         assert m["requests_received"] == 1, m
         assert m["requests_processing"] == 0 and m["requests_deferred"] == 0, m
-        assert m["requests_parsing"] == 0, m
     finally:
         s.close()
 

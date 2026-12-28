@@ -101,7 +101,7 @@ struct server_req_account {
 
 std::shared_ptr<server_req_account> server_req_metrics_http_begin() {
     auto acct = std::make_shared<server_req_account>();
-    acct->pending = req_unit_new(SERVER_REQ_RECEIVING, acct->http_done);
+    acct->pending = req_unit_new(SERVER_REQ_PARSING, acct->http_done);
     acct->units.push_back(acct->pending);
     tl_req_account = acct;
     return acct;
@@ -228,7 +228,6 @@ int64_t server_req_metrics_count(server_req_state st) {
 
 void server_req_metrics_render(std::string & out) {
     const int64_t received  = g_req_received.load(std::memory_order_relaxed);
-    const int64_t receiving = g_req_count[SERVER_REQ_RECEIVING].load(std::memory_order_relaxed);
     const int64_t parsing   = g_req_count[SERVER_REQ_PARSING].load(std::memory_order_relaxed);
     const int64_t queued    = g_req_count[SERVER_REQ_QUEUED].load(std::memory_order_relaxed);
     const int64_t io_wait   = g_req_count[SERVER_REQ_IO_WAIT].load(std::memory_order_relaxed);
@@ -241,10 +240,7 @@ void server_req_metrics_render(std::string & out) {
              "# HELP llamacpp:requests_received Requests accepted by HTTP whose response has not finished\n"
              "# TYPE llamacpp:requests_received gauge\n"
              "llamacpp:requests_received %" PRId64 "\n"
-             "# HELP llamacpp:requests_receiving Requests receiving their body or waiting at the HTTP admission gate\n"
-             "# TYPE llamacpp:requests_receiving gauge\n"
-             "llamacpp:requests_receiving %" PRId64 "\n"
-             "# HELP llamacpp:requests_parsing Requests rendering, tokenizing or ingesting before a task is posted\n"
+             "# HELP llamacpp:requests_parsing Requests receiving their body or at the admission gate, rendering, tokenizing or ingesting before a task is posted\n"
              "# TYPE llamacpp:requests_parsing gauge\n"
              "llamacpp:requests_parsing %" PRId64 "\n"
              "# HELP llamacpp:requests_queued Requests posted and waiting in the main task queue\n"
@@ -262,6 +258,6 @@ void server_req_metrics_render(std::string & out) {
              "# HELP llamacpp:requests_streaming_tail Requests whose task finished while the response is still writing\n"
              "# TYPE llamacpp:requests_streaming_tail gauge\n"
              "llamacpp:requests_streaming_tail %" PRId64 "\n",
-             received, receiving, parsing, queued, io_wait, restoring, susp, tail);
+             received, parsing, queued, io_wait, restoring, susp, tail);
     out += buf;
 }

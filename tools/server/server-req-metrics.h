@@ -12,8 +12,7 @@ struct server_req_unit;
 // [req-metrics] every state an accepted request can be in while its response has not finished. The states are
 // exclusive: requests_received equals requests_processing + requests_deferred + the states exported here.
 enum server_req_state {
-    SERVER_REQ_RECEIVING = 0,      // body still being received, or waiting at the HTTP admission gate
-    SERVER_REQ_PARSING,            // handler rendering, tokenizing or ingesting, before a task is posted
+    SERVER_REQ_PARSING = 0,        // body being received or at the admission gate, or render/tokenize/ingest before a task
     SERVER_REQ_QUEUED,             // task posted and in the main queue (or declined while yielding)
     SERVER_REQ_DEFERRED,           // deferred waiting for a seat
     SERVER_REQ_IO_WAIT,            // deferred waiting on bytes moving (a fetch on the mover, or a write)
