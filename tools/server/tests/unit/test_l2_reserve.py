@@ -14,8 +14,9 @@ from utils import *
 #
 # Here the shared pool's cap is one byte (LLAMA_SERVER_L2_BUF_OUT_BYTES=1): every fresh shared allocation is refused,
 # as when parked restores hold the whole cap. A blocking install must still complete, through the reserve, and the
-# shared pool must never hold anything. A group larger than the reserve rolls the blocking install back to a full
-# prefill. The yielding path reads groups larger than its ring one at a time.
+# shared pool must never hold anything. A group larger than the reserve is read through the reserve in pieces and
+# still installs, instead of rolling the blocking install back to a full prefill. The yielding path reads groups
+# larger than its ring one at a time.
 
 MODEL = os.environ.get("RESTORE_EQ_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -70,9 +71,15 @@ def make_server(cache_dir: str, log: str, env: dict | None = None) -> ServerProc
 
 def complete(server: ServerProcess, prompt: str) -> dict:
     r = server.make_request("POST", "/completion", data={
-        "prompt": prompt, "n_predict": 4, "temperature": 0.0, "top_k": 1, "seed": 42, "cache_prompt": True})
+        "prompt": prompt, "n_predict": 4, "temperature": 0.0, "top_k": 1, "seed": 42, "cache_prompt": True,
+        "logprobs": True, "top_logprobs": 5})
     assert r.status_code == 200, r.body
     return r.body
+
+
+def top_k(body: dict) -> list:
+    return [[(t["id"], round(t["logprob"], 4)) for t in p["top_logprobs"]]
+            for p in body.get("completion_probabilities") or []]
 
 
 def read(path: str) -> str:
@@ -139,22 +146,38 @@ def test_a_blocking_restore_completes_through_the_reserve_with_the_shared_pool_f
         assert int(peak) == 0, (in_use, peak, cap, not_now)
 
 
-def test_a_group_past_the_reserve_rolls_the_blocking_install_back_to_a_full_prefill(tmp_path):
+def test_a_group_past_the_reserve_restores_on_the_blocking_path(tmp_path):
     # a reserve of 4 KiB: every row group of the test model is larger, as an image window of the old format is
-    # larger than the 8 MiB reserve
-    body, took, text = write_then_restore(tmp_path, {"LLAMA_SERVER_L2_RESERVE_BYTES": "4096"})
+    # larger than the 8 MiB reserve. The blocking install must read each group through the reserve in pieces and
+    # restore the record, not roll it back to a full prefill
+    blocking = tmp_path / "blocking"
+    blocking.mkdir()
+    body, took, text = write_then_restore(blocking, {"LLAMA_SERVER_L2_RESERVE_BYTES": "4096"})
 
-    assert PAST_RESERVE.search(text), "the blocking install did not refuse a group past the reserve\n" + "\n".join(
+    restored = RESTORED.findall(text)
+    assert restored, "a group past the reserve was not restored\n" + "\n".join(
         l for l in text.splitlines() if "L2" in l)[-3000:]
-    assert not RESTORED.findall(text), "a group past the reserve was restored"
-    reserve = RESERVE.findall(text)
-    assert reserve and int(reserve[-1][4]) >= 1, reserve[-1:]
-    assert int(reserve[-1][3]) == 0, reserve[-1]   # refused before any read, not by a not-now
-    for in_use, peak, cap, not_now in SHARED.findall(text):
-        assert int(peak) == 0, (in_use, peak, cap, not_now)
+    assert int(restored[-1][1]) > 1, restored
+    assert body["timings"]["cache_n"] > 0, body["timings"]
+    assert took < 60, f"the restore took {took:.1f} s"
+    assert not PAST_RESERVE.search(text), "the blocking install still rolled back"
 
-    # the prompt was processed in full and the answer is the cold one
-    assert body["content"] == cold(tmp_path)["content"]
+    reserve = RESERVE.findall(text)
+    assert reserve and int(reserve[-1][4]) >= 1, reserve[-1:]   # the record had a group past the reserve
+    assert int(reserve[-1][3]) == 0, reserve[-1]                # read through the reserve, not by a not-now
+    for in_use, peak, cap, not_now in SHARED.findall(text):
+        assert int(peak) == 0, (in_use, peak, cap, not_now)     # nothing taken from the shared pool
+
+    # the same tokens and probabilities a non-blocking (sliced) restore of the same record gives, and the cold answer
+    sliced = tmp_path / "sliced"
+    sliced.mkdir()
+    ref, _, ref_text = write_then_restore(sliced, {
+        "LLAMA_ARG_RESTORE_INSTALL_SLICE_MS": "5", "LLAMA_SERVER_L2_RING_BYTES": "1",
+        "LLAMA_SERVER_L2_BUF_OUT_BYTES": "0"})
+    assert RESTORED.findall(ref_text), "the non-blocking reference did not restore"
+    assert ref["tokens"] == body["tokens"], (ref["tokens"], body["tokens"])
+    assert top_k(ref) == top_k(body), (top_k(ref), top_k(body))
+    assert body["content"] == cold(blocking)["content"]
 
 
 def test_the_yielding_restore_reads_groups_larger_than_its_ring_one_at_a_time(tmp_path):
