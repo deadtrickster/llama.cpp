@@ -1489,6 +1489,7 @@ struct server_prompt_cache {
         std::vector<cache_group_id>           spilled_ckpt_named;
         // [shard] where the request leaves this record, when it does (-1: at or past its tip, or unknown)
         int                                   want_depth = -1;
+        bool                                  ladder_cut = false; // [ladder] want_depth is a rung-4 cut: read the state below it
 
         static l2_record_meta of(const server_prompt_cache_state & st);
         bool same_record(const server_prompt_cache_state & st) const;
@@ -1618,6 +1619,7 @@ struct server_prompt_cache {
     // prefill (capped by the priced exit's bound when there is one). 0 = it rolls back at the first failed read
     int64_t restore_peer_wait_ms = 0;
     std::atomic<uint64_t> n_peer_waits{0};
+    std::atomic<uint64_t> n_ladder_salvaged{0};   // [ladder] restores cut to rung 4 at a missing group
 
     //
     // [restore-priced-exit] the wait a restore is given is priced: the prefill it replaces, not a flat cap.
@@ -1646,6 +1648,11 @@ struct server_prompt_cache {
     // record carries no draft rows for those windows, or one does not read: the seat then drafts nothing until
     // it is prefilled again, which is the rule for a restored state without a draft
     bool install_draft_prefix(l2_install_job & job, int covered);
+    // [ladder] rung 4: the leading ids a read finds, and the commit of the prefix before a missing one
+    size_t rows_held_prefix(server_prompt_cache_state & st, cache_pack_store * store);
+    bool   install_salvage_commit(l2_install_job & job);
+    int    ladder_depth(server_prompt_cache_state & st, int want_depth);
+    int    ladder_cut_next = -1;   // [ladder] the depth ladder_depth() cut to, for the read that follows
 
     // the tokens a job's installed groups cover, from its own group list: 0 when they do not cover the record's
     // first positions or the state is one that cannot be split (a recurrent state at a depth below its tip)

@@ -6151,8 +6151,11 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
     auto job = std::make_shared<l2_fetch_job>();
     job->meta  = l2_record_meta::of(st);
     job->key   = fetch_key(st);
-    if (peer_whole) {
+    const bool ladder = ladder_cut_next >= 0 && ladder_cut_next == want_depth;
+    ladder_cut_next   = -1;
+    if (peer_whole || ladder) {
         job->meta.want_depth = want_depth;
+        job->meta.ladder_cut = ladder;
     }
     job->bytes = need;
     watch_read(job);
@@ -7495,6 +7498,8 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     try {
         auto meta = l2_record_meta::of(state);
         meta.want_depth = want_depth;
+        meta.ladder_cut = ladder_cut_next >= 0 && ladder_cut_next == want_depth;
+        ladder_cut_next = -1;
         ok = unspill_meta(meta, sink, /*yield_units*/ true, &corrupt);
     } catch (const std::exception & err) {
         // the read runs on the server thread here: a header that lies reaches the allocator, and one bad file
@@ -7810,7 +7815,8 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         // state at or below where it leaves, as a local restore would; those are the states fetched
         std::set<int64_t> remote_keep;
         bool              remote_lcp = false;
-        if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0 && peer_ckpt_lcp && meta.want_depth >= 0) {
+        if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0 && (peer_ckpt_lcp || meta.ladder_cut) &&
+            meta.want_depth >= 0) {
             std::vector<int64_t> depths;
             for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_named.size(); ++i) {
                 if ((meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
@@ -7843,7 +7849,7 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         bool    local_lcp  = false;
         int64_t local_keep = -1;
         int64_t local_min  = -1;
-        if (!cache_vfs_remote(meta.spill_path) && restore_ckpt_lcp && meta.want_depth >= 0) {
+        if (!cache_vfs_remote(meta.spill_path) && (restore_ckpt_lcp || meta.ladder_cut) && meta.want_depth >= 0) {
             local_lcp = true;
             for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_bytes.size(); ++i) {
                 const int64_t d = meta.spilled_checkpoints[i].n_tokens;
@@ -8227,6 +8233,10 @@ struct server_prompt_cache::l2_install_job {
     int64_t     peer_wait_since_ms = 0;
     int64_t     peer_retry_ms      = 0;
     bool        peer_asked         = false; // a read was started again and no group of it has landed yet
+
+    // [ladder] rung 4: the record names a group no store holds, so only the ids before its window are read and the
+    // restore keeps that prefix (a hybrid model: down to the deepest checkpoint below it). 0 = the whole record
+    size_t      n_limit            = 0;
     std::string peer_why;
 };
 
@@ -8499,6 +8509,16 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                 }
 
                 job.n_dev = job.rows->n_devices();
+
+                // [ladder] rung 4: the groups before the hole are in, the rest is prefilled
+                if (job.n_limit > 0) {
+                    job.rows->cancel();
+                    if (!install_salvage_commit(job)) {
+                        rollback("the prefix before a missing row group has no state to resume from");
+                    }
+                    return true;
+                }
+
                 job.stage = L2_INSTALL_TAIL;
                 if (job.reserve) {
                     // [l2-reserve] the target's ring gives its buffers back before the draft's ring needs them
@@ -8958,6 +8978,119 @@ bool server_prompt_cache::install_partial_commit(l2_install_job & job) {
     return true;
 }
 
+// [ladder] how many leading ids of the record a read finds bytes for. A peer's view that lacks one is refreshed and
+// asked again: a record forwarded a moment ago names groups the view has not read back from the journals yet
+size_t server_prompt_cache::rows_held_prefix(server_prompt_cache_state & st, cache_pack_store * store) {
+    if (store == nullptr) {
+        return 0;
+    }
+
+    const auto first_missing = [&]() {
+        size_t k = 0;
+        while (k < st.groups.size() && store->readable(st.groups[k])) {
+            k++;
+        }
+        return k;
+    };
+
+    size_t k = first_missing();
+
+    if (k < st.groups.size() && st.from_peer) {
+        size_t n_groups = 0;
+        refresh_peer_stores(n_groups);
+        const size_t again = first_missing();
+        SRV_INF(" - L2: [ladder] the peer's view lacked row group %zu of %zu: refreshed (%zu groups read back), now %s\n",
+                k, st.groups.size(), n_groups, again == st.groups.size() ? "whole" : "still missing one");
+        k = again;
+    }
+
+    return k;
+}
+
+// [ladder] the depth the record's payload read is asked for: a hybrid model resumes a rung-4 cut from a checkpoint
+// at or below the missing group, so that is the state the read has to bring
+int server_prompt_cache::ladder_depth(server_prompt_cache_state & st, int want_depth) {
+    if (!state_recurrent || st.groups.empty()) {
+        return want_depth;
+    }
+    cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get();
+    const size_t       held  = rows_held_prefix(st, store);
+    if (held >= st.groups.size()) {
+        return want_depth;
+    }
+    const int cut   = st.groups[held].key.pos_lo;
+    ladder_cut_next = want_depth < 0 ? cut : std::min(want_depth, cut);
+    return ladder_cut_next;
+}
+
+// [ladder] rung 4: the record's groups before a missing one are installed. The sequence keeps their positions; a
+// hybrid model keeps them down to the deepest checkpoint below the cut, whose state replaces the record's tip state.
+// The seat prefills the rest, as after a priced cut
+bool server_prompt_cache::install_salvage_commit(l2_install_job & job) {
+    const std::vector<cache_group_id> & ids = job.it->groups;
+
+    if (job.next == 0 || job.next > ids.size() || ids[0].key.n_window <= 0 || ids[0].key.pos_lo != 0 ||
+        job.it->prompt.tokens.has_media()) {
+        return false;
+    }
+
+    const int wsize = ids[0].key.n_window;
+    const int n_tok = (int) job.it->prompt.n_tokens();
+    const int cut   = std::min(n_tok, (int) ids[std::min(job.next, ids.size() - 1)].key.pos_lo);
+    int       keep  = std::min(cut, l2_list_windows(std::vector<cache_group_id>(ids.begin(), ids.begin() + (ptrdiff_t) job.next)) * wsize);
+
+    llama_memory_t mem = llama_get_memory(job.ctx);
+
+    std::shared_ptr<const common_prompt_checkpoint> ck;
+
+    if (state_recurrent) {
+        // the list is deepest first
+        for (const auto & c : job.it->prompt.checkpoints) {
+            if (c && c->n_tokens > 0 && c->n_tokens <= keep && !c->data_tgt.empty()) {
+                ck = c;
+                break;
+            }
+        }
+        if (!ck || !ck->load_tgt(job.ctx, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            return false;
+        }
+        llama_memory_seq_rm(mem, job.seq_id, ck->pos_max + 1, -1);
+        keep = (int) ck->n_tokens;
+    }
+
+    if (keep <= 0) {
+        return false;
+    }
+
+    // the draft's rows for the same windows, cut where the target is cut
+    job.draft_prefix_ok = install_draft_prefix(job, (keep + wsize - 1) / wsize * wsize);
+    if (job.draft_prefix_ok && job.ctx_dft != nullptr && llama_get_memory(job.ctx_dft) != mem) {
+        llama_memory_t mem_dft = llama_get_memory(job.ctx_dft);
+        if (ck && !ck->data_dft.empty() && !ck->load_dft(job.ctx_dft, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+            job.draft_prefix_ok = false;
+        } else {
+            llama_memory_seq_rm(mem_dft, job.seq_id, keep, -1);
+        }
+    }
+    if (job.rows_dft != nullptr) {
+        job.rows_dft->cancel();
+    }
+
+    // the seat's write cursor names only the windows the sequence holds whole
+    job.next           = l2_list_ids_for(ids, keep / wsize);
+    job.partial_tokens = keep;
+    job.stage          = L2_INSTALL_DONE;
+    job.it->read_by_restore = true;
+    n_ladder_salvaged++;
+
+    SRV_WRN(" - L2: [ladder] rung 4: the restore of %d tokens keeps %d%s and prefills the other %d\n", n_tok, keep,
+            ck ? " (the deepest checkpoint below the missing group)" : "", n_tok - keep);
+    SRV_DBG("%s", "__TEST_TAG_RESTORE_LADDER_RUNG4__\n");
+
+    return true;
+}
+
 bool server_prompt_cache::install_draft_prefix(l2_install_job & job, int covered) {
     if (job.ctx_dft == nullptr || job.it->draft_groups.empty() || covered <= 0) {
         return false;
@@ -9221,6 +9354,11 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         ~reserve_guard() { busy = false; }
     } reserve_hold{ reserve_busy };
     reserve_uses.fetch_add(1, std::memory_order_relaxed);
+
+    // [ladder] a peer's view that is behind the record is read up first, as install_begin() does
+    if (it->from_peer) {
+        (void) rows_held_prefix(*it, rows);
+    }
 
     std::unique_ptr<cache_pack_store::stream> pre_own;
     bool piecewise = false;
@@ -9664,13 +9802,45 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     job->lcp_best   = lcp_best;
     job->t_begin_us = ggml_time_us();
     job->rows_own   = std::move(rows);
+
+    // [ladder] a group no store holds: the peer's view is refreshed first (it may only be behind the peer), and what
+    // is still missing cuts the restore to the whole windows before it - rung 4, never a full prefill
+    const size_t held = rows_held_prefix(*it, store);
+    if (held < it->groups.size()) {
+        const cache_group_id & miss = it->groups[held];
+        const int              wsz  = miss.key.n_window > 0 ? miss.key.n_window : 1;
+        const size_t           keep = l2_list_ids_for(it->groups, miss.key.pos_lo / wsz);
+
+        if (keep == 0 || it->prompt.tokens.has_media()) {
+            SRV_WRN(" - L2: [ladder] row group %s is missing and nothing before it can be kept - rung 5, the prompt "
+                    "is processed in full\n", miss.key.to_string().c_str());
+            return 0;
+        }
+
+        job->n_limit = keep;
+        if (job->rows_own != nullptr) {
+            job->rows_own->cancel();
+            job->rows_own.reset();
+        }
+        SRV_WRN(" - L2: [ladder] row group %s is missing: rung 4, the restore reads the %zu row groups before it "
+                "and prefills the rest\n", miss.key.to_string().c_str(), keep);
+    }
+
     // [l2-ring] no read started by the caller: start one, so the install never reads the whole record into memory
     if ((job->rows_own == nullptr || !job->rows_own->started()) && !it->groups.empty()) {
         auto s = std::make_unique<cache_pack_store::stream>();
-        begin_group_read(*it, it->groups, *s);
+        if (job->n_limit > 0) {
+            const std::vector<cache_group_id> head(it->groups.begin(), it->groups.begin() + (ptrdiff_t) job->n_limit);
+            begin_group_read(*it, head, *s);
+        } else {
+            begin_group_read(*it, it->groups, *s);
+        }
         if (s->started()) {
             job->rows_own = std::move(s);
         }
+    }
+    if (job->n_limit > 0 && job->rows_own == nullptr) {
+        return 0;   // rung 4 needs the streamed shape: the whole-record reads would fail on the hole again
     }
     job->rows       = job->rows_own.get();
     job->streamed   = job->rows != nullptr && job->rows->started();
@@ -9726,7 +9896,16 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     if (!it->draft_groups.empty()) {
         auto s = std::make_unique<cache_pack_store::stream>();
 
-        begin_group_read(*it, it->draft_groups, *s);
+        if (job->n_limit > 0) {
+            const int    wsz = it->groups[0].key.n_window > 0 ? it->groups[0].key.n_window : 1;
+            const size_t n_d = l2_list_ids_for(it->draft_groups,
+                    it->groups[job->n_limit].key.pos_lo / wsz);
+            const std::vector<cache_group_id> head(it->draft_groups.begin(),
+                                                   it->draft_groups.begin() + (ptrdiff_t) std::min(n_d, it->draft_groups.size()));
+            begin_group_read(*it, head, *s);
+        } else {
+            begin_group_read(*it, it->draft_groups, *s);
+        }
 
         job->rows_dft = std::move(s);
     }
@@ -12213,9 +12392,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (staged == nullptr) {
                 // [shard] where this request leaves the record, as the in-loop read below computes it
                 const int rec_tokens = (int) it_best->prompt.tokens.size();
-                const int want_depth = lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
+                const int want_depth = ladder_depth(*it_best, lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
                     ? std::min(lcp_best, (int) tokens_new.size() - 1)
-                    : -1;
+                    : -1);
                 staged = submit_fetch(*it_best, want_depth);
                 if (staged != nullptr) {
                     SRV_INF(" - L2: reading %s off the loop (%zu tokens)\n",
@@ -12300,9 +12479,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
 
             // [shard] where this request leaves the record: a network read fetches the state the resume needs
             const int rec_tokens = (int) it_best->prompt.tokens.size();
-            const int want_depth = lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
+            const int want_depth = ladder_depth(*it_best, lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
                 ? std::min(lcp_best, (int) tokens_new.size() - 1)
-                : -1;
+                : -1);
 
             const auto read = unspill(*it_best, want_depth);
 

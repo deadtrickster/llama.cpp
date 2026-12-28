@@ -1820,6 +1820,17 @@ bool cache_pack_store::exists(const cache_group_id & id) const {
     return held_(own(id));
 }
 
+bool cache_pack_store::readable(const cache_group_id & id) const {
+    if (id.hash_hi == 0 && id.hash_lo == 0) {
+        return true;
+    }
+    located_group l;
+    if (prefer_ != nullptr && prefer_->locate_one(id, l)) {
+        return true;
+    }
+    return exists(id);
+}
+
 bool cache_pack_store::exists_or_pinned(const cache_group_id & id) const {
     std::lock_guard<std::mutex> lock(mtx_);
 
