@@ -6314,7 +6314,7 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
     }
 
     n_row_prefetch_started++;
-    SRV_INF(" - L2: [row-prefetch] reading the %zu row groups of the %d-token record while the restore waits\n",
+    SRV_INF(" - L2: [row-prefetch] reading the %zu row groups of the %d-token record into the arena\n",
             st.groups.size(), (int) st.prompt.n_tokens());
     SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH__\n");
 
@@ -12640,7 +12640,13 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         if (!it_best->resident && !staged) {
             // the rows come off the packs while the payload comes off the record: two reads of different files into
             // different buffers, and the install still happens in the record's order once both are in
-            if (auto pf = take_row_prefetch(*it_best)) {
+            // [row-prefetch] the rows read ahead while the task waited, or, with an arena, a read ahead into it now:
+            // the install then finds a pass's worth of groups in memory instead of the ring's 64 MiB
+            auto pf = take_row_prefetch(*it_best);
+            if (!pf && restore_prefetch_bytes > 0 && prefetch_rows(*it_best)) {
+                pf = take_row_prefetch(*it_best);
+            }
+            if (pf) {
                 rows_read = std::move(pf);
             } else {
                 begin_rows_read(*it_best, *rows_read);
