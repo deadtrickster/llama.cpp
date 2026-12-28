@@ -932,6 +932,27 @@ struct server_sequence {
     // [shard] the length of a tip record a takeover or a fallback wrote here: a release at that length adopts it
     int wt_tip_at = 0;
 
+    // [spill-cost] the gates' last refusal of this sequence's idle walk or drain and the inputs it was priced from.
+    // While none of them moves and the refusal holds, a pass skips the write without sizing a window
+    struct walk_refusal {
+        uint64_t  key       = 0;   // 0 = none
+        int       kind      = 0;   // 0 the idle walk, 1 a drain's walk, 2 a drain's record
+        int       n_prompt  = 0;
+        llama_pos pos_max   = -1;
+        int       written   = 0;
+        size_t    n_groups  = 0;
+        size_t    n_draft   = 0;
+        int       recorded  = 0;
+        uint8_t   retention = 0;
+        uint64_t  drops     = 0;
+
+        bool same(const walk_refusal & o) const {
+            return kind == o.kind && n_prompt == o.n_prompt && pos_max == o.pos_max && written == o.written &&
+                   n_groups == o.n_groups && n_draft == o.n_draft && recorded == o.recorded &&
+                   retention == o.retention && drops == o.drops;
+        }
+    } walk_refused;
+
     // mid-flight generation: non-null while a yielded task waits for a seat
     std::unique_ptr<const server_task> task;
 
@@ -13803,6 +13824,10 @@ private:
     // one piece of a sequence's unwritten state: its windows a stage at a time, then its record. True when something
     // was staged
     bool seq_drain_step(server_sequence & s) {
+        if (walk_refusal_holds(s, seq_windows_left(s) > 0 ? 1 : 2)) {
+            return false;
+        }
+
         int stage_windows = 1 << 20;
         if (prompt_cache->wt_stage_cap > 0) {
             const size_t per = llama_state_seq_get_size_span(ctx_tgt, s.seq_id, 0, (llama_pos) prompt_cache->group_tokens);
@@ -13836,9 +13861,11 @@ private:
         rec.n_recorded = recorded;
         int chosen = 0;
 
+        server_prompt_cache::spill_refused_key_take();
         const size_t staged = prompt_cache->write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, s.seq_id, out,
                 /*tail*/ true, 0, wt_pos_of(prompt.tokens, n) / gt, dgroups, &out_draft, &rec, L2_WEAR_EVICT,
                 prompt_cache->ckpt_tokens, depth, &chosen);
+        walk_refusal_note(s, 2, staged);
         if (staged == 0) {
             return false;
         }
@@ -13951,6 +13978,42 @@ public:
     }
 
 private:
+    // [spill-cost] the inputs a walk or drain of `s` is priced from, as the write would see them now
+    server_sequence::walk_refusal walk_refusal_of(const server_sequence & s, int kind) const {
+        server_sequence::walk_refusal w;
+        const auto & prompt = seq_prompt(s);
+        w.kind      = kind;
+        w.n_prompt  = prompt.n_tokens();
+        w.pos_max   = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
+        w.written   = s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
+        w.n_groups  = (s.slot != nullptr ? s.slot->wt_groups : s.wt_groups).size();
+        w.n_draft   = (s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups).size();
+        w.recorded  = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
+        w.retention = prompt.retention;
+        w.drops     = prompt_cache->packs ? prompt_cache->packs->drop_epoch() : 0;
+        return w;
+    }
+
+    // true: the write this pass would make is the one the gates refused last time, and the refusal still holds
+    bool walk_refusal_holds(const server_sequence & s, int kind) const {
+        if (s.walk_refused.key == 0 || !prompt_cache->spill_cost || prompt_cache->wt_chunk_failure_pending(s.seq_id)) {
+            return false;
+        }
+        return s.walk_refused.same(walk_refusal_of(s, kind)) &&
+               prompt_cache->spill_key_refused(s.walk_refused.key, s.walk_refused.retention);
+    }
+
+    // after a write of `s` that staged nothing: keep the refusal if the gates made one, else forget the last
+    void walk_refusal_note(server_sequence & s, int kind, size_t staged) {
+        const uint64_t key = server_prompt_cache::spill_refused_key_take();
+        if (staged == 0 && key != 0) {
+            s.walk_refused     = walk_refusal_of(s, kind);
+            s.walk_refused.key = key;
+        } else {
+            s.walk_refused.key = 0;
+        }
+    }
+
     // walk one chunk of an idle conversation's windows, or write its record when the walk is within a chunk of
     // the tip. The seat that drove it is gone, so the walk runs here, a chunk per pass while another request
     // keeps the loop turning; an eviction that finds it mid-walk would pay the whole distance at once
@@ -13969,6 +14032,11 @@ private:
         if (l2_list_windows(groups) != written / gt) {
             groups.clear(); // the two cursors describe one written point; a list that drifted off it names other rows
             (s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups).clear();
+        }
+
+        const int kind = chunk_windows_min > 0 ? 1 : 0;
+        if (walk_refusal_holds(s, kind)) {
+            return false;
         }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
@@ -13992,6 +14060,7 @@ private:
         server_prompt_cache::wt_record rec;
         rec.n_recorded = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
         int chosen_ckpt = 0;
+        server_prompt_cache::spill_refused_key_take();
         const size_t staged = prompt_cache->write_through_groups(prompt, tail ? n : n_snap, groups, ctx_tgt, ctx_dft,
                                                                 s.seq_id, out, tail, chunk_windows, n_whole,
                                                                 s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups,
@@ -14006,8 +14075,9 @@ private:
                 s.wt_ckpt_depth = chosen_ckpt;
             }
         }
+        walk_refusal_note(s, kind, staged);
         if (staged == 0) {
-            return false; // the permit is full: the next pass asks again
+            return false; // the permit is full or a gate refused: the next pass asks again
         }
 
         groups  = std::move(out);
