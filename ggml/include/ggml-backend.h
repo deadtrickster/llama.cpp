@@ -504,6 +504,11 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_meta_shard(struct ggml_context * ctx, struct ggml_tensor * a, int axis);
     GGML_API struct ggml_tensor * ggml_meta_gather(struct ggml_context * ctx, struct ggml_tensor * z, struct ggml_tensor * dep);
     GGML_API bool                 ggml_meta_is_gather(const struct ggml_tensor * t);
+    // rows: an ADD over the rows of several pieces, marked in its op_params. The meta backend reduces it once per
+    //       piece, so each AllReduce has the size that piece has alone (NCCL and RPC reduce F32 as BF16 by size)
+#define GGML_META_ROWS_MAGIC  0x524f5753
+#define GGML_META_ROWS_MAX    14
+    GGML_API void                 ggml_meta_set_rows(struct ggml_tensor * t, int n, const int32_t * rows);
 
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);

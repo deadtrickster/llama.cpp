@@ -1703,9 +1703,17 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     if (params.pf_group && params.pf_group->last()) {
         params.pf_group->finish(ctx0, gf, [this](int32_t il, ggml_tensor * x, ggml_tensor * logits, ggml_tensor * probs_b,
                     const std::vector<ggml_tensor *> & curs) {
-            // the routed experts over all rows; the shared expert per piece, right after them and summed in one add,
-            // so a tensor-parallel backend reduces the sum once, as it does for a lone ubatch
+            // the routed experts over all rows; the shared expert per piece, right after them and summed in one add.
+            // A tensor-parallel backend reduces that sum (or the routed output, when the sum is on another device)
+            // once per piece, so every reduce has a lone ubatch's size and rounding
+            std::vector<int32_t> rows;
+            for (ggml_tensor * c : curs) {
+                rows.push_back((int32_t) c->ne[1]);
+            }
             ggml_tensor * moe_out = build_moe41(il, x, logits, probs_b);
+            if (moe_out->op == GGML_OP_ADD) {
+                ggml_meta_set_rows(moe_out, (int) rows.size(), rows.data());
+            }
             cb(moe_out, "ffn_moe_out", il);
             ggml_build_forward_expand(gf, moe_out);
             ggml_tensor * sh = nullptr;
@@ -1720,7 +1728,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 sh = sh ? ggml_concat(ctx0, sh, s, 1) : s;
                 ggml_build_forward_expand(gf, sh);
             }
-            return ggml_add(ctx0, moe_out, sh);
+            ggml_tensor * sum = ggml_add(ctx0, moe_out, sh);
+            ggml_meta_set_rows(sum, (int) rows.size(), rows.data());
+            return sum;
         });
     }
 

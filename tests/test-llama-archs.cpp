@@ -1871,6 +1871,28 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             status_nmse = "\033[1;31mFAIL\033[0m";
                         }
 
+                        // LLAMA_ARCHS_PF_GROUP=<n>: the logits again with LLAMA_DSV4_PF_GROUP=<n> (read when a context is
+                        // made), which must be bit-identical to the ungrouped ones above
+                        if (const char * pf_group = getenv("LLAMA_ARCHS_PF_GROUP"); pf_group != nullptr && !encode) {
+                            GGML_ASSERT(getenv("LLAMA_DSV4_PF_GROUP") == nullptr);
+                            // an RPC server holds one tensor-parallel communicator per device: one model at a time
+                            model_and_ctx_dev.second.reset();
+                            model_and_ctx_dev.first.reset();
+                            setenv("LLAMA_DSV4_PF_GROUP", pf_group, 1);
+                            auto model_and_ctx_group = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, hybrid);
+                            unsetenv("LLAMA_DSV4_PF_GROUP");
+                            const std::vector<float> logits_group = get_logits(model_and_ctx_group.first.get(), model_and_ctx_group.second.get(), tokens, encode);
+                            model_and_ctx_group.second.reset();
+                            model_and_ctx_group.first.reset();
+                            model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, hybrid);
+                            if (logits_group.size() != logits_dev.size() ||
+                                    memcmp(logits_group.data(), logits_dev.data(), logits_dev.size()*sizeof(float)) != 0) {
+                                test_ok = false;
+                                status_nmse = "\033[1;31mFAIL\033[0m";
+                                snprintf(nmse_str, sizeof(nmse_str), "(pf-group)");
+                            }
+                        }
+
                         // chunked decode matches a single batch only with causal attention over a memory
                         llama_context * lctx_dev = model_and_ctx_dev.second.get();
                         if (!encode && llama_get_memory(lctx_dev) != nullptr) {

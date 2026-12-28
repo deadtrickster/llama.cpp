@@ -484,7 +484,8 @@ llama_context::llama_context(
     // [pf-group] LLAMA_DSV4_PF_GROUP=N: up to N prompt ubatches share one routed-expert pass per layer (default off);
     // LLAMA_DSV4_PF_GROUP_FLOOR_GIB: a group runs only while every GPU keeps this much free memory (default 2)
     if (const char * v = getenv("LLAMA_DSV4_PF_GROUP")) {
-        pf_group_n = std::max(0, atoi(v));
+        // the meta backend learns a group's pieces from op_params, which hold GGML_META_ROWS_MAX of them
+        pf_group_n = std::clamp(atoi(v), 0, GGML_META_ROWS_MAX);
     }
     if (const char * v = getenv("LLAMA_DSV4_PF_GROUP_FLOOR_GIB")) {
         pf_group_floor_gib = atof(v);
