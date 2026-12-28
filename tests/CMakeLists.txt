@@ -447,6 +447,18 @@ set_tests_properties(test-graph-replay-geom-qwen4exp PROPERTIES
     ENVIRONMENT "LLAMA_DECODE_PAD=2048;LLAMA_DECODE_PAD_GEOM=12"
 )
 
+# evictions under the graph width cap rebuild into the evicted key's buffers: no large allocation once warm
+llama_build(test-graph-width-recycle.cpp)
+llama_test(
+    test-graph-width-recycle
+    NAME test-graph-width-recycle-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-graph-width-recycle-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+
 # the KV cell count of a live context: grown, shrunk with live cells packed, refused without a throw
 foreach(n_ctx_model llama-dense qwen35-dense glm5next-moe)
     llama_test(

@@ -647,6 +647,9 @@ private:
     // keyed by (gtype, n_outputs, n_tokens) and, for equal-sequence ubatches, a hash of their sequence ids: such a
     // graph's attention views are fixed to its streams
     std::map<uint64_t, llama_graph_kept> gf_res_width;
+    // the graph result and scheduler of the last evicted key, taken by the next new key: an eviction under the cap
+    // rebuilds into buffers already made instead of allocating a 16 MiB graph result and a scheduler per key
+    llama_graph_kept gf_res_width_spare;
     uint32_t gf_res_width_max = 0;
     // LLAMA_GRAPH_WIDTH_CACHE_MAX: kept graphs per context, LRU, 0 = no cap. Each holds a scheduler sized by its
     // graphs and a graph result; the default covers every shape of one sequence set, as an evicted key rebuilds both
@@ -660,6 +663,7 @@ private:
     void graph_width_clear() {
         sched_active = nullptr;
         gf_res_width.clear();
+        gf_res_width_spare = {};
     }
 
     // host buffer for the model output (logits and embeddings)

@@ -2990,6 +2990,7 @@ void llama_context::graph_width_evict_lru() {
     if (sched_active == kept.sched.get()) {
         sched_active = nullptr;
     }
+    gf_res_width_spare = std::move(kept);
     gf_res_width.erase(victim);
 }
 
@@ -3053,6 +3054,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         llama_graph_kept & kept = gf_res_width[key];
         kept.last_used = ++gf_res_width_tick;
+        if (!kept.res && gf_res_width_spare.res) {
+            // the evicted key's result rebuilds for this one: can_reuse() compares the parameters, not the key
+            kept.res   = std::move(gf_res_width_spare.res);
+            kept.sched = std::move(gf_res_width_spare.sched);
+        }
         if (!kept.res) {
             kept.res = std::make_unique<llm_graph_result>(graph_max_nodes());
             // a small hash set to start: the scheduler grows it to the graphs this key holds
