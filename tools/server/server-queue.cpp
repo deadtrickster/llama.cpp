@@ -43,6 +43,7 @@ int server_queue::post(server_task && task, bool front) {
     } else {
         queue_tasks.push_back(std::move(task));
     }
+    invalidate_cell_head_locked();
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
@@ -76,6 +77,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             queue_tasks.push_back(std::move(task));
         }
     }
+    invalidate_cell_head_locked();
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
@@ -101,6 +103,8 @@ void server_queue::defer(server_task && task) {
             && (restore_wait_earliest_ms == 0 || task.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
         restore_wait_earliest_ms = task.restore_wait_deadline_ms;
     }
+    deferred_wait_events |= task.wait_events;
+    invalidate_cell_head_locked();
     server_req_task_deferred(task);
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
@@ -143,13 +147,17 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
             const int64_t now   = ggml_time_ms();
             bool          ranking = false;
             const auto ready = [&](const server_task & t) {
-                // [pool-restore-wait] a launch waiting for pool cells is ready when its bound passes and
-                // not before: its retry is asked for by the expiry check, and treating it as ready while
+                // [mover] its read landed: that is the event it waited for, whatever its cell bound says
+                if (t.fetch_key != 0) {
+                    return !fetch_ready || fetch_ready(t.fetch_key);
+                }
+                // [pool-restore-wait] a launch waiting for a wait other than a read is ready when its bound
+                // passes and not before: its retry is asked for by its event, and treating it as ready while
                 // it waits would make every unrelated pop cycle it through a defer and a re-defer
                 if (t.restore_wait_deadline_ms != 0) {
                     return now >= t.restore_wait_deadline_ms;
                 }
-                return t.fetch_key == 0 || !fetch_ready || fetch_ready(t.fetch_key);
+                return true;
             };
 
             // asked once per task, outside the comparison, so a ranking function that is not free cannot
@@ -218,6 +226,7 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
         server_req_task_queued(*pick);
         queue_tasks.emplace_front(std::move(*pick));
         queue_tasks_deferred.erase(pick);
+        invalidate_cell_head_locked();
         recompute_restore_wait_locked();
     }
 
@@ -225,14 +234,17 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
     condition_tasks.notify_one();
 }
 
-size_t server_queue::pop_restore_waits() {
+size_t server_queue::pop_restore_waits(uint8_t events) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    if ((deferred_wait_events & events) == 0) {
+        return 0;
+    }
     size_t n = 0;
     // [backfill] the heads go first, in arrival order: a later arrival popped by the same event must not take the
     // cells a head is about to ask for
     std::deque<server_task> heads;
     for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
-        if (it->restore_wait_deadline_ms == 0) {
+        if ((it->wait_events & events) == 0) {
             ++it;
             continue;
         }
@@ -245,6 +257,7 @@ size_t server_queue::pop_restore_waits() {
         queue_tasks.push_front(std::move(*it));
     }
     if (n > 0) {
+        invalidate_cell_head_locked();
         recompute_restore_wait_locked();
         time_last_task = ggml_time_ms();
         condition_tasks.notify_one();
@@ -254,6 +267,9 @@ size_t server_queue::pop_restore_waits() {
 
 server_queue::cell_head_info server_queue::cell_head() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (!cell_head_dirty) {
+        return cell_head_cache;
+    }
     cell_head_info h;
     for (const auto * q : { &queue_tasks_deferred, &queue_tasks }) {
         for (const auto & w : *q) {
@@ -272,6 +288,8 @@ server_queue::cell_head_info server_queue::cell_head() {
             }
         }
     }
+    cell_head_cache = h;
+    cell_head_dirty = false;
     return h;
 }
 
@@ -283,6 +301,7 @@ size_t server_queue::pop_all_deferred() {
         queue_tasks.push_back(std::move(t));
     }
     queue_tasks_deferred.clear();
+    invalidate_cell_head_locked();
     if (n > 0) {
         recompute_restore_wait_locked();
         time_last_task = ggml_time_ms();
@@ -341,6 +360,7 @@ bool server_queue::process_new_tasks(bool is_yielding) {
         }
         server_task task = std::move(queue_tasks.front());
         queue_tasks.pop_front();
+        invalidate_cell_head_locked();
         lock.unlock();
 
         QUE_DBG("processing task, id = %d\n", task.id);
@@ -449,6 +469,7 @@ void server_queue::yield_run(void * work, void (*fn)(void *)) {
             queue_tasks.push_front(std::move(queue_tasks_unhandled.back()));
             queue_tasks_unhandled.pop_back();
         }
+        invalidate_cell_head_locked();
 
         // make sure to avoid idle timeout here
         time_last_task = ggml_time_ms();
@@ -643,6 +664,7 @@ void server_queue::cleanup_pending_task(int id_target) {
         }
         queue_tasks_deferred.clear();
     }
+    invalidate_cell_head_locked();
     // [pool-restore-wait] a cancelled launch must not keep the loop waking for its bound
     recompute_restore_wait_locked();
 }

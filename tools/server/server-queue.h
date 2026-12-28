@@ -21,6 +21,16 @@ struct server_queue {
     // [queue-pos] buckets of the wait histogram, see observe_wait()
     static constexpr int n_wait_buckets = 12;
 
+    struct cell_head_info {
+        bool    set        = false;
+        int     id         = -1;
+        int     lane       = 1;
+        size_t  need       = 0;
+        int64_t started_ms = 0;
+        // [queue-since] the head's arrival key: a later arrival is compared by arrival, not by task id
+        server_task_arrival arrival;
+    };
+
 private:
     int id = 0;
     bool running  = true; // set to false by terminate(), also before start_loop()
@@ -146,14 +156,26 @@ public:
     int      cancelled_next = 0;
 
     int64_t restore_wait_earliest_ms = 0;   // guarded by mutex_tasks; 0 = nothing waiting
+    // [wait-event] which events the deferred tasks wait on, O(1) to ask without walking the list
+    uint8_t deferred_wait_events = 0;
     void recompute_restore_wait_locked() {
         restore_wait_earliest_ms = 0;
+        deferred_wait_events     = 0;
         for (const auto & t : queue_tasks_deferred) {
+            deferred_wait_events |= t.wait_events;
             if (t.restore_wait_deadline_ms != 0
                     && (restore_wait_earliest_ms == 0 || t.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
                 restore_wait_earliest_ms = t.restore_wait_deadline_ms;
             }
         }
+    }
+
+    // [wait-event] the cell head is walked only when the queue changed: a pass that pops nothing must not walk
+    // every waiting task (the decode step's cost would grow with the number of waiters)
+    mutable bool             cell_head_dirty = true;
+    mutable cell_head_info   cell_head_cache;
+    void invalidate_cell_head_locked() {
+        cell_head_dirty = true;
     }
 
   public:
@@ -171,22 +193,19 @@ public:
     // task was queued is stale by the time a seat frees up
     void pop_deferred_task(int id_slot, const std::function<int(const server_task &)> & rank_fn = {});
 
-    // [restore-wait] every launch waiting for pool cells goes back in line to ask again: cells may have freed.
-    // Returns how many. A launch still short is deferred again with its bound unchanged
-    size_t pop_restore_waits();
+    // [restore-wait] the launches deferred on `events` (server_task::WAIT_EV_*) go back in line to ask again.
+    // Returns how many. A launch whose wait did not change is deferred again by the server without a launch
+    size_t pop_restore_waits(uint8_t events);
+
+    // [wait-event] is any deferred task waiting on one of these events? O(1), guarded by mutex_tasks
+    bool has_wait_event(uint8_t events) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return (deferred_wait_events & events) != 0;
+    }
 
     // [backfill] the launch waiting for pool cells that holds the reservation: the best class, then the earliest
     // [io-wait] a launch waiting on bytes moving (a read, or a write it owes landing) is not one of them: only a
     // memory refusal holds the reservation, so a wait on I/O leaves the head
-    struct cell_head_info {
-        bool    set        = false;
-        int     id         = -1;
-        int     lane       = 1;
-        size_t  need       = 0;
-        int64_t started_ms = 0;
-        // [queue-since] the head's arrival key: a later arrival is compared by arrival, not by task id
-        server_task_arrival arrival;
-    };
     cell_head_info cell_head();
 
     // [hol] every deferred task goes back in line to ask again: a head of the line left

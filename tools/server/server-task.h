@@ -236,6 +236,18 @@ struct server_task_arrival {
 
 struct server_req_unit;
 
+// [wait-event] what a launch deferred on a wait waits for, and the event counters when it was deferred. It
+// is looked at again only when one of these changed or its own bound passed (server_context::wait_changed)
+enum : uint8_t {
+    WAIT_EV_RELEASE      = 1 << 0,  // a seat was released
+    WAIT_EV_CELLS        = 1 << 1,  // pool cells were freed
+    WAIT_EV_WRITE        = 1 << 2,  // a write landed
+    WAIT_EV_ARENA        = 1 << 3,  // state arena room came back
+    WAIT_EV_PEER         = 1 << 4,  // a peer record appeared or went away
+    WAIT_EV_FETCH        = 1 << 5,  // the read this task waits for landed
+    WAIT_EV_RELEASE_DONE = 1 << 6,  // a release drain finished or gave up
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -325,10 +337,16 @@ struct server_task {
     // whatever the clock says, and a wait whose price could not be computed still ends here
     size_t  restore_wait_stall_passes = 0;
     size_t  restore_wait_stall_need   = 0;
-    // [rewrite-loop] the pool the last refused restore saw: seats released so far and cells free
-    bool     restore_wait_seen         = false;
-    uint64_t restore_wait_seen_release = 0;
-    size_t   restore_wait_seen_free    = 0;
+    // [wait-event] what this deferred launch waits for and the counters it saw at defer time
+    uint8_t  wait_events            = 0;
+    bool     wait_armed             = false;  // deferred on a wait: relaunch on an event only
+    uint64_t wait_seen_release      = 0;
+    size_t   wait_seen_free         = 0;
+    uint64_t wait_seen_landed       = 0;
+    size_t   wait_seen_arena        = 0;
+    uint64_t wait_seen_peer         = 0;
+    uint64_t wait_seen_release_done = 0;
+    uint64_t restore_wait_stall_pass0 = 0;    // [restore-priced-exit] pass the shortfall last shrank
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
