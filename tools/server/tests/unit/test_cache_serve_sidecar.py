@@ -217,7 +217,7 @@ class ServerServe:
                 extra.append("--cache-tier-serve-ingest")
             self.sp = make_server(self.dirs[0], self.log_path, extra)
             self.sp.start(timeout_seconds=timeout_s)
-            deadline = time.time() + 20
+            deadline = time.time() + 10
             while time.time() < deadline:
                 try:
                     res = requests.get(self.base + "/cache/v1/dirs", timeout=2)
@@ -227,9 +227,11 @@ class ServerServe:
                     pass
                 time.sleep(0.05)
             text = self.text()
-            self.stop()
+            self.sp.stop()
+            self.sp = None
             if "cannot bind" not in text or attempt + 1 == port_attempts:
                 pytest.fail(f"llama-server did not serve the tier on {self.base}: {text}")
+            # the port is left claimed: handing it back would have the next attempt take the same one again
         return self
 
     def text(self) -> str:
