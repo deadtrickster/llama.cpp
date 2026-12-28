@@ -10951,6 +10951,9 @@ private:
 
     void send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
         server_req_task_released(task);
+        for (const auto & child : task.child_tasks) {
+            server_req_task_released(child);
+        }
         send_error(task.id, error, type);
     }
 

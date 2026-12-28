@@ -620,6 +620,9 @@ void server_queue::cleanup_pending_task(int id_target) {
         for (const auto & t : *q) {
             if (t.id == id_target) {
                 server_req_task_released(t);
+                for (const auto & child : t.child_tasks) {
+                    server_req_task_released(child);
+                }
             }
         }
     }

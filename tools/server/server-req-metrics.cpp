@@ -236,7 +236,7 @@ void server_req_metrics_render(std::string & out) {
     const int64_t susp      = g_req_count[SERVER_REQ_SUSPENDED].load(std::memory_order_relaxed);
     const int64_t tail      = g_req_count[SERVER_REQ_STREAMING_TAIL].load(std::memory_order_relaxed);
 
-    char buf[1024];
+    char buf[4096];
     snprintf(buf, sizeof(buf),
              "# HELP llamacpp:requests_received Requests accepted by HTTP whose response has not finished\n"
              "# TYPE llamacpp:requests_received gauge\n"
