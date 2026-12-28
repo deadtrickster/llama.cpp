@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -496,6 +497,53 @@ static bool vfs_names_inode(const std::string & path, uint64_t dev, uint64_t ino
     struct stat st {};
 
     return ::stat(path.c_str(), &st) == 0 && (uint64_t) st.st_dev == dev && (uint64_t) st.st_ino == ino;
+}
+
+// [serve-pending] how long a read of a record the writer said it is writing waits for it, and how old a marker may
+// be before it stops being a promise (a writer killed mid-flush leaves one behind)
+static std::atomic<int>     g_pending_wait_ms{10000};
+static constexpr int64_t    VFS_PENDING_MAX_AGE_S = 60;
+
+void cache_vfs_set_pending_wait_ms(int ms) {
+    g_pending_wait_ms = ms;
+}
+
+// whether <dir>/<name> is a record a writer is in the middle of: its <name>.pending marker is there and fresh
+static bool vfs_pending(const std::string & dir, const std::string & name) {
+    if (g_pending_wait_ms.load() <= 0) {
+        return false;
+    }
+
+    struct stat st {};
+
+    if (::stat((dir + "/" + name + ".pending").c_str(), &st) != 0) {
+        return false;
+    }
+
+    return (int64_t) time(nullptr) - (int64_t) st.st_mtime <= VFS_PENDING_MAX_AGE_S;
+}
+
+// a record that is being written is not a miss yet: wait for it to land, bounded by g_pending_wait_ms. Used by every
+// route that would otherwise answer 404 for a name that is on its way (a peer reading this box while it flushes)
+static bool vfs_wait_pending(const std::string & dir, const std::string & name) {
+    const int wait_ms = g_pending_wait_ms.load();
+
+    if (wait_ms <= 0 || !vfs_pending(dir, name)) {
+        return false;
+    }
+
+    const std::string path = dir + "/" + name;
+    const int64_t     end  = vfs_now_us() + (int64_t) wait_ms * 1000;
+    std::error_code   ec;
+
+    while (!std::filesystem::exists(path, ec)) {
+        if (vfs_now_us() >= end) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    return true;
 }
 
 // the compression work runs below the decode threads: a fetch must not take cycles from a box's own requests
@@ -1096,6 +1144,32 @@ struct cache_vfs_server::impl {
                 body += e.name + "\t" + std::to_string(e.size) + "\t" + std::to_string(e.mtime) + "\n";
             }
 
+            // [serve-pending] a record the writer has said it is writing: named here with a size of 0, so a peer
+            // indexes it and asks for it - and the ask is what waits for it to land
+            if (g_pending_wait_ms.load() > 0) {
+                std::error_code ec;
+
+                for (const auto & entry : std::filesystem::directory_iterator(dirs[d], ec)) {
+                    const std::string fn = entry.path().filename().string();
+
+                    if (fn.size() <= 8 || fn.compare(fn.size() - 8, 8, ".pending") != 0) {
+                        continue;
+                    }
+
+                    const std::string name = fn.substr(0, fn.size() - 8);
+
+                    if (!name_ok(name) || all.end() != std::find_if(all.begin(), all.end(),
+                            [&](const cache_vfs_entry & e) { return e.name == name; }) || !vfs_pending(dirs[d], name)) {
+                        continue;
+                    }
+
+                    struct stat st {};
+                    const int64_t mtime = ::stat(entry.path().c_str(), &st) == 0 ? (int64_t) st.st_mtime : 0;
+
+                    body += name + "\t0\t" + std::to_string(mtime) + "\n";
+                }
+            }
+
             res.set_content(body, "text/plain");
         });
 
@@ -1105,8 +1179,14 @@ struct cache_vfs_server::impl {
 
             uint64_t size  = 0;
             int64_t  mtime = 0;
+            bool     found = dir_ok(req.matches[1], d) && name_ok(name) && cache_vfs_stat(dirs[d] + "/" + name, size, &mtime);
 
-            if (!dir_ok(req.matches[1], d) || !name_ok(name) || !cache_vfs_stat(dirs[d] + "/" + name, size, &mtime)) {
+            // [serve-pending] the record is on its way: wait for it rather than miss it
+            if (!found && dir_ok(req.matches[1], d) && name_ok(name) && vfs_wait_pending(dirs[d], name)) {
+                found = cache_vfs_stat(dirs[d] + "/" + name, size, &mtime);
+            }
+
+            if (!found) {
                 res.status = 404;
                 return;
             }
@@ -1124,7 +1204,12 @@ struct cache_vfs_server::impl {
             }
 
             const std::string path = dirs[d] + "/" + name;
-            const int fd = ::open(path.c_str(), O_RDONLY);
+            int fd = ::open(path.c_str(), O_RDONLY);
+
+            // [serve-pending] not a miss: the writer said it is writing this record, so wait for it to land
+            if (fd < 0 && vfs_wait_pending(dirs[d], name)) {
+                fd = ::open(path.c_str(), O_RDONLY);
+            }
 
             if (fd < 0) {
                 res.status = 404;

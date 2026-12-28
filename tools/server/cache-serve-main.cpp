@@ -6,7 +6,7 @@
 // whether or not the model server is up. The directory still has exactly one writer: llama-server.
 //
 //   llama-cache-serve --dir DIR [--dir DIR ...] --listen HOST:PORT [--listen HOST:PORT ...]
-//                     [--key KEY ...] [--forward http://127.0.0.1:PORT] [--zstd]
+//                     [--key KEY ...] [--forward http://127.0.0.1:PORT] [--zstd] [--pending-wait-ms N]
 //
 // --dir     one of the server's own cache directories, in the server's order: d0 is the first. A record is named
 //           by its directory index, so the order is part of the name a peer indexes.
@@ -17,6 +17,8 @@
 //           release - are streamed there; without it they answer 503 and the peer's --cache-tier-peer-fallback
 //           makes that box the writer.
 // --zstd    answer the wire's compressed fetch (the server's --cache-tier-wire-zstd).
+// --pending-wait-ms  how long a read of a record the writer said it is writing waits for it to land, in ms
+//           (default 10000; 0 turns off both the wait and the listing of pending records)
 
 #include "cache-vfs.h"
 
@@ -27,6 +29,7 @@
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -55,7 +58,7 @@ void usage(const char * argv0) {
     fprintf(stderr,
             "%s: this box's disk cache tier served read-only, with no model loaded\n"
             "usage: %s --dir DIR [--dir DIR ...] --listen HOST:PORT [--listen HOST:PORT ...]\n"
-            "          [--key KEY ...] [--forward http://127.0.0.1:PORT] [--zstd]\n",
+            "          [--key KEY ...] [--forward http://127.0.0.1:PORT] [--zstd] [--pending-wait-ms N]\n",
             argv0, argv0);
 }
 
@@ -246,7 +249,8 @@ int main(int argc, char ** argv) {
     std::vector<std::string> listen;
     std::vector<std::string> keys;
     std::string              forward;
-    bool                     zstd = false;
+    bool                     zstd            = false;
+    int                      pending_wait_ms = 10000;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -271,6 +275,8 @@ int main(int argc, char ** argv) {
             }
         } else if (a == "--zstd") {
             zstd = true;
+        } else if (a == "--pending-wait-ms" && i + 1 < argc) {
+            pending_wait_ms = std::atoi(argv[++i]);
         } else {
             fprintf(stderr, "llama-cache-serve: unknown or incomplete argument %s\n", a.c_str());
             usage(argv[0]);
@@ -292,6 +298,8 @@ int main(int argc, char ** argv) {
     if (zstd && !cache_vfs_set_compress(true)) {
         note("--zstd: this build has no zstd, fetches stay uncompressed");
     }
+
+    cache_vfs_set_pending_wait_ms(pending_wait_ms);
 
     const auto accept = [keys](const std::string & name) { return tier_name(name, keys); };
 

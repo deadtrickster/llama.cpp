@@ -81,6 +81,11 @@ void cache_vfs_add_path(const std::string & base, const std::string & alt);
 // [stripe] a remote read past 16 MiB runs as up to n parallel range requests (1 = one request, the default)
 void cache_vfs_set_streams(int n);
 
+// [serve-pending] a writer that is in the middle of a record says so with a <name>.pending marker beside it: a
+// listing names the record, and a read of a name that is pending waits for it to land instead of answering a
+// miss. How long a wait may be, in ms (default 10000; 0 turns the whole thing off)
+void cache_vfs_set_pending_wait_ms(int ms);
+
 // [stripe] bytes, wire bytes and busy time per path, one line
 std::string cache_vfs_path_summary();
 
