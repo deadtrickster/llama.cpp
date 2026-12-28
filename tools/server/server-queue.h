@@ -126,6 +126,9 @@ public:
     // out; a task with no fetch key (0) is always ready. A not-ready task is not moved to the main queue - the
     // one that is ready goes instead
     std::function<bool(uint64_t)> fetch_ready;
+    // [wait-event] has the event a deferred task waits on moved? Set by the server and asked under the lock: a pop
+    // by count must not hand its wake to a waiter that would only be deferred again
+    std::function<bool(const server_task &)> wait_ready;
     // is a deferred task still waiting for the read with this key? (the mover's prune asks)
     bool deferred_with_fetch(uint64_t key) {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -210,6 +213,9 @@ public:
 
     // [hol] every deferred task goes back in line to ask again: a head of the line left
     size_t pop_all_deferred();
+
+    // [wait-event] the deferred tasks `pred` picks go back in line, in list order at the front. Returns how many
+    size_t pop_deferred_if(const std::function<bool(const server_task &)> & pred);
 
     bool has_restore_waits() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
