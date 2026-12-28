@@ -2350,14 +2350,6 @@ json oaicompat_chat_params_parse(
         llama_params["stop"] = json_value(body, "stop", json::array());
     }
 
-    // [spill-cost] one user message and no tools: a one-shot request, nothing a later turn extends, so the disk
-    // tier never offloads its state. A system prompt or any earlier turn makes it a conversation
-    if (!has_tools && body.contains("messages") && body.at("messages").is_array() && body.at("messages").size() == 1 &&
-            body.at("messages")[0].is_object() &&
-            json_value(body.at("messages")[0], "role", std::string()) == "user") {
-        llama_params["one_shot"] = true;
-    }
-
     auto json_schema = json_value(body, "json_schema", json());
     auto grammar = json_value(body, "grammar", std::string());
     if (!json_schema.is_null() && !grammar.empty()) {

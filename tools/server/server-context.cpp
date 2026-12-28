@@ -48,6 +48,7 @@
 #include <cinttypes>
 #include <chrono>
 #include <deque>
+#include <unordered_set>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <malloc.h>
@@ -2609,6 +2610,63 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
 // server_context_impl (private implementation)
 //
 
+// [spill-cost] admission on second touch: the conversations this process has already served, so a disk write is
+// reserved for a state a later turn actually comes back for. A conversation is identified by its first prompt: the
+// hash of its first WINDOW tokens, and of up to SLACK tokens fewer, so a later turn that extends it meets its own
+// key whatever its length and whatever the template spells differently at the seam. FastAsFuck measured its
+// one-shots after the fact (entries never read back); this observes the same fact: a prompt seen twice is a
+// conversation, one seen once may be a one-shot and stays in RAM
+struct spill_conv_seen {
+    static constexpr size_t WINDOW   = 512;      // tokens of a prompt that name its conversation
+    static constexpr size_t SLACK    = 8;        // a turn's template suffix can re-tokenize the last few tokens
+    static constexpr size_t MIN_KEY  = 16;       // never key a prompt on fewer tokens than this
+    static constexpr size_t MAX_KEYS = 1u << 18; // bounded: the oldest keys go first
+
+    std::unordered_set<uint64_t> keys;    // mix(prefix length, prefix hash)
+    std::set<size_t>             lengths; // prefix lengths present, so a lookup checks only those
+    std::deque<uint64_t>         order;   // oldest first, for the eviction above
+
+    static uint64_t key_of(uint64_t hash, size_t len) { return hash ^ ((uint64_t) len << 48); }
+
+    // true when this prompt continues (or repeats) one already seen; records it either way
+    bool seen_or_add(const server_tokens & tokens) {
+        const size_t n = std::min<size_t>(tokens.size(), WINDOW);
+        if (n == 0) {
+            return false;
+        }
+
+        // FNV-1a over the token ids, the prefix length mixed into the top bits. Every prefix hash of the window is
+        // computed once, and only the lengths the table already holds are asked about
+        uint64_t hashes[WINDOW + 1];
+        hashes[0] = 1469598103934665603ull;
+        bool seen = false;
+        for (size_t i = 0; i < n; ++i) {
+            hashes[i + 1] = (hashes[i] ^ (uint64_t) (uint32_t) tokens[i]) * 1099511628211ull;
+            if (lengths.count(i + 1) != 0 && keys.count(key_of(hashes[i + 1], i + 1)) != 0) {
+                seen = true;
+            }
+        }
+
+        if (!seen) {
+            const size_t lo = n <= MIN_KEY ? n : std::max<size_t>(MIN_KEY, n - SLACK);
+            for (size_t l = lo; l <= n; ++l) {
+                const uint64_t key = key_of(hashes[l], l);
+                if (keys.insert(key).second) {
+                    lengths.insert(l);
+                    order.push_back(key);
+                }
+            }
+            while (order.size() > MAX_KEYS) {
+                // a key that ages out only means that conversation's next turn is served as a first touch again:
+                // it re-enters the window and the turn after it is written
+                keys.erase(order.front());
+                order.pop_front();
+            }
+        }
+        return seen;
+    }
+};
+
 struct server_context_impl {
     friend struct server_context;
 
@@ -2973,6 +3031,9 @@ private:
     sched_observer sched_obs;
     int64_t        sched_chunk_key  = -1;
     int            sched_admit_seen = -1;   // the task whose admission was just recorded, see defer_task
+
+    // [spill-cost] the conversations whose prompts have been served, for the second-touch admission of disk writes
+    spill_conv_seen spill_conv;
 
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
@@ -10099,9 +10160,10 @@ private:
         // [ram-first] the conversation takes the class of its newest request, and this turn adds state the disk
         // does not hold
         slot.prompt.batch = slot.task->priority == 1;
-        // [spill-cost] a one-shot request (one user message, no tools) is never offloaded: its priority is under
-        // the offload threshold, so the disk tier drops its state instead of writing it
-        slot.prompt.retention = slot.task->params.one_shot ? 0 : server_prompt::RETENTION_DEFAULT;
+        // [spill-cost] admission on second touch: a conversation's first prompt is under the offload threshold,
+        // so its state stays RAM-only; once that prompt (or a prefix of it) has been served once, the conversation
+        // is a conversation and its state may reach the disk
+        slot.prompt.retention = spill_conv.seen_or_add(slot.task->tokens) ? server_prompt::RETENTION_DEFAULT : 0;
         if (slot.prompt.t_unsaved_ms == 0) {
             slot.prompt.t_unsaved_ms = ggml_time_ms();
         }

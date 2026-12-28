@@ -11,8 +11,10 @@ from utils import *
 #
 # Three gates, all cache contents only - what is written restores exactly as before:
 #   1. retention: an entry whose priority is under the offload threshold (30, TRT-LLM's evictionPolicy scale) is
-#      dropped rather than written. A chat request of one user message and no tools is a one-shot: nothing a
-#      later turn extends, so it is never offloaded (FastAsFuck found 251 of 279 disk entries were such prompts).
+#      dropped rather than written. Admission is on second touch: a conversation's state reaches the disk only once
+#      that conversation has come back at least once (its prompt, or a prefix of it, was served before). The first
+#      turn of a conversation is RAM-only, and a conversation that never returns is never written (FastAsFuck found
+#      251 of 279 disk entries were such one-shots).
 #   2. worth: re-prefilling the entry has to cost more than 1.25x the measured disk round trip (Strata's
 #      SpillCost). The rates are our own runs': prefill tokens/ms (prompt passes of >= 512 tokens), record bytes/ms
 #      written and bytes/ms read back. A record whose re-prefill is cheaper than its round trip is not written.
@@ -24,7 +26,6 @@ MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
 
 TEMPLATE = "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}assistant:"
 
-SYSTEM = "You are a careful assistant with a long and detailed set of instructions. " * 4
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
 SNOW = "Snow fell on the mountain pass and the road closed for the night before the trucks came. "
 
@@ -146,8 +147,8 @@ def wait_refused(server: ServerProcess, gate: str, timeout_s: float = 10.0) -> i
 
 
 def test_a_one_shot_request_never_reaches_the_disk(tmp_path):
-    """One user message and no tools is a one-shot: its state is never offloaded, and the refusal is counted. The
-    same prompt with a system message in front is a conversation and is written."""
+    """Admission on second touch: a conversation's first turn is not written, its second turn IS written, and a
+    conversation that never comes back is never written."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
@@ -157,68 +158,98 @@ def test_a_one_shot_request_never_reaches_the_disk(tmp_path):
     try:
         prompt = "Q. " + FOX * 8
 
-        chat(server, [{"role": "user", "content": prompt}])
+        # first turn: nothing is written, and the refusal is the retention gate's
+        first = chat(server, [{"role": "user", "content": prompt}])
         assert settle(cache_dir, quiet_s=1.0) == {}, \
-            f"a one-shot request wrote to the disk:\n{l2_lines(log)[-3000:]}"
+            f"a first turn wrote to the disk:\n{l2_lines(log)[-3000:]}"
         assert wait_refused(server, "retention") >= 1, \
-            f"the one-shot write was not refused by retention: {metrics(server)}"
+            f"the first turn's write was not refused by retention: {metrics(server)}"
 
-        # a system prompt in front makes it a conversation: nothing a later turn extends is what a one-shot is
-        chat(server, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}])
+        # the same conversation comes back: its state goes to disk
+        chat(server, [{"role": "user", "content": prompt},
+                      {"role": "assistant", "content": first["choices"][0]["message"]["content"]},
+                      {"role": "user", "content": "And then? " + SNOW}])
         written = settle(cache_dir)
-        assert written, f"a conversation's record was not written:\n{l2_lines(log)[-3000:]}"
+        assert written, f"the second turn of a conversation was not written:\n{l2_lines(log)[-3000:]}"
         assert metrics(server).get("llamacpp:cache_records_total", 0.0) >= 1
+
+        # a conversation that never returns: one turn, and nothing reaches the disk for it
+        before = records(cache_dir)
+        chat(server, [{"role": "user", "content": "A different question. " + SNOW * 4}])
+        assert settle(cache_dir, quiet_s=1.0) == before, \
+            f"a conversation that never returned wrote to the disk:\n{l2_lines(log)[-3000:]}"
+        assert wait_refused(server, "retention") >= 2, \
+            f"the one-shot's write was not refused by retention: {metrics(server)}"
     finally:
         server.stop()
 
 
 def test_a_record_cheaper_to_repair_than_to_write_is_not_written(tmp_path):
-    """Turn 1 is written. A fresh process restores it from a slow disk (the read is what the worth gate learns the
-    round trip from): turn 2's record would re-prefill cheaper than that round trip, so it is refused. The same
-    sequence on a fast disk writes turn 2's record."""
-    def run(restore_delay_ms: int, cache_dir: str, log: str) -> tuple[dict, int]:
+    """Turn 2 is written. A fresh process restores it from a slow disk (the read is what the worth gate learns the
+    round trip from): turn 3's record would re-prefill cheaper than that round trip, so it is refused. The same
+    sequence on a fast disk writes turn 3's record."""
+    first  = "Once upon a time there was a fox. " + FOX * 12
+    second = first + " And then? " + SNOW * 4
+    third  = second + " And after that? " + FOX * 2
+
+    def run(restore_delay_ms: int, cache_dir: str, log: str) -> tuple[dict, int, int, int]:
         os.makedirs(cache_dir)
         env = dict(SPILL_COST)
         if restore_delay_ms > 0:
             env["LLAMA_SERVER_RESTORE_DELAY_MS"] = str(restore_delay_ms)
 
-        first = "Once upon a time there was a fox. " + FOX * 12
+        # two turns: the first is RAM-only, the second (the conversation coming back) is written
         server = make_server(cache_dir, log, env=env)
         server.start()
         try:
             complete(server, first)
+            complete(server, second)
             written = settle(cache_dir)
-            assert written, f"turn 1 was not written:\n{l2_lines(log)[-3000:]}"
+            assert written, f"the second turn was not written:\n{l2_lines(log)[-3000:]}"
+            n_seeded = len(written)
         finally:
             server.stop()
 
+        # a fresh process: its first request restores turn 2 and is served as a first touch; the third turn is the
+        # conversation coming back, and its record is priced against the restore the process just measured
         server = make_server(cache_dir, log + ".2", env=env)
         server.start()
         try:
-            complete(server, first + " And then? " + SNOW * 4)
+            complete(server, second)
+            complete(server, third)
             m = metrics(server)
-            return m, wait_refused(server, "worth")
+            return m, wait_refused(server, "worth"), n_seeded, len(settle(cache_dir))
         finally:
             server.stop()
 
     slow_dir = str(tmp_path / "slow")
-    slow_metrics, slow_refused = run(250, slow_dir, str(tmp_path / "slow.log"))
+    slow_metrics, slow_refused, slow_seeded, slow_after = run(250, slow_dir, str(tmp_path / "slow.log"))
     # the restore ran hot enough to measure: the record was read from the disk
     assert slow_metrics.get("llamacpp:cache_restores_total{source=\"disk\"}", 0.0) >= 1 or \
         "restored" in l2_lines(str(tmp_path / "slow.log") + ".2"), \
         f"the second turn did not restore from the disk:\n{l2_lines(str(tmp_path / 'slow.log') + '.2')[-3000:]}"
     assert slow_refused >= 1, \
         f"the record was written although its re-prefill was cheaper than the slow round trip: {slow_metrics}"
+    assert slow_after == slow_seeded, \
+        f"a record was written on the slow disk: {slow_seeded} -> {slow_after}\n{l2_lines(str(tmp_path / 'slow.log') + '.2')[-3000:]}"
 
     fast_dir = str(tmp_path / "fast")
-    fast_metrics, fast_refused = run(0, fast_dir, str(tmp_path / "fast.log"))
+    fast_metrics, fast_refused, fast_seeded, fast_after = run(0, fast_dir, str(tmp_path / "fast.log"))
     assert fast_refused == 0, f"a fast disk refused a write for its worth: {fast_metrics}"
-    assert len(records(fast_dir)) >= 2, \
-        f"turn 2's record was not written on the fast disk: {records(fast_dir)}\n{l2_lines(str(tmp_path / 'fast.log') + '.2')[-3000:]}"
+    assert fast_after > fast_seeded, \
+        f"turn 3's record was not written on the fast disk: {fast_seeded} -> {fast_after}\n{l2_lines(str(tmp_path / 'fast.log') + '.2')[-3000:]}"
 
 
 def test_the_hourly_budget_stops_writes_and_counts_them(tmp_path):
-    """A budget smaller than one record refuses every write, names the gate, and counts the bytes it kept off."""
+    """A budget smaller than one record refuses every write past retention, names the gate, and counts the bytes it
+    kept off."""
+    first  = "The quick brown fox " + FOX * 8
+    second = first + " And then? " + SNOW * 2
+
+    def two_turns(server: ServerProcess) -> None:
+        complete(server, first)   # first touch: RAM-only, the retention gate
+        complete(server, second)  # the conversation came back: the gates that matter here are worth and budget
+
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
@@ -226,7 +257,7 @@ def test_the_hourly_budget_stops_writes_and_counts_them(tmp_path):
     server = make_server(cache_dir, log, env={**SPILL_COST, "LLAMA_SERVER_SPILL_BUDGET_MIB_H": "0.01"})
     server.start()
     try:
-        complete(server, "The quick brown fox " + FOX * 8)
+        two_turns(server)
         assert settle(cache_dir, quiet_s=1.0) == {}, \
             f"a write went past the budget:\n{l2_lines(log)[-3000:]}"
 
@@ -241,14 +272,14 @@ def test_the_hourly_budget_stops_writes_and_counts_them(tmp_path):
     finally:
         server.stop()
 
-    # the same request with a budget that covers it is written
+    # the same requests with a budget that covers them are written
     ok_dir = str(tmp_path / "ok")
     os.makedirs(ok_dir)
     log_ok = str(tmp_path / "server.log.ok")
     server = make_server(ok_dir, log_ok, env={**SPILL_COST, "LLAMA_SERVER_SPILL_BUDGET_MIB_H": "64"})
     server.start()
     try:
-        complete(server, "The quick brown fox " + FOX * 8)
+        two_turns(server)
         assert settle(ok_dir), f"a write under the budget was refused:\n{l2_lines(log_ok)[-3000:]}"
         assert refused(server, "budget") == 0
     finally:
@@ -258,7 +289,7 @@ def test_the_hourly_budget_stops_writes_and_counts_them(tmp_path):
 def test_what_is_written_restores_the_same_with_the_gates(tmp_path):
     """A record the gates let through restores exactly as it does with them off: the same restored depth and the
     same reply. The gates are cache contents only."""
-    first = "Once upon a time there was a fox. " + FOX * 12
+    first  = "Once upon a time there was a fox. " + FOX * 12
     second = first + " And then? " + SNOW * 4
 
     def run(env: dict, cache_dir: str, log: str) -> tuple[int, str]:
@@ -276,6 +307,7 @@ def test_what_is_written_restores_the_same_with_the_gates(tmp_path):
         server.start()
         try:
             complete(server, first)
+            complete(server, second)
             assert settle(cache_dir), f"the seed record was not written:\n{l2_lines(log)[-3000:]}"
         finally:
             server.stop()
