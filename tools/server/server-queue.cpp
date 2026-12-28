@@ -171,29 +171,31 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
             }
 
             if (ranking) {
-                int     best_lane = INT32_MAX;
-                int     best_rank = INT32_MAX;
-                int64_t best_seq  = INT64_MAX;
+                int                    best_lane = INT32_MAX;
+                int                    best_rank = INT32_MAX;
+                server_task_arrival    best_arr  = { INT64_MAX, -1 };
                 size_t  i = 0;
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it, ++i) {
                     const int lane = priced[i].first;
                     const int rank = priced[i].second;
-                    // an aged tie is broken by the arrival sequence, not by where the task sits in the list: a
-                    // re-deferred task goes to the back, so list order would let it jump a task that waited longer
+                    const server_task_arrival arr = it->arrival_key();
+                    // an aged tie is broken by arrival, not by where the task sits in the list: a re-deferred
+                    // task goes to the back, so list order would let it jump a task that arrived earlier
                     if (lane < best_lane || (lane == best_lane && (rank < best_rank ||
-                            (rank == best_rank && it->defer_seq < best_seq)))) {
+                            (rank == best_rank && arr < best_arr)))) {
                         best_lane = lane;
                         best_rank = rank;
-                        best_seq  = it->defer_seq;
+                        best_arr  = arr;
                         pick      = it;
                     }
                 }
             } else {
-                // arrival order, and nothing else: the oldest by its first defer
-                int64_t best_seq = INT64_MAX;
+                // arrival order, and nothing else: the earliest arrival (first defer, or X-Queue-Since)
+                server_task_arrival best_arr = { INT64_MAX, -1 };
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-                    if (ready(*it) && it->defer_seq < best_seq) {
-                        best_seq = it->defer_seq;
+                    const server_task_arrival arr = it->arrival_key();
+                    if (ready(*it) && arr < best_arr) {
+                        best_arr = arr;
                         pick     = it;
                     }
                 }
@@ -254,13 +256,15 @@ server_queue::cell_head_info server_queue::cell_head() {
             if (w.restore_wait_deadline_ms == 0 || w.io_wait) {
                 continue;
             }
-            const int lane = std::max(0, w.lane);
-            if (!h.set || lane < h.lane || (lane == h.lane && w.id < h.id)) {
+            const int                 lane = std::max(0, w.lane);
+            const server_task_arrival arr  = w.arrival_key();
+            if (!h.set || lane < h.lane || (lane == h.lane && arr < h.arrival)) {
                 h.set        = true;
                 h.id         = w.id;
                 h.lane       = lane;
                 h.need       = w.restore_wait_need;
                 h.started_ms = w.restore_wait_started_ms;
+                h.arrival    = arr;
             }
         }
     }
@@ -641,7 +645,9 @@ static bool task_waits(const server_task & t) {
 
 void server_queue::queue_position(const std::unordered_set<int> & ids, int & pos, int & depth) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    int mine = -1;
+    // [queue-since] the place is arrival order, the same key pop_deferred_task picks by
+    bool                mine_set = false;
+    server_task_arrival mine;
     depth = 0;
     const auto scan = [&](const std::deque<server_task> & q) {
         for (const auto & t : q) {
@@ -649,8 +655,12 @@ void server_queue::queue_position(const std::unordered_set<int> & ids, int & pos
                 continue;
             }
             depth++;
-            if (ids.count(t.id) != 0 && (mine < 0 || t.defer_seq < mine)) {
-                mine = t.defer_seq;
+            if (ids.count(t.id) != 0) {
+                const server_task_arrival arr = t.arrival_key();
+                if (!mine_set || arr < mine) {
+                    mine_set = true;
+                    mine     = arr;
+                }
             }
         }
     };
@@ -658,12 +668,12 @@ void server_queue::queue_position(const std::unordered_set<int> & ids, int & pos
     scan(queue_tasks);
     scan(queue_tasks_unhandled);
     pos = 0;
-    if (mine < 0) {
+    if (!mine_set) {
         return;
     }
     const auto ahead = [&](const std::deque<server_task> & q) {
         for (const auto & t : q) {
-            if (task_waits(t) && t.defer_seq <= mine) {
+            if (task_waits(t) && t.arrival_key() <= mine) {
                 pos++;
             }
         }

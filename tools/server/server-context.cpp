@@ -188,6 +188,34 @@ static void read_priority(const std::map<std::string, std::string> & headers, co
     }
 }
 
+// [queue-since] X-Queue-Since: the original enqueue time (unix ms) of a request the client is resending, so it keeps
+// its place in the queue instead of joining the back. Read for a completion task only. The arrival it claims is
+// min(now, sent): a value in the future or past the cap (LLAMA_SERVER_QUEUE_SINCE_MAX_MS, default 2 h) is ignored
+static void read_queue_since(const std::map<std::string, std::string> & headers, server_task & task) {
+    int64_t sent = 0;
+    for (const auto & h : headers) {
+        if (strcasecmp(h.first.c_str(), "x-queue-since") == 0) {
+            sent = std::atoll(h.second.c_str());
+            break;
+        }
+    }
+    if (sent <= 0) {
+        return;
+    }
+    static const int64_t max_ms = [] {
+        const char * e = std::getenv("LLAMA_SERVER_QUEUE_SINCE_MAX_MS");
+        return e != nullptr ? std::atoll(e) : (int64_t) 2 * 3600 * 1000;
+    }();
+    const int64_t wall = (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t back = wall - sent;
+    if (max_ms <= 0 || back < 0 || back > max_ms) {
+        return;
+    }
+    // the queue's clock is monotonic: shift the claim onto it
+    task.t_deferred_ms = std::max<int64_t>(0, ggml_time_ms() - back);
+}
+
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -2992,6 +3020,7 @@ private:
     uint64_t       n_bf_parked       = 0;   // backfills the head moved out at its reservation
     size_t         restore_need_seen = 0;   // the last restore's total need, for the task that waits for it
     int            restore_asker_id  = -1;  // the task launching a restore now
+    server_task_arrival restore_asker_arrival; // [queue-since] its arrival key, for "a later arrival"
 
     backfill_class & bf_class_of(int lane) {
         return bf_classes[std::clamp(lane, 0, 2)];
@@ -8764,7 +8793,7 @@ private:
     // cells, and in a state the move handles
     bool bf_borrower(const server_slot & s) const {
         return restore_asker_id >= 0 && s.backfill_head >= 0 && s.backfill_kind != BACKFILL_SPARE && s.task &&
-               s.task->id > restore_asker_id && s.bound() &&
+               restore_asker_arrival < s.task->arrival_key() && s.bound() &&
                (s.state == SLOT_STATE_GENERATING || s.state == SLOT_STATE_PROCESSING_PROMPT ||
                 s.state == SLOT_STATE_DONE_PROMPT || s.state == SLOT_STATE_STARTED);
     }
@@ -10057,6 +10086,7 @@ private:
                 int64_t restore_wait_started_ms = task.restore_wait_started_ms;
                 restore_need_seen = 0;
                 restore_asker_id  = task.id;
+                restore_asker_arrival = task.arrival_key();
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
                         &task.restore_wait_stall_passes, &task.restore_wait_stall_need);
                 restore_asker_id  = -1;
@@ -11952,7 +11982,7 @@ private:
                     if (!resuming && params_base.kv_unified &&
                             (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)) {
                         const auto head = queue_tasks.cell_head();
-                        if (head.set && task.id > head.id && std::max(0, task.lane) >= head.lane) {
+                        if (head.set && head.arrival < task.arrival_key() && std::max(0, task.lane) >= head.lane) {
                             backfill_view bf_view;
                             bf_verdict = backfill_check(task, head, sched_obs.on() ? &bf_view : nullptr);
                             sched_explain_cells(task, head, bf_verdict, bf_view);
@@ -14745,7 +14775,7 @@ private:
 
                 // [backfill] a later arrival that left the pool does not come back while the head it overran still
                 // waits for its cells: it would only grow into them and be moved out again
-                if (bf_head.set && s.offloaded() && s.task && s.task->id > bf_head.id &&
+                if (bf_head.set && s.offloaded() && s.task && bf_head.arrival < s.task->arrival_key() &&
                         std::max(0, s.task->lane) >= bf_head.lane) {
                     continue;
                 }
@@ -19856,6 +19886,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
             read_priority(req.headers, data, task);
+            read_queue_since(req.headers, task);
             task.t_arrive_us = ggml_time_us();
             for (const auto & h : req.headers) {
                 std::string k = h.first;

@@ -90,7 +90,7 @@ public:
             order.push_back(&t);
         }
         std::sort(order.begin(), order.end(), [](const server_task * a, const server_task * b) {
-            return a->defer_seq > b->defer_seq;
+            return b->arrival_key() < a->arrival_key();
         });
         for (const auto * t : order) {
             if (!fn(*t)) {
@@ -184,6 +184,8 @@ public:
         int     lane       = 1;
         size_t  need       = 0;
         int64_t started_ms = 0;
+        // [queue-since] the head's arrival key: a later arrival is compared by arrival, not by task id
+        server_task_arrival arrival;
     };
     cell_head_info cell_head();
 
