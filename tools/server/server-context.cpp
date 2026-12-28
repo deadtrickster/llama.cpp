@@ -13127,6 +13127,20 @@ private:
             }
         } busy_guard(metrics, this, ggml_time_us());
 
+        // test only: a pause per pass while a seat generates, so a generation outlasts the events a case orders around it
+        static const int64_t test_step_delay_us = [] {
+            const char * v = std::getenv("LLAMA_SERVER_TEST_STEP_DELAY_US");
+            return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 0;
+        }();
+        if (test_step_delay_us > 0) {
+            for (const auto & s : slots) {
+                if (s.state == SLOT_STATE_GENERATING) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(test_step_delay_us));
+                    break;
+                }
+            }
+        }
+
         // [rt-sched] the tick's wall time is the step's price: draft, forward, sampling and the sends
         struct rt_tick_guard {
             server_context_impl * self;
