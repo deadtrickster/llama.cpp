@@ -107,6 +107,9 @@ def main():
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--frames", type=int, default=8)
     ap.add_argument("--kind", default="")
+    ap.add_argument("--skip", type=int, default=0, help="frames to skip when printing a stack")
+    ap.add_argument("--grep", default="", help="only owners matching this")
+    ap.add_argument("--bytes", action="store_true", help="rank by bytes, not calls")
     args = ap.parse_args()
     A, B = load(args.a), load(args.b)
     dt = B["t"] - A["t"]
@@ -154,18 +157,18 @@ def main():
         g[3].append((dn, fr, s["aux"]))
     order = ["kfd_alloc", "kfd_free", "kfd_other", "mmap", "munmap", "mremap", "madvise", "malloc_big", "free_big", "malloc_small"]
     for kind in order:
-        gs = sorted(((k[1], v) for k, v in groups.items() if k[0] == kind), key=lambda x: -x[1][0])
+        gs = sorted(((k[1], v) for k, v in groups.items() if k[0] == kind), key=lambda x: -x[1][1 if args.bytes else 0])
         if not gs:
             continue
         tot = sum(v[0] for _, v in gs)
         print(f"\n== {kind}: {tot} calls in {dt:.0f} s ({tot / dt * 60:.1f}/min)" +
               "".join(f", {tot / v:.2f}/{nm}" for nm, v in per))
-        for owner, (dn, db, cls, stacks) in gs[:args.top]:
+        for owner, (dn, db, cls, stacks) in [g for g in gs if re.search(args.grep, g[0])][:args.top]:
             cs = " ".join(f"{1 << (c - 1) if c else 0}+:{v}" for c, v in sorted(cls.items()) if v)
             print(f"{dn:>12} {db / 2**20:>10.1f} MiB  {dn / dt:>9.1f}/s  {short(owner)}\n{'':>14}sizes {cs}")
             stacks.sort(key=lambda x: -x[0])
             for sn, fr, aux in stacks[:2]:
-                print(f"{'':>14}[{sn}{' aux ' + hex(aux) if aux else ''}] " + " < ".join(short(x, 60) for x in fr[:args.frames]))
+                print(f"{'':>14}[{sn}{' aux ' + hex(aux) if aux else ''}] " + " < ".join(short(x, 60) for x in fr[args.skip:args.skip + args.frames]))
 
 
 if __name__ == "__main__":
