@@ -4672,6 +4672,7 @@ private:
             // [restore-slice] the budget one pass of the loop spends installing a restore. With it the install runs
             // between decode steps instead of holding the loop; 0 is the one blocking call it has always been
             prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
+            prompt_cache->restore_peer_wait_ms = params_base.restore_peer_wait_ms;
             // [restore-priced-exit] a sliced install is given the price of the prefill it replaces too: cut at that
             // price, the groups that landed stay in the sequence and the seat prefills only the rest
             prompt_cache->restore_priced_exit = restore_priced_exit();
@@ -10555,12 +10556,23 @@ private:
 
             // [arena] the record found no room in the state arena: the task waits for a landing or a release to give
             // room back, bounded by the restore wait from the first refusal. Only past the bound does it prefill
-            if (load_now && !not_ready && prompt_cache->load_arena_refused && params_base.pool_restore_wait_ms > 0) {
+            // [peer-wait] the record's peer did not answer: the same wait, for the peer instead of for room, capped
+            // by --restore-peer-wait-ms. The loop asks again when a down window ends (the [hol] epoch)
+            const bool peer_down = prompt_cache->load_peer_down;
+            if (load_now && !not_ready && (prompt_cache->load_arena_refused || peer_down) &&
+                    params_base.pool_restore_wait_ms > 0) {
                 const int64_t now = ggml_time_ms();
                 // [restore-priced-exit] the same price the cell wait is given: this wait too exists for the prefill
                 // it replaces, and a record whose room comes back later than that prefill is not worth the turn's
                 // TTFT. The flat cap stays the ceiling above the price
                 int64_t cap_ms = params_base.pool_restore_wait_ms;
+                if (peer_down) {
+                    cap_ms = std::min<int64_t>(cap_ms, params_base.restore_peer_wait_ms);
+                    if (task.arena_wait_started_ms == 0) {
+                        SLT_WRN(slot, "%s", "[restore-wait] the record's peer does not answer: the task waits for it\n");
+                        SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_DOWN_WAIT__\n");
+                    }
+                }
                 if (restore_priced_exit() && task.arena_wait_started_ms != 0) {
                     // priced once, when the wait was armed: a relaunch on a write or arena event looks nothing up
                     cap_ms = task.arena_wait_cap_ms;
@@ -15032,6 +15044,9 @@ private:
 
             // [hol] a peer went down or came back: a wait priced against its records asks again, and falls back to
             // another source or a prefill when the record is gone
+            if (queue_tasks.has_restore_waits()) {
+                cache_vfs_expire_down();   // [peer-wait] a down window that ran out is a reason to ask again
+            }
             const uint64_t peer_epoch = cache_vfs_peer_epoch();
             if (peer_epoch != restore_wait_peer_seen) {
                 restore_wait_peer_seen = peer_epoch;

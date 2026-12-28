@@ -68,6 +68,10 @@ cache_vfs_counters & cache_vfs_stats();
 
 // [hol] changes whenever a peer goes down or comes back
 uint64_t cache_vfs_peer_epoch();
+// [peer-wait] whether every path to the peer `path` names is in its down window
+bool cache_vfs_down(const std::string & path);
+// end the down windows that have run out, so the epoch says the peer may be asked again
+void cache_vfs_expire_down();
 
 // [wire] byte-shuffle + zstd-1 on fetches, negotiated per request: a reader that has it on asks, a server that has
 // it on answers compressed. Disk formats do not change. False when the build has no zstd

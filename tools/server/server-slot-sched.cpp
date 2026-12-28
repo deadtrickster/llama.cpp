@@ -1021,11 +1021,14 @@ struct server_prompt_cache::l2_fetch_job {
     int64_t     t_done_ms = 0;      // when it finished, for the TTL that drops an unclaimed read
     bool        corrupt = false;    // the record is malformed (a checksum, a torn section): only then may it go
     bool        arena_full = false; // the state arena had no room for it: the launch waits instead of prefilling
+    bool        peer_down  = false; // [peer-wait] the record's peer did not answer: the launch waits for it
     std::shared_ptr<server_task_watch> watch;   // [queue-pos] the stream waiting on this read
 };
 
 // [arena] set by the last unspill_meta on this thread: it failed for room in the state arena, not for the record
 static thread_local bool l2_arena_refused_tl = false;
+// [peer-wait] the record's peer did not answer: a miss that passes when it is back, not a dead record
+static thread_local bool l2_peer_down_tl = false;
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
 // checkpoint (data_* empty). Cheap to read; the KV bulk that follows it in the file is not
@@ -6062,6 +6065,7 @@ void server_prompt_cache::mover_worker() {
         try {
             job->ok = unspill_meta(job->meta, sink, /*yield_units*/ false, &job->corrupt);
             job->arena_full = !job->ok && l2_arena_refused_tl;
+            job->peer_down  = !job->ok && l2_peer_down_tl;
         } catch (const std::exception & e) {
             job->ok  = false;
             job->err = e.what();
@@ -7565,6 +7569,7 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
 // [arena] a restore that finds no room in the state arena is a transient miss: the record stays, the seat waits
 bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt) {
     l2_arena_refused_tl = false;
+    l2_peer_down_tl     = false;
 
     // test hook: a write in flight holds the arena, as staged pieces do on a busy box. Never set in production
     static const bool arena_held_by_writes = std::getenv("LLAMA_SERVER_L2_READ_ARENA_HELD") != nullptr;
@@ -7620,9 +7625,15 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         // a file that is not there cannot read back on any later attempt: the entry is dead, and classing it
         // transient keeps it winning the match - an eviction and a full prefill per request until the reaper takes it
         std::error_code ec;
-        uint64_t        rsize = 0;
-        if (corrupt != nullptr && (cache_vfs_remote(meta.spill_path) ? !cache_vfs_stat(meta.spill_path, rsize)
-                                                                     : !std::filesystem::exists(meta.spill_path, ec))) {
+        uint64_t        rsize  = 0;
+        const bool      remote = cache_vfs_remote(meta.spill_path);
+        const bool      gone   = remote ? !cache_vfs_stat(meta.spill_path, rsize)
+                                        : !std::filesystem::exists(meta.spill_path, ec);
+        if (gone && remote && cache_vfs_down(meta.spill_path)) {
+            // [peer-wait] a peer that does not answer has not deleted anything: the entry waits for it
+            SRV_WRN(" - L2: the peer of %s does not answer: the entry is kept for when it does\n", meta.spill_path.c_str());
+            l2_peer_down_tl = true;
+        } else if (corrupt != nullptr && gone) {
             SRV_WRN(" - L2: %s is gone: the entry is dead, not slow\n", meta.spill_path.c_str());
             *corrupt = true;
         }
@@ -8232,7 +8243,33 @@ struct server_prompt_cache::l2_install_job {
     size_t  stall_passes       = 0;
     int     partial_tokens     = 0;   // >0: cut at its price, this many positions are in the sequence and stand
     bool    draft_prefix_ok    = false; // the draft's own rows for those positions went into the draft context
+
+    // [peer-wait] the peer stopped answering mid-read: the groups in stay, and the read starts again from `next`
+    // once it answers, until `peer_wait_until_ms`. The stream that restarts names its groups from `stream_base`
+    size_t      stream_base        = 0;
+    int64_t     peer_wait_until_ms = 0;
+    int64_t     peer_wait_since_ms = 0;
+    int64_t     peer_retry_ms      = 0;
+    bool        peer_asked         = false; // a read was started again and no group of it has landed yet
+    std::string peer_why;
 };
+
+// [peer-wait] a read that failed because the peer did not answer, not because it answered no: a restart, a link
+// that dropped. A status (gone, punched), a hash or a missing group is an answer and is not waited for
+static bool l2_peer_unreachable(const std::string & why) {
+    if (why.find("http") == std::string::npos || why.find(": status ") != std::string::npos ||
+        why.find("does not hash") != std::string::npos || why.find("no group for") != std::string::npos) {
+        return false;
+    }
+    for (const char * s : { " is down", "Could not establish connection", "Failed to read connection",
+                            "Failed to write connection", "Connection timed out", "Connection closed by server",
+                            "Read timeout" }) {
+        if (why.find(s) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // one device a group was read from, counted once for the phase line
 static void l2_add_dev(std::vector<int> & devs, int dir) {
@@ -8391,6 +8428,52 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             cache_group_view  buf;
             std::string       why;
 
+            // [peer-wait] the peer is away: ask again once a second, from the group the install stopped at
+            if (job.rows == nullptr) {
+                const int64_t now = ggml_time_ms();
+
+                if (now >= job.peer_wait_until_ms) {
+                    rollback(job.peer_why + " - the peer did not come back in " +
+                             std::to_string(now - job.peer_wait_since_ms) + " ms");
+                    return true;
+                }
+                if (now < job.peer_retry_ms || cache_vfs_down(job.it->spill_path)) {
+                    return false;
+                }
+                job.peer_retry_ms = now + 1000;
+
+                const std::vector<cache_group_id> rest(job.it->groups.begin() + (ptrdiff_t) job.next,
+                                                       job.it->groups.end());
+                const bool has_rows = std::any_of(rest.begin(), rest.end(), [](const cache_group_id & g) {
+                    return g.hash_hi != 0 || g.hash_lo != 0;
+                });
+
+                if (!has_rows) {
+                    job.stage = L2_INSTALL_TAIL;
+                    break;
+                }
+
+                auto s = std::make_unique<cache_pack_store::stream>();
+                begin_group_read(*job.it, rest, *s, job.reserve);
+
+                if (!s->started()) {
+                    return false;
+                }
+
+                job.rows_own    = std::move(s);
+                job.rows        = job.rows_own.get();
+                job.stream_base = job.next;
+                job.peer_asked  = true;
+
+                // the draft's read failed with the target's: nothing of it is installed before the target's rows, so
+                // it starts over whole
+                if (job.rows_dft != nullptr && !job.it->draft_groups.empty()) {
+                    auto d = std::make_unique<cache_pack_store::stream>();
+                    begin_group_read(*job.it, job.it->draft_groups, *d);
+                    job.rows_dft = std::move(d);
+                }
+            }
+
             // [shard] sliced, the loop does not wait for a group still on its way: the next pass installs it
             if (deadline_us != nullptr && !job.rows->wait_ready(200)) {
                 return false;
@@ -8399,6 +8482,41 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             if (!job.rows->next(i, buf, why)) {
                 if (!why.empty()) {
                     job.rows->cancel();
+
+                    // [peer-wait] a peer that restarts is back in about a minute, and the prefill this restore
+                    // replaces is minutes: wait for it, bounded by that price, instead of throwing the rows away
+                    if (deadline_us != nullptr && restore_peer_wait_ms > 0 && job.it->from_peer &&
+                        l2_peer_unreachable(why)) {
+                        const int64_t now = ggml_time_ms();
+
+                        const bool first = job.peer_wait_until_ms == 0;
+                        if (first) {
+                            job.peer_wait_since_ms = now;
+                            job.peer_wait_until_ms = now + restore_peer_wait_ms;
+                            if (job.priced_deadline_ms > 0) {
+                                job.peer_wait_until_ms = std::min(job.peer_wait_until_ms,
+                                                                  std::max(now, job.priced_deadline_ms));
+                            }
+                            n_peer_waits++;
+                        }
+                        if (now < job.peer_wait_until_ms) {
+                            job.peer_why      = why;
+                            job.peer_retry_ms = now + 1000;
+                            job.rows          = nullptr;
+                            job.rows_own.reset();
+
+                            if (first) {
+                                SRV_WRN(" - L2: the peer does not answer (%s): the restore of %d tokens keeps %zu of %zu "
+                                        "row groups and waits for it up to %lld ms\n", why.c_str(),
+                                        (int) job.it->prompt.n_tokens(), job.next, job.it->groups.size(),
+                                        (long long) (job.peer_wait_until_ms - now));
+                                SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_WAIT__\n");
+                            }
+                            job.peer_asked = false;
+                            return false;
+                        }
+                    }
+
                     rollback(why.c_str());
 
                     return true;
@@ -8427,7 +8545,14 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
 
             job.n_fetched++;
             job.bytes += buf.size();
-            job.next   = i + 1;
+            job.next   = job.stream_base + i + 1;
+
+            if (job.peer_asked) {
+                job.peer_asked = false;
+                SRV_INF(" - L2: the peer answers again after %lld ms: the restore read on to row group %zu of %zu\n",
+                        (long long) (ggml_time_ms() - job.peer_wait_since_ms), job.next, job.it->groups.size());
+                SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_BACK__\n");
+            }
 
             if (const int64_t delay = l2_install_test_delay_us()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(delay));
@@ -8968,7 +9093,7 @@ void server_prompt_cache::install_report(l2_install_job & job) {
     if (job.n_fetched > 0) {
         SRV_INF(" - L2:   + phases: rows read %.0f ms (disk %.0f, verify %.0f), installed %.0f ms, "
                 "record %.0f ms, total %.0f ms\n",
-                job.streamed ? job.rows->wall_us() / 1000.0 : t_ms,
+                job.streamed && job.rows != nullptr ? job.rows->wall_us() / 1000.0 : t_ms,
                 job.rows != nullptr ? job.rows->disk_us() / 1000.0 : 0.0,
                 job.rows != nullptr ? job.rows->verify_us() / 1000.0 : 0.0, job.install_us / 1000.0,
                 (double) job.it->read_ms, (double) job.it->read_ms + t_ms);
@@ -12041,6 +12166,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // let the record that superseded it, or the next best entry, answer. Own records keep the
     // discard-and-prefill behaviour
     load_arena_refused = false;
+    load_peer_down     = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
         bool peer_dead = false;
 
@@ -12166,6 +12292,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                 } else if (staged->arena_full) {
                     load_arena_refused = true;   // the caller waits for room, bounded by the restore wait
                     SRV_WRN("%s", " - L2: no room in the state arena to read the record now - keeping it, the turn waits\n");
+                } else if (staged->peer_down && restore_peer_wait_ms > 0) {
+                    load_peer_down = true;   // [peer-wait] the caller waits for the peer, bounded by the restore wait
+                    SRV_WRN("%s", " - L2: the record's peer does not answer - keeping it, the turn waits for the peer\n");
                 } else {
                     // a transient failure (allocation, io, a cancel, a stop) keeps the record: this turn prefills
                     // and the next one tries the read again, instead of a bad afternoon deleting a conversation
@@ -12232,6 +12361,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                 if (l2_arena_refused_tl) {
                     load_arena_refused = true;   // the caller waits for room, bounded by the restore wait
                     SRV_WRN("%s", " - L2: no room in the state arena to read the record now - keeping it, the turn waits\n");
+                } else if (l2_peer_down_tl && restore_peer_wait_ms > 0) {
+                    load_peer_down = true;   // [peer-wait] the caller waits for the peer, bounded by the restore wait
+                    SRV_WRN("%s", " - L2: the record's peer does not answer - keeping it, the turn waits for the peer\n");
                 } else {
                     SRV_WRN("%s", " - L2: could not read the record back this time - keeping it, this turn prefills\n");
                 }

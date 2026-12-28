@@ -1504,6 +1504,7 @@ struct server_prompt_cache {
 
     // [arena] the last load() read nothing because the state arena had no room: the launch waits for room instead
     bool load_arena_refused = false;
+    bool load_peer_down     = false;   // [peer-wait] the record's peer did not answer: the caller waits for it
     uint64_t n_writes_landed = 0;   // write results applied: each can give state arena room back
     bool unspill_meta_inner(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt);
 
@@ -1620,6 +1621,10 @@ struct server_prompt_cache {
 
     // the slice budget in microseconds (0 = install in one call)
     int64_t install_slice_us = 0;
+    // [peer-wait] how long a sliced restore from a peer waits for the peer to answer again before it rolls back to a
+    // prefill (capped by the priced exit's bound when there is one). 0 = it rolls back at the first failed read
+    int64_t restore_peer_wait_ms = 0;
+    std::atomic<uint64_t> n_peer_waits{0};
 
     //
     // [restore-priced-exit] the wait a restore is given is priced: the prefill it replaces, not a flat cap.

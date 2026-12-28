@@ -3098,6 +3098,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_TIER_STAGE_MIB"));
     add_opt(common_arg(
+        {"--restore-peer-wait-ms"}, "N",
+        "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
+        "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "
+        "back and the prompt prefilled at the first failed read (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--restore-peer-wait-ms must be non-negative");
+            }
+            params.restore_peer_wait_ms = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_PEER_WAIT_MS"));
+    add_opt(common_arg(
         {"--restore-install-slice-ms"}, "N",
         string_format("[restore-slice] install a grouped restore in slices of at most N ms of install work per loop "
             "pass, so the seats that are generating decode between them. The restoring seat stays out of the batch "
