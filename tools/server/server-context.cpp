@@ -14596,10 +14596,7 @@ private:
             server_context_impl * self;
             int64_t               t0;
 
-            loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {
-                self->pass_wait_relaunched  = 0;
-                self->pass_wait_relaunch_us = 0;
-            }
+            loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {}
             ~loop_busy_guard() {
                 self->batch_live = false;
                 self->anti_churn_end_pass();
@@ -14619,6 +14616,9 @@ private:
                             (unsigned long long) self->loop_pass, self->queue_tasks.n_deferred(),
                             self->pass_wait_relaunched, (long long) self->pass_wait_relaunch_us).c_str());
                 }
+                // cleared at the end of the pass: the relaunches are made by process_new_tasks(), before the next one
+                self->pass_wait_relaunched  = 0;
+                self->pass_wait_relaunch_us = 0;
             }
         } busy_guard(metrics, this, ggml_time_us());
 
