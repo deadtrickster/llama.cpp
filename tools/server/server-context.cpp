@@ -5168,6 +5168,17 @@ private:
         return floor;
     }
 
+    // --pool-static pins the sequence ids with the cells: the ceiling stays where the context was made, so a burst
+    // after an idle pass does not reallocate the recurrent state and re-reserve the compute buffers on the device
+    // and in pinned host memory. LLAMA_SEQ_CEILING_PINNED=0: the ceiling follows the load as before
+    bool seq_ceiling_pinned() const {
+        static const bool pinned_env = [] {
+            const char * e = std::getenv("LLAMA_SEQ_CEILING_PINNED");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        return pinned_env && params_base.pool_static;
+    }
+
     uint32_t seq_ceiling_cap() const {
         return params_base.n_seq_max > 0 ? (uint32_t) params_base.n_seq_max : (uint32_t) llama_max_parallel_sequences();
     }
@@ -6893,7 +6904,7 @@ private:
     // count. Each step is a reallocation and a re-reserve, so this runs in the quiet moment when every seat
     // is idle and nothing waits, not on every release.
     bool seq_ceiling_shrink() {
-        if (!params_base.kv_unified) {
+        if (!params_base.kv_unified || seq_ceiling_pinned()) {
             return false;
         }
 
