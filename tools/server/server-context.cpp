@@ -7580,6 +7580,10 @@ private:
             if (cand.is_processing()) {
                 continue;
             }
+            // a seat whose sequence a restore is filling belongs to that restore's task
+            if (cand.installing_restore || (cand.seq != nullptr && cand.seq->installing)) {
+                continue;
+            }
             if (res == nullptr ||
                 (!cand.bound() && res->bound()) ||
                 (cand.bound() == res->bound() && cand.t_last_used < res->t_last_used)) {
@@ -15547,7 +15551,11 @@ private:
                     continue;
                 }
 
-                const bool     nobody_new = queue_tasks.queue_tasks_deferred_size() == 0;
+                // [anti-churn] aging is retired there, so new work that holds an idle seat back has to be work the
+                // seat would serve now. A launch waiting for cells keeps its order through bf_head above
+                const bool     nobody_new = (anti_churn_enabled() && s.offloaded()
+                                             ? queue_tasks.n_deferred_seat_takers()
+                                             : queue_tasks.queue_tasks_deferred_size()) == 0;
                 const int64_t  waited_ms  = ggml_time_ms() - s.t_suspended_ms;
                 const bool     aged       = !anti_churn_enabled() && params_base.slot_resume_after_ms >= 0 &&
                                             waited_ms >= params_base.slot_resume_after_ms;
