@@ -4075,6 +4075,8 @@ static constexpr double SPILL_COST_ALPHA        = 0.3;
 static constexpr int    SPILL_COST_MIN_PREFILL  = 512;
 // a read or write shorter than this is not a rate: most of it is the call's own overhead
 static constexpr size_t SPILL_COST_MIN_BYTES    = 4096;
+// a refused entry is priced again only when a measured rate moves further than this
+static constexpr double SPILL_COST_RATE_MARGIN  = 1.25;
 static constexpr int64_t SPILL_BUDGET_WINDOW_US = 3600ll * 1000 * 1000;
 
 static void spill_cost_blend(double & avg, uint64_t & n, double sample) {
@@ -4129,6 +4131,33 @@ bool server_prompt_cache::spill_cost_worth(int n_tokens, size_t bytes) {
     return reread_ms > SPILL_COST_MARGIN * trip_ms;
 }
 
+// [spill-cost] the identity of an entry: the head of its prompt names its conversation, the tail past that head
+// and the length name the entry. A returning turn keeps the head and grows the length, which is a new entry
+static uint64_t spill_entry_key_of(const server_tokens & tokens, int n, uint64_t * conv_out) {
+    n = std::max(0, std::min(n, (int) tokens.size()));
+    const int head = std::min(n, 512);
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < head; ++i) {
+        h = (h ^ (uint64_t) (uint32_t) tokens[i]) * 1099511628211ull;
+    }
+    if (conv_out != nullptr) {
+        *conv_out = h ^ ((uint64_t) head << 48);
+    }
+    for (int i = std::max(head, n - 64); i < n; ++i) {
+        h = (h ^ (uint64_t) (uint32_t) tokens[i]) * 1099511628211ull;
+    }
+    return h ^ ((uint64_t) n * 0x9e3779b97f4a7c15ull);
+}
+
+static bool spill_rate_moved(double was, double now) {
+    if (was <= 0.0 || now <= 0.0) {
+        return was != now;
+    }
+    const double hi = was > now ? was : now;
+    const double lo = was > now ? now : was;
+    return hi > lo * SPILL_COST_RATE_MARGIN;
+}
+
 // charge a granted write against the hour's budget. 0 = no budget. A write the remaining hour cannot hold is
 // refused, as FastAsFuck's budget refuses rather than overspends
 bool server_prompt_cache::spill_budget_take(size_t bytes) {
@@ -4139,6 +4168,7 @@ bool server_prompt_cache::spill_budget_take(size_t bytes) {
     while (!spill_budget_hist.empty() && now - spill_budget_hist.front().first >= SPILL_BUDGET_WINDOW_US) {
         spill_budget_used -= std::min<uint64_t>(spill_budget_used, spill_budget_hist.front().second);
         spill_budget_hist.pop_front();
+        spill_budget_epoch++;
     }
     if (spill_budget_used + bytes > spill_budget_bytes_h) {
         return false;
@@ -4149,11 +4179,18 @@ bool server_prompt_cache::spill_budget_take(size_t bytes) {
 }
 
 // [spill-cost] the three gates in one place: retention priority, the price of a re-prefill against the measured
-// round trip, and the hour's write budget. A refusal is counted by gate and logged at most once a minute, since a
-// boundary the gate just refused is asked for again at the next one
-bool server_prompt_cache::spill_write_ok(int n_tokens, size_t bytes, uint8_t retention) {
+// round trip, and the hour's write budget. A refusal is remembered per entry so the next pass asks nothing of the
+// gates, and is counted by gate and logged at most once a minute, since a boundary the gate just refused is asked
+// for again at the next one
+bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key, int n_tokens, size_t bytes,
+        uint8_t retention) {
     if (!spill_cost) {
         return true;
+    }
+    uint64_t conv = 0;
+    const uint64_t key = spill_entry_key_of(tokens, n_key, &conv);
+    if (spill_write_refused(tokens, n_key, retention)) {
+        return false;
     }
     int gate = -1;
     if ((int) retention < spill_min_retention) {
@@ -4171,7 +4208,25 @@ bool server_prompt_cache::spill_write_ok(int n_tokens, size_t bytes, uint8_t ret
         }
     }
     if (gate < 0) {
+        std::lock_guard<std::mutex> lk(spill_cost_mtx);
+        spill_refusals.erase(key);
         return true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(spill_cost_mtx);
+        if (spill_refusals.size() >= 8192) {
+            spill_refusals.clear();
+        }
+        spill_refusal_entry r;
+        r.conv_key     = conv;
+        r.gate         = gate;
+        r.t_us         = ggml_time_us();
+        r.budget_epoch = spill_budget_epoch;
+        r.pref         = spill_pref_tok_per_ms;
+        r.wr           = spill_write_bytes_per_ms;
+        r.rd           = spill_read_bytes_per_ms;
+        spill_refusals[key] = r;
     }
 
     spill_refused[gate]   += bytes;
@@ -4189,6 +4244,52 @@ bool server_prompt_cache::spill_write_ok(int n_tokens, size_t bytes, uint8_t ret
     }
 
     return false;
+}
+
+bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int n_key, uint8_t retention) {
+    if (!spill_cost) {
+        return false;
+    }
+    const uint64_t key = spill_entry_key_of(tokens, n_key, nullptr);
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    auto it = spill_refusals.find(key);
+    if (it == spill_refusals.end()) {
+        return false;
+    }
+    const spill_refusal_entry & r = it->second;
+    bool stale = false;
+    if (r.gate == L2_GATE_RETENTION) {
+        stale = (int) retention >= spill_min_retention;
+    } else if (r.gate == L2_GATE_WORTH) {
+        stale = spill_rate_moved(r.pref, spill_pref_tok_per_ms) ||
+                spill_rate_moved(r.wr, spill_write_bytes_per_ms) ||
+                spill_rate_moved(r.rd, spill_read_bytes_per_ms);
+    } else if (r.gate == L2_GATE_BUDGET) {
+        stale = r.budget_epoch != spill_budget_epoch || ggml_time_us() - r.t_us >= SPILL_BUDGET_WINDOW_US;
+    } else {
+        stale = true;
+    }
+    if (stale) {
+        spill_refusals.erase(it);
+        return false;
+    }
+    return true;
+}
+
+void server_prompt_cache::spill_refusal_forget(const server_tokens & tokens) {
+    if (!spill_cost) {
+        return;
+    }
+    uint64_t conv = 0;
+    spill_entry_key_of(tokens, (int) tokens.size(), &conv);
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    for (auto it = spill_refusals.begin(); it != spill_refusals.end();) {
+        if (it->second.conv_key == conv) {
+            it = spill_refusals.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram, int trigger) {
@@ -4244,6 +4345,12 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
         return 0;
     }
 
+    // [spill-cost] a refusal this entry already earned is not rebuilt or priced again: only the conversation
+    // returning, a move in the rates, or a new budget window asks again
+    if (spill_write_refused(state.prompt.tokens, state.prompt.n_tokens(), state.prompt.retention)) {
+        return 0;
+    }
+
     // the tokens are needed twice: to name the file and to write its header. serializing once also means
     // an entry that cannot be serialized (media chunks without an mmproj) is dropped before any file exists
     std::vector<char> packed;
@@ -4282,7 +4389,8 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
                                                   ckpt_interval_names);
     // [spill-cost] the write gates: an evicted, parked or idle entry that fails one stays in RAM (the caller drops
     // it or keeps it, as it does for any refusal) and is re-prefilled or rewritten later
-    if (!spill_write_ok(state.prompt.n_tokens(), bytes + l2_sum(ckpt_bytes), state.prompt.retention)) {
+    if (!spill_write_ok(state.prompt.tokens, state.prompt.n_tokens(), state.prompt.n_tokens(),
+            bytes + l2_sum(ckpt_bytes), state.prompt.retention)) {
         return 0;
     }
     const uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
@@ -4500,6 +4608,10 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
         return 0;
     }
 
+    if (spill_write_refused(prompt.tokens, n_tokens, prompt.retention)) {
+        return 0;
+    }
+
     server_prompt prefix;
     if (!l2_prefix_at(prompt, n_tokens, prefix)) {
         return 0;
@@ -4536,7 +4648,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
 
     // [spill-cost] the write gates: a pass whose snapshot one refuses stages nothing and is asked again at the
     // next boundary, which is what a returned 0 already means here
-    if (!spill_write_ok(n_tokens, bytes_all, prompt.retention)) {
+    if (!spill_write_ok(prompt.tokens, n_tokens, n_tokens, bytes_all, prompt.retention)) {
         return 0;
     }
 
@@ -4923,6 +5035,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // saved as a whole state, which copies back every row the groups already hold
     const int n_snap = tail || media ? n_tokens : n_groups * group_tokens;
 
+    if (spill_write_refused(prompt.tokens, n_snap, prompt.retention)) {
+        return 0;
+    }
+
     server_prompt prefix;
     std::vector<char> packed;
 
@@ -5090,7 +5206,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     // [spill-cost] the write gates: a chunk carries rows a later record would name, so it answers to the same
     // three gates its record does - a conversation nothing is written for writes no rows either
-    if (!spill_write_ok(n_tokens, bytes_all, prompt.retention)) {
+    if (!spill_write_ok(prompt.tokens, n_snap, n_tokens, bytes_all, prompt.retention)) {
         groups_out.clear();
         draft_out.clear();
         return 0;

@@ -338,3 +338,75 @@ def test_what_is_written_restores_the_same_with_the_gates(tmp_path):
         f"the gate changed what the restore installed: {gated_cache_n} vs {plain_cache_n}"
     assert gated_cache_n > 0, "the second turn restored nothing from the disk"
     assert gated_text == plain_text, f"the gate changed the reply:\n{gated_text!r}\n{plain_text!r}"
+
+
+def test_a_restart_does_not_make_a_conversation_a_first_touch_again(tmp_path):
+    """Admission on second touch outlives a restart: a conversation the disk index holds has already been served,
+    so a turn that comes back for it after a restart restores from its record and is written again."""
+    first  = "Once upon a time there was a fox. " + FOX * 12
+    second = first + " And then? " + SNOW * 4
+    third  = second + " And after that? " + FOX * 2
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    # two turns: the first is RAM-only, the second (the conversation coming back) is written
+    server = make_server(cache_dir, log, env=SPILL_COST)
+    server.start()
+    try:
+        complete(server, first)
+        complete(server, second)
+        seeded = settle(cache_dir)
+        assert seeded, f"the second turn was not written:\n{l2_lines(log)[-3000:]}"
+    finally:
+        server.stop()
+
+    # a fresh process: the disk index is the set of conversations the tier has served, so the returning turn is
+    # not a first touch and its state reaches the disk
+    server = make_server(cache_dir, log + ".2", env=SPILL_COST)
+    server.start()
+    try:
+        body = complete(server, third)
+        assert body["timings"]["cache_n"] > 0, \
+            f"the returning turn did not restore from the disk: {body['timings']}\n{l2_lines(log + '.2')[-3000:]}"
+        written = settle(cache_dir)
+        assert set(written) - set(seeded), \
+            f"the returning turn after the restart was not written:\n{l2_lines(log + '.2')[-3000:]}"
+    finally:
+        server.stop()
+
+
+def test_a_refused_entry_is_not_priced_every_pass(tmp_path):
+    """A refusal is remembered per entry: the idle clock's passes do not rebuild and price the same write again
+    until something changes (the conversation returns, the rates move, the budget window turns)."""
+    first  = "The quick brown fox " + FOX * 8
+    second = first + " And then? " + SNOW * 2
+    nudge  = "One more remark, so the loop keeps turning while the idle clock runs."
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, idle_write_seconds=1,
+                         env={**SPILL_COST, "LLAMA_SERVER_SPILL_BUDGET_MIB_H": "0.01"})
+    server.start()
+    try:
+        complete(server, first)   # first touch: RAM-only, the retention gate
+        complete(server, second)  # the conversation came back: refused by the budget
+        n1 = wait_refused(server, "budget")
+        assert n1 >= 1, f"the budget refusal was not counted: {metrics(server)}"
+
+        # idle passes over the same entry, with the seat kept turning so prompt_idle_write() runs
+        time.sleep(1.4)
+        for _ in range(8):
+            res = server.make_request("POST", "/completion", data={
+                "prompt": nudge, "n_predict": 1, "cache_prompt": False})
+            assert res.status_code == 200, f"nudge failed: {res.body}"
+            time.sleep(0.5)
+
+        n2 = refused(server, "budget")
+        assert n2 <= n1 + 1, \
+            f"the refused entry was priced again on the idle passes: budget refusals {n1} -> {n2}"
+    finally:
+        server.stop()

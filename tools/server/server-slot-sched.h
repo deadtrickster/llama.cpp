@@ -17,6 +17,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <unordered_map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -719,6 +720,20 @@ struct server_prompt_cache {
     mutable std::mutex spill_cost_mtx;
     std::deque<std::pair<int64_t, uint64_t>> spill_budget_hist;   // (t_us, bytes granted), the last hour
     uint64_t spill_budget_used = 0;
+    uint64_t spill_budget_epoch = 0;                              // bumps when a grant leaves the window
+    // [spill-cost] a refusal remembered per entry, so a boundary no gate will pass is not rebuilt and priced every
+    // pass. Cleared when the conversation returns, when the measured rates move by more than a margin, or when the
+    // budget window turns
+    struct spill_refusal_entry {
+        uint64_t conv_key     = 0;
+        int      gate         = -1;
+        int64_t  t_us         = 0;
+        uint64_t budget_epoch = 0;
+        double   pref         = 0.0;
+        double   wr           = 0.0;
+        double   rd           = 0.0;
+    };
+    std::unordered_map<uint64_t, spill_refusal_entry> spill_refusals;
     std::atomic<uint64_t> spill_refused[L2_GATE_COUNT]   = {};
     std::atomic<uint64_t> spill_refused_n[L2_GATE_COUNT] = {};
     int64_t  spill_refused_log_us[L2_GATE_COUNT] = {};
@@ -728,7 +743,11 @@ struct server_prompt_cache {
     void spill_cost_saw_write(size_t bytes, double ms);
     void spill_cost_saw_read(size_t bytes, double ms);
     // true: the write may go down. false: one gate refused it, counted and (now and then) logged
-    bool spill_write_ok(int n_tokens, size_t bytes, uint8_t retention);
+    bool spill_write_ok(const server_tokens & tokens, int n_key, int n_tokens, size_t bytes, uint8_t retention);
+    // true while a refusal of this entry is still in force, so the caller returns before rebuilding or pricing it
+    bool spill_write_refused(const server_tokens & tokens, int n_key, uint8_t retention);
+    // the conversation returned: forget what the gates refused on any entry of it
+    void spill_refusal_forget(const server_tokens & tokens);
     bool spill_cost_worth(int n_tokens, size_t bytes);
     bool spill_budget_take(size_t bytes);
 

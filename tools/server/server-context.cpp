@@ -2657,6 +2657,38 @@ struct spill_conv_seen {
 
     static uint64_t key_of(uint64_t hash, size_t len) { return hash ^ ((uint64_t) len << 48); }
 
+    void add_keys(const uint64_t * hashes, size_t n) {
+        const size_t lo = n <= MIN_KEY ? n : std::max<size_t>(MIN_KEY, n - SLACK);
+        for (size_t l = lo; l <= n; ++l) {
+            const uint64_t key = key_of(hashes[l], l);
+            if (keys.insert(key).second) {
+                lengths.insert(l);
+                order.push_back(key);
+            }
+        }
+        while (order.size() > MAX_KEYS) {
+            // a key that ages out only means that conversation's next turn is served as a first touch again:
+            // it re-enters the window and the turn after it is written
+            keys.erase(order.front());
+            order.pop_front();
+        }
+    }
+
+    // add every key this prompt names without asking: a prompt the tiers already hold (restart index, restore,
+    // delta turn, cache match) is a conversation, not a first touch
+    void note(const server_tokens & tokens) {
+        const size_t n = std::min<size_t>(tokens.size(), WINDOW);
+        if (n == 0) {
+            return;
+        }
+        uint64_t hashes[WINDOW + 1];
+        hashes[0] = 1469598103934665603ull;
+        for (size_t i = 0; i < n; ++i) {
+            hashes[i + 1] = (hashes[i] ^ (uint64_t) (uint32_t) tokens[i]) * 1099511628211ull;
+        }
+        add_keys(hashes, n);
+    }
+
     // true when this prompt continues (or repeats) one already seen; records it either way
     bool seen_or_add(const server_tokens & tokens) {
         const size_t n = std::min<size_t>(tokens.size(), WINDOW);
@@ -2677,20 +2709,7 @@ struct spill_conv_seen {
         }
 
         if (!seen) {
-            const size_t lo = n <= MIN_KEY ? n : std::max<size_t>(MIN_KEY, n - SLACK);
-            for (size_t l = lo; l <= n; ++l) {
-                const uint64_t key = key_of(hashes[l], l);
-                if (keys.insert(key).second) {
-                    lengths.insert(l);
-                    order.push_back(key);
-                }
-            }
-            while (order.size() > MAX_KEYS) {
-                // a key that ages out only means that conversation's next turn is served as a first touch again:
-                // it re-enters the window and the turn after it is written
-                keys.erase(order.front());
-                order.pop_front();
-            }
+            add_keys(hashes, n);
         }
         return seen;
     }
@@ -4501,6 +4520,16 @@ private:
             // left behind for this exact model. Only headers are read here; the KV
             // bulk stays on disk until an entry actually wins a prefix match.
             prompt_cache->index_disk();
+
+            // [spill-cost] admission on second touch outlives a restart: every record the disk index holds is a
+            // conversation this tier has already served, so a turn that comes back for one is not a first touch
+            if (prompt_cache->spill_cost) {
+                for (const auto & st : prompt_cache->states) {
+                    if (!st.dropped && !st.broken && !st.preamble) {
+                        spill_conv.note(st.prompt.tokens);
+                    }
+                }
+            }
 
             // every record on disk has now said which groups it names, so from here a group with no record naming
             // it really is free and trim_disk() may punch one. Until this line the store treats every group as
@@ -10495,8 +10524,22 @@ private:
         slot.prompt.batch = slot.task->priority == 1;
         // [spill-cost] admission on second touch: a conversation's first prompt is under the offload threshold,
         // so its state stays RAM-only; once that prompt (or a prefix of it) has been served once, the conversation
-        // is a conversation and its state may reach the disk
-        slot.prompt.retention = spill_conv.seen_or_add(slot.task->tokens) ? server_prompt::RETENTION_DEFAULT : 0;
+        // is a conversation and its state may reach the disk. A prompt the tiers already hold - restored from disk
+        // or RAM, a delta turn (previous_response_id), or a match for an existing cache entry - is not a first
+        // touch, and a returning conversation forgets any refusal the gates left on its entries
+        bool seen_before = false;
+        if (prompt_cache != nullptr && prompt_cache->spill_cost) {
+            prompt_cache->spill_refusal_forget(slot.task->tokens);
+            seen_before = slot.tr_restored > 0 || slot.task->delta_link != nullptr;
+        }
+        const bool seen = spill_conv.seen_or_add(slot.task->tokens);
+        if (!seen_before && !seen && prompt_cache != nullptr && prompt_cache->spill_cost) {
+            seen_before = prompt_cache->best_for(slot.task->tokens, slot.prompt.lora) != nullptr;
+        }
+        if (seen_before) {
+            spill_conv.note(slot.task->tokens);
+        }
+        slot.prompt.retention = (seen || seen_before) ? server_prompt::RETENTION_DEFAULT : 0;
         if (slot.prompt.t_unsaved_ms == 0) {
             slot.prompt.t_unsaved_ms = ggml_time_ms();
         }
