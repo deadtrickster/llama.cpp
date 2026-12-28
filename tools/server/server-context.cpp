@@ -4645,6 +4645,10 @@ private:
             // price, the groups that landed stay in the sequence and the seat prefills only the rest
             prompt_cache->restore_priced_exit = restore_priced_exit();
             prompt_cache->restore_price_cap_ms = params_base.pool_restore_wait_ms;
+            prompt_cache->restore_price_us_per_token = [this]() {
+                return metrics.prompt.time > 0
+                    ? metrics.prompt.time / (double) std::max<uint64_t>(1, metrics.prompt.count) : 0.0;
+            };
             if (prompt_cache->install_slice_us > 0) {
                 SRV_INF(" - L2: %s", "a restore is installed in slices between the decode steps, so the seats that "
                         "are generating keep generating while one seat is being filled\n");
@@ -10193,12 +10197,6 @@ private:
             const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
             return cur != nullptr && cur->spilled() && !cur->resident;
         };
-        if (cache_usable && restore_priced_exit()) {
-            // [restore-priced-exit] what a prompt token costs here, measured: the price a restore's install bound
-            // is set from. Kept on the cache because the installs are priced there and the measurement is here
-            prompt_cache->restore_price_us_per_token = metrics.prompt.time > 0
-                ? metrics.prompt.time / (double) std::max<uint64_t>(1, metrics.prompt.count) : 0.0;
-        }
         if (!resuming) {
             slot.tr_restored = 0;
             slot.tr_peer     = false;
@@ -14699,11 +14697,6 @@ private:
             // restore. A job whose seat or task went away ends here, and a job that ended wakes the task waiting for
             // it - the queue answers that key as "not before the install is over"
             if (prompt_cache->install_in_flight()) {
-                // [restore-priced-exit] what one prompt token costs on this box right now: the price a sliced
-                // install's bound is set from, refreshed here because the installs are priced in the cache and
-                // the measurement is the server's
-                prompt_cache->restore_price_us_per_token = metrics.prompt.time > 0
-                    ? metrics.prompt.time / (double) std::max<uint64_t>(1, metrics.prompt.count) : 0.0;
                 prompt_cache->install_slices(prompt_cache->install_slice_us,
                     [this](llama_seq_id sid) {
                         const server_sequence * sq = seq_by_id(sid);
