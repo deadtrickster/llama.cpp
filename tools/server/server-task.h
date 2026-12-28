@@ -298,6 +298,10 @@ struct server_task {
     // [backfill] the cells the waiting restore needs free to launch: its reservation
     size_t restore_wait_need = 0;
 
+    // [io-wait] LLAMA_SERVER_IO_WAIT_SKIP: what holds this launch is bytes moving - a read on the mover, or a write
+    // it owes landing - not pool cells. It is not the head of the line and holds no reservation while it waits
+    bool io_wait = false;
+
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
     // harness that opted in (docs/HARNESS-HINTS.md); an absent hint, or one this server does not know,

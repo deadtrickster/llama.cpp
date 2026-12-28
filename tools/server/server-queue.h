@@ -155,6 +155,8 @@ public:
     size_t pop_restore_waits();
 
     // [backfill] the launch waiting for pool cells that holds the reservation: the best class, then the earliest
+    // [io-wait] a launch waiting on bytes moving (a read, or a write it owes landing) is not one of them: only a
+    // memory refusal holds the reservation, so a wait on I/O leaves the head
     struct cell_head_info {
         bool    set        = false;
         int     id         = -1;
