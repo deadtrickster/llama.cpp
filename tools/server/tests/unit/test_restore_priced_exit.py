@@ -152,3 +152,97 @@ def test_a_sliced_restore_cut_at_its_price_keeps_the_groups_that_landed(tmp_path
         f"the prefilled tail is not the prefill it replaces: {r['content']!r} vs {ref['content']!r}")
     assert r["timings"]["cache_n"] == stay, (
         f"the seat was handed {r['timings']['cache_n']} cached tokens, the cut kept {stay}")
+
+
+# [restore-priced-exit] The draft is cut with the target, never behind it: a seat whose draft KV is shorter than
+# its target drafts nothing the target accepts, and that acceptance 0.000 sticks to the seat until it is prefilled
+# again (c15f27e6c). After a cut nothing decodes the kept prefix again, so the draft's own rows for those windows
+# come out of the record with the target's - and a draft that cannot be built that way leaves the seat drafting
+# nothing (loaded_no_draft), which is the rule for a restored state without a draft.
+DRAFT_URL = "https://huggingface.co/ggml-org-dev/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
+N_DRAFT_REC = 220
+
+
+def _mk_draft(log_path: str, delay_us: int, slice_ms: int) -> ServerProcess:
+    sp = ServerPreset.stories15m_moe()
+    sp.model_draft = download_file(DRAFT_URL)
+    sp.spec_type       = "draft-simple"
+    sp.spec_draft_n_min = 4
+    sp.spec_draft_n_max = 8
+    sp.fa = "off"
+    sp.n_slots = 2
+    sp.n_ctx = 2048
+    sp.n_batch = 256
+    sp.n_predict = None
+    sp.temperature = 0.0
+    sp.seed = 42
+    sp.cache_ram = 0
+    sp.cache_tier_disk_mib = 256
+    sp.cache_group_tokens = GROUP_TOKENS
+    sp.cache_record_shape = "grouped"
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.debug = True
+    sp.env = {"CUDA_VISIBLE_DEVICES": "",
+              "LLAMA_SERVER_TEST_INSTALL_DELAY_US": str(delay_us),
+              "LLAMA_ARG_RESTORE_INSTALL_SLICE_MS": str(slice_ms),
+              "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1"}
+    sp.log_path = log_path
+    return sp
+
+
+def _draft_tally(body: dict) -> tuple:
+    t = body.get("timings", {})
+    return int(t.get("draft_n", 0) or 0), int(t.get("draft_n_accepted", 0) or 0)
+
+
+def test_a_cut_restore_keeps_drafting_at_the_full_prefill_arms_rate(tmp_path):
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache, exist_ok=True)
+
+    sp = _mk_draft(str(tmp_path / "write.log"), delay_us=0, slice_ms=0)
+    sp.slot_save_path = cache
+    sp.start()
+    try:
+        prompt = _prompt_of(sp, SENT, N_DRAFT_REC)
+        r1 = _gen(sp, prompt, 8)
+        reply = r1["content"]
+        time.sleep(1.0)
+    finally:
+        sp.stop()
+
+    log_r = str(tmp_path / "read.log")
+    sp = _mk_draft(log_r, delay_us=INSTALL_DELAY_US, slice_ms=SLICE_MS)
+    sp.slot_save_path = cache
+    sp.start()
+    try:
+        _gen(sp, _prompt_of(sp, OTHER, 200), 4, cache_prompt=False)
+
+        probe = prompt + reply + " And in the morning? "
+        cut = _gen(sp, probe, 24)
+        full = _gen(sp, probe, 24, cache_prompt=False)
+    finally:
+        sp.stop()
+
+    text = _log(log_r)
+
+    m = PARTIAL.search(text)
+    assert m is not None, "the install was not cut at its price:\n" + _l2(text)
+    assert "the draft's rows for the" not in text, (
+        "the draft's rows for the kept windows did not install, so the seat drafted nothing:\n" + _l2(text))
+    assert "the restored record left the draft with no rows" not in text, (
+        "the seat was left drafting nothing after the cut:\n" + _l2(text))
+
+    cd, ca = _draft_tally(cut)
+    fd, fa = _draft_tally(full)
+    assert fd > 0, f"precondition: the full-prefill arm did not draft at all: {full['timings']}"
+    assert cd > 0, f"the cut arm drafted nothing: {cut['timings']}"
+    assert ca > 0, f"the cut arm accepted none of {cd} drafted tokens: {cut['timings']}"
+    assert ca / cd >= fa / fd, (
+        f"the draft after a cut is shorter than its target: the cut arm accepted {ca} of {cd} drafted tokens where "
+        f"the full-prefill arm accepted {fa} of {fd}")
+    assert (ca, cd) == (fa, fd), (
+        f"the cut arm drafted {cd} tokens and had {ca} accepted where the full-prefill arm drafted {fd} and had "
+        f"{fa} - the draft after a cut is not the draft a full prefill builds")
+    assert cut["content"] == full["content"], (
+        f"the cut arm's answer differs: {cut['content']!r} vs {full['content']!r}")

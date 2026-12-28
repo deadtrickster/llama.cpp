@@ -7668,6 +7668,7 @@ struct server_prompt_cache::l2_install_job {
     size_t  last_next          = 0;
     size_t  stall_passes       = 0;
     int     partial_tokens     = 0;   // >0: cut at its price, this many positions are in the sequence and stand
+    bool    draft_prefix_ok    = false; // the draft's own rows for those positions went into the draft context
 };
 
 // one step of a grouped install: install until the deadline and return with the job open, or run to the end when
@@ -8127,11 +8128,92 @@ bool server_prompt_cache::install_partial_commit(l2_install_job & job) {
     job.stage          = L2_INSTALL_DONE;
     job.it->read_by_restore = true;   // the rows it did read went into a sequence
 
+    // the draft's half of the same prefix goes in with it: a seat whose draft is shorter than its target drafts
+    // nothing the target accepts, and after the cut nothing decodes the prefix again to build it
+    job.draft_prefix_ok = install_draft_prefix(job, covered);
+
     if (job.rows_own != nullptr) {
         job.rows_own->cancel();   // nothing past the group it stopped at is wanted
     }
+    if (job.rows_dft != nullptr) {
+        job.rows_dft->cancel();
+    }
 
     install_report_partial(job);
+
+    return true;
+}
+
+bool server_prompt_cache::install_draft_prefix(l2_install_job & job, int covered) {
+    if (job.ctx_dft == nullptr || job.it->draft_groups.empty() || covered <= 0) {
+        return false;
+    }
+
+    llama_memory_t mem_dft = llama_get_memory(job.ctx_dft);
+
+    if (mem_dft == llama_get_memory(job.ctx)) {
+        return true;   // one memory between the two: the draft is as deep as its target by construction
+    }
+
+    // the draft's list is window for window with the target's, so the windows the target kept name a prefix of it
+    const int wsize  = job.it->groups[job.next - 1].key.n_window > 0 ? job.it->groups[job.next - 1].key.n_window : 1;
+    const int n_win  = covered / wsize;
+    const int n_ids  = (int) l2_list_ids_for(job.it->draft_groups, n_win);
+
+    if (n_ids <= 0) {
+        return false;
+    }
+
+    // the non-row half first and PARTIAL_ONLY, as the draft's stage in a whole install does: it empties the
+    // sequence before the spans fill it
+    llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+
+    if (!job.it->data.drft.empty()) {
+        const size_t size = job.it->data.drft.size();
+
+        if (llama_state_seq_set_data_ext(job.ctx_dft, reinterpret_cast<const uint8_t *>(job.it->data.drft.data()),
+                size, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
+            llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+            return false;
+        }
+    }
+
+    if (job.rows_dft == nullptr || !job.rows_dft->started()) {
+        llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+        return false;
+    }
+
+    int installed = 0;
+
+    while (installed < n_ids) {
+        size_t            i = 0;
+        cache_group_view  buf;
+        std::string       why;
+
+        // the stream was opened with the install, so its groups are read already; a group still on its way is
+        // waited for here because the cut is over and the rest of the prompt needs this one
+        if (!job.rows_dft->wait_ready(1000000)) {
+            break;
+        }
+        if (!job.rows_dft->next(i, buf, why) || (int) i != installed) {
+            break;
+        }
+        if (llama_state_seq_set_data_span(job.ctx_dft, buf.data(), buf.size(), job.seq_id) != buf.size()) {
+            break;
+        }
+
+        installed++;
+    }
+
+    if (installed < n_ids) {
+        // the mask matches the target's own rule: a draft that could not be built for the whole prefix is no
+        // draft at all, rather than one that is a window short
+        job.rows_dft->cancel();
+        llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+        SRV_WRN(" - L2: the draft's rows for the %d kept windows did not install (%d of %d) - the seat drafts "
+                "nothing until this sequence is prefilled again\n", n_win, installed, n_ids);
+        return false;
+    }
 
     return true;
 }
@@ -9029,14 +9111,23 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
             l2_prompt_trim_to(head, job.partial_tokens);
             prompt.assign(head);
 
-            if (job.ctx_dft != nullptr) {
+            if (job.ctx_dft != nullptr && !job.draft_prefix_ok) {
                 llama_memory_seq_rm(llama_get_memory(job.ctx_dft), job.seq_id, -1, -1);
             }
-            loaded_no_draft = true;
+            // [draft-state] a draft that could not be built for the kept prefix is dropped and this seat drafts
+            // nothing until the sequence is prefilled again - never a draft that is a window short of its target
+            loaded_no_draft = !job.draft_prefix_ok;
 
             loaded_spill_path = job.it->spill_path;
             loaded_groups.assign(job.it->groups.begin(), job.it->groups.begin() + (ptrdiff_t) job.next);
             loaded_draft_groups.clear();
+            if (job.draft_prefix_ok) {
+                const int    wsize = job.it->groups[job.next - 1].key.n_window > 0
+                                         ? job.it->groups[job.next - 1].key.n_window : 1;
+                const size_t n_ids = l2_list_ids_for(job.it->draft_groups, job.partial_tokens / wsize);
+
+                loaded_draft_groups.assign(job.it->draft_groups.begin(), job.it->draft_groups.begin() + (ptrdiff_t) n_ids);
+            }
             loaded_state = true;
 
             // a peer's rows are the peer's: a seat's write cursor names its own windows only

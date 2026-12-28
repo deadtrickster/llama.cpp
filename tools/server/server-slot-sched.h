@@ -1491,6 +1491,14 @@ struct server_prompt_cache {
     // the sequence back as a failed install always has
     bool install_partial_commit(l2_install_job & job);
 
+    // [restore-priced-exit] the draft's half of that prefix: the record's own draft rows for the windows the
+    // target kept, put into the draft context so the draft is exactly as deep as its seat. A seat whose draft is
+    // shorter than its target drafts nothing the target accepts (acceptance 0.000 for the life of the seat,
+    // c15f27e6c), and no decode of the target over the prefix happens after a cut to repair it. False when the
+    // record carries no draft rows for those windows, or one does not read: the seat then drafts nothing until
+    // it is prefilled again, which is the rule for a restored state without a draft
+    bool install_draft_prefix(l2_install_job & job, int covered);
+
     // the tokens a job's installed groups cover, from its own group list: 0 when they do not cover the record's
     // first positions or the state is one that cannot be split (a recurrent state at a depth below its tip)
     int install_covered_tokens(const l2_install_job & job) const;
