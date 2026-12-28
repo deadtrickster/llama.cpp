@@ -4695,7 +4695,7 @@ private:
             prompt_cache->restore_priced_exit = restore_priced_exit();
             prompt_cache->restore_price_cap_ms = params_base.pool_restore_wait_ms;
             prompt_cache->restore_price_us_per_token = [this]() {
-                return metrics.prompt.time > 0
+                return metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
                     ? metrics.prompt.time / (double) std::max<uint64_t>(1, metrics.prompt.count) : 0.0;
             };
             if (prompt_cache->install_slice_us > 0) {
@@ -9377,6 +9377,16 @@ private:
         return on;
     }
 
+    // [ladder] prompt tokens measured before the prefill rate prices a restore wait: below that the rate is a fresh
+    // box's shallow prefill and the bound it gives is far below a real prefill
+    static uint64_t restore_rate_min_tokens() {
+        static const uint64_t n = []() -> uint64_t {
+            const char * v = std::getenv("LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS");
+            return v != nullptr ? (uint64_t) std::max(0LL, std::atoll(v)) : 32768;
+        }();
+        return n;
+    }
+
     // [restore-priced-exit] passes of the loop a priced cell wait may go without its shortfall closing
     static uint64_t restore_stall_passes() {
         static const uint64_t n = []() -> uint64_t {
@@ -9530,7 +9540,10 @@ private:
                         *stall_passes = (size_t) (pass_now - *stall_pass0);
                     }
                     *stall_need = short_now;
-                    stalled     = (int64_t) *stall_passes >= stall_limit;
+                    // [ladder] a wait the pool cannot close is not a reason to prefill when the prefill has no room
+                    // either: every rung needs the same cells (lu2 22:00:50, all cells claimed by installs in flight,
+                    // the stall exit fired after 4.3 s of fast idle passes)
+                    stalled     = (int64_t) *stall_passes >= stall_limit && prefill_runs_now();
                 }
                 if (*wait_deadline_ms == 0) {
                     // [pool-restore-wait] the budget belongs to the CONVERSATION, not the task: a resend is a
@@ -9542,7 +9555,9 @@ private:
                                 n_tokens, read_now() / (1024.0 * 1024.0), read_src());
                         SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_NO_WAIT__\n");
                     } else {
-                        const double tps = metrics.prompt.time > 0
+                        // [ladder] a rate measured on a few hundred tokens of a fresh box is shallow-context speed, many
+                        // times the rate at depth: the bound it gave was seconds for a 185k-token prefill (lu2 22:00)
+                        const double tps = metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
                             ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                             : 0.0;
                         const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
@@ -10618,7 +10633,7 @@ private:
                     // priced once, when the wait was armed: a relaunch on a write or arena event looks nothing up
                     cap_ms = task.arena_wait_cap_ms;
                 } else if (restore_priced_exit()) {
-                    const double tps = metrics.prompt.time > 0
+                    const double tps = metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
                         ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                         : 0.0;
                     const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
