@@ -1070,8 +1070,9 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(ggml_cuda_graph_key key,
     static const int64_t map_stats = ggml_graph_cache_env("GGML_CUDA_GRAPH_MAP_STATS", 0);
     ggml_graph_cache_spares<decltype(cuda_graphs)> * spares = cuda_graph_spares.get();
     ggml_cuda_graph_spares & sp = *cuda_graph_spares;
-    // GGML_CUDA_GRAPH_SPARE_EXECS (default 16): captured executables of evicted entries kept for the next capture
-    static const size_t max_execs = (size_t) std::max<int64_t>(0, ggml_graph_cache_env("GGML_CUDA_GRAPH_SPARE_EXECS", 16));
+    // GGML_CUDA_GRAPH_SPARE_EXECS (default 0 = off): captured executables of evicted entries kept for the next
+    // capture. Off: a burst on lu2 with it on ended in a GPU memory fault in a copy kernel, cause not isolated
+    static const size_t max_execs = (size_t) std::max<int64_t>(0, ggml_graph_cache_env("GGML_CUDA_GRAPH_SPARE_EXECS", 0));
     sp.max_execs = max_execs;
     sp.make_events();
     const size_t n_execs0 = sp.execs.size();
