@@ -234,6 +234,8 @@ struct server_task_arrival {
     bool operator<=(const server_task_arrival & o) const { return !(o < *this); }
 };
 
+struct server_req_unit;
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -349,6 +351,8 @@ struct server_task {
 
     // [queue-pos] set for a streaming request: the loop marks restore progress and the seat here
     std::shared_ptr<server_task_watch> watch;
+    // [req-metrics] this task's unit in the request account, null for tasks not tied to an HTTP request
+    std::shared_ptr<server_req_unit> runit;
     std::string trace_key;
 
     // [shard] X-Cache-Owner: the base URL of the box the router says holds this conversation. A local miss lists

@@ -12,6 +12,7 @@
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-req-metrics.h"
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
@@ -644,6 +645,7 @@ static std::string server_stall_metrics(server_queue & queue_tasks) {
         "# TYPE llamacpp:media_chunk_copy_bytes_total counter\n"
         "llamacpp:media_chunk_copy_bytes_total %llu\n",
         (unsigned long long) n_copies, (unsigned long long) b_copies);
+    server_req_metrics_render(out);
     return out;
 }
 static thread_local int g_actx_task   = -1;
@@ -1054,6 +1056,9 @@ struct server_sequence {
 
     // forget the task (cancelled or aborted): what is left is a finished conversation
     void drop_mid_flight() {
+        if (task) {
+            server_req_task_released(*task);
+        }
         task.reset();
         smpl.reset();
         generated = {};
@@ -2153,6 +2158,9 @@ struct server_slot {
             // release() counts them once.
             state = SLOT_STATE_IDLE;
             t_last_used = ggml_time_us();
+            if (s.task) {
+                server_req_task_suspended(*s.task);
+            }
             reset();
             if (notify) {
                 callback_on_release(id);
@@ -2268,6 +2276,7 @@ struct server_slot {
                 prompt.checkpoints.clear();
                 s.recompute.clear();
                 state = SLOT_STATE_PREEMPTED;
+                server_req_task_processing(*task);
 
                 SLT_INF(*this, "resumed at %d generated tokens after %" PRId64 " ms dropped: recomputing %zu tokens "
                         "(sequence %d)\n", s.n_decoded_at_suspend, ggml_time_ms() - s.t_suspended_ms,
@@ -2282,6 +2291,7 @@ struct server_slot {
             state = SLOT_STATE_STARTED;
             s.in_prefill = false;
             prefill_resumed = true;
+            server_req_task_processing(*task);
 
             if (undo) {
                 return;
@@ -2292,6 +2302,7 @@ struct server_slot {
         }
 
         state = SLOT_STATE_GENERATING;
+        server_req_task_processing(*task);
 
         if (undo) {
             return;
@@ -2310,6 +2321,7 @@ struct server_slot {
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
+            server_req_task_released(*task);
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it - nor of a request that asked for no caching:
@@ -5037,6 +5049,9 @@ private:
 
     // drop a record: unseat it, remove its cells (unless the context is already gone), forget it
     void seq_erase(server_sequence & s, bool rm_cells = true) {
+        if (s.task) {
+            server_req_task_released(*s.task);
+        }
         if (s.slot != nullptr) {
             auto & slot = *s.slot;
             GGML_ASSERT(!slot.is_processing());
@@ -10130,6 +10145,7 @@ private:
         // answers for a read on the mover thread. prompt_load's post-processing then runs on the result exactly as
         // it would on a restore that completed in one go, so the seat ends in one state either way
         if (resuming) {
+            server_req_task_restoring(task);
             bool not_ready = false;
 
             if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), /*cells_avail*/ 0,
@@ -10176,6 +10192,7 @@ private:
         }
 
         if (do_save || do_load) {
+            server_req_task_restoring(task);
             SRV_TRC("%s", "updating prompt cache\n");
 
             const int64_t t_start = ggml_time_us();
@@ -10733,6 +10750,7 @@ private:
         if (slot.task->watch) {
             slot.task->watch->phase.store(SERVER_TASK_PHASE_SEATED, std::memory_order_release);
         }
+        server_req_task_processing(*slot.task);
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
@@ -10948,6 +10966,10 @@ private:
     }
 
     void send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
+        server_req_task_released(task);
+        for (const auto & child : task.child_tasks) {
+            server_req_task_released(child);
+        }
         send_error(task.id, error, type);
     }
 
@@ -11442,7 +11464,7 @@ private:
         SRV_TRC("launching slots for parent task id_task = %d with %zu child tasks\n", id_parent, parent_task.child_tasks.size());
 
         // to be called in case of failure to release all launched slots
-        auto release_slots = [this, id_parent]() {
+        auto release_slots = [this, id_parent, &parent_task]() {
             for (auto & slot : slots) {
                 if (slot.is_processing() && (
                         slot.task->id == id_parent ||
@@ -11451,6 +11473,10 @@ private:
                     slot.release();
                 }
             }
+            for (server_task & child : parent_task.child_tasks) {
+                server_req_task_released(child);
+            }
+            server_req_task_released(parent_task);
         };
 
         // launch all child tasks first
@@ -12425,7 +12451,7 @@ private:
                     auto res = std::make_unique<server_task_result_metrics>();
                     res->id                  = task.id;
                     res->n_processing_slots  = n_processing_slots;
-                    res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+                    res->n_tasks_deferred    = (int) server_req_metrics_count(SERVER_REQ_DEFERRED);
                     // [l2-wear] the cache's counters are atomics it owns, so they are copied in where the figures
                     // are read rather than kept up to date in every loop iteration
                     metrics.l2_wear          = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
@@ -14242,7 +14268,7 @@ private:
         metrics.l2_wear   = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
         rt_refresh(false);
         live_metrics      = metrics;
-        live_n_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
+        live_n_deferred   = (int) server_req_metrics_count(SERVER_REQ_DEFERRED);
         live_n_processing = 0;
         live_n_idle_slots = 0;
 
