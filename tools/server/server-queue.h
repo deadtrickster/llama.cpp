@@ -328,6 +328,19 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    // [seats] deferred tasks an idle seat would serve now. A task waiting for its own read or install, for bytes to
+    // move, or for pool cells cannot take a seat this pass
+    size_t n_deferred_seat_takers() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        size_t n = 0;
+        for (const auto & t : queue_tasks_deferred) {
+            if (t.fetch_key == 0 && !t.io_wait && t.restore_wait_deadline_ms == 0) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     // [queue-pos] a request's 1-based place among the tasks waiting for a seat, in arrival order, and how many wait.
     // Waiting: deferred, or back in the main queue for a retry, and holding no seat (a sliced restore holds one).
     // `pos` is 0 when none of `ids` waits. A walk of the lists under the lock, nothing allocated

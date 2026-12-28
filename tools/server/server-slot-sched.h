@@ -1597,8 +1597,9 @@ struct server_prompt_cache {
     // counting). The server subtracts it from its one answer to "how many cells are free", so between two
     // slices the other seats see the pool as if the install's cells were already taken and go through the
     // pressure ladder - suspend, evict, wait - instead of filling them. Jobs at an end (done, failed) hold
-    // nothing: their span is committed or rolled back, and the job leaves the list at its claim
-    size_t install_reserved_cells() const;
+    // nothing: their span is committed or rolled back, and the job leaves the list at its claim. `tgt` and `dft`
+    // get each side's own remainder, for a caller that prices the two memories apart
+    size_t install_reserved_cells(size_t * tgt = nullptr, size_t * dft = nullptr) const;
 
     // an install whose seat went away: undo what was written into it and forget the job, so the task that was
     // waiting for it prefills from the top instead of going on filling a sequence that is no longer its own
