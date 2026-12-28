@@ -9887,12 +9887,24 @@ private:
             consider(s.prompt);
         }
         if (prompt_cache) {
-            for (const auto & st : prompt_cache->states) {
-                consider(st.prompt);
-            }
-            if (!best && prompt_cache->refresh_peers()) {
+            // [session-release] an entry of a released session still being written goes when the write lands: its
+            // record is already released
+            const auto released = [&](const server_prompt_cache_state & st) {
+                for (const auto & r : prompt_cache->releasing) {
+                    if (std::find(st.sessions.begin(), st.sessions.end(), r.first) != st.sessions.end()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1 && (best || !prompt_cache->refresh_peers())) {
+                    break;
+                }
                 for (const auto & st : prompt_cache->states) {
-                    consider(st.prompt);
+                    if (!released(st)) {
+                        consider(st.prompt);
+                    }
                 }
             }
         }
