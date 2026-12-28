@@ -2596,9 +2596,11 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
 
     // reduce large partials in bf16 to halve the wire bytes; small (decode-sized) ones
     // stay f32 since the extra casts and sync cost more than the bytes saved
+    // the own partial is rounded the same way as the peer's, so both ranks add the two
+    // identical rounded partials: the result is bit-identical on every rank
     const bool   wire_bf16  = t_dst->type == GGML_TYPE_F32 && ne >= 32768;
     const size_t wire_bytes = wire_bf16 ? (size_t) ne*2 : nbytes;
-    const size_t need       = wire_bf16 ? 2*nbytes : nbytes;
+    const size_t need       = wire_bf16 ? 3*nbytes : nbytes;
     if (state.scratch_size < need) {
         state.scratch.reset(ggml_backend_alloc_buffer(backend, need));
         state.scratch_size = need;
@@ -2637,10 +2639,12 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
 
     ggml_tensor * t_wire_send = nullptr;
     ggml_tensor * t_wire_recv = nullptr;
+    ggml_tensor * t_own       = nullptr;
     if (wire_bf16) {
         t_wire_send = new_scratch_tensor(GGML_TYPE_BF16, 0);
         t_wire_recv = new_scratch_tensor(GGML_TYPE_BF16, ne*2);
-        compute_nodes(new_cpy_node(t_dst, t_wire_send), nullptr);
+        t_own       = new_scratch_tensor(t_dst->type, ne*4);
+        compute_nodes(new_cpy_node(t_dst, t_wire_send), new_cpy_node(t_wire_send, t_own));
         ggml_backend_synchronize(backend);
         ggml_backend_tensor_get(t_wire_send, state.send_buf.data(), 0, wire_bytes);
     } else {
@@ -2660,7 +2664,7 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
         }
     }
 
-    ggml_tensor * t_peer = new_scratch_tensor(t_dst->type, wire_bf16 ? (size_t) ne*4 : 0);
+    ggml_tensor * t_peer = new_scratch_tensor(t_dst->type, wire_bf16 ? 2*nbytes : 0);
     ggml_tensor * t_cast = nullptr;
     if (wire_bf16) {
         ggml_backend_tensor_set(t_wire_recv, state.recv_buf.data(), 0, wire_bytes);
@@ -2669,10 +2673,15 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
         ggml_backend_tensor_set(t_peer, state.recv_buf.data(), 0, wire_bytes);
     }
 
+    // the rank-0 partial is added first on both ranks, so even a NaN payload matches
+    ggml_tensor * t_self  = wire_bf16 ? t_own : t_dst;
+    ggml_tensor * t_left  = wire_bf16 && state.rank != 0 ? t_peer : t_self;
+    ggml_tensor * t_right = wire_bf16 && state.rank != 0 ? t_self : t_peer;
+
     ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
     t_red->op     = GGML_OP_ADD;
-    t_red->src[0] = t_dst;
-    t_red->src[1] = t_peer;
+    t_red->src[0] = t_left;
+    t_red->src[1] = t_right;
     t_red->buffer = t_dst->buffer;
     t_red->data   = t_dst->data;
     t_red->flags |= GGML_TENSOR_FLAG_COMPUTE;
