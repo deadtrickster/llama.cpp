@@ -93,6 +93,46 @@ bool llama_io_type_widenable(const ggml_tensor * tensor, ggml_type type) {
     return tensor->type == GGML_TYPE_F32 && (type == GGML_TYPE_BF16 || type == GGML_TYPE_F8_E4M3);
 }
 
+size_t llama_io_row_stored(const ggml_tensor * tensor, ggml_type type) {
+    if (type == tensor->type) {
+        return tensor->nb[1];
+    }
+
+    if (tensor->type != GGML_TYPE_F32) {
+        throw std::runtime_error("only f32 rows can be stored narrowed");
+    }
+
+    if (type == GGML_TYPE_BF16) {
+        return ggml_type_size(type); // one element
+    }
+
+    if (type == GGML_TYPE_F8_E4M3) {
+        return llama_io_f8_row_stored(llama_io_f8_row_src(tensor));
+    }
+
+    throw std::runtime_error("a state's rows can only be stored as bf16 or f8_e4m3");
+}
+
+size_t llama_io_row_loaded(const ggml_tensor * tensor, ggml_type type) {
+    if (type == tensor->type) {
+        return tensor->nb[1];
+    }
+
+    if (tensor->type != GGML_TYPE_F32) {
+        throw std::runtime_error("only f32 rows can be restored narrowed");
+    }
+
+    if (type == GGML_TYPE_BF16) {
+        return sizeof(float); // one element
+    }
+
+    if (type == GGML_TYPE_F8_E4M3) {
+        return llama_io_f8_row_src(tensor);
+    }
+
+    throw std::runtime_error("a state's rows can only be restored as bf16 or f8_e4m3");
+}
+
 void llama_io_narrow(const ggml_tensor * tensor, ggml_type type, const void * src, size_t size, void * dst) {
     if (!llama_io_type_widenable(tensor, type) || type == tensor->type) {
         GGML_ABORT("%s: an f32 state row cannot be stored as %s", __func__, ggml_type_name(type));

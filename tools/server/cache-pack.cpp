@@ -1950,6 +1950,79 @@ bool cache_pack_store::locate(const std::vector<cache_group_id> & ids, std::vect
     return true;
 }
 
+bool cache_pack_store::piece_reader::open(const cache_pack_store & store, const cache_group_id & id, std::string & err) {
+    close();
+
+    const cache_group_id key = store.own(id);
+
+    if (key.hash_hi == 0 && key.hash_lo == 0) {
+        err = "a window that held no rows names no group to read";
+        return false;
+    }
+
+    located_group l;
+    int           base = 0;
+    bool          found = false;
+
+    // [shard] the same preference locate() takes: a group this box already holds is read from its own disk
+    if (store.prefer_ != nullptr && store.prefer_->locate_one(key, l)) {
+        base  = (int) store.dirs_.size();
+        found = true;
+    } else if (store.locate_one(key, l)) {
+        found = true;
+    }
+
+    if (!found) {
+        err = "no group for " + key.key.to_string();
+        return false;
+    }
+
+    path_   = l.path;
+    dir_    = base + l.dir;
+    offset_ = l.offset;
+    size_   = l.size;
+    done_   = 0;
+
+    remote_ = cache_vfs_remote(path_);
+    fd_     = remote_ ? -1 : l2_open_pack(path_, direct_);
+
+    if (fd_ < 0 && !remote_) {
+        err = "cannot open " + path_;
+        return false;
+    }
+
+    return true;
+}
+
+size_t cache_pack_store::piece_reader::read(uint8_t * dst, size_t cap, size_t n, std::string & err) {
+    if (done_ >= size_) {
+        return 0;
+    }
+
+    const size_t want = std::min(n, size_ - done_);
+
+    if (want == 0) {
+        return 0;
+    }
+
+    if (!l2_read_group_into(fd_, direct_, path_, offset_ + done_, want, l2_group_dst{ dst, cap }, err)) {
+        return 0;
+    }
+
+    done_ += want;
+
+    return want;
+}
+
+void cache_pack_store::piece_reader::close() {
+    if (fd_ >= 0) {
+        l2_close_pack(fd_);
+        fd_ = -1;
+    }
+
+    done_ = size_;
+}
+
 size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std::vector<cache_group_bytes> & out,
                                    std::string & err) {
     out.clear();

@@ -346,6 +346,37 @@ public:
     bool locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out, std::string & err) const;
     bool locate_one(const cache_group_id & id, located_group & out) const;
 
+    // [l2-reserve] one group read in pieces through memory the caller owns, for a group larger than the caller's
+    // buffer: the bytes come out in order, and the caller hashes them as they come if it needs the verify the
+    // stream makes before handing a whole group over. Resolved the way locate() does, including a local copy a
+    // peer's store prefers
+    struct piece_reader {
+        piece_reader() = default;
+        ~piece_reader() { close(); }
+
+        piece_reader(const piece_reader &) = delete;
+        piece_reader & operator=(const piece_reader &) = delete;
+
+        bool open(const cache_pack_store & store, const cache_group_id & id, std::string & err);
+        // the next bytes of the group into `dst`, which holds `cap` bytes: at most `n` of them. 0 at the end, or
+        // on failure with `err` set
+        size_t read(uint8_t * dst, size_t cap, size_t n, std::string & err);
+
+        size_t size() const { return size_; }
+        int    dir()  const { return dir_; }
+        void   close();
+
+    private:
+        int         fd_     = -1;
+        bool        direct_ = false;
+        bool        remote_ = false;
+        std::string path_;
+        int         dir_    = -1;
+        uint64_t    offset_ = 0;
+        size_t      size_   = 0;
+        size_t      done_   = 0;
+    };
+
     // [shard] a store this one's reads try first: a peer's store over the network prefers this box's own packs,
     // so the part of a conversation this box already holds (a shared preamble) is not fetched. Set before use
     void set_prefer(const cache_pack_store * other) { prefer_ = other; }

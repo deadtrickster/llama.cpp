@@ -5479,6 +5479,111 @@ private:
     std::vector<uint8_t>   widened;
 };
 
+// a span whose bytes are not held whole: `pull` fills the caller's buffer a piece at a time as the deserializer
+// consumes it, so the memory the read needs is the one buffer whatever the span's size
+class llama_io_read_pull : public llama_io_read_i {
+public:
+    llama_io_read_pull(uint8_t * buf, size_t cap, llama_state_span_pull_fn pull, void * ud, size_t total)
+        : buf_(buf), cap_(cap), pull_(pull), ud_(ud), total_(total) {}
+
+    void read(void * dst, size_t size) override {
+        uint8_t * out = static_cast<uint8_t *>(dst);
+
+        while (size > 0) {
+            fill();
+
+            const size_t n = std::min(left_, size);
+
+            std::memcpy(out, ptr_, n);
+
+            ptr_   += n;
+            left_  -= n;
+            out    += n;
+            size   -= n;
+            size_read_ += n;
+        }
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        while (size > 0) {
+            fill();
+
+            const size_t n = std::min(left_, size);
+
+            ggml_backend_tensor_set(tensor, ptr_, offset, n);
+
+            ptr_   += n;
+            left_  -= n;
+            offset += n;
+            size   -= n;
+            size_read_ += n;
+        }
+    }
+
+    // a narrowed row widens on its own, so it goes a row at a time through the same buffer: the scratch is a row,
+    // a model constant, and never the span's size
+    void read_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
+        if (type == tensor->type) {
+            read_tensor(tensor, offset, size);
+            return;
+        }
+
+        const size_t row_st = llama_io_row_stored(tensor, type);
+        const size_t row_ld = llama_io_row_loaded(tensor, type);
+
+        if (size % row_st != 0) {
+            throw std::runtime_error("a narrowed state is not a whole number of rows");
+        }
+
+        std::vector<uint8_t> st(row_st);
+        std::vector<uint8_t> ld(row_ld);
+
+        while (size > 0) {
+            read(st.data(), row_st);
+            llama_io_widen(tensor, type, st.data(), row_st, ld.data());
+            ggml_backend_tensor_set(tensor, ld.data(), offset, row_ld);
+
+            offset += row_ld;
+            size   -= row_st;
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_read_;
+    }
+
+private:
+    // no byte of the buffer is left: ask the caller for the next piece
+    void fill() {
+        if (left_ > 0) {
+            return;
+        }
+
+        if (size_read_ >= total_) {
+            throw std::runtime_error("unexpectedly reached end of the span");
+        }
+
+        const size_t want = std::min(cap_, total_ - size_read_);
+        const size_t got  = pull_(ud_, buf_, want);
+
+        if (got != want) {
+            throw std::runtime_error("the span's source ended early");
+        }
+
+        ptr_  = buf_;
+        left_ = want;
+    }
+
+    uint8_t *                 buf_;
+    size_t                    cap_;
+    llama_state_span_pull_fn  pull_;
+    void *                    ud_;
+    size_t                    total_;
+    const uint8_t *           ptr_  = nullptr;
+    size_t                    left_ = 0;
+    size_t                    size_read_ = 0;
+};
+
 class llama_io_write_file : public llama_io_write_i {
 public:
     llama_io_write_file(llama_file * f) : file(f) {}
@@ -6057,6 +6162,10 @@ size_t llama_context::state_seq_set_data_span(llama_seq_id seq_id, const uint8_t
 
     llama_io_read_host io(src, size);
 
+    return state_seq_set_data_span_io(seq_id, io);
+}
+
+size_t llama_context::state_seq_set_data_span_io(llama_seq_id seq_id, llama_io_read_i & io) {
     try {
         memory->state_read_span(io, seq_id);
 
@@ -7455,6 +7564,19 @@ size_t llama_state_seq_set_data_span(llama_context * ctx, const uint8_t * src, s
     ctx->synchronize();
 
     return ctx->state_seq_set_data_span(seq_id, src, size);
+}
+
+size_t llama_state_seq_set_data_span_pull(llama_context * ctx, uint8_t * buf, size_t buf_cap,
+                                          llama_state_span_pull_fn pull, void * ud, size_t size, llama_seq_id seq_id) {
+    if (ctx == nullptr || buf == nullptr || buf_cap == 0 || pull == nullptr) {
+        return 0;
+    }
+
+    ctx->synchronize();
+
+    llama_io_read_pull io(buf, buf_cap, pull, ud, size);
+
+    return ctx->state_seq_set_data_span_io(seq_id, io);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

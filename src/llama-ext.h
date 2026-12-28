@@ -297,6 +297,14 @@ LLAMA_API bool llama_state_seq_get_spans_rows(struct llama_context * ctx, llama_
 // returns the bytes consumed, 0 on error; on error only this span's rows are rolled back, the conversation stays
 LLAMA_API size_t llama_state_seq_set_data_span(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
 
+// the same, for a span whose bytes are not held whole: the reader pulls them from the caller in pieces through `buf`
+// (`pull` fills exactly `n` bytes at `dst` from `ud` and returns n; a short fill ends the read as an error), so a
+// span of any size is installed through one buffer of `buf_cap` bytes and nothing else. `size` is the bytes the span
+// holds. Returns the bytes consumed, 0 on error
+typedef size_t (*llama_state_span_pull_fn)(void * ud, uint8_t * dst, size_t n);
+LLAMA_API size_t llama_state_seq_set_data_span_pull(struct llama_context * ctx, uint8_t * buf, size_t buf_cap,
+                                                    llama_state_span_pull_fn pull, void * ud, size_t size, llama_seq_id seq_id);
+
 // [wear] a whole-state blob of one sequence (llama_state_seq_get_data_ext, no flags) indexed so it can be split the
 // way the live sequence would have been: the same span bytes for a window, and the same PARTIAL_ONLY state. nullptr
 // when the model cannot be split (see the span functions above). The blob must outlive the index, which reads no

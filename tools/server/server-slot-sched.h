@@ -1382,7 +1382,7 @@ struct server_prompt_cache {
     std::unique_ptr<cache_buf_pool> reserve_pool;
     bool                            reserve_busy = false;
     std::atomic<uint64_t>           reserve_uses{0};
-    std::atomic<uint64_t>           n_reserve_oversize{0}; // blocking installs rolled back: a group past the reserve
+    std::atomic<uint64_t>           n_reserve_oversize{0}; // blocking installs with a group past the reserve (read in pieces)
     size_t                          reserve_slot = 0;
 
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
@@ -1391,6 +1391,13 @@ struct server_prompt_cache {
     // `pre` is a read already in flight: drained here, each group installed as its read finished
     bool install_groups(std::list<server_prompt_cache_state>::iterator it, llama_context * ctx, llama_context * ctx_dft,
             llama_seq_id seq_id, cache_pack_store::stream * pre = nullptr);
+
+    // [l2-reserve] one group installed through the reserve buffer in pieces: its bytes are read from the pack a
+    // buffer's worth at a time and pulled by the span reader as it consumes them, so a group larger than the
+    // reserve installs instead of rolling the blocking install back. One buffer, whatever the group's size.
+    // Adds to `install_us` and `bytes`; `dir` gets the device it was read from
+    bool install_group_pieces(cache_pack_store * rows, const cache_group_id & id, llama_context * ctx,
+            llama_seq_id seq_id, std::string & why, int64_t & install_us, size_t & bytes, int & dir);
 
     //
     // [restore-slice] a grouped install that runs across loop passes.

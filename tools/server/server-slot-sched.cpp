@@ -4511,8 +4511,8 @@ bool server_prompt_cache::open_packs(std::string & err) {
 
     SRV_INF(" - L2: %s\n", packs->summary().c_str());
 
-    // [l2-reserve] the buffer the blocking installs read through, one group at a time, made now and never grown.
-    // Its size is one whole row group of the grouped format, so a larger group is the only thing it refuses
+    // [l2-reserve] the buffer the blocking installs read through, made now and never grown. A group that fits it is
+    // read whole into it; a larger group is read through it in pieces (install_group_pieces) and never held whole
     {
         size_t mib = 8;
         if (const char * env = std::getenv("LLAMA_SERVER_L2_RESERVE_MIB")) {
@@ -7631,6 +7631,9 @@ struct server_prompt_cache::l2_install_job {
     std::unique_ptr<cache_pack_store::stream>     rows_dft;
     bool                                          streamed = false;
     bool                                          reserve  = false; // [l2-reserve] reads through the reserve ring
+    bool                                          piecewise = false; // [l2-reserve] a group past the reserve: read in pieces
+    bool                                          draft_pieces = false; // the draft's groups likewise
+    std::vector<int>                              row_devs, devs_dft; // the devices its groups came off
 
     l2_install_stage stage = L2_INSTALL_PARTIAL;
     size_t next             = 0;   // the next group of it->groups to install
@@ -7662,6 +7665,95 @@ struct server_prompt_cache::l2_install_job {
 
     std::shared_ptr<server_task_watch> watch;   // [queue-pos] the stream waiting on this install
 };
+
+// one device a group was read from, counted once for the phase line
+static void l2_add_dev(std::vector<int> & devs, int dir) {
+    if (dir >= 0 && std::find(devs.begin(), devs.end(), dir) == devs.end()) {
+        devs.push_back(dir);
+    }
+}
+
+// [l2-reserve] one group installed through the reserve buffer in pieces: its bytes are read from the pack a
+// buffer's worth at a time and pulled by the span reader as it consumes them, so a group larger than the reserve
+// installs instead of rolling the blocking install back. Bounded by the one reserve buffer, whatever the size of
+// the group; the hash is computed as the bytes come and a mismatch is a rollback like any other failed group
+bool server_prompt_cache::install_group_pieces(cache_pack_store * rows, const cache_group_id & id, llama_context * ctx,
+        llama_seq_id seq_id, std::string & why, int64_t & install_us, size_t & bytes, int & dir) {
+    if (rows == nullptr || reserve_pool == nullptr || ctx == nullptr) {
+        why = "no reserve buffer to install a group through";
+        return false;
+    }
+
+    cache_buf_pool &  pool = *reserve_pool;
+    cache_group_bytes buf;
+
+    if (!buf.reserve(pool.max_idle_bytes(), &pool)) {
+        why = "the reserve has no buffer to install a group through";
+        return false;
+    }
+
+    cache_pack_store::piece_reader rd;
+
+    if (!rd.open(*rows, id, why)) {
+        return false;
+    }
+
+    XXH3_state_t * st = XXH3_createState();
+
+    if (st == nullptr) {
+        why = "cannot make a hash state for a group";
+        return false;
+    }
+
+    XXH3_128bits_reset(st);
+
+    struct pull_ctx {
+        cache_pack_store::piece_reader * rd;
+        XXH3_state_t *                   st;
+        size_t                           cap;
+        std::string *                    err;
+    } pc { &rd, st, buf.capacity(), &why };
+
+    const int64_t t_inst = ggml_time_us();
+    const size_t  n_inst = llama_state_seq_set_data_span_pull(ctx, buf.data(), buf.capacity(),
+            [](void * ud, uint8_t * dst, size_t n) -> size_t {
+                auto * c = static_cast<pull_ctx *>(ud);
+
+                const size_t got = c->rd->read(dst, c->cap, n, *c->err);
+
+                if (got != n) {
+                    return 0;
+                }
+
+                XXH3_128bits_update(c->st, dst, n);
+
+                return n;
+            }, &pc, rd.size(), seq_id);
+
+    const XXH128_hash_t h = XXH3_128bits_digest(st);
+
+    XXH3_freeState(st);
+
+    install_us += ggml_time_us() - t_inst;
+    dir = rd.dir();
+
+    if (n_inst != rd.size()) {
+        if (why.empty()) {
+            why = "a group of rows did not install";
+        }
+        return false;
+    }
+
+    if (h.low64 != id.hash_lo || h.high64 != id.hash_hi) {
+        why = "group " + id.key.to_string()
+            + " does not hash to what the journal says - it is not this conversation's rows";
+        return false;
+    }
+
+    bytes += rd.size();
+
+    return true;
+}
 
 // one step of a grouped install: install until the deadline and return with the job open, or run to the end when
 // there is no deadline - which is what install_groups() always did, from this same machine. True once the job has
@@ -7772,6 +7864,40 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             if (const int64_t delay = l2_install_test_delay_us()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(delay));
             }
+        } else if (job.piecewise) {
+            // [l2-reserve] a group larger than the reserve cannot be held whole in the one buffer: each group is
+            // read through it in pieces and installed as the span reader consumes them
+            while (job.next < job.it->groups.size()) {
+                const cache_group_id & g = job.it->groups[job.next];
+
+                if (g.hash_hi != 0 || g.hash_lo != 0) {
+                    std::string why;
+                    int         dir = -1;
+
+                    if (!install_group_pieces(job.store, g, job.ctx, job.seq_id, why, job.install_us, job.bytes, dir)) {
+                        rollback(why.c_str());
+
+                        return true;
+                    }
+
+                    job.n_fetched++;
+                    l2_add_dev(job.row_devs, dir);
+
+                    if (const int64_t delay = l2_install_test_delay_us()) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                    }
+                }
+
+                job.next++;
+
+                if (out_of_budget()) {
+                    return false;
+                }
+            }
+
+            job.n_dev = job.row_devs.size();
+            job.stage = L2_INSTALL_TAIL;
+            break;
         } else {
             // every group of the record in one call, for a caller that started no stream: the store looks up where each
             // lives and reads each pack file on several threads at once, directly into these buffers
@@ -7895,13 +8021,15 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             // it has none
             // [l2-ring] an install that came without one starts it here, not a read of every draft group at once
             if (job.draft_ok && job.next_dft == 0 && !job.bufs_dft_read && job.rows_dft == nullptr &&
-                    !job.it->draft_groups.empty()) {
+                    !job.draft_pieces && !job.it->draft_groups.empty()) {
                 auto s = std::make_unique<cache_pack_store::stream>();
                 begin_group_read(*job.it, job.it->draft_groups, *s, job.reserve);
                 if (s->started()) {
                     job.rows_dft = std::move(s);
                 } else if (s->too_big()) {
-                    draft_rollback("a group of draft rows is larger than the reserve");
+                    // [l2-reserve] the draft's group is larger than the reserve as well: read it through the
+                    // reserve buffer in pieces, as the target's groups are
+                    job.draft_pieces = true;
                 }
             }
             while (job.draft_ok && job.next_dft < job.it->draft_groups.size()) {
@@ -7939,6 +8067,31 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     if (const int64_t delay = l2_install_test_delay_us()) {
                         std::this_thread::sleep_for(std::chrono::microseconds(delay));
                     }
+                } else if (job.draft_pieces) {
+                    // [l2-reserve] the draft's groups go through the reserve buffer in pieces too
+                    const cache_group_id & g = job.it->draft_groups[job.next_dft];
+
+                    if (g.hash_hi != 0 || g.hash_lo != 0) {
+                        std::string why;
+                        int         dir = -1;
+                        int64_t     dft_us = 0;
+
+                        if (!install_group_pieces(job.store, g, job.ctx_dft, job.seq_id, why, dft_us,
+                                job.bytes_draft, dir)) {
+                            draft_rollback(why.c_str());
+                            break;
+                        }
+
+                        job.n_draft_fetched++;
+                        l2_add_dev(job.devs_dft, dir);
+
+                        if (const int64_t delay = l2_install_test_delay_us()) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                        }
+                    }
+
+                    job.next_dft++;
+                    job.n_dev_draft = job.devs_dft.size();
                 } else {
                     if (!job.bufs_dft_read) {
                         std::string err_dft;
@@ -8224,6 +8377,7 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
     reserve_uses.fetch_add(1, std::memory_order_relaxed);
 
     std::unique_ptr<cache_pack_store::stream> pre_own;
+    bool piecewise = false;
     if (!it->groups.empty()) {
         if (pre != nullptr && pre->started()) {
             pre->cancel();
@@ -8232,22 +8386,17 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         pre_own = std::make_unique<cache_pack_store::stream>();
         begin_group_read(*it, it->groups, *pre_own, /*reserve =*/ true);
         if (pre_own->too_big()) {
-            // TODO(l2-group-rows): groups written before rows were capped per group can be larger than the
-            // reserve; the blocking path rolls them back and the prompt is processed in full. Record: hands-off
-            // fleet/windows/2026-12-24/results-darwin-leti-gate.md, section "Second owner: L2 restore read buffers"
-            SRV_WRN(" - L2: cannot restore %d tokens on the blocking path: a row group of %zu MiB is larger than "
-                    "the %zu MiB reserve - the prompt will be processed in full\n",
-                    (int) it->prompt.n_tokens(), pre_own->max_group_bytes() >> 20,
-                    reserve_pool->max_idle_bytes() >> 20);
-            pre_own->cancel();
+            // [l2-reserve] a group written before rows were capped per group can be larger than the one reserve
+            // buffer: the blocking install reads it through that buffer in pieces instead of rolling the
+            // conversation back to a full prefill. One buffer, whatever the size of the group
+            SRV_INF(" - L2: a row group of %zu MiB is larger than the %zu MiB reserve: the blocking install reads "
+                    "it in pieces through the reserve\n",
+                    pre_own->max_group_bytes() >> 20, reserve_pool->max_idle_bytes() >> 20);
+            pre_own.reset();
+            piecewise = true;
             n_reserve_oversize.fetch_add(1, std::memory_order_relaxed);
-            llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
-            if (ctx_dft != nullptr) {
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-            }
-            return false;
         }
-        if (pre_own->started()) {
+        if (pre_own != nullptr && pre_own->started()) {
             pre = pre_own.get();
         }
     }
@@ -8266,6 +8415,8 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         job.rows       = pre;
         job.streamed   = pre != nullptr && pre->started();
         job.reserve    = true;
+        job.piecewise  = piecewise;
+        job.draft_pieces = piecewise;
         job.t_begin_us = ggml_time_us();
 
         install_step(job, nullptr);
@@ -8378,6 +8529,36 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         }
 
         n_dev = pre->n_devices();
+    } else if (piecewise) {
+        // [l2-reserve] a group larger than the reserve: each group is read through the one reserve buffer in
+        // pieces and installed as the span reader consumes them
+        std::vector<int> devs;
+
+        for (size_t i = 0; i < state.groups.size(); ++i) {
+            const cache_group_id & g = state.groups[i];
+
+            if (g.hash_hi == 0 && g.hash_lo == 0) {
+                continue;
+            }
+
+            std::string why;
+            int         dir = -1;
+
+            if (!install_group_pieces(rows, g, ctx, seq_id, why, install_us, bytes, dir)) {
+                rollback(why.c_str());
+
+                return false;
+            }
+
+            n_fetched++;
+            l2_add_dev(devs, dir);
+
+            if (const int64_t delay = l2_install_test_delay_us()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay));
+            }
+        }
+
+        n_dev = devs.size();
     } else {
         // every group of the record in one call, for a caller that started no stream: the store looks up where each
         // lives and reads each pack file on several threads at once, directly into these buffers
@@ -8469,32 +8650,61 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
             } else {
                 bool ok = true;
 
-                std::vector<cache_group_bytes> bufs_dft;
-                std::string                    err_dft;
+                if (piecewise) {
+                    // [l2-reserve] the target's groups needed the reserve in pieces, so the draft's go the same way:
+                    // nothing is read whole, and the shared pool is not touched
+                    std::vector<int> devs;
 
-                n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
+                    for (size_t i = 0; ok && i < state.draft_groups.size(); ++i) {
+                        const cache_group_id & g = state.draft_groups[i];
 
-                if (!err_dft.empty()) {
-                    draft_rollback(err_dft.c_str());
-                    ok = false;
-                }
+                        if (g.hash_hi == 0 && g.hash_lo == 0) {
+                            continue;
+                        }
 
-                for (size_t i = 0; ok && i < bufs_dft.size(); ++i) {
-                    if (bufs_dft[i].empty()) {
-                        continue;
+                        std::string why;
+                        int         dir = -1;
+                        int64_t     dft_us = 0;
+
+                        if (!install_group_pieces(rows, g, ctx_dft, seq_id, why, dft_us, bytes_draft, dir)) {
+                            draft_rollback(why.c_str());
+                            ok = false;
+                            break;
+                        }
+
+                        n_draft_fetched++;
+                        l2_add_dev(devs, dir);
                     }
 
-                    if (llama_state_seq_set_data_span(ctx_dft, bufs_dft[i].data(), bufs_dft[i].size(), seq_id)
-                            != bufs_dft[i].size()) {
-                        draft_rollback("a group of draft rows did not install");
+                    n_dev_draft = devs.size();
+                } else {
+                    std::vector<cache_group_bytes> bufs_dft;
+                    std::string                    err_dft;
+
+                    n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
+
+                    if (!err_dft.empty()) {
+                        draft_rollback(err_dft.c_str());
                         ok = false;
-                        break;
                     }
 
-                    n_draft_fetched++;
-                    bytes_draft += bufs_dft[i].size();
+                    for (size_t i = 0; ok && i < bufs_dft.size(); ++i) {
+                        if (bufs_dft[i].empty()) {
+                            continue;
+                        }
 
-                    bufs_dft[i].release();
+                        if (llama_state_seq_set_data_span(ctx_dft, bufs_dft[i].data(), bufs_dft[i].size(), seq_id)
+                                != bufs_dft[i].size()) {
+                            draft_rollback("a group of draft rows did not install");
+                            ok = false;
+                            break;
+                        }
+
+                        n_draft_fetched++;
+                        bytes_draft += bufs_dft[i].size();
+
+                        bufs_dft[i].release();
+                    }
                 }
 
                 if (ok && bytes_drft_tail > 0 &&
