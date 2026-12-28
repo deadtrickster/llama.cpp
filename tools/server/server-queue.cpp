@@ -818,13 +818,25 @@ static server_task_result_ptr make_result_terminated(const std::unordered_set<in
     return res;
 }
 
-server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
-    while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
-        condition_results.wait(lock, [&]{
-            return !running || !queue_results.empty();
-        });
+void server_response::notify_readers_locked(int id_task) {
+    for (auto * r : readers) {
+        if (r->ids->count(id_task) != 0) {
+            r->cv.notify_one();
+        }
+    }
+}
 
+void server_response::notify_all_readers_locked() {
+    for (auto * r : readers) {
+        r->cv.notify_one();
+    }
+}
+
+server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    reader_wait  w{ &id_tasks, {} };
+    reader_scope scope(readers, &w);
+    while (true) {
         for (size_t i = 0; i < queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
@@ -837,6 +849,8 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
             RES_DBG("%s", "queue result stop\n");
             return make_result_terminated(id_tasks);
         }
+
+        w.cv.wait(lock);
     }
 
     // should never reach here
@@ -848,9 +862,10 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
 
 server_task_result_ptr server_response::recv_with_timeout_ms(const std::unordered_set<int> & id_tasks, int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lock(mutex_results);
+    reader_wait  w{ &id_tasks, {} };
+    reader_scope scope(readers, &w);
     while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
-
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
@@ -864,8 +879,7 @@ server_task_result_ptr server_response::recv_with_timeout_ms(const std::unordere
             return make_result_terminated(id_tasks);
         }
 
-        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
-        if (cr_res == std::cv_status::timeout) {
+        if (w.cv.wait_until(lock, deadline) == std::cv_status::timeout) {
             return nullptr;
         }
     }
@@ -886,8 +900,9 @@ void server_response::send(server_task_result_ptr && result) {
         if (result->id == id_task) {
             RES_DBG("task id = %d pushed to result queue\n", result->id);
 
+            const int id = result->id;
             queue_results.emplace_back(std::move(result));
-            condition_results.notify_all();
+            notify_readers_locked(id);
             return;
         }
     }
@@ -901,13 +916,13 @@ void server_response::broadcast(server_task_result_ptr && result) {
         res_copy->id = id_task; // override id with target task id
         queue_results.emplace_back(std::move(res_copy));
     }
-    condition_results.notify_all();
+    notify_all_readers_locked();
 }
 
 void server_response::terminate() {
     std::unique_lock<std::mutex> lock(mutex_results);
     running = false;
-    condition_results.notify_all();
+    notify_all_readers_locked();
 }
 
 //

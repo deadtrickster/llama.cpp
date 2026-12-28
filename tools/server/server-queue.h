@@ -355,7 +355,25 @@ private:
     std::vector<server_task_result_ptr> queue_results;
 
     std::mutex mutex_results;
-    std::condition_variable condition_results;
+
+    // a reader blocked in recv*(): send() wakes only the readers of the result's task, so a token does not wake
+    // every request waiting for a seat. Guarded by mutex_results
+    struct reader_wait {
+        const std::unordered_set<int> * ids;
+        std::condition_variable         cv;
+    };
+    std::vector<reader_wait *> readers;
+
+    // registers a reader for one recv*() call; mutex_results is held whenever the list is touched
+    struct reader_scope {
+        std::vector<reader_wait *> & list;
+        reader_wait *                self;
+        reader_scope(std::vector<reader_wait *> & list, reader_wait * self) : list(list), self(self) { list.push_back(self); }
+        ~reader_scope() { list.erase(std::find(list.begin(), list.end(), self)); }
+    };
+
+    void notify_readers_locked(int id_task);
+    void notify_all_readers_locked();
 
 public:
     // add the id_task to the list of tasks waiting for response
