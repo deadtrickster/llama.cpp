@@ -11,7 +11,7 @@ cannot tell which of the two answered, and while the model server is down the si
 
 ## What it serves
 
-`/cache/v1/dirs`, `/list/N`, `/stat/N/name`, `/file/N/name?off=&len=` — the routes and the byte ranges the
+`/cache/v1/dirs`, `/list/N`, `/stat/N/name`, `/file/N/name?off=&len=`: the routes and the byte ranges the
 in-process endpoint has, from the same `cache_vfs_server` code. Nothing is opened for writing:
 
 - **Only whole records.** A record is written to `<name>.tmp`, fsynced and renamed; a name the sidecar lists is
