@@ -331,12 +331,16 @@ def test_a_restore_takes_the_cells_its_own_prefill_would_take(tmp_path):
 # replace had gone by many times over. LLAMA_SERVER_RESTORE_PRICED_EXIT=1 gives the wait the price of that
 # prefill instead - the measured cost of the same tokens - and the flat cap stays only as a ceiling above it.
 #
-# The shape: A returns from its record while B is generating; the pool is short of it, so A's launch waits. B's
-# turn is long enough that the cells do not come free inside the priced bound, so the wait ends on the price, not
-# on the cap. The two lines the server writes carry their own stamps, which is what the assertion reads.
+# The exit fires only when that prefill can run: its cells free without parking or moving a generation. The
+# shape: A's record is on disk, B generates in a fixed pool, and A comes back. The pool holds A's prompt but not
+# the restore's decode margin on top of it, so the restore waits and the prefill would fit. B's turn is paced and
+# long, so the cells do not come free inside the priced bound: the wait ends on the price, not on the cap. The two
+# lines the server writes carry their own stamps, which is what the assertion reads.
 
 PRICED_CAP_MS  = 600000    # the flat bound this case never waits for
 PRICED_B_REPLY = 4000      # B's turn outlasts the priced bound (a prefill of A's own tokens, seconds at most)
+PRICED_POOL    = 1536      # A's prompt fits beside B; A's restore with its margin (pool / 8) does not
+PRICED_N_B     = 100
 WAIT_RE        = re.compile(
     r"deferring the launch for up to (\d+) ms - the priced bound, the prefill it replaces at "
     r"([\d.]+) t/s")
@@ -350,20 +354,42 @@ def _stamp_of(line: str) -> float | None:
     return int(m.group(1)) * 60 + int(m.group(2)) + int(m.group(3)) / 1e3 + int(m.group(4)) / 1e6
 
 
-def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path):
-    cache_dir = str(tmp_path)
-    sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=PRICED_CAP_MS)
-    sp.slot_save_path = cache_dir
+def _mk_priced(log_path: str, cache_dir: str, paced: bool) -> ServerProcess:
+    sp = _mk(log_path, restore_wait_ms=PRICED_CAP_MS)
+    sp.n_ctx = PRICED_POOL
+    sp.pool_static = True
     sp.n_predict = None            # the preset's -n 64 caps every request, B's long turn included
-    sp.env["LLAMA_SERVER_RESTORE_PRICED_EXIT"] = "1"
+    sp.slot_save_path = cache_dir
+    sp.cache_tier_disk_mib = 256
+    sp.cache_group_tokens = 32
+    sp.cache_record_shape = "grouped"
+    sp.extra_args = ["--cache-tier-tip-records"]
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1"}
+    if paced:
+        sp.env["LLAMA_SERVER_TEST_STEP_DELAY_US"] = "20000"
+    return sp
+
+
+def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path):
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+
+    # A's record, written by one server and left on disk
+    sp = _mk_priced(str(tmp_path / "write.log"), cache_dir, paced=False)
     sp.start()
     try:
         prompt_a = _prompt_of(sp, SENT_A, N_A)
         r1 = _gen(sp, prompt_a, A_REPLY)
         n_a = r1["tokens_evaluated"] + r1["tokens_predicted"]
         reply_a = r1["content"]
+        time.sleep(1.0)
+    finally:
+        sp.stop()
 
-        prompt_b = _prompt_of(sp, SENT_B, N_B)
+    sp = _mk_priced(str(tmp_path / "server.log"), cache_dir, paced=True)
+    sp.start()
+    try:
+        prompt_b = _prompt_of(sp, SENT_B, PRICED_N_B)
 
         def b_turn():
             try:
@@ -371,7 +397,11 @@ def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path)
             except Exception:
                 pass    # the server is stopped out from under it at the end of the case
 
-        tw, caught, state = _watch(sp, _b_is_generating, "the blocker never arrived")
+        def b_generating(slot: dict) -> bool:
+            next_token = slot.get("next_token") or [{}]
+            return bool(slot.get("is_processing")) and next_token[0].get("n_decoded", 0) >= 1
+
+        tw, caught, state = _watch(sp, b_generating, "the blocker never arrived")
         tb = threading.Thread(target=b_turn, daemon=True)
         tb.start()
         assert caught.wait(30), (
@@ -402,6 +432,8 @@ def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path)
         bound_ms = int(m.group(1))
         assert bound_ms < PRICED_CAP_MS, f"the bound was the cap: {bound_ms} ms"
         assert bound_ms <= 60_000, f"the priced bound is not a prefill of {n_a} tokens: {bound_ms} ms"
+        assert "__TEST_TAG_POOL_RESTORE_PRICED_HELD__" not in text, (
+            "the wait was held past its price: the precondition that A's prefill fits beside B failed")
 
         # the wait ended on the price, not on the clock's own cap
         lines = text.splitlines()
