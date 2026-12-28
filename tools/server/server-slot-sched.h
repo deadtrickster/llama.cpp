@@ -1625,6 +1625,24 @@ struct server_prompt_cache {
     // [peer-wait] how long a sliced restore from a peer waits for the peer to answer again before it rolls back to a
     // prefill (capped by the priced exit's bound when there is one). 0 = it rolls back at the first failed read
     int64_t restore_peer_wait_ms = 0;
+
+    // [row-prefetch] --restore-prefetch-mib: a restore deferred for cells reads its rows into a fixed arena of this
+    // many bytes while it waits, so the install starts on bytes in memory once the cells are granted. 0 = off
+    size_t restore_prefetch_bytes = 0;
+    struct row_prefetch {
+        uint64_t                                  uid = 0;
+        std::vector<cache_group_id>               groups;
+        int64_t                                   t_ms = 0;
+        std::unique_ptr<cache_pack_store::stream> s;
+    };
+    // the pool is declared first so it outlives the streams that give their buffers back to it
+    std::unique_ptr<cache_buf_pool> prefetch_pool;
+    std::vector<row_prefetch>       row_prefetches;
+    std::atomic<uint64_t>           n_row_prefetch_started{0};
+    std::atomic<uint64_t>           n_row_prefetch_used{0};
+    bool prefetch_rows(const server_prompt_cache_state & st);
+    std::unique_ptr<cache_pack_store::stream> take_row_prefetch(const server_prompt_cache_state & st);
+    void prune_row_prefetches();
     std::atomic<uint64_t> n_peer_waits{0};
     std::atomic<uint64_t> n_ladder_salvaged{0};   // [ladder] restores cut to rung 4 at a missing group
 

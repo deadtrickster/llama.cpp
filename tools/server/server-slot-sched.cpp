@@ -6261,7 +6261,112 @@ void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) 
     mover_live.erase(std::remove(mover_live.begin(), mover_live.end(), job), mover_live.end());
 }
 
+// [row-prefetch] start reading a deferred restore's rows now. The arena is made once, at the first prefetch, from
+// the size of the record's groups, and never grows: a stream that finds it full waits for a buffer to come back
+bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
+    if (restore_prefetch_bytes == 0 || st.groups.empty() || st.resident) {
+        return false;
+    }
+
+    for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
+        if (it->uid == st.uid) {
+            if (it->groups == st.groups) {
+                return true;
+            }
+            it->s->cancel();
+            row_prefetches.erase(it);
+            break;
+        }
+    }
+
+    cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get();
+    if (store == nullptr) {
+        return false;
+    }
+
+    if (!prefetch_pool) {
+        size_t gmax = 0;
+        for (const auto & g : st.groups) {
+            cache_pack_store::located_group l;
+            if ((g.hash_hi != 0 || g.hash_lo != 0) && store->locate_one(g, l)) {
+                gmax = std::max(gmax, (size_t) cache_pack_store::align_up(l.size));
+                break;
+            }
+        }
+        if (gmax == 0) {
+            return false;
+        }
+        const size_t cap = cache_buf_pool::size_class(gmax + gmax / 8);
+        const size_t n   = std::max<size_t>(1, restore_prefetch_bytes / cap);
+        prefetch_pool = std::make_unique<cache_buf_pool>(n, cap);
+        SRV_INF(" - L2: [row-prefetch] arena of %zu buffers of %.3f MiB\n", n, cap / (1024.0 * 1024.0));
+    }
+
+    row_prefetch pf;
+    pf.uid    = st.uid;
+    pf.groups = st.groups;
+    pf.t_ms   = ggml_time_ms();
+    pf.s      = std::make_unique<cache_pack_store::stream>();
+
+    if (!pf.s->begin(*store, st.groups, st.groups.size(), prefetch_pool.get(), /*no_wait =*/ false,
+                     prefetch_pool->max_idle_bytes())) {
+        return false;
+    }
+
+    n_row_prefetch_started++;
+    SRV_INF(" - L2: [row-prefetch] reading the %zu row groups of the %d-token record while the restore waits\n",
+            st.groups.size(), (int) st.prompt.n_tokens());
+    SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH__\n");
+
+    row_prefetches.push_back(std::move(pf));
+    return true;
+}
+
+std::unique_ptr<cache_pack_store::stream> server_prompt_cache::take_row_prefetch(const server_prompt_cache_state & st) {
+    for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
+        if (it->uid != st.uid) {
+            continue;
+        }
+        std::unique_ptr<cache_pack_store::stream> s = std::move(it->s);
+        const bool same = it->groups == st.groups;
+        const int64_t age = ggml_time_ms() - it->t_ms;
+        row_prefetches.erase(it);
+        if (!same || s == nullptr || !s->started() || s->failed_now()) {
+            if (s) {
+                s->cancel();
+            }
+            return nullptr;
+        }
+        n_row_prefetch_used++;
+        SRV_INF(" - L2: [row-prefetch] the install starts on rows read ahead for %lld ms\n", (long long) age);
+        SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_USED__\n");
+        return s;
+    }
+    return nullptr;
+}
+
+// a prefetch whose entry is gone, or that nobody claimed within the restore wait, gives its arena back
+void server_prompt_cache::prune_row_prefetches() {
+    if (row_prefetches.empty()) {
+        return;
+    }
+    const int64_t now = ggml_time_ms();
+    for (auto it = row_prefetches.begin(); it != row_prefetches.end();) {
+        const bool alive = std::any_of(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
+            return st.uid == it->uid;
+        });
+        if (!alive || now - it->t_ms > 30 * 60 * 1000) {
+            it->s->cancel();
+            it = row_prefetches.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void server_prompt_cache::prune_fetches() {
+    prune_row_prefetches();
+
     // a staged read is dropped when nobody can install it any more: its entry is gone (reaped, rewritten, or a
     // relaunch picked another one), or it finished and was never claimed. A job whose record is still there and
     // whose task is deferred is kept - the TTL only bounds the ones that will never be read again.
@@ -9850,6 +9955,12 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
                 "and prefills the rest\n", miss.key.to_string().c_str(), keep);
     }
 
+    if ((job->rows_own == nullptr || !job->rows_own->started()) && job->n_limit == 0) {
+        if (auto pf = take_row_prefetch(*it)) {
+            job->rows_own = std::move(pf);
+        }
+    }
+
     // [l2-ring] no read started by the caller: start one, so the install never reads the whole record into memory
     if ((job->rows_own == nullptr || !job->rows_own->started()) && !it->groups.empty()) {
         auto s = std::make_unique<cache_pack_store::stream>();
@@ -12515,7 +12626,11 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         if (!it_best->resident && !staged) {
             // the rows come off the packs while the payload comes off the record: two reads of different files into
             // different buffers, and the install still happens in the record's order once both are in
-            begin_rows_read(*it_best, *rows_read);
+            if (auto pf = take_row_prefetch(*it_best)) {
+                rows_read = std::move(pf);
+            } else {
+                begin_rows_read(*it_best, *rows_read);
+            }
 
             // [shard] where this request leaves the record: a network read fetches the state the resume needs
             const int rec_tokens = (int) it_best->prompt.tokens.size();

@@ -428,6 +428,8 @@ public:
 
         size_t n_devices() const { return n_dev_; }
         bool   started()   const { return started_; }
+        // [row-prefetch] the read stopped on an error: a stream kept for later is not handed to an install then
+        bool   failed_now() { std::lock_guard<std::mutex> lk(mtx_); return failed_; }
         // the largest group this stream reads, in bytes as read (ALIGN rounded)
         size_t max_group_bytes() const { return max_group_; }
         // begin() refused: the pool is fixed and a group is larger than its buffers. Nothing was read or asked for

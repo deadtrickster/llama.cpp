@@ -3098,6 +3098,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_TIER_STAGE_MIB"));
     add_opt(common_arg(
+        {"--restore-prefetch-mib"}, "N",
+        "[row-prefetch] a restore deferred for pool cells reads its row groups into a fixed arena of N MiB while it "
+        "waits, so the install starts on rows in memory once the cells are granted. 0 = the rows are read after the "
+        "grant (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--restore-prefetch-mib must be non-negative");
+            }
+            params.restore_prefetch_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_PREFETCH_MIB"));
+    add_opt(common_arg(
         {"--restore-peer-wait-ms"}, "N",
         "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
         "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "
