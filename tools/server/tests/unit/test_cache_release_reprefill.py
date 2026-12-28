@@ -279,7 +279,7 @@ def test_a_forced_eviction_over_the_stage_cap_keeps_the_conversation_and_the_cad
     assert NOT_NOW.search(text), "the eviction did not meet a busy seat with its record unwritten: nothing is proven"
 
 
-def arena_held_turn(tmp_path, **kw) -> tuple[dict, int, str]:
+def arena_held_turn(tmp_path, extra_env: dict | None = None, **kw) -> tuple[dict, int, str]:
     """A returning conversation's record is on disk, and the state arena has no room to read it while another
     conversation's write is in flight (LLAMA_SERVER_L2_READ_ARENA_HELD makes a write in flight hold it)"""
     cache_dir = str(tmp_path / "cache")
@@ -287,6 +287,7 @@ def arena_held_turn(tmp_path, **kw) -> tuple[dict, int, str]:
     log = str(tmp_path / "server.log")
 
     env = {"LLAMA_SERVER_L2_READ_ARENA_HELD": "1", "LLAMA_SERVER_L2_WRITE_DELAY_MS": "1500"}
+    env.update(extra_env or {})
     server = deep_server(cache_dir, log, env=env, seq_max=1, **kw)   # one id: the other conversation evicts the first
     server.start()
 
@@ -328,6 +329,22 @@ def test_a_restore_without_arena_room_prefills_when_the_wait_runs_out(tmp_path):
     out, _, text = arena_held_turn(tmp_path, pool_restore_wait_ms=300)
     assert "the state arena had no room for the record" in text, "the bound passed without the fallback saying so"
     assert out["timings"]["cache_n"] < 64, f"the turn restored although the arena never had room: {out['timings']}"
+
+
+def test_an_arena_wait_is_priced_by_the_prefill_it_replaces(tmp_path):
+    """[restore-priced-exit] The arena wait is priced too: the flat bound is the ceiling, and the price is the
+    prefill of the same tokens. Here the write holding the arena lands after 8 s: a ten-minute bound would have
+    the turn restore when it lands, and a bound of its own prefill has it compute the prompt instead."""
+    out, _, text = arena_held_turn(tmp_path, extra_env={"LLAMA_SERVER_RESTORE_PRICED_EXIT": "1",
+                                                       "LLAMA_SERVER_L2_WRITE_DELAY_MS": "8000"},
+                                   pool_restore_wait_ms=600000)
+    assert "__TEST_TAG_POOL_RESTORE_ARENA_PRICED__" in text, (
+        "the arena wait was armed at the flat cap, not at the price of the prefill it replaces")
+    m = re.search(r"the task waits for it up to (\d+) ms - the price of the prefill it replaces", text)
+    assert m is not None, "the priced arena line never printed"
+    assert int(m.group(1)) < 600000, "the bound was the cap"
+    assert out["timings"]["cache_n"] < 64, (
+        f"the turn waited for the arena past the price of its own prefill: {out['timings']}")
 
 
 def test_an_eviction_covered_by_a_landed_record_writes_nothing(tmp_path):
