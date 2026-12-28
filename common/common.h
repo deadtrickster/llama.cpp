@@ -935,6 +935,7 @@ struct common_params {
     bool cache_wire_zstd = false;
     // [stripe] parallel range requests for one big remote read (1 = one request)
     int32_t cache_peer_streams = 1;
+    int32_t cache_read_workers = 0; // [read-workers] 0 = a reader thread per pack file
     // [stripe] more URLs of a peer: "BASE,ALT[,ALT...]", BASE as given to --cache-tier-peer-url
     std::vector<std::string> cache_peer_alt;
     // [shard] forwarded rows and checkpoint states go in bodies of at most N MiB, the record in its own (0 = one body)

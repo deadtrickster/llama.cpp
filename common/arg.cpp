@@ -1366,6 +1366,7 @@ static const std::pair<const char *, const char *> common_cache_tier_renamed_fla
     { "--cache-peer-mbps", "--cache-tier-peer-mbps" },
     { "--cache-peer-refresh-ms", "--cache-tier-peer-refresh-ms" },
     { "--cache-peer-streams", "--cache-tier-peer-streams" },
+    { "--cache-read-workers", "--cache-tier-read-workers" },
     { "--cache-peer-url", "--cache-tier-peer-url" },
     { "--cache-peer-whole", "--cache-tier-peer-whole" },
     { "--cache-pin-preamble", "--cache-tier-pin-preamble" },
@@ -2926,6 +2927,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "[stripe] a remote read past 16 MiB runs as N parallel range requests (default: 1)",
         [](common_params & params, int value) {
             params.cache_peer_streams = std::max(1, std::min(value, 32));
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tier-read-workers"}, "N",
+        "[read-workers] a restore reads its row groups with N threads that each take the next group, whatever pack it "
+        "is in. 0 = one thread per pack file, which reads about one group at a time when a record spans many packs "
+        "(default: 0)",
+        [](common_params & params, int value) {
+            params.cache_read_workers = std::max(0, std::min(value, 64));
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
