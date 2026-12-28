@@ -749,6 +749,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
         }
         ctx.cuda_graphs.clear();
+        ctx.cuda_graph_spares->drop_execs();
 #endif // USE_CUDA_GRAPH
     }
 
@@ -1068,8 +1069,16 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(ggml_cuda_graph_key key,
     static const ggml_graph_cache_limits lim = ggml_graph_cache_limits_env();
     static const int64_t map_stats = ggml_graph_cache_env("GGML_CUDA_GRAPH_MAP_STATS", 0);
     ggml_graph_cache_spares<decltype(cuda_graphs)> * spares = cuda_graph_spares.get();
-    ggml_cuda_graph * graph = ggml_graph_cache_get(cuda_graphs, key, time_now, next_graph_eviction_time, last_graph_use_time, lim, spares);
     ggml_cuda_graph_spares & sp = *cuda_graph_spares;
+    // GGML_CUDA_GRAPH_SPARE_EXECS (default 16): captured executables of evicted entries kept for the next capture
+    static const size_t max_execs = (size_t) std::max<int64_t>(0, ggml_graph_cache_env("GGML_CUDA_GRAPH_SPARE_EXECS", 16));
+    sp.max_execs = max_execs;
+    sp.make_events();
+    const size_t n_execs0 = sp.execs.size();
+    ggml_cuda_graph * graph = ggml_graph_cache_get(cuda_graphs, key, time_now, next_graph_eviction_time, last_graph_use_time, lim, spares);
+    for (size_t i = n_execs0; i < sp.execs.size(); ++i) {
+        CUDA_CHECK(cudaEventRecord(sp.exec_events[i], stream()));
+    }
     if (map_stats > 0 && sp.n_created >= sp.n_logged + (size_t) map_stats) {
         sp.n_logged = sp.n_created;
         size_t n_unc = 0;
@@ -1077,8 +1086,8 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(ggml_cuda_graph_key key,
             n_unc += g->instances.empty();
         }
         GGML_LOG_INFO("cuda-graph-map: dev %d, %zu entries (%zu uncaptured), %zu created, %zu evicted, node props %zu reused %zu allocated, "
-                "%zu spare buffers (%.1f MiB)\n", device, cuda_graphs.size(), n_unc, sp.n_created, sp.n_evicted, sp.n_reused,
-                sp.n_allocated, sp.bufs.size(), sp.bytes / 1048576.0);
+                "%zu spare buffers (%.1f MiB), executables %zu kept %zu updated\n", device, cuda_graphs.size(), n_unc, sp.n_created,
+                sp.n_evicted, sp.n_reused, sp.n_allocated, sp.bufs.size(), sp.bytes / 1048576.0, sp.n_execs_kept, sp.n_execs_taken);
     }
     return graph;
 }
@@ -3314,10 +3323,21 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        ggml_cuda_graph_spares & sp = *cuda_ctx->cuda_graph_spares;
+        if (!sp.execs.empty()) {
+            // an evicted entry's executable, updated to this graph; one of another topology is instantiated again
+            const size_t j = sp.execs.size() - 1;
+            CUDA_CHECK(cudaEventSynchronize(sp.exec_events[j]));
+            graph->instances[idx] = std::move(sp.execs[j]);
+            sp.execs.pop_back();
+            sp.n_execs_taken++;
+            ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        } else {
+            CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-        graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
+            graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+        }
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 

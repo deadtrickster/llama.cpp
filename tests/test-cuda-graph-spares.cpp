@@ -113,6 +113,47 @@ static result replay(bool use_spares) {
     return r;
 }
 
+// captured keys that outnumber the map's cap: every capture after warm-up takes an evicted entry's executable when
+// spares keep them, and instantiates one otherwise; which graphs are captured does not change
+struct exec_result {
+    int    captures = 0, instantiated_warm = 0, taken_warm = 0;
+    size_t entries  = 0;
+};
+
+static exec_result replay_execs(size_t max_execs) {
+    setenv("GGML_CUDA_GRAPH_KEEP_S", "3600", 1);
+    setenv("GGML_CUDA_GRAPH_MAX", "4", 1);
+    const ggml_graph_cache_limits lim = ggml_graph_cache_limits_env();
+    unsetenv("GGML_CUDA_GRAPH_MAX");
+    ctx c;
+    fake_spares spares;
+    spares.max_execs = max_execs;
+    int64_t now = 1'000'000;
+    exec_result r;
+    const int n_steps = 400, n_warm = 40;
+    for (int s = 0; s < n_steps; s++) {
+        // 6 verify layouts in turn, each called twice in a row so it captures, 4 kept
+        const uint64_t key = 1 + (s / 2) % 6;
+        fake_graph * g = ggml_graph_cache_get(c.graphs, key, now, c.next_sweep, c.last_use, lim, &spares);
+        spares.resize(g->node_props, 300);
+        if (++g->calls >= 2 && g->instances.empty()) {
+            if (!spares.execs.empty()) {
+                g->instances.push_back(spares.execs.back());
+                spares.execs.pop_back();
+                spares.n_execs_taken++;
+                r.taken_warm += s >= n_warm;
+            } else {
+                g->instances.push_back(1);
+                r.instantiated_warm += s >= n_warm;
+            }
+            r.captures++;
+        }
+        now += 20'000;
+    }
+    r.entries = c.graphs.size();
+    return r;
+}
+
 // spares.resize(v, n) leaves v as v.resize(n) would
 static bool resize_matches() {
     fake_spares spares;
@@ -154,6 +195,24 @@ int main() {
     if (base.captures != kept.captures || base.entries != kept.entries) {
         fprintf(stderr, "keeping buffers changed the map: captures %d vs %d, entries %zu vs %zu\n",
                 base.captures, kept.captures, base.entries, kept.entries);
+        ok = false;
+    }
+
+    const exec_result e0 = replay_execs(0);
+    const exec_result e4 = replay_execs(4);
+    printf("captures past warm-up: %d instantiated without kept executables; %d instantiated, %d updated with 4 kept\n",
+            e0.instantiated_warm, e4.instantiated_warm, e4.taken_warm);
+    if (e0.instantiated_warm == 0) {
+        fprintf(stderr, "the replay does not evict captured entries, the test proves nothing\n");
+        ok = false;
+    }
+    if (e4.instantiated_warm != 0 || e4.taken_warm == 0) {
+        fprintf(stderr, "%d captures instantiated after warm-up with kept executables, want 0\n", e4.instantiated_warm);
+        ok = false;
+    }
+    if (e0.captures != e4.captures || e0.entries != e4.entries) {
+        fprintf(stderr, "keeping executables changed the map: captures %d vs %d, entries %zu vs %zu\n",
+                e0.captures, e4.captures, e0.entries, e4.entries);
         ok = false;
     }
 

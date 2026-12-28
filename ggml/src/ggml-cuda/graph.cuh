@@ -74,6 +74,33 @@ struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
 struct ggml_cuda_graph_spares : ggml_graph_cache_spares<decltype(ggml_backend_cuda_context::cuda_graphs)> {
     size_t n_logged = 0; // n_created at the last GGML_CUDA_GRAPH_MAP_STATS line
+
+    // exec_events[i] is recorded on the stream when execs[i] is kept: its last launch is before it, and an update
+    // must not rewrite kernel arguments a running launch reads. Made once, max_execs of them
+    std::vector<cudaEvent_t> exec_events;
+
+    void make_events() {
+        if (exec_events.empty() && max_execs > 0) {
+            exec_events.resize(max_execs);
+            for (auto & ev : exec_events) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            }
+        }
+    }
+
+    void drop_execs() {
+        for (auto & inst : execs) {
+            CUDA_CHECK(cudaGraphExecDestroy(inst));
+        }
+        execs.clear();
+    }
+
+    ~ggml_cuda_graph_spares() {
+        drop_execs();
+        for (cudaEvent_t ev : exec_events) {
+            (void) cudaEventDestroy(ev);
+        }
+    }
 };
 #endif
 

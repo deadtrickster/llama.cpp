@@ -42,6 +42,13 @@ struct ggml_graph_cache_spares {
     // counters, for GGML_CUDA_GRAPH_MAP_STATS
     size_t n_created = 0, n_evicted = 0, n_reused = 0, n_allocated = 0;
 
+    // the captured executables of evicted entries, up to max_execs: the next capture updates one of them instead of
+    // instantiating a graph, which maps device memory for its kernel arguments. 0 = destroyed with the entry
+    using inst_t = typename decltype(entry_t::instances)::value_type;
+    std::vector<inst_t> execs;
+    size_t max_execs = 0;
+    size_t n_execs_kept = 0, n_execs_taken = 0;
+
     static size_t size_of(const V & v) { return v.capacity() * sizeof(typename V::value_type); }
 
     void put(V && v) {
@@ -139,6 +146,14 @@ typename Map::iterator ggml_graph_cache_erase(Map & graphs, typename Map::iterat
     entry_t * e = nh.mapped().get();
     spares->n_evicted++;
     spares->put(std::move(e->node_props));
+    if (spares->execs.capacity() < spares->max_execs) {
+        spares->execs.reserve(spares->max_execs);
+    }
+    while (spares->execs.size() < spares->max_execs && !e->instances.empty()) {
+        spares->execs.push_back(std::move(e->instances.back()));
+        e->instances.pop_back();
+        spares->n_execs_kept++;
+    }
     // destroyed as erase would destroy it (a captured graph is released now), the storage kept for the next key
     e->~entry_t();
     ::new (e) entry_t();
