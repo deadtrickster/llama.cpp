@@ -1622,6 +1622,10 @@ struct server_prompt_cache {
 
     // the slice budget in microseconds (0 = install in one call)
     int64_t install_slice_us = 0;
+    // [install-share] --restore-install-share: a slice may take this percentage of the pass before it. 0 = the flat
+    // slice only
+    int64_t install_share_pct = 0;
+    int64_t install_last_us   = 0;
     // [peer-wait] how long a sliced restore from a peer waits for the peer to answer again before it rolls back to a
     // prefill (capped by the priced exit's bound when there is one). 0 = it rolls back at the first failed read
     int64_t restore_peer_wait_ms = 0;

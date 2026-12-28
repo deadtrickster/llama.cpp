@@ -4674,6 +4674,7 @@ private:
             prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
             prompt_cache->restore_peer_wait_ms = params_base.restore_peer_wait_ms;
             prompt_cache->restore_prefetch_bytes = (size_t) params_base.restore_prefetch_mib << 20;
+            prompt_cache->install_share_pct = params_base.restore_install_share;
             // [restore-priced-exit] a sliced install is given the price of the prefill it replaces too: cut at that
             // price, the groups that landed stay in the sequence and the seat prefills only the rest
             prompt_cache->restore_priced_exit = restore_priced_exit();

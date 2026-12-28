@@ -857,6 +857,7 @@ struct common_params {
     int32_t restore_install_slice_ms = 0;
     int32_t restore_peer_wait_ms = 0; // [peer-wait] 0 = a peer that stops answering rolls the restore back
     int32_t restore_prefetch_mib = 0; // [row-prefetch] 0 = rows are read after the cells are granted
+    int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
     // under the same byte and count caps. A conversation that hops replicas or comes back from disk otherwise keeps

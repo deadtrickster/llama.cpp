@@ -2931,7 +2931,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cache-tier-peer-alt"}, "BASE,ALT[,ALT]",
         "[stripe] more URLs of the --cache-tier-peer-url BASE (its LAN address, a relay): fetches are spread over all of "
-        "them by measured throughput. Repeatable",
+        "them by measured throughput. An ALT ending in @N carries at most N requests at once and is used past that "
+        "only when every other path is down (a LAN that also carries client streams). Repeatable",
         [](common_params & params, const std::string & value) {
             params.cache_peer_alt.push_back(value);
         }
@@ -3097,6 +3098,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_stage_mib = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_TIER_STAGE_MIB"));
+    add_opt(common_arg(
+        {"--restore-install-share"}, "PCT",
+        "[install-share] a sliced restore may take PCT percent of the loop pass before its slice, so it advances with "
+        "wall time while other seats run long passes (prefill chunks). The read ahead (--restore-prefetch-mib, the "
+        "ring) bounds what one slice can install. 0 = the flat --restore-install-slice-ms only (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 90) {
+                throw std::invalid_argument("--restore-install-share must be 0..90");
+            }
+            params.restore_install_share = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_INSTALL_SHARE"));
     add_opt(common_arg(
         {"--restore-prefetch-mib"}, "N",
         "[row-prefetch] a restore deferred for pool cells reads its row groups into a fixed arena of N MiB while it "

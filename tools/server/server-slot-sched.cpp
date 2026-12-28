@@ -10051,6 +10051,10 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
 
     const uint64_t key = job->key;
 
+    if (install_live.empty()) {
+        install_last_us = 0;   // [install-share] the first slice measures no pass: the loop was not installing
+    }
+
     install_live.push_back(std::move(job));
 
     return key;
@@ -10126,11 +10130,21 @@ size_t server_prompt_cache::install_reserved_cells() const {
 void server_prompt_cache::install_slices(int64_t budget_us,
         const std::function<bool(llama_seq_id)> & seat_ok,
         const std::function<void(llama_seq_id)> & forget) {
+    const int64_t t_now = ggml_time_us();
+    // [install-share] the loop's pass since the last slices: a pass that ran long (other seats prefilling) lets the
+    // installs take that share of it, so an install advances with wall time and not with the number of passes
+    const int64_t pass_us = install_last_us > 0 ? t_now - install_last_us : 0;
+    install_last_us = t_now;
+
     if (install_live.empty()) {
         return;
     }
 
-    const int64_t deadline = ggml_time_us() + std::max<int64_t>(budget_us, 0);
+    if (install_share_pct > 0 && pass_us > 0) {
+        budget_us = std::max<int64_t>(budget_us, std::min<int64_t>(pass_us, 10 * 1000 * 1000) * install_share_pct / 100);
+    }
+
+    const int64_t deadline = t_now + std::max<int64_t>(budget_us, 0);
 
     for (size_t i = 0; i < install_live.size();) {
         l2_install_job & job = *install_live[i];
