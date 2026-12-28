@@ -2351,6 +2351,7 @@ static void sse_write_stats(common_json_writer & w, const server_slot_stats & st
     w.raw(",").key("predicted_per_token_ms").f64(st.t_gen_per_token_ms());
     w.raw(",").key("predicted_per_second").f64(st.n_gen_tps());
     w.raw(",").key("queued_ms").f64(st.t_queued_us / 1000.0);
+    w.raw(",").key("gate_ms").f64(st.t_gate_us / 1000.0);
     if (st.n_draft_tokens > 0) {
         w.raw(",").key("draft_n").u64(st.n_draft_tokens);
         w.raw(",").key("draft_n_accepted").u64(st.n_draft_accepted);

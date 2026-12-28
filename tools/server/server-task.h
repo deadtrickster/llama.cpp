@@ -346,8 +346,10 @@ struct server_task {
     // demotion loses anything, and only --prefill-priority reads this at all
     int     priority       = 0;
 
-    // [rt-trace] when the request arrived, and the salted hash of its X-Session-Id (empty: none)
+    // [rt-trace] when the request arrived (before the HTTP admission gate), and the salted hash of its X-Session-Id
+    // (empty: none)
     int64_t     t_arrive_us = 0;
+    int64_t     t_gate_us   = 0;   // [admit] of the wait from t_arrive_us to the seat, the part spent at the gate
 
     // [queue-pos] set for a streaming request: the loop marks restore progress and the seat here
     std::shared_ptr<server_task_watch> watch;

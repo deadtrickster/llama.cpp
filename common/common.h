@@ -762,7 +762,7 @@ struct common_params {
     int32_t timeout_write       = timeout_read;  // http write timeout in seconds
     int32_t sse_ping_interval   = 30;            // SSE ping interval in seconds
     int32_t n_threads_http      = -1;    // number of threads to process HTTP requests (TODO: support threadpool)
-    int32_t http_admit          = -1;    // [admit] large POSTs parsed at once; -1 = the seats + 4, 0 = no gate
+    int32_t http_admit          = -1;    // [admit] -1 = gate by bytes only, N > 0 = also N requests, 0 = no gate
     int32_t http_admit_mib      = 256;   // [admit] raw bytes of the admitted requests at once
     int32_t http_wait_mib       = 512;   // [admit] raw bytes the waiting requests may hold; over it a 503
     int32_t media_store_chunks  = 64;    // [media-store] decoded media chunks held at once; 0 = no store, no cap

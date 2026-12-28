@@ -18,7 +18,6 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
-#include <set>
 
 //
 // HTTP implementation using cpp-httplib
@@ -40,14 +39,15 @@ struct req_account_guard {
     }
 };
 
-// [admit] --http-admit: a large POST is parsed, rendered and tokenized only once admitted, so the requests waiting
-// for a seat hold their raw body and nothing else. Interactive requests are admitted before batch ones (the
-// X-Llama-Priority header), then in arrival order
+// [admit] a POST of 64 KiB or more is parsed only once admitted; a waiting one holds its raw body and nothing else.
+// The budget is bytes (--http-admit-mib) and the requests waiting ahead keep their share. A request leaves once its
+// work is posted or its handler returns. Interactive before batch, then arrival order. Intrusive list: no allocation
 struct server_http_admit_gate {
     std::mutex              mtx;
     std::condition_variable cv;
-    int      cap        = 0;          // requests admitted at once; 0 = no gate
-    size_t   cap_bytes  = 0;          // their raw bytes at once; a request alone is always admitted
+    bool     on         = false;
+    int      cap        = 0;          // requests holding bytes at once; 0 = no count limit
+    size_t   cap_bytes  = 0;          // their raw bytes at once; a request alone is always admitted; 0 = no limit
     size_t   wait_cap   = 0;          // raw bytes the waiting requests may hold; over it a request gets a 503
     size_t   min_body   = 64u << 10;  // smaller POSTs are not gated
     int      n_in       = 0;
@@ -55,41 +55,107 @@ struct server_http_admit_gate {
     int      n_wait     = 0;
     size_t   bytes_wait = 0;
     uint64_t next       = 0;
-    std::set<std::pair<int, uint64_t>> waiting;
 
     // [queue-pos] a place in line that its holder waits on in steps, so a stream can talk while it waits
     struct ticket {
         std::pair<int, uint64_t> key;
-        size_t n      = 0;
-        bool   queued = false;
+        size_t   n      = 0;
+        bool     queued = false;
+        ticket * prev   = nullptr;
+        ticket * nxt    = nullptr;
     };
+    ticket * head = nullptr;   // the waiting requests in key order
+    ticket * tail = nullptr;
 
-    // take a place; false (status 503) over the waiting cap. `token` is set when the request fits at once
-    bool enqueue(int cls, size_t n, ticket & t, std::shared_ptr<void> & token, int & status) {
+    // the raw bytes of the waiting requests ahead of `key`: they keep their share of the budget
+    size_t bytes_ahead_locked(const std::pair<int, uint64_t> & key) const {
+        size_t b = 0;
+        for (const ticket * w = head; w != nullptr && w->key < key; w = w->nxt) {
+            b += w->n;
+        }
+        return b;
+    }
+
+    bool room_locked(size_t ahead, size_t n) const {
+        if (cap > 0 && n_in >= cap) {
+            return false;
+        }
+        if (cap_bytes == 0 || (n_in == 0 && ahead == 0)) {
+            return true;
+        }
+        return bytes_in + ahead + n <= cap_bytes;
+    }
+
+    bool fits_locked(const ticket & t) const {
+        return t.queued && room_locked(bytes_ahead_locked(t.key), t.n);
+    }
+
+    void link_locked(ticket & t) {
+        ticket * at = head;
+        while (at != nullptr && at->key < t.key) {
+            at = at->nxt;
+        }
+        t.nxt  = at;
+        t.prev = at != nullptr ? at->prev : tail;
+        (t.prev != nullptr ? t.prev->nxt : head) = &t;
+        (at != nullptr ? at->prev : tail)        = &t;
+        t.queued = true;
+        n_wait++;
+        bytes_wait += t.n;
+    }
+
+    void unlink_locked(ticket & t) {
+        (t.prev != nullptr ? t.prev->nxt : head) = t.nxt;
+        (t.nxt != nullptr ? t.nxt->prev : tail)  = t.prev;
+        t.prev   = nullptr;
+        t.nxt    = nullptr;
+        t.queued = false;
+        n_wait--;
+        bytes_wait -= t.n;
+    }
+
+    server_http_admit admit_locked(size_t n) {
+        n_in++;
+        bytes_in += n;
+        return server_http_admit(n, ggml_time_us());
+    }
+
+    void release(size_t n) {
+        std::lock_guard<std::mutex> g(mtx);
+        n_in--;
+        bytes_in -= n;
+        cv.notify_all();
+    }
+
+    // take a place; false (status 503) over the waiting cap. `token` is set when the request fits at once, and then
+    // the request never waited
+    bool enqueue(int cls, size_t n, ticket & t, server_http_admit & token, int & status) {
         std::unique_lock<std::mutex> lk(mtx);
         if (wait_cap > 0 && n_wait > 0 && bytes_wait + n > wait_cap) {
             status = 503;
             return false;
         }
-        t.key    = std::make_pair(cls, next++);
-        t.n      = n;
-        t.queued = true;
-        waiting.insert(t.key);
-        n_wait++;
-        bytes_wait += n;
-        if (fits_locked(t)) {
-            token = admit_locked(t);
+        t.key = std::make_pair(cls, next++);
+        t.n   = n;
+        if (room_locked(bytes_ahead_locked(t.key), n)) {
+            token = admit_locked(n);
+            return true;
         }
+        link_locked(t);
         return true;
     }
 
-    // wait up to `ms` for the turn: the token once admitted, nullptr until then
-    std::shared_ptr<void> wait(ticket & t, int ms) {
+    // wait up to `ms` for the turn: the token once admitted, an empty one until then
+    server_http_admit wait(ticket & t, int ms) {
         std::unique_lock<std::mutex> lk(mtx);
         if (!fits_locked(t)) {
             cv.wait_for(lk, std::chrono::milliseconds(ms));
         }
-        return fits_locked(t) ? admit_locked(t) : nullptr;
+        if (!fits_locked(t)) {
+            return server_http_admit();
+        }
+        unlink_locked(t);
+        return admit_locked(t.n);
     }
 
     void cancel(ticket & t) {
@@ -97,10 +163,7 @@ struct server_http_admit_gate {
         if (!t.queued) {
             return;
         }
-        waiting.erase(t.key);
-        t.queued = false;
-        n_wait--;
-        bytes_wait -= t.n;
+        unlink_locked(t);
         cv.notify_all();
     }
 
@@ -108,84 +171,51 @@ struct server_http_admit_gate {
     void place(const ticket & t, int & pos, int & n) {
         std::unique_lock<std::mutex> lk(mtx);
         pos = 0;
-        for (const auto & k : waiting) {
+        for (const ticket * w = head; w != nullptr; w = w->nxt) {
             pos++;
-            if (k == t.key) {
+            if (w == &t) {
                 break;
             }
         }
         n = n_wait;
     }
 
-    bool fits_locked(const ticket & t) const {
-        return t.queued && !waiting.empty() && *waiting.begin() == t.key && n_in < cap &&
-               (n_in == 0 || cap_bytes == 0 || bytes_in + t.n <= cap_bytes);
-    }
-
-    std::shared_ptr<void> admit_locked(ticket & t) {
-        waiting.erase(t.key);
-        t.queued = false;
-        n_wait--;
-        bytes_wait -= t.n;
-        n_in++;
-        bytes_in += t.n;
-        cv.notify_all();
-        const size_t n = t.n;
-        return std::shared_ptr<void>(this, [this, n](void *) {
-            std::lock_guard<std::mutex> g(mtx);
-            n_in--;
-            bytes_in -= n;
-            cv.notify_all();
-        });
-    }
-
-    // a token whose release admits the next request; nullptr and a status when the request is not admitted
-    std::shared_ptr<void> acquire(int cls, size_t n, const std::function<bool()> & closed, int & status) {
-        std::unique_lock<std::mutex> lk(mtx);
-        if (wait_cap > 0 && n_wait > 0 && bytes_wait + n > wait_cap) {
-            status = 503;
-            return nullptr;
+    // a token whose release admits the next request; an empty one and a status when the request is not admitted
+    server_http_admit acquire(int cls, size_t n, const std::function<bool()> & closed, int & status) {
+        ticket t;
+        server_http_admit token;
+        if (!enqueue(cls, n, t, token, status)) {
+            return token;
         }
-        const auto key = std::make_pair(cls, next++);
-        waiting.insert(key);
-        n_wait++;
-        bytes_wait += n;
-        const auto fits = [&] {
-            return *waiting.begin() == key && n_in < cap && (n_in == 0 || cap_bytes == 0 || bytes_in + n <= cap_bytes);
-        };
-        while (!fits()) {
-            cv.wait_for(lk, std::chrono::milliseconds(250));
-            if (fits()) {
+        while (!token) {
+            token = wait(t, 250);
+            if (!token && closed && closed()) {
+                cancel(t);
+                status = 499;
                 break;
             }
-            lk.unlock();
-            const bool gone = closed && closed();
-            lk.lock();
-            if (gone) {
-                waiting.erase(key);
-                n_wait--;
-                bytes_wait -= n;
-                cv.notify_all();
-                status = 499;
-                return nullptr;
-            }
         }
-        waiting.erase(key);
-        n_wait--;
-        bytes_wait -= n;
-        n_in++;
-        bytes_in += n;
-        cv.notify_all();
-        return std::shared_ptr<void>(this, [this, n](void *) {
-            std::lock_guard<std::mutex> g(mtx);
-            n_in--;
-            bytes_in -= n;
-            cv.notify_all();
-        });
+        return token;
     }
 };
 
 static server_http_admit_gate g_admit;
+
+void server_http_admit::release() {
+    if (!held) {
+        return;
+    }
+    held = false;
+    g_admit.release(n);
+}
+
+void server_http_req::posted() const {
+    admit.release();
+    if (ingest != nullptr) {
+        ingest_release_slot_if(ingest, ingest_lease);
+        ingest = nullptr;
+    }
+}
 
 // [queue-pos] requests waiting for a seat inside the server: they are ahead of everything at the gate
 static std::function<int()> g_queue_waiting;
@@ -424,14 +454,16 @@ bool server_http_context::init(const common_params & params) {
 
     {
         std::lock_guard<std::mutex> g(g_admit.mtx);
-        g_admit.cap       = params.http_admit >= 0 ? params.http_admit
-                                                   : std::max(params.n_parallel, params.n_parallel_max) + 4;
+        g_admit.on        = params.http_admit != 0;
+        g_admit.cap       = std::max(0, params.http_admit);
         g_admit.cap_bytes = (size_t) std::max(0, params.http_admit_mib) << 20;
         g_admit.wait_cap  = (size_t) std::max(0, params.http_wait_mib) << 20;
     }
-    if (g_admit.cap > 0) {
-        SRV_INF("[admit] %d large request(s) parsed at once (%d MiB of bodies), waiting bodies capped at %d MiB\n",
-                g_admit.cap, params.http_admit_mib, params.http_wait_mib);
+    if (g_admit.on) {
+        SRV_INF("[admit] %d MiB of request bodies resident at once%s, waiting bodies capped at %d MiB\n",
+                params.http_admit_mib,
+                g_admit.cap > 0 ? string_format(", at most %d requests", g_admit.cap).c_str() : "",
+                params.http_wait_mib);
     }
     return true;
 }
@@ -1065,8 +1097,9 @@ static void set_admit_refusal(httplib::Response & res, int status) {
 
 // run the handler on an admitted body (with ingest, in the slot's ring); a form is translated first
 static void run_handler(const server_http_context::handler_t & handler, const httplib::Request & req,
-                        std::string body, std::map<std::string, uploaded_file> files, std::shared_ptr<void> admit,
-                        ingest_slot * slot, server_http_req_ptr & request, server_http_res_ptr & response) {
+                        std::string body, std::map<std::string, uploaded_file> files, server_http_admit admit,
+                        ingest_slot * slot, int64_t t_arrive_us, server_http_req_ptr & request,
+                        server_http_res_ptr & response) {
     server_req_metrics_handler_start();
     if (slot == nullptr && req.is_multipart_form_data()) {
         // translate text fields to a JSON object and use it as the body
@@ -1095,6 +1128,7 @@ static void run_handler(const server_http_context::handler_t & handler, const ht
         }
     }
 
+    const int64_t t_gate_us = admit ? std::max<int64_t>(0, admit.t_admit_us - t_arrive_us) : 0;
     request = std::make_unique<server_http_req>(server_http_req{
         get_params(req),
         get_headers(req),
@@ -1105,8 +1139,11 @@ static void run_handler(const server_http_context::handler_t & handler, const ht
         req.is_connection_closed,
         std::move(admit)
     });
-    request->ingest = slot;
     const uint64_t lease = slot != nullptr ? ingest_slot_lease(slot) : 0;
+    request->ingest       = slot;
+    request->ingest_lease = lease;
+    request->t_arrive_us  = t_arrive_us;
+    request->t_gate_us    = t_gate_us;
     // [media-store] a request waiting for room for its media stops waiting when its client goes
     struct closed_scope {
         explicit closed_scope(const std::function<bool()> * fn) { server_media_set_closed(fn); }
@@ -1117,6 +1154,11 @@ static void run_handler(const server_http_context::handler_t & handler, const ht
     // may stream on without them
     request->ingest = nullptr;
     ingest_release_slot_if(slot, lease);
+    request->admit.release();
+    // a stream outlives the handler; its raw body is not read again
+    if (response && response->is_stream()) {
+        std::string().swap(request->body);
+    }
 }
 
 static bool wants_event_stream(const httplib::Request & req) {
@@ -1138,7 +1180,8 @@ struct gate_stream {
     std::string                            body;
     bool                                   use_ring = false;
     server_http_admit_gate::ticket         t;
-    std::shared_ptr<void>                  admit;
+    server_http_admit                      admit;
+    int64_t                                t_arrive_us = 0;
     server_http_req_ptr                    inner_req;
     server_http_res_ptr                    inner_res;
     bool    streaming = false;   // the handler answered with a stream, which is forwarded from here
@@ -1225,7 +1268,7 @@ struct gate_stream {
             }
         }
         run_handler(*handler, *req, use_ring ? std::string() : std::move(body), {}, std::move(admit), slot,
-                    inner_req, inner_res);
+                    t_arrive_us, inner_req, inner_res);
         if (inner_res->is_stream()) {
             streaming = true;
             seated    = inner_res->headers.find("X-Llama-Queue-Position") == inner_res->headers.end();
@@ -1256,9 +1299,9 @@ struct gate_stream {
 // the body is in hand or about to be read; `n_body` is its declared size. True when the request went into a gate
 // stream; `admit` is set when it was admitted at once, and the caller goes on as before
 static bool gate_or_stream(const server_http_context::handler_t & handler, const httplib::Request & req,
-                           httplib::Response & res, size_t n_body, std::shared_ptr<void> & admit,
+                           httplib::Response & res, size_t n_body, server_http_admit & admit,
                            const std::function<bool(std::string &)> & read_body, std::string * body, bool use_ring,
-                           const server_http_context::handler_t * precheck) {
+                           const server_http_context::handler_t * precheck, int64_t t_arrive_us) {
     int status = 0;
     if (!wants_event_stream(req) || req.is_multipart_form_data()) {
         admit = g_admit.acquire(request_class(req), n_body, req.is_connection_closed, status);
@@ -1292,7 +1335,7 @@ static bool gate_or_stream(const server_http_context::handler_t & handler, const
             std::move(st->body),
             {},
             req.is_connection_closed,
-            nullptr
+            {}
         });
         server_http_res_ptr refused = (*precheck)(*pre);
         if (refused) {
@@ -1301,9 +1344,10 @@ static bool gate_or_stream(const server_http_context::handler_t & handler, const
         }
         st->body = std::move(pre->body);
     }
-    st->handler  = &handler;
-    st->req      = &req;
-    st->use_ring = use_ring;
+    st->handler     = &handler;
+    st->req         = &req;
+    st->use_ring    = use_ring;
+    st->t_arrive_us = t_arrive_us;
     st->place(st->pos, st->depth);
     st->t_sent_ms = ggml_time_ms();
     res.status = 200;
@@ -1337,11 +1381,12 @@ static bool gate_or_stream(const server_http_context::handler_t & handler, const
 // the body is in hand (or, with ingest, in the slot's ring): admit, translate a form, run the handler
 static void post_body(const server_http_context::handler_t & handler, const httplib::Request & req,
                       httplib::Response & res, std::string body, std::map<std::string, uploaded_file> files,
-                      std::shared_ptr<void> admit, size_t n_body, ingest_slot * slot,
-                      const server_http_context::handler_t * precheck) {
-    if (!admit && g_admit.cap > 0 && n_body >= g_admit.min_body) {
+                      server_http_admit admit, size_t n_body, ingest_slot * slot,
+                      const server_http_context::handler_t * precheck, int64_t t_arrive_us) {
+    if (!admit && g_admit.on && n_body >= g_admit.min_body) {
         if (slot == nullptr && files.empty()) {
-            if (gate_or_stream(handler, req, res, n_body, admit, {}, &body, /*use_ring*/ false, precheck)) {
+            if (gate_or_stream(handler, req, res, n_body, admit, {}, &body, /*use_ring*/ false, precheck,
+                               t_arrive_us)) {
                 return;
             }
         } else {
@@ -1358,7 +1403,8 @@ static void post_body(const server_http_context::handler_t & handler, const http
 
     server_http_req_ptr request;
     server_http_res_ptr response;
-    run_handler(handler, req, std::move(body), std::move(files), std::move(admit), slot, request, response);
+    run_handler(handler, req, std::move(body), std::move(files), std::move(admit), slot, t_arrive_us, request,
+                response);
     process_handler_response(std::move(request), response, res);
 }
 
@@ -1366,10 +1412,11 @@ void server_http_context::post(const std::string & path, const server_http_conte
                                const server_http_context::handler_t & precheck) const {
     handlers.emplace(path, handler);
     auto callback = [handler, precheck](const httplib::Request & req, httplib::Response & res) {
+        const int64_t t_arrive_us = ggml_time_us();
         // the body is taken, not copied: httplib does not read it after the handler
         std::string body = std::move(const_cast<httplib::Request &>(req).body);
         const size_t n = body.size();
-        post_body(handler, req, res, std::move(body), {}, nullptr, n, nullptr, &precheck);
+        post_body(handler, req, res, std::move(body), {}, {}, n, nullptr, &precheck, t_arrive_us);
     };
     const std::string full_path = path_prefix + path;
     for (const auto & srv : pimpl->servers) {
@@ -1387,6 +1434,7 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
     // [ingest] the body goes from the socket into a fixed ring as it arrives, see server-ingest.h
     auto callback = [handler, precheck](const httplib::Request & req, httplib::Response & res,
                               const httplib::ContentReader & reader) {
+        const int64_t t_arrive_us = ggml_time_us();
         const std::string cl = req.get_header_value("Content-Length");
         const bool chunked = !req.get_header_value("Transfer-Encoding").empty();
         // a body larger than the ring (images, long base64) takes the old path instead of a 413
@@ -1439,7 +1487,7 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
                 });
             }
             const size_t n = body.size();
-            post_body(handler, req, res, std::move(body), std::move(files), nullptr, n, nullptr, &precheck);
+            post_body(handler, req, res, std::move(body), std::move(files), {}, n, nullptr, &precheck, t_arrive_us);
             return;
         }
 
@@ -1447,8 +1495,8 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
 
         // admitted on the declared length, before the body is read: a waiting request holds its socket only.
         // [queue-pos] one that asked for an event stream reads its body and waits in a gate stream instead
-        std::shared_ptr<void> admit;
-        if (g_admit.cap > 0 && n >= g_admit.min_body) {
+        server_http_admit admit;
+        if (g_admit.on && n >= g_admit.min_body) {
             const auto read_all = [&](std::string & body) {
                 body.reserve(n);
                 const bool ok = reader([&](const char * data, size_t len) {
@@ -1460,7 +1508,8 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
                 });
                 return ok && body.size() == n;
             };
-            if (gate_or_stream(handler, req, res, n, admit, read_all, nullptr, /*use_ring*/ true, &precheck)) {
+            if (gate_or_stream(handler, req, res, n, admit, read_all, nullptr, /*use_ring*/ true, &precheck,
+                               t_arrive_us)) {
                 return;
             }
             if (!admit) {
@@ -1491,7 +1540,7 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
             return;
         }
         ir.finish();
-        post_body(handler, req, res, std::string(), {}, std::move(admit), n, slot, &precheck);
+        post_body(handler, req, res, std::string(), {}, std::move(admit), n, slot, &precheck, t_arrive_us);
     };
     const std::string full_path = path_prefix + path;
     for (const auto & srv : pimpl->servers) {
