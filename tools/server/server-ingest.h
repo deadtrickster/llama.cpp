@@ -277,6 +277,8 @@ ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mu
 bool ingest_conv_holds(const std::string & key);
 // the same for a conversation whose lock the caller holds
 bool ingest_conv_ready(const ingest_conv & c);
+// [session-release] forget what is kept for the key's next turn; waits for a request reading it. true when held
+bool ingest_forget_conv(const std::string & key);
 
 // chunk hashes and message ends of the request's body, kept for the next turn
 void ingest_commit_bytes(ingest_request & r);

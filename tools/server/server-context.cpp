@@ -4752,6 +4752,205 @@ private:
         GGML_ABORT("sequence is not in the registry");
     }
 
+    // [session-release] DELETE /v1/sessions/<id>. A session with a turn in flight is marked and released once the
+    // turns seen at the call have ended; nothing is cut. A turn that starts later is not waited for, and is skipped
+    struct session_release_pending {
+        std::string      id;
+        bool             keep_preamble = false;
+        std::vector<int> tasks;
+        int64_t          t_ms = 0;
+    };
+    std::vector<session_release_pending> session_releases;
+
+    static bool session_has(const std::vector<std::string> & ids, const std::string & id) {
+        return std::find(ids.begin(), ids.end(), id) != ids.end();
+    }
+
+    // a sequence of the session that is not a finished conversation: running, yielded, being filled, being written
+    bool session_seq_busy(const server_sequence & s) const {
+        return s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s) || s.release_owed || s.pieces_owed;
+    }
+
+    // a turn of the session in flight; `tasks` gets their ids
+    bool session_busy(const std::string & id, std::vector<int> * tasks) const {
+        bool busy = false;
+        auto add = [&](int tid) {
+            busy = true;
+            if (tasks != nullptr && tid >= 0 && std::find(tasks->begin(), tasks->end(), tid) == tasks->end()) {
+                tasks->push_back(tid);
+            }
+        };
+        for (const auto & slot : slots) {
+            if (slot.task && slot.task->session_id == id && slot.is_processing()) {
+                add(slot.task->id);
+            }
+        }
+        for (const auto & s : seqs) {
+            const bool mine = session_has(seq_prompt(s).sessions, id) || (s.task && s.task->session_id == id);
+            if (!mine || !session_seq_busy(s)) {
+                continue;
+            }
+            add(s.task ? s.task->id : (s.slot != nullptr && s.slot->task ? s.slot->task->id : -1));
+        }
+        return busy;
+    }
+
+    bool session_task_active(int tid) const {
+        for (const auto & slot : slots) {
+            if (slot.task && slot.task->id == tid && slot.is_processing()) {
+                return true;
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.task && s.task->id == tid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // the release itself, of whatever is idle now. Cells go with their sequence; cache entries through the tier,
+    // whose files the writer thread removes
+    void session_release_now(const std::string & id, bool keep_preamble, server_task_result_session_release & res) {
+        const size_t held_before = pool_cells_held();
+
+        for (auto it = seqs.begin(); it != seqs.end();) {
+            server_sequence & s = *it++;
+            auto & ids = s.slot != nullptr ? s.slot->prompt.sessions : s.prompt.sessions;
+            if (!session_has(ids, id) || session_seq_busy(s)) {
+                continue;
+            }
+            if (ids.size() > 1) {
+                ids.erase(std::find(ids.begin(), ids.end(), id));
+                continue;
+            }
+            SRV_INF("session-release: %s - seq %d leaves the pool (%d tokens)\n", id.c_str(), s.seq_id,
+                    seq_prompt(s).n_tokens());
+            seq_erase(s);
+            res.seats++;
+        }
+
+        const size_t held_after = pool_cells_held();
+        res.cells += held_before > held_after ? held_before - held_after : 0;
+
+        if (prompt_cache) {
+            const auto pr = prompt_cache->release_session(id, keep_preamble);
+            res.ram_entries  += pr.ram_entries;
+            res.disk_records += pr.disk_records;
+            res.bytes_freed  += pr.bytes;
+        }
+    }
+
+    void session_release(const std::string & id, bool keep_preamble, server_task_result_session_release & res) {
+        if (id.empty() || id == "*") {
+            return;
+        }
+
+        std::vector<int> tasks;
+        if (session_busy(id, &tasks)) {
+            res.deferred = true;
+            for (auto & p : session_releases) {
+                if (p.id == id) {
+                    server_sessions_union_ids(p.tasks, tasks);
+                    p.keep_preamble = p.keep_preamble && keep_preamble;
+                    return;
+                }
+            }
+            session_releases.push_back({ id, keep_preamble, std::move(tasks), ggml_time_ms() });
+            SRV_INF("session-release: %s - a turn is in flight, released when it ends\n", id.c_str());
+            return;
+        }
+
+        session_release_now(id, keep_preamble, res);
+
+        SRV_INF("session-release: %s - %d seat(s), %zu cells, %d RAM entr%s, %d record(s), %zu bytes\n", id.c_str(),
+                res.seats, res.cells, res.ram_entries, res.ram_entries == 1 ? "y" : "ies", res.disk_records,
+                res.bytes_freed);
+
+        // an entry of it was being written or read: it goes once that is over
+        if (prompt_cache && prompt_cache->session_busy(id)) {
+            bool queued = false;
+            for (const auto & p : session_releases) {
+                queued = queued || p.id == id;
+            }
+            if (!queued) {
+                session_releases.push_back({ id, keep_preamble, {}, ggml_time_ms() });
+            }
+            session_releasing(id, keep_preamble, true);
+            SRV_INF("session-release: %s - an entry is being written, it goes when the write lands\n", id.c_str());
+        }
+    }
+
+    static void server_sessions_union_ids(std::vector<int> & dst, const std::vector<int> & src) {
+        for (int t : src) {
+            if (std::find(dst.begin(), dst.end(), t) == dst.end()) {
+                dst.push_back(t);
+            }
+        }
+    }
+
+    // the tier drops what lands for the session while the flag is on
+    void session_releasing(const std::string & id, bool keep_preamble, bool on) {
+        if (!prompt_cache) {
+            return;
+        }
+        auto & r = prompt_cache->releasing;
+        auto it = std::find_if(r.begin(), r.end(), [&](const auto & p) { return p.first == id; });
+        if (on && it == r.end()) {
+            r.emplace_back(id, keep_preamble);
+        } else if (!on && it != r.end()) {
+            r.erase(it);
+        }
+    }
+
+    // run after the writes are applied and at the end of every loop pass: a release that waited for its turns goes
+    // once they are done and nothing of the session is being written. An hour is the bound on that wait
+    void session_release_poll() {
+        if (session_releases.empty()) {
+            return;
+        }
+        const int64_t now = ggml_time_ms();
+        for (auto it = session_releases.begin(); it != session_releases.end();) {
+            bool waiting = false;
+            for (int tid : it->tasks) {
+                waiting = waiting || session_task_active(tid);
+            }
+            if (!waiting) {
+                for (const auto & s : seqs) {
+                    if (session_has(seq_prompt(s).sessions, it->id) && (seq_installing(s) || s.release_owed || s.pieces_owed)) {
+                        waiting = true;
+                        break;
+                    }
+                }
+            }
+            if (!waiting && prompt_cache && prompt_cache->session_busy(it->id)) {
+                // the turns are over and only writes remain: the seats go now, the writes as they land
+                if (!it->tasks.empty()) {
+                    server_task_result_session_release res;
+                    session_release_now(it->id, it->keep_preamble, res);
+                    it->tasks.clear();
+                    SRV_INF("session-release: %s - turns ended: %d seat(s), %zu cells, %d RAM entr%s, %d record(s), "
+                            "%zu bytes, writes in flight go when they land\n", it->id.c_str(), res.seats, res.cells,
+                            res.ram_entries, res.ram_entries == 1 ? "y" : "ies", res.disk_records, res.bytes_freed);
+                }
+                session_releasing(it->id, it->keep_preamble, true);
+                waiting = true;
+            }
+            if (waiting && now - it->t_ms < 3600ll * 1000) {
+                ++it;
+                continue;
+            }
+            session_releasing(it->id, it->keep_preamble, false);
+            server_task_result_session_release res;
+            session_release_now(it->id, it->keep_preamble, res);
+            SRV_INF("session-release: %s - deferred release done: %d seat(s), %zu cells, %d RAM entr%s, %d record(s), "
+                    "%zu bytes%s\n", it->id.c_str(), res.seats, res.cells, res.ram_entries,
+                    res.ram_entries == 1 ? "y" : "ies", res.disk_records, res.bytes_freed,
+                    waiting ? " (gave up waiting after an hour)" : "");
+            it = session_releases.erase(it);
+        }
+    }
+
     // [evict] what an eviction is FOR decides who goes. A resident sequence has two costs and only one scales
     // with depth: a FIXED cost per id (its state rows and compute-buffer share, which llama_seq_max_cost prices
     // per device - ~437 MiB on GLM, the same at 1 token or 250k) and its cells, one per token. Rebuild is linear
@@ -9673,6 +9872,12 @@ private:
         }
         slot.lora = task_loras;
 
+        // [session-release] the seat's conversation is this request's session from here on
+        slot.prompt.sessions.clear();
+        if (!task.session_id.empty()) {
+            slot.prompt.sessions.push_back(task.session_id);
+        }
+
         // if using alora, make sure it's only a single one requested and active
         size_t alora_invocation_start = task.tokens.size();
         if (lora_all_alora(slot.lora)) {
@@ -10622,18 +10827,30 @@ private:
         head.tokens.keep_first(n_tokens);
         head.lora = slot.prompt.lora;
 
-        if (prompt_cache->has_preamble(head.tokens)) {
+        // [session-release] every conversation that starts with this head reads it; one with no session is "*"
+        const auto readers_of = [](const std::vector<std::string> & ids) {
+            return ids.empty() ? std::vector<std::string> { "*" } : ids;
+        };
+
+        if (prompt_cache->has_preamble(head.tokens, &slot.prompt.sessions)) {
             return;
         }
 
         // only a head some other conversation also starts with: a system message of one conversation's own is
         // that conversation's checkpoint, and an entry per conversation would push the shared ones out
         bool shared = false;
+        head.sessions = readers_of(slot.prompt.sessions);
         for (const auto & other : slots) {
-            shared = shared || (&other != &slot && (int64_t) other.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens);
+            if (&other != &slot && (int64_t) other.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens) {
+                shared = true;
+                server_sessions_union(head.sessions, readers_of(other.prompt.sessions));
+            }
         }
         for (const auto & st : prompt_cache->states) {
-            shared = shared || (!st.dropped && (int64_t) st.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens);
+            if (!st.dropped && (int64_t) st.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens) {
+                shared = true;
+                server_sessions_union(head.sessions, readers_of(st.sessions));
+            }
         }
         if (!shared) {
             return;
@@ -11283,11 +11500,15 @@ private:
                     bool     seat_held = false;
 
                     if (prompt_cache) {
-                        prompt_cache->watch_next = task.watch;
+                        prompt_cache->watch_next       = task.watch;
+                        prompt_cache->session_next     = task.session_id;
+                        prompt_cache->session_next_set = true;
                     }
                     const bool launched = launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held, resuming);
                     if (prompt_cache) {
                         prompt_cache->watch_next.reset();
+                        prompt_cache->session_next.clear();
+                        prompt_cache->session_next_set = false;
                     }
                     if (!launched) {
                         // [mover] the record is being read on the mover thread. The seat goes back and the task
@@ -11480,6 +11701,13 @@ private:
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
                     }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SESSION_RELEASE:
+                {
+                    auto res = std::make_unique<server_task_result_session_release>();
+                    res->id = task.id;
+                    session_release(task.session_id, task.session_keep_preamble, *res);
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_CACHE_PROBE:
@@ -13393,6 +13621,18 @@ private:
     }
 
     void update_slots() {
+        // [session-release] a release that waited for its turns is looked at once the pass is over
+        struct session_release_guard {
+            server_context_impl * self;
+            ~session_release_guard() {
+                try {
+                    self->session_release_poll();
+                } catch (const std::exception & e) {
+                    SRV_ERR("session-release: %s\n", e.what());
+                }
+            }
+        } session_guard{this};
+
         // one pass of the loop is one unit of work (the loop waits for tasks outside it), so its wall time is the
         // busy time a rate can be taken against
         struct loop_busy_guard {
@@ -13486,6 +13726,9 @@ private:
         // [l2-async] apply the disk writes that landed since the last tick (paths, RAM releases, log lines)
         if (prompt_cache) {
             prompt_cache->poll_writes();
+
+            // [session-release] a record of a released session that just landed goes before anything restores it
+            session_release_poll();
 
             // [mover] a record read off the loop finished: the task that asked for it is deferred, and one seat
             // handover puts it back in line. The seat it lost is not held for it in the meantime
@@ -18483,7 +18726,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 std::string k = h.first;
                 std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
                 if (k == "x-session-id") {
-                    task.trace_key = server_rt_trace::session_key(h.second);
+                    task.trace_key  = server_rt_trace::session_key(h.second);
+                    task.session_id = h.second;
                 }
                 if (k == "x-cache-owner") {
                     task.cache_owner = h.second;
@@ -19419,6 +19663,10 @@ void server_routes::init_routes() {
 
     this->get_delta_state = [this](const server_http_req & req) {
         return handle_delta_state(req);
+    };
+
+    this->delete_session = [this](const server_http_req & req) {
+        return handle_session_release(req);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -21396,6 +21644,51 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         have_tokens ? &tokens : nullptr,
         have_spans ? &spans : nullptr,
         &dreq);
+}
+
+// [session-release] the session is done for good: its seats, cache entries and delta lineage go. Always 200, an unknown
+// id answers zeros. The loop does the KV and the tier, and a delta record goes with the state that carries it; the
+// ingest lineage is dropped here, off the loop
+std::unique_ptr<server_res_generator> server_routes::handle_session_release(const server_http_req & req) {
+    auto res = create_response();
+    const std::string id   = req.get_param("id");
+    const bool        keep = req.get_param("keep") == "preamble";
+
+    int lineage = 0;
+    if (!id.empty() && ingest_get_config().enabled && ingest_forget_conv(id)) {
+        lineage++;
+    }
+
+    server_task_result_session_release out;
+    if (!id.empty() && id != "*") {
+        server_task task(SERVER_TASK_TYPE_SESSION_RELEASE);
+        task.id                    = res->rd.get_new_id();
+        task.session_id            = id;
+        task.session_keep_preamble = keep;
+        res->rd.post_task(std::move(task), true);
+
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        if (auto * r = dynamic_cast<server_task_result_session_release *>(result.get())) {
+            out.seats        = r->seats;
+            out.ram_entries  = r->ram_entries;
+            out.disk_records = r->disk_records;
+            out.cells        = r->cells;
+            out.bytes_freed  = r->bytes_freed;
+            out.deferred     = r->deferred;
+        }
+    }
+
+    out.lineage += lineage;
+    res->ok(out.to_json());
+    return res;
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const server_http_req & req) {
