@@ -71,7 +71,9 @@ def restore_through_a_restart(tmp_path, wait_ms: int, down_s: float) -> tuple[di
     reader.cache_wt_tokens = None
     # an install slow enough to stop the serve under it, and a read that stays one group ahead of the install
     reader.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_TEST_INSTALL_DELAY_US": "300000",
-                  "LLAMA_SERVER_L2_RING": "2", "LLAMA_SERVER_L2_READ_DEPTH": "1"}
+                  "LLAMA_SERVER_L2_RING": "2", "LLAMA_SERVER_L2_READ_DEPTH": "1",
+                  # the stop has to land inside the read: an arena would hold the whole tiny record before it
+                  "LLAMA_ARG_RESTORE_PREFETCH_MIB": "0"}
     reader.start()
 
     got = {}
@@ -163,7 +165,9 @@ def test_a_serve_restart_mid_restore_costs_no_wait_and_no_prefill(tmp_path, acti
     reader.cache_group_tokens = GROUP
     reader.cache_wt_tokens = None
     reader.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_TEST_INSTALL_DELAY_US": "300000",
-                  "LLAMA_SERVER_L2_RING": "2", "LLAMA_SERVER_L2_READ_DEPTH": "1"}
+                  "LLAMA_SERVER_L2_RING": "2", "LLAMA_SERVER_L2_READ_DEPTH": "1",
+                  # the stop has to land inside the read: an arena would hold the whole tiny record before it
+                  "LLAMA_ARG_RESTORE_PREFETCH_MIB": "0"}
     reader.start()
 
     got = {}
