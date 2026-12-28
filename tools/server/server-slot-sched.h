@@ -242,17 +242,21 @@ struct server_prompt_cache_state {
     // stands for the ones behind it
     std::vector<cache_group_id> wt_trail;
 
-    // how many callers hold this entry across a poll: a sliced install, a read of its record. While any does it may
-    // not leave the list under a reference: erase() marks it dropped and the LRU pickers pass it by. A count, so a
-    // holder that ends inside another's hold neither drops that hold nor brings its own back
+    // how many callers hold this entry across a poll: a sliced install, a read of its record, a write of its record.
+    // While any does it may not leave the list under a reference: erase() marks it dropped and the LRU pickers pass
+    // it by. A count, so a holder that ends inside another's hold neither drops that hold nor brings its own back
     uint32_t                    loading = 0;
+
+    // something beyond the entry's own write holds it: an install or a read of the record. A restore may not pick such
+    // an entry for a second seat, where a record merely being written is still one the restore waits for and reads
+    bool held_by_install_or_read() const { return loading > (writing ? 1u : 0u); }
 
     // [l2-wear] a restore of this record read it back at least once. An entry that is superseded or dropped
     // without this was written and thrown away: the counter of those is the measure of what the write bought
     bool                        read_by_restore = false;
 
-    // an erase() that found it loading: the entry is wanted gone and cannot leave while a caller holds it. Swept
-    // once the caller is out, and never picked for a restore in between
+    // an erase() that found it held: the entry is wanted gone and cannot leave while a caller holds it. Swept
+    // once the last hold is given back, and never picked for a restore in between
     bool                        dropped = false;
 
     // the record came from a peer's directory: its rows and checkpoint states are read from that peer's stores,

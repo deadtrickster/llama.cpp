@@ -10725,8 +10725,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         // [restore-slice] a record a seat is installing right now is not a candidate for a second seat. Its hold ends
         // when that install commits, and committing a resident record moves its prompt into the seat and frees the
         // entry - an install started here would go on reading one that no longer exists. In the one-call shape the
-        // two installs could never overlap, so this is the same outcome it had: the second request prefills
-        if (it->loading) {
+        // two installs could never overlap, so this is the same outcome it had: the second request prefills. A
+        // record whose write is still in flight is a candidate: its own hold is not an install's, and the restore
+        // waits in unspill() for the write to land
+        if (it->held_by_install_or_read()) {
             continue;
         }
 
