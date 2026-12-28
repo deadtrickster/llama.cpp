@@ -1137,6 +1137,7 @@ IODW_LATE_TOKENS = 600
 IODW_LATE_N = 2000
 IODW_LATE_SLOT = 2
 IODW_AT_ONCE_MS = 500
+IODW_GROUP_DELAY_MS = 20
 
 
 def _io_wait_skip_case(tmp_path, skip: bool) -> tuple:
@@ -1156,6 +1157,10 @@ def _io_wait_skip_case(tmp_path, skip: bool) -> tuple:
     server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off",
                                 cache_wt_stage_mib=1, pool_restore_wait_ms=OWED_WAIT_MS, cache_ram=0)
     server.env["LLAMA_SERVER_TEST_STEP_DELAY_US"] = str(OWED_STEP_DELAY_US)
+    # a slow device, a group at a time: the drain of the seat's record takes about a second, so the arrival behind the
+    # restore reliably lands while the restore is still waiting for it (without this the window is the ~90 ms the drain
+    # takes here, and a loaded box closes it before the arrival is even posted)
+    server.env["LLAMA_SERVER_L2_GROUP_DELAY_MS"] = str(IODW_GROUP_DELAY_MS)
     server.env["LLAMA_SERVER_BACKFILL_AGING_MS"] = "1"
     if skip:
         server.env["LLAMA_SERVER_IO_WAIT_SKIP"] = "1"
