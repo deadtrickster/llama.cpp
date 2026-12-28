@@ -61,7 +61,7 @@ def main():
           + ", ".join(f"{k} in {v}" for k, v in with_ev.most_common()))
     for s in sorted(stall, key=lambda s: -(s.get("d_compact_stall", 0)))[:a.show]:
         t = int(s["t"])
-        e = ev.get(t, {}) + ev.get(t - 1, {})
+        e = collections.Counter(ev.get(t, {})) + collections.Counter(ev.get(t - 1, {}))
         print(f"{s['t']:.0f} stall {s.get('d_compact_stall')} fail {s.get('d_compact_fail')} psi_cg {(s.get('psi_cg_us') or 0) / 1e3:.0f} ms "
               f"pgfault {s.get('d_pgfault')} free {s.get('nr_free_pages', 0) * 4 // 1024} MiB thr {s.get('thr_sys')[:3]} | "
               + " ".join(f"{k}:{v}" for k, v in e.items()))

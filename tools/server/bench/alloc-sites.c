@@ -32,7 +32,7 @@ enum { K_SMALL, K_BIG, K_FREE_BIG, K_MMAP, K_MUNMAP, K_MREMAP, K_MADVISE, K_KFD_
 static const char * k_name[K_N] = { "malloc_small", "malloc_big", "free_big", "mmap",     "munmap",
                                     "mremap",       "madvise",    "kfd_alloc", "kfd_free", "kfd_other" };
 
-#define NF   28
+#define NF   48
 #define SKIP 2
 #define NCLS 41
 #define CAP  (1u << 16)
