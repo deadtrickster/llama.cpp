@@ -3,6 +3,7 @@
 
 #include "spec-policy.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -404,6 +405,83 @@ static void test_copy_agree() {
     CHECK(!common_spec_copy_agrees(copy, 6, same, 0, 1)); // no draft to agree with
 }
 
+
+// [spec-ctrl] a sampled chain cut after the draw: exact enumeration of a 3-token toy (two drafted tokens drawn from
+// q, rejection-verified against p up to the picked depth). The first emitted token must follow p. A pick that reads
+// the drawn tokens' confidences breaks that; the prior survival (common_spec_cut_surv with prior) keeps it
+static double cut_tv(const float * q, const float * p, bool prior, double fixed_ms, int * n_depths) {
+    common_spec_calib cal;
+    common_spec_cost  c;
+    double out[3] = {};
+    bool seen[8] = {};
+    for (int x0 = 0; x0 < 3; ++x0) {
+        for (int x1 = 0; x1 < 3; ++x1) {
+            const double w = (double) q[x0] * q[x1];
+            std::vector<float> sv;
+            common_spec_cut_surv(cal, { q[x0], q[x1] }, 2, prior, 2, sv);
+            const int d = common_spec_ctrl_pick({ sv }, 2, c, 0, fixed_ms);
+            seen[d] = true;
+            if (d == 0) {
+                for (int t = 0; t < 3; ++t) {
+                    out[t] += w * p[t];
+                }
+                continue;
+            }
+            const double acc = std::min(1.0, (double) p[x0] / q[x0]);
+            double res[3];
+            double z = 0.0;
+            for (int t = 0; t < 3; ++t) {
+                res[t] = std::max(0.0, (double) p[t] - q[t]);
+                z += res[t];
+            }
+            out[x0] += w * acc;
+            for (int t = 0; t < 3 && z > 0.0; ++t) {
+                out[t] += w * (1.0 - acc) * res[t] / z;
+            }
+        }
+    }
+    *n_depths = 0;
+    for (bool b : seen) {
+        *n_depths += b ? 1 : 0;
+    }
+    double tv = 0.0;
+    for (int t = 0; t < 3; ++t) {
+        tv += 0.5 * std::fabs(out[t] - p[t]);
+    }
+    return tv;
+}
+
+static void test_cut_sampled() {
+    const float p[3] = { 0.40f, 0.35f, 0.25f };
+    bool biased = false;
+    double tv_max = 0.0;
+    for (float a = 0.30f; a < 0.99f; a += 0.03f) {
+        const float q[3] = { a, (1.0f - a) * 0.7f, (1.0f - a) * 0.3f };
+        for (double fixed : { 0.0, 5.0, 20.0, 60.0, 200.0 }) {
+            int nd = 0;
+            CHECK(cut_tv(q, p, true, fixed, &nd) < 1e-6); // float q sums to 1 within ~1e-7
+            CHECK(nd == 1);
+            const double tv = cut_tv(q, p, false, fixed, &nd);
+            tv_max = std::max(tv_max, tv);
+            if (tv > 1e-3 && nd > 1) {
+                biased = true;
+            }
+        }
+    }
+    // the confidence-reading cut is skewed somewhere on the grid, else the toy proves nothing
+    CHECK(biased);
+    printf("test-spec-policy: confidence-read cut, largest total variation on the toy %.4f\n", tv_max);
+
+    // the prior vector ignores conf and len and has n_nom positions
+    common_spec_calib cal;
+    std::vector<float> a, b;
+    common_spec_cut_surv(cal, { 0.99f, 0.98f }, 2, true, 4, a);
+    common_spec_cut_surv(cal, { 0.01f }, 1, true, 4, b);
+    CHECK(a.size() == 4 && a == b);
+    common_spec_cut_surv(cal, { 0.99f, 0.01f }, 2, false, 4, a);
+    CHECK(a.size() == 2 && a[0] > a[1]);
+}
+
 int main() {
     test_cost_spikes();
     test_adapt();
@@ -413,6 +491,7 @@ int main() {
     test_extend();
     test_copy_width();
     test_copy_agree();
+    test_cut_sampled();
     if (n_fail) {
         fprintf(stderr, "test-spec-policy: %d check(s) failed\n", n_fail);
         return 1;

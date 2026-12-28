@@ -2926,7 +2926,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void ctrl_cut(common_speculative_draft_params_vec & dparams, const std::vector<bool> & started, int32_t n_ctx, double spent_ms) {
-        const auto surv = ctrl_surv(dparams, started);
+        auto surv = ctrl_surv(dparams, started);
+        if (common_spec_cut_sampled_prior()) {
+            size_t k = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (!started[seq_id]) {
+                    continue;
+                }
+                if (dparams[seq_id].result_q != nullptr) {
+                    common_spec_cut_surv(ctrl->calib[1], {}, 0, true, params.n_max, surv[k]);
+                }
+                k++;
+            }
+        }
         int32_t d_max = 0;
         for (const auto & sv : surv) {
             d_max = std::max<int32_t>(d_max, (int32_t) sv.size());
@@ -3904,7 +3916,7 @@ static void common_spec_ctrl_log(common_spec_ctrl_state & st, int32_t d) {
 
 // [spec-ctrl] one depth for every sequence the call drafted: their verifies share a ubatch, and equal depths keep
 // it whole. fixed_ms is the block already paid, so it weighs every depth alike
-static void common_spec_ctrl_truncate(common_speculative & spec, const std::vector<uint8_t> & in_call, double fixed_ms) {
+static void common_spec_ctrl_truncate(common_speculative & spec, const std::vector<uint8_t> & in_call, double fixed_ms, int32_t n_nom) {
     auto & st = *spec.ctrl;
     std::vector<std::vector<float>> surv;
     std::vector<llama_seq_id>       ids;
@@ -3917,13 +3929,11 @@ static void common_spec_ctrl_truncate(common_speculative & spec, const std::vect
         }
         const bool    sampled = dp.result_q != nullptr && !dp.result_q->empty();
         const int32_t len     = (int32_t) dp.result->size();
-        std::vector<float> sv(len);
-        for (int32_t j = 0; j < len; ++j) {
-            sv[j] = st.survival(sampled, spec.conf[seq_id], j);
-        }
+        std::vector<float> sv;
+        common_spec_cut_surv(st.calib[sampled ? 1 : 0], spec.conf[seq_id], len, sampled && common_spec_cut_sampled_prior(), n_nom, sv);
+        d_max = std::max<int32_t>(d_max, (int32_t) sv.size());
         surv.push_back(std::move(sv));
         ids.push_back(seq_id);
-        d_max = std::max(d_max, len);
         n_ctx = std::max<int32_t>(n_ctx, dp.pos0);
     }
     if (ids.empty()) {
@@ -4806,7 +4816,7 @@ void common_speculative_draft(common_speculative * spec) {
         // [spec-ctrl] a block drafter drafts its block whole, and a draft model chains on its own: the depth is
         // chosen after, with the draft paid. MTP chooses step by step inside its chain
         if (spec->ctrl && spec->ctrl->on && common_spec_ctrl_post_hoc(impl->type)) {
-            common_spec_ctrl_truncate(*spec, in_call, (double) (ggml_time_us() - t_call_us) / 1000.0);
+            common_spec_ctrl_truncate(*spec, in_call, (double) (ggml_time_us() - t_call_us) / 1000.0, impl->n_max);
         }
 
         int n_drafting = 0;

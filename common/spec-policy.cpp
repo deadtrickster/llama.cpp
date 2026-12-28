@@ -287,6 +287,19 @@ static void group_at(const std::vector<std::vector<float>> & surv, int32_t d, do
     }
 }
 
+void common_spec_cut_surv(common_spec_calib & cal, const std::vector<float> & conf, int32_t len, bool prior, int32_t n_nom,
+        std::vector<float> & sv) {
+    sv.resize(std::max<int32_t>(0, prior ? n_nom : len));
+    for (int32_t j = 0; j < (int32_t) sv.size(); ++j) {
+        sv[j] = cal.survival(!prior && j < (int32_t) conf.size() ? conf[j] : -1.0f, j);
+    }
+}
+
+bool common_spec_cut_sampled_prior() {
+    static const bool on = getenv("LLAMA_SPEC_CUT_SAMPLED_PRIOR") != nullptr && atoi(getenv("LLAMA_SPEC_CUT_SAMPLED_PRIOR")) != 0;
+    return on;
+}
+
 int32_t common_spec_ctrl_pick(const std::vector<std::vector<float>> & surv, int32_t d_max, const common_spec_cost & cost,
         int32_t n_ctx, double fixed_ms, double * best_ratio) {
     int32_t best   = 0;

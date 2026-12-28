@@ -120,6 +120,14 @@ double common_spec_expect(const std::vector<float> & surv, int32_t d);
 // the depth d in [0, d_max] with the most expected tokens per ms for the whole group. surv[s] is sequence s's
 // survival per drafted token; rows at d are sum_s (1 + min(d, n_s)); fixed_ms is paid at every depth (a draft
 // already run). Ties go to the shallower depth
+// [spec-ctrl] the survival vector a drafted chain enters the depth pick with: cal.survival of conf[j] for its len
+// positions, or, when prior, of no confidence for n_nom positions. A sampled chain needs the prior form: a cut that
+// reads the drawn tokens' confidences keeps a token more often when the drafter liked it, and the rejection test then
+// no longer reproduces the target distribution. LLAMA_SPEC_CUT_SAMPLED_PRIOR=1 turns it on for sampled chains
+void common_spec_cut_surv(common_spec_calib & cal, const std::vector<float> & conf, int32_t len, bool prior, int32_t n_nom,
+        std::vector<float> & sv);
+bool common_spec_cut_sampled_prior();
+
 int32_t common_spec_ctrl_pick(const std::vector<std::vector<float>> & surv, int32_t d_max, const common_spec_cost & cost,
         int32_t n_ctx, double fixed_ms, double * best_ratio = nullptr);
 
