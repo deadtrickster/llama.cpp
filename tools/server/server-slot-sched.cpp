@@ -8519,6 +8519,12 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
     if (job.stage == L2_INSTALL_PARTIAL) {
         llama_memory_seq_rm(mem, job.seq_id, -1, -1);
 
+        // the seat's previous draft rows go with its target rows: every draft path below empties the sequence
+        // anyway, and kept through the row stage they are cells the job's draft claim is charged for again
+        if (job.ctx_dft != nullptr && llama_get_memory(job.ctx_dft) != mem) {
+            llama_memory_seq_rm(llama_get_memory(job.ctx_dft), job.seq_id, -1, -1);
+        }
+
         if (!job.it->data.main.empty()) {
             const size_t size = job.it->data.main.size();
             const size_t n    = llama_state_seq_set_data_ext(job.ctx,
@@ -10126,8 +10132,10 @@ bool server_prompt_cache::install_ready(uint64_t key) const {
 // cells come back to the pool with that read and the spans take them from the grant. Done and failed jobs hold
 // nothing - their sequence is committed or rolled back - and every end path (claim, give up, seat lost, cancel,
 // teardown) erases the job from the list, which is the release
-size_t server_prompt_cache::install_reserved_cells() const {
+size_t server_prompt_cache::install_reserved_cells(size_t * tgt, size_t * dft) const {
     size_t reserved = 0;
+    size_t sum_t    = 0;
+    size_t sum_d    = 0;
 
     for (const auto & job : install_live) {
         if (job->stage == L2_INSTALL_DONE || job->stage == L2_INSTALL_FAILED) {
@@ -10151,6 +10159,15 @@ size_t server_prompt_cache::install_reserved_cells() const {
         // the pool answers free cells as the min of the two sides, so holding the larger remainder back is the
         // conservative answer for both: neither side's consumers can reach the cells its install still wants
         reserved += std::max(need_t, need_d);
+        sum_t    += need_t;
+        sum_d    += need_d;
+    }
+
+    if (tgt != nullptr) {
+        *tgt = sum_t;
+    }
+    if (dft != nullptr) {
+        *dft = sum_d;
     }
 
     return reserved;

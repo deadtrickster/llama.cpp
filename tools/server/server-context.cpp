@@ -6942,36 +6942,45 @@ private:
     // The server's count and the KV cache's placement disagreed in every pool failure of 2026-09-17/18;
     // this is the first step of tools/server/POOL-SCHEDULER.md: one truth for cells.
     size_t pool_cells_free() const {
-        int64_t free = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
-        if (ctx_dft != nullptr && llama_n_ctx(ctx_dft) == llama_n_ctx(ctx_tgt)) {
-            const int64_t f_dft = llama_memory_n_cells_free(llama_get_memory(ctx_dft));
-            if (f_dft >= 0) {
-                free = free < 0 ? f_dft : std::min(free, f_dft);
-            }
-        }
-
-        size_t cells;
-        if (free >= 0) {
-            cells = (size_t) free;
-        } else {
-            const size_t held = pool_cells_held();
-            const size_t n    = pool_size();
-            cells = held >= n ? 0 : n - held;
-        }
-
         // [restore-slice] what an install in flight still means to fill is not free either. The launch grants a
         // restore its room as accounting, and a sliced install fills it across passes: between two spans the
         // cells are physically there, and a seat that decodes takes them, so a later group's find_slot fails
         // (production darwin @1: `failed to find 256 available cells`, 1 in 90 restores). Subtracting the
         // install's remaining claim here - the one place "free cells" is answered - sends every other seat
         // through the pool's pressure ladder instead. Only the sliced flag: a one-call install holds its cells
-        // inside the pass that fills them, so with the flag off this number stays what it always was
+        // inside the pass that fills them, so with the flag off this number stays what it always was.
+        // Each side pays its own remainder: the target fills first and the draft last, so one side's claim taken
+        // from the other side's free cells counted the installed rows twice
+        size_t res_any = 0;
+        size_t res_t   = 0;
+        size_t res_d   = 0;
         if (prompt_cache != nullptr && params_base.restore_install_slice_ms > 0) {
-            const size_t reserved = prompt_cache->install_reserved_cells();
-            cells = cells > reserved ? cells - reserved : 0;
+            res_any = prompt_cache->install_reserved_cells(&res_t, &res_d);
+        }
+        const auto after = [](int64_t free, size_t reserved) -> int64_t {
+            return free > (int64_t) reserved ? free - (int64_t) reserved : 0;
+        };
+
+        int64_t free = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
+        if (free >= 0) {
+            free = after(free, res_t);
+        }
+        if (ctx_dft != nullptr && llama_n_ctx(ctx_dft) == llama_n_ctx(ctx_tgt)) {
+            int64_t f_dft = llama_memory_n_cells_free(llama_get_memory(ctx_dft));
+            if (f_dft >= 0) {
+                f_dft = after(f_dft, res_d);
+                free  = free < 0 ? f_dft : std::min(free, f_dft);
+            }
         }
 
-        return cells;
+        if (free >= 0) {
+            return (size_t) free;
+        }
+
+        const size_t held = pool_cells_held();
+        const size_t n    = pool_size();
+        const size_t cells = held >= n ? 0 : n - held;
+        return cells > res_any ? cells - res_any : 0;
     }
 
     uint32_t pool_min_ctx() const {
