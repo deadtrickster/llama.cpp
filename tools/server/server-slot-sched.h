@@ -738,6 +738,26 @@ struct server_prompt_cache {
     std::atomic<uint64_t> spill_refused_n[L2_GATE_COUNT] = {};
     int64_t  spill_refused_log_us[L2_GATE_COUNT] = {};
 
+    // [shutdown-flush] the flush a process makes on its way out writes what it can in the time it has: set for the
+    // length of flush_prompt_cache(exiting). While it runs the write gates are off (a shutdown write is the last
+    // chance, not a choice between writes), and past shutdown_deadline_us no new write is started
+    bool    shutdown_flush        = false;
+    int64_t shutdown_deadline_us  = 0;   // 0 = no bound
+    bool    shutdown_out_of_time() const { return shutdown_deadline_us != 0 && ggml_time_us() > shutdown_deadline_us; }
+
+    // [shutdown-flush] an exit keeps what a sequence holds a record for: from the exit flush on, no reap, budget
+    // trim, supersession or release may unlink the entry a sequence's uid names, or the restart loses a
+    // conversation that was in RAM or on the pool when the process stopped. During the run the disk budget still
+    // decides as before (a record over --cache-tier-disk-mib is dropped and the resume prefills)
+    bool    shutdown_keep        = false;
+    std::function<bool(uint64_t)> uid_held;
+    bool entry_held_by_sequence(uint64_t uid) const {
+        return shutdown_keep && uid != 0 && uid_held && uid_held(uid);
+    }
+    // [shutdown-flush] the entry of `uid` is still in the tier and its record is on disk (or resident and about to
+    // be spilled): what a suspended sequence with no host copy needs confirmed before the process exits
+    bool uid_on_disk(uint64_t uid) const;
+
     // [spill-cost] the measurements the gates learn from. Each is ignored until the flag is on
     void spill_cost_saw_prefill(int n_tokens, double ms);
     void spill_cost_saw_write(size_t bytes, double ms);

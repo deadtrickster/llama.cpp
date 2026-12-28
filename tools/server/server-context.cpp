@@ -3190,6 +3190,38 @@ private:
             return exiting && prompt_cache->ram_first && p.batch && !prompt_cache->batch_shutdown_write;
         };
 
+        // [shutdown-flush] an exit flush writes what it can in the time it has: the write gates are off (a shutdown
+        // write is the last chance, not a choice between writes) and past the budget no new write starts, so the
+        // stop stays well under the supervisor's timeout. The biggest suspended states go first
+        struct shutdown_scope {
+            server_prompt_cache & c;
+            bool    prev_flush;
+            int64_t prev_deadline;
+            int64_t secs_done = 0;
+            shutdown_scope(server_prompt_cache & c, bool exiting)
+                    : c(c), prev_flush(c.shutdown_flush), prev_deadline(c.shutdown_deadline_us) {
+                c.shutdown_flush = exiting;
+                if (exiting) {
+                    c.shutdown_keep = true;   // stays: the exit path (destroy) must keep a held record too
+                    static const int64_t secs = [] {
+                        const char * v = std::getenv("LLAMA_SERVER_SHUTDOWN_FLUSH_SECONDS");
+                        if (v != nullptr && *v != '\0') {
+                            return (int64_t) std::atoll(v);
+                        }
+                        return (int64_t) 120;
+                    }();
+                    secs_done = secs;
+                    c.shutdown_deadline_us = secs > 0 ? ggml_time_us() + secs * 1000000ll : 0;
+                } else {
+                    c.shutdown_deadline_us = 0;
+                }
+            }
+            ~shutdown_scope() {
+                c.shutdown_flush       = prev_flush;
+                c.shutdown_deadline_us = prev_deadline;
+            }
+        } shutdown_guard(*prompt_cache, exiting);
+
         // [seq] one walk over the registry, whatever state each sequence is in. An offloaded generation's
         // state is already a byte blob in exactly the shape the cache stores and needs no context; the rest
         // is read out of the contexts, so it is skipped when the context is gone (a shutdown while sleeping:
@@ -3200,6 +3232,8 @@ private:
         int n_cached     = 0;
         int n_offl       = 0;
         int n_offl_saved = 0;
+        int n_offl_disk  = 0;
+        int n_skipped    = 0;
 
         // [suspended-flush] a suspended generation goes down first, and the biggest of them first of all: it is the
         // largest state a shutdown can lose and the only class with no seat to be written out of, so the writer's
@@ -3230,14 +3264,40 @@ private:
                 continue;
             }
 
+            if (s->data_tgt.empty()) {
+                // [shutdown-flush] no host copy: its state is the record the tier took when the generation moved to
+                // disk or the host budget wrote it down. Confirm that record is still on the tier, or say what is
+                // gone instead of blaming a disk tier that is on
+                if (s->cache_uid != 0 && prompt_cache->uid_on_disk(s->cache_uid)) {
+                    n_offl_disk++;
+                    SRV_INF("flush: suspended task %d (%d tokens) is on disk as record %llu\n",
+                            s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens(), (unsigned long long) s->cache_uid);
+                    continue;
+                }
+                if (prompt_cache->disk_dir.empty()) {
+                    SRV_WRN("flush: suspended task %d holds %d tokens and cannot be written down (no disk tier)\n",
+                            s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens());
+                } else {
+                    SRV_WRN("flush: suspended task %d holds %d tokens with no host copy and its record %llu is gone from %s\n",
+                            s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens(),
+                            (unsigned long long) s->cache_uid, prompt_cache->disk_dir.c_str());
+                }
+                continue;
+            }
+
+            if (prompt_cache->shutdown_out_of_time()) {
+                n_skipped++;
+                continue;
+            }
+
             // a resident entry is what makes a wake from sleeping a copy out of RAM instead of a read of the record
-            auto * cur = s->data_tgt.empty() ? nullptr : prompt_cache->alloc(s->prompt, s->data_tgt.size(), s->data_dft.size());
-            if (cur == nullptr && !s->data_tgt.empty()) {
+            auto * cur = prompt_cache->alloc(s->prompt, s->data_tgt.size(), s->data_dft.size());
+            if (cur == nullptr) {
                 // refused: over the tier's limit, or full of entries already waiting for the disk. The sequence's
                 // buffers become the entry itself - shared, not copied, and not weighed, because these bytes are
-                // mapped already - and spill_all() writes the record from them
+                // mapped already - and the spill below writes the record from them
                 cur = prompt_cache->adopt(s->prompt, s->data_tgt, s->data_dft);
-            } else if (cur != nullptr) {
+            } else {
                 std::memcpy(cur->data.main.data(), s->data_tgt.data(), s->data_tgt.size());
                 if (!s->data_dft.empty()) {
                     std::memcpy(cur->data.drft.data(), s->data_dft.data(), s->data_dft.size());
@@ -3246,9 +3306,19 @@ private:
 
             if (cur != nullptr) {
                 n_offl_saved++;
+                if (exiting) {
+                    // biggest first into the writer's queue, so a budget that runs out has saved what costs most.
+                    // The record is now the sequence's own: binding its uid keeps the trim that follows spill_all()
+                    // from dropping the one copy of a state the process is exiting with
+                    const size_t staged = prompt_cache->spill(*cur, /*release_ram*/ true, L2_WEAR_SHUTDOWN);
+                    if (staged > 0 && cur->uid != 0) {
+                        s->cache_uid = cur->uid;
+                    }
+                }
             } else {
-                SRV_WRN("flush: suspended task %d holds %d tokens and cannot be written down (no disk tier?)\n",
-                        s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens());
+                SRV_WRN("flush: suspended task %d holds %d tokens and could not be put in the cache (%.3f MiB)\n",
+                        s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens(),
+                        (s->data_tgt.size() + s->data_dft.size()) / 1048576.0);
             }
         }
 
@@ -3269,6 +3339,15 @@ private:
             }
 
             n_live++;
+            // one write in flight at this point, so the permit is free for the next and the last chance does not
+            // come back "permit full" on a conversation it could still have written
+            if (exiting) {
+                prompt_cache->wait_writes();
+            }
+            if (prompt_cache->shutdown_out_of_time()) {
+                n_skipped++;
+                continue;
+            }
             // the sequence's own write-through cursor: a conversation whose rows the request already wrote to
             // disk is adopted here instead of copied out of the pool a second time, which is what makes the
             // flush cheap - idle sleep and shutdown are the two moments the file has to be complete
@@ -3282,22 +3361,28 @@ private:
                 // limit that never applied
                 n_cached++;
                 SRV_DBG("flush: sequence %d holds %d tokens, already in the cache\n", s.seq_id, nt);
+            } else if (prompt_cache->disk_dir.empty()) {
+                SRV_WRN("flush: sequence %d holds %d tokens and there is no disk tier to write it to\n", s.seq_id, nt);
             } else {
-                SRV_WRN("flush: sequence %d holds %d tokens but prompt_save() refused it (state over the cache size limit?)\n", s.seq_id, nt);
+                SRV_WRN("flush: sequence %d holds %d tokens but prompt_save() refused it (see the - L2: line above)\n", s.seq_id, nt);
             }
         }
 
         if (ctx_tgt == nullptr) {
             SRV_INF("flush: context is gone (%s), only offloaded state could be saved\n", sleeping ? "sleeping" : "not loaded");
         }
-        SRV_INF("flush: %d sequence(s) with tokens, %d saved, %d already cached, %d offloaded (%d saved), cache now %zu entries / %.1f MiB\n",
-                n_live, n_saved, n_cached, n_offl, n_offl_saved, prompt_cache->states.size(),
+        if (n_skipped > 0) {
+            SRV_WRN("flush: shutdown time budget (%.0f s) reached: %d sequence(s) not written\n",
+                    (double) shutdown_guard.secs_done, n_skipped);
+        }
+        SRV_INF("flush: %d sequence(s) with tokens, %d saved, %d already cached, %d offloaded (%d saved, %d on disk), cache now %zu entries / %.1f MiB\n",
+                n_live, n_saved, n_cached, n_offl, n_offl_saved, n_offl_disk, prompt_cache->states.size(),
                 prompt_cache->size() / 1048576.0);
         if (n_saved > 0 || n_offl_saved > 0) {
             prompt_cache->update();
         }
 
-        flush_grouped_slots();
+        flush_grouped_slots(exiting);
         prompt_cache->spill_all();
 
         // and the tier's own accounting for it: the line is printed on a cadence, so without this one the last
@@ -3309,12 +3394,18 @@ private:
     // groups write-through would have written, so a conversation whose turn ended and then lost its seat restores
     // through the row-group path. A seat that can no longer produce its rows (no store, media, a sliding window)
     // gives nothing, and the spill below writes that entry whole in the same pass
-    void flush_grouped_slots() {
+    void flush_grouped_slots(bool serial = false) {
         if (!prompt_cache || !prompt_cache->record_grouped) {
             return;
         }
 
         for (auto & slot : slots) {
+            if (serial && prompt_cache->shutdown_out_of_time()) {
+                break;
+            }
+            if (serial) {
+                prompt_cache->wait_writes();
+            }
             prompt_write_through_slot(slot, /*force*/ true);
         }
 
@@ -4204,6 +4295,16 @@ private:
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
             prompt_cache->seats_busy = [this]() { return seats_busy(); };
+            // [shutdown-flush] a suspended generation whose state is a record of this tier holds that entry: the
+            // tier's budget trim, reap and supersession leave it alone while the sequence still needs it
+            prompt_cache->uid_held = [this](uint64_t uid) {
+                for (const auto & s : seqs) {
+                    if (s.cache_uid == uid) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             // the pool: the directories this replica writes, --slot-save-path first. The parser gives slot_save_path
             // a trailing separator and a --cache-tier-dir may name the same directory without one, so they are compared
             // as directories and not as strings: as strings the first directory was in the pool twice - two devices
