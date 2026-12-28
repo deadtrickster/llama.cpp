@@ -4,6 +4,9 @@
 //
 
 #include "cache-pack.h"
+#include "cache-vfs.h"
+
+#include <cpp-httplib/httplib.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +16,9 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -1911,6 +1917,206 @@ static void test_exists_or_pinned(const std::string & dir) {
     printf("\n");
 }
 
+
+// a test peer on loopback: routes set by the caller, listening on a port of its own until stop()
+struct test_peer {
+    httplib::Server srv;
+    std::thread     th;
+    int             port = -1;
+
+    void start() {
+        port = srv.bind_to_any_port("127.0.0.1");
+        th   = std::thread([this] { srv.listen_after_bind(); });
+        srv.wait_until_ready();
+    }
+    ~test_peer() {
+        srv.stop();
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+    std::string base() const { return "http://127.0.0.1:" + std::to_string(port); }
+};
+
+// [peer-retry] a range the peer cut off halfway is asked again for the rest only: the second request starts at the
+// byte the first one stopped at, and the bytes put together are the file's
+static void test_vfs_range_resumes() {
+    SECTION("a broken peer range resumes at the received byte");
+
+    std::vector<char> data(4u << 20);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = (char) (i * 131 + (i >> 12));
+    }
+
+    std::mutex                                     mtx;
+    std::vector<std::pair<uint64_t, uint64_t>>     asked;
+    int                                            calls = 0;
+
+    test_peer peer;
+    peer.srv.Get(R"(/cache/v1/file/(\d+)/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
+        const uint64_t off = std::strtoull(req.get_param_value("off").c_str(), nullptr, 10);
+        const uint64_t len = std::strtoull(req.get_param_value("len").c_str(), nullptr, 10);
+        bool           cut = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            asked.emplace_back(off, len);
+            cut = calls++ == 0;
+        }
+        res.set_content_provider((size_t) len, "application/octet-stream",
+            [&data, off, len, cut](size_t o, size_t l, httplib::DataSink & sink) {
+                if (cut && o >= len / 2) {
+                    return false;   // the connection drops halfway through the first range
+                }
+                const size_t n = std::min<size_t>(l, 64u << 10);
+                return sink.write(data.data() + off + o, n);
+            });
+    });
+    peer.start();
+
+    const uint64_t    off = 4096;
+    const size_t      n   = 2u << 20;
+    std::vector<char> out(n, 0);
+    std::string       err;
+
+    const bool ok = cache_vfs_pread(peer.base() + "/d0/pkp-test-000000.pack", off, n, out.data(), err);
+
+    CHECK(ok, "the read did not survive one dropped connection: %s", err.c_str());
+    CHECK(ok && memcmp(out.data(), data.data() + off, n) == 0, "the bytes put together are not the file's");
+    CHECK(asked.size() == 2, "the range took %zu requests, expected 2", asked.size());
+    if (asked.size() == 2) {
+        CHECK(asked[0].first == off && asked[0].second == n, "the first request was not the whole range");
+        CHECK(asked[1].first > off && asked[1].first + asked[1].second == off + n,
+              "the second request asked %llu+%llu, not the rest after the received bytes",
+              (unsigned long long) asked[1].first, (unsigned long long) asked[1].second);
+    }
+}
+
+// [peer-refresh] a peer's pack size comes from a listing taken before its journal is read. A record appended in
+// between names bytes past that size; the store asks the file again instead of dropping the journal's tail
+static void test_peer_listing_behind_its_journal(const std::string & dir) {
+    SECTION("a peer listing older than its journal");
+
+    std::string        err;
+    cache_group_append a1, a2;
+    uint64_t           size_after_first = 0;
+    std::string        pack_name;
+
+    {
+        cache_pack_store w(dir, MODEL, WINDOW);
+        if (!w.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+        const auto p1 = make_payload(0, 1, 8192);
+        const auto p2 = make_payload(WINDOW, 1, 8192);
+        CHECK(w.append(make_key(0), p1.data(), p1.size(), a1, err), "append 1: %s", err.c_str());
+        for (const auto & e : std::filesystem::directory_iterator(dir)) {
+            const std::string name = e.path().filename().string();
+            if (name.size() > 5 && name.compare(name.size() - 5, 5, ".pack") == 0) {
+                pack_name        = name;
+                size_after_first = std::filesystem::file_size(e.path());
+            }
+        }
+        CHECK(w.append(make_key(WINDOW), p2.data(), p2.size(), a2, err), "append 2: %s", err.c_str());
+    }
+
+    test_peer peer;
+    // the listing: the pack as it was before the second append, everything else as it is
+    peer.srv.Get(R"(/cache/v1/list/(\d+))", [&](const httplib::Request &, httplib::Response & res) {
+        std::string body;
+        for (const auto & e : std::filesystem::directory_iterator(dir)) {
+            const std::string name = e.path().filename().string();
+            const uint64_t    size = name == pack_name ? size_after_first : std::filesystem::file_size(e.path());
+            body += name + "\t" + std::to_string(size) + "\t0\n";
+        }
+        res.set_content(body, "text/plain");
+    });
+    peer.srv.Get(R"(/cache/v1/stat/(\d+)/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
+        const std::string name = req.matches[2];
+        std::error_code   ec;
+        const uint64_t    size = std::filesystem::file_size(dir + "/" + name, ec);
+        if (ec) {
+            res.status = 404;
+            return;
+        }
+        res.set_content(name + "\t" + std::to_string(size) + "\t0\n", "text/plain");
+    });
+    peer.srv.Get(R"(/cache/v1/file/(\d+)/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
+        const std::string name = req.matches[2];
+        std::ifstream     f(dir + "/" + name, std::ios::binary);
+        std::string       all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const uint64_t    off = req.has_param("off") ? std::strtoull(req.get_param_value("off").c_str(), nullptr, 10) : 0;
+        const uint64_t    len = req.has_param("len") ? std::strtoull(req.get_param_value("len").c_str(), nullptr, 10)
+                                                     : all.size() - std::min<uint64_t>(off, all.size());
+        if (off + len > all.size()) {
+            res.status = 416;
+            return;
+        }
+        res.set_content(all.substr(off, len), "application/octet-stream");
+    });
+    peer.start();
+
+    cache_pack_store r(std::vector<std::string>{ peer.base() + "/d0" }, MODEL, WINDOW, 1ull << 30, "pkp-", true);
+    CHECK(r.open(err), "open over the peer: %s", err.c_str());
+    CHECK(r.exists(a1.id), "the group the listing covers is not indexed");
+    CHECK(r.exists(a2.id), "the group appended after the listing was dropped with the journal's tail");
+}
+
+
+// [path-cap] a peer path given as ALT@1 never carries more than one request at once while another path is up
+static void test_vfs_capped_path() {
+    SECTION("a capped peer path carries one request at once");
+
+    std::vector<char> data(1u << 20, 'x');
+    std::atomic<int>  now_b{0}, max_b{0}, served_b{0};
+
+    const auto route = [&](test_peer & p, bool capped) {
+        p.srv.Get(R"(/cache/v1/file/(\d+)/([^/]+))", [&, capped](const httplib::Request & req, httplib::Response & res) {
+            const uint64_t len = std::strtoull(req.get_param_value("len").c_str(), nullptr, 10);
+            if (capped) {
+                const int n = ++now_b;
+                int m = max_b.load();
+                while (n > m && !max_b.compare_exchange_weak(m, n)) {
+                }
+                served_b++;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            if (capped) {
+                now_b--;
+            }
+            res.set_content(std::string(data.data(), (size_t) len), "application/octet-stream");
+        });
+    };
+
+    test_peer a, b;
+    route(a, false);
+    route(b, true);
+    a.start();
+    b.start();
+
+    cache_vfs_add_path(a.base(), b.base() + "@1");
+
+    std::vector<std::thread> th;
+    std::atomic<int>         ok{0};
+    for (int t = 0; t < 8; ++t) {
+        th.emplace_back([&] {
+            for (int k = 0; k < 4; ++k) {
+                std::vector<char> out(256u << 10);
+                std::string       err;
+                if (cache_vfs_pread(a.base() + "/d0/pkp-cap-000000.pack", 0, out.size(), out.data(), err)) {
+                    ok++;
+                }
+            }
+        });
+    }
+    for (auto & x : th) {
+        x.join();
+    }
+
+    CHECK(ok == 32, "%d of 32 reads came back", ok.load());
+    CHECK(max_b <= 1, "the capped path carried %d requests at once", max_b.load());
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -1929,6 +2135,9 @@ int main(void) {
     { test_dir d("bufpool"); test_buf_pool(d.str()); }
     { test_dir d("ringbytes"); test_ring_bytes(d.str()); }
     { test_read_direct_range(); }
+    { test_vfs_range_resumes(); }
+    { test_dir d("peerlist"); test_peer_listing_behind_its_journal(d.str()); }
+    { test_vfs_capped_path(); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
 

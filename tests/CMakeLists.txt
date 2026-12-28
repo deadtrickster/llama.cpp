@@ -207,7 +207,7 @@ endif()
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
 # journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions
 llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-vfs.cpp LABEL behavior)
-target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/vendor)
 target_link_libraries(test-cache-pack PRIVATE vendor::hash cpp-httplib)
 
 # [sched] EXPLAIN ring, statistics and the shadow cost model, no model: bounded, allocation-free, trust transitions
