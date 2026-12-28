@@ -323,6 +323,10 @@ struct server_task {
     // whatever the clock says, and a wait whose price could not be computed still ends here
     size_t  restore_wait_stall_passes = 0;
     size_t  restore_wait_stall_need   = 0;
+    // [rewrite-loop] the pool the last refused restore saw: seats released so far and cells free
+    bool     restore_wait_seen         = false;
+    uint64_t restore_wait_seen_release = 0;
+    size_t   restore_wait_seen_free    = 0;
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a

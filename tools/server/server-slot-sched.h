@@ -674,6 +674,8 @@ struct server_prompt_cache {
     std::atomic<uint64_t> wear_records{0};
     // [shard] bytes this box sent to a conversation's owner instead of writing them
     std::atomic<uint64_t> wear_forwarded{0};
+    // [rewrite-loop] saves that found their identical record on disk and wrote nothing
+    std::atomic<uint64_t> wear_rewrites_skipped{0};
 
     //
     // [tip] tip records under a disk-write budget (--cache-tier-tip-records). The budget counts every byte the tier

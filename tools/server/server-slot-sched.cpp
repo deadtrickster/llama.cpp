@@ -6380,7 +6380,8 @@ std::string server_prompt_cache::wear_line() const {
          string_format(" | refused: retention %llu (%.1f MiB), worth %llu (%.1f MiB), budget %llu (%.1f MiB)",
              (unsigned long long) w.refused_n[L2_GATE_RETENTION], w.refused[L2_GATE_RETENTION] / M,
              (unsigned long long) w.refused_n[L2_GATE_WORTH], w.refused[L2_GATE_WORTH] / M,
-             (unsigned long long) w.refused_n[L2_GATE_BUDGET], w.refused[L2_GATE_BUDGET] / M) + wire_line();
+             (unsigned long long) w.refused_n[L2_GATE_BUDGET], w.refused[L2_GATE_BUDGET] / M) +
+         string_format(" | rewrites skipped %llu", (unsigned long long) wear_rewrites_skipped.load()) + wire_line();
 }
 
 // [wire] [stripe] what fetches cost on the wire and which paths carried them; empty unless a fetch was compressed,

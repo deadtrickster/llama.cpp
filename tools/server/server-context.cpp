@@ -737,6 +737,17 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
         return true;
     }
 
+    // [rewrite-loop] a record of this conversation at this depth, its checkpoints carried, is on disk already: the
+    // save would write the same bytes again. A restore waiting for cells re-seated and saved its neighbour on every
+    // pass, 489 writes of one record in 100 s on lu3
+    if (prompt_cache.record_holds(prompt)) {
+        prompt_cache.wear_rewrites_skipped++;
+        SRV_DBG(" - L2: %d tokens of this conversation are on disk as they are, the save writes nothing\n",
+                (int) prompt.tokens.size());
+        SRV_DBG("%s", "__TEST_TAG_REWRITE_SKIPPED__\n");
+        return true;
+    }
+
     // the seat's rows are already in the packs up to the last whole window; the tip record names those groups
     // and carries the rows past the boundary itself, so the release copies nothing a group already holds.
     // 0 = nothing to write this way and the whole state below is saved exactly as it always was.
@@ -3139,6 +3150,7 @@ private:
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
     uint64_t n_restore_arena_waits = 0;   // [arena] restores that waited for room in the state arena
+    uint64_t n_restore_wait_unchanged = 0; // [rewrite-loop] relaunches of a cell wait skipped: the pool had not changed
     // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
     uint64_t n_release_waits = 0, n_release_abandoned = 0;
     // [release] forced evictions told "not now" for a busy seat, and the times a landed record asked the deferred again
@@ -10240,6 +10252,10 @@ private:
                     if (io_wait_skip() && record_not_in_ram()) {
                         io_wait_note(task);
                     }
+                    // [rewrite-loop] the pool this refusal saw: the launch is asked again once it has changed
+                    task.restore_wait_seen         = true;
+                    task.restore_wait_seen_release = n_slot_release;
+                    task.restore_wait_seen_free    = pool_cells_free();
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
                     // the bound passes, and restores or prefills then depending on whether the room came
@@ -12151,6 +12167,20 @@ private:
                     }
                     const bool was_cell_waiter = task.restore_wait_deadline_ms != 0;
                     const bool was_io_wait     = task.io_wait;
+
+                    // [rewrite-loop] a restore refused for cells is launched again only once the pool has changed (a
+                    // seat released, cells freed) or its wait is over. Launched on an unchanged pool it took a seat,
+                    // re-seated and saved the resident conversation sharing its prefix, and was refused again, every pass
+                    if (!resuming && was_cell_waiter && task.restore_wait_seen &&
+                            ggml_time_ms() < task.restore_wait_deadline_ms &&
+                            n_slot_release == task.restore_wait_seen_release &&
+                            pool_cells_free() <= task.restore_wait_seen_free) {
+                        n_restore_wait_unchanged++;
+                        SRV_DBG("%s", "__TEST_TAG_RESTORE_WAIT_UNCHANGED__\n");
+                        sched_explain_admit(task, SA_DEFER_CELLS, nullptr);
+                        defer_task(std::move(task));
+                        break;
+                    }
 
                     server_slot * slot = install_slot != nullptr ? install_slot : get_available_slot(task, &cache_io);
 
@@ -14779,9 +14809,10 @@ private:
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
-                        "%llu waited for state arena room\n",
+                        "%llu waited for state arena room, %llu relaunches skipped on an unchanged pool\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
-                        (unsigned long long) n_install_lost, (unsigned long long) n_restore_arena_waits);
+                        (unsigned long long) n_install_lost, (unsigned long long) n_restore_arena_waits,
+                        (unsigned long long) n_restore_wait_unchanged);
                 SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
                         "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
                         "tier waits skipped for a busy seat: %llu, moves staged %llu (completed %llu), write-downs staged "
