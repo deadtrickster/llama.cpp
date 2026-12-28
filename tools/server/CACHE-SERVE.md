@@ -28,6 +28,26 @@ in-process endpoint has, from the same `cache_vfs_server` code. Nothing is opene
   size costs the same). With no server behind it (a restart, or no `--forward`) they answer `503` and the
   directory is untouched.
 
+## The shutdown flush
+
+A box stopping writes the conversations still on its seats: a few seconds in which the records it is writing are
+not on disk yet, and in which a peer that moved a conversation to it used to find nothing and re-prefill the whole
+conversation (53k tokens).
+
+When llama-server queues a shutdown-flush record it writes `<record name>.pending` beside it, and removes the
+marker when the record lands, whether it landed or not. The serve does two things with it:
+
+- `/cache/v1/list` names a pending record with a size of 0, so a peer indexes it and asks for it.
+- `/cache/v1/stat` and `/cache/v1/file` **wait** for a name that is pending, up to 10 s (`--pending-wait-ms`), and
+  answer the record when it lands. Past that, or with no marker, a read is a miss as before.
+
+A marker older than a minute stops being a promise: a writer killed mid-flush leaves one behind, and a peer must
+not be held for it on every listing. The server removes its own leftovers at the next start.
+
+A peer that indexes such a record is handed the packs the record names: the peer refresh looks at the journals
+once more after indexing, because the row groups and checkpoint states a flushing server writes come before the
+record and were snapshotted before it landed.
+
 ## Flags
 
 | flag | meaning |
@@ -37,6 +57,7 @@ in-process endpoint has, from the same `cache_vfs_server` code. Nothing is opene
 | `--key KEY` | serve only this model key's records and packs. Repeatable; absent, every tier name is served (the reader opens only the key it reads). |
 | `--forward URL` | the llama-server that owns the store, e.g. `http://127.0.0.1:18098`. Its two write routes are proxied there. |
 | `--zstd` | answer the compressed fetch (`--cache-tier-wire-zstd`). |
+| `--pending-wait-ms N` | how long a read of a record the writer said it is writing waits for it, in ms (default 10000; 0 turns off both the wait and the listing of pending records). |
 
 The directories must be listed the way the server pools them: `--slot-save-path` first, then each
 `--cache-tier-dir` in order, deduplicated. On darwin that is one directory (`$DARWIN_CACHE_DIR`), so `d0` is it.
@@ -49,7 +70,9 @@ The sidecar takes the addresses llama-server had; llama-server keeps a listener 
   addresses on the other box), `--forward http://127.0.0.1:18098`.
 - llama-server: `--cache-serve 127.0.0.1:18098 --cache-serve-ingest --cache-serve-advertise http://10.99.13.1:18099`.
 
-The loopback port is 18098 and not 18100: 18100 belongs to the `cache-relay-*` units on these boxes.
+The loopback port is 18098 and not 18100: 18100 belongs to the `cache-relay-*` units on these boxes. The wait on a
+pending record is on by default in llama-server's own `--cache-tier-serve` endpoint too, so a box that has not
+deployed the sidecar yet is not worse off.
 
 `--cache-peer-url`, `--cache-peer-alt` and the router's `[pool.shard.peer_urls]` are **unchanged**: they name
 `10.99.x.y:18099`, which is now the sidecar. `--cache-serve-advertise` is what keeps `X-Cache-Owner-Now` naming
