@@ -246,7 +246,7 @@ static void test_prompt_cache_unspill_keeps_install_hold(testing & t) {
     it->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
     it->spill_path    = (dir / "l2p-missing.spill").string();
     it->uid           = 1;
-    it->loading       = true;   // install_begin()'s hold
+    server_prompt_cache::entry_hold(*it);   // install_begin()'s hold
 
     cache.unspill(*it);
     t.assert_true("the install's hold survives a read of the same entry", it->loading);
@@ -260,7 +260,7 @@ static void test_prompt_cache_unspill_keeps_install_hold(testing & t) {
 
         // what install_claim() does once the install is done
         server_prompt seat;
-        it->loading = false;
+        server_prompt_cache::entry_release(*it);
         cache.install_commit_entry(it, seat);
         t.assert_equal("the seat took the conversation", (size_t) 64, seat.tokens.size());
         t.assert_equal("the entry stays as the file's index", (size_t) 64, it->prompt.tokens.size());
@@ -270,6 +270,29 @@ static void test_prompt_cache_unspill_keeps_install_hold(testing & t) {
     }
 
     std::filesystem::remove_all(dir);
+}
+
+// the holds nest in any order: an install that ends while a read of its record still holds the entry gives back its
+// own hold only. A flag restored by the reader brought the install's hold back, and the entry was never freed
+static void test_prompt_cache_holds_nest(testing & t) {
+    server_prompt_cache cache(64, 0);
+
+    cache.states.emplace_back();
+    auto it = std::prev(cache.states.end());
+    it->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
+
+    server_prompt_cache::entry_hold(*it);                 // the sliced install
+    {
+        server_prompt_cache::entry_hold_guard read(*it);  // unspill_into() of the same record
+        server_prompt_cache::entry_release(*it);          // the install ends while the read is inside
+        t.assert_true("the read still holds it", it->loading > 0);
+        cache.erase(it);
+        t.assert_true("erase() under the read marks it", cache.states.size() == 1 && it->dropped);
+    }
+    t.assert_equal("no hold is left once both ended", (uint32_t) 0, it->loading);
+
+    cache.sweep_dropped();
+    t.assert_equal("the entry is freed", (size_t) 0, cache.states.size());
 }
 
 // [alloc-count] heap calls of one restore commit, counted when tools/server/bench/alloc-count.c is preloaded: the
@@ -383,6 +406,7 @@ static void test_prompt_cache_commit_allocs(testing & t) {
 
 static void test_prompt_cache_commit(testing & t) {
     t.test("unspill_keeps_install_hold", test_prompt_cache_unspill_keeps_install_hold);
+    t.test("holds_nest",                 test_prompt_cache_holds_nest);
     t.test("commit_allocs",              test_prompt_cache_commit_allocs);
 }
 

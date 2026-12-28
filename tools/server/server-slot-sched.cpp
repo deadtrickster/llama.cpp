@@ -6845,20 +6845,9 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     bool corrupt = false;
 
     // this reference lives across poll_writes(), which applies writes and lets a newer record release what it
-    // supersedes. Marked for as long as the caller holds it: erase() and the LRU pickers leave it alone, or a
-    // restore would go on installing from a freed entry
-    // A hold that was already there stays: a sliced install keeps its entry `loading` across passes, and dropping
-    // that hold here lets the next erase() free the entry under the install's iterator
-    struct not_loading {
-        server_prompt_cache_state * s;
-        bool                        held;
-
-        ~not_loading() {
-            s->loading = held;
-        }
-    } guard{&state, state.loading};
-
-    state.loading = true;
+    // supersedes. Held for as long as the caller holds it: erase() and the LRU pickers leave it alone, or a restore
+    // would go on installing from a freed entry. A sliced install's own hold is counted beside this one
+    entry_hold_guard guard(state);
 
     // a spill in flight has not taken the entry's bytes: the job holds a shared view of the same buffer, so the
     // conversation is still readable from RAM and the load need not wait for the file
@@ -8038,7 +8027,7 @@ void server_prompt_cache::install_end(l2_install_job & job, bool rollback) {
         }
     }
 
-    job.it->loading = false;
+    entry_release(*job.it);
 }
 
 // the seat's group cursor continues where this record's list ends, and the token cursor is set to match it: the two
@@ -8583,7 +8572,7 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
 
     // for as long as the job lives the entry may not leave the list, be spilled or shed its draft half: `loading` is
     // the hold the cache already uses for exactly this, and an erase() that finds it marks the entry dropped
-    it->loading = true;
+    entry_hold(*it);
 
     const uint64_t key = job->key;
 
@@ -8808,7 +8797,7 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
         }
 
         // the hold goes first: committing may erase the entry, and a flag inside it cannot be cleared afterwards
-        job.it->loading = false;
+        entry_release(*job.it);
 
         commit_installed_entry(job.it, prompt);
 
@@ -8858,7 +8847,7 @@ void server_prompt_cache::install_abort_all() {
             }
         }
 
-        job->it->loading = false;
+        entry_release(*job->it);
     }
 
     install_live.clear();
