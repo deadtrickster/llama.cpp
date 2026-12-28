@@ -180,6 +180,12 @@ private:
     counters                c_;
 };
 
+// [direct] CACHE_DIRECT_BUF_CAP bytes, cache_pack_store::ALIGN aligned, shared by every direct writer: one is made
+// per writer that runs at the same time, then they are reused. nullptr when the first allocation failed
+constexpr size_t CACHE_DIRECT_BUF_CAP = 8u << 20;
+uint8_t * cache_direct_buf_take();
+void      cache_direct_buf_give(uint8_t * b);
+
 // the bytes of one group on their way out of a pack, aligned to ALIGN so a direct read can land in them: the
 // restore's own memory is then the only copy, and nothing memcpy's a pack out of the page cache. `size()` is what
 // the group holds, `capacity()` what the read asked the disk for - a direct read is rounded up to ALIGN
