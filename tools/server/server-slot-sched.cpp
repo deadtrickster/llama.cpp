@@ -9609,9 +9609,9 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     // [restore-priced-exit] the install is given the price of the prefill it replaces: an install that outlasts
     // that has already cost more than prefilling the conversation again, so it is cut there with the groups that
     // landed kept (see install_partial_commit). No measured prompt rate, no price, and the install runs whole
-    if (restore_priced_exit && restore_price_us_per_token > 0.0) {
-        const int64_t est_ms = (int64_t) ((double) std::max(0, (int) it->prompt.n_tokens()) *
-                restore_price_us_per_token / 1000.0);
+    const double us_per_token = restore_priced_exit && restore_price_us_per_token ? restore_price_us_per_token() : 0.0;
+    if (us_per_token > 0.0) {
+        const int64_t est_ms = (int64_t) ((double) std::max(0, (int) it->prompt.n_tokens()) * us_per_token / 1000.0);
         int64_t bound_ms = est_ms > 0 ? est_ms : 1;
         if (restore_price_cap_ms > 0) {
             bound_ms = std::min(bound_ms, restore_price_cap_ms);

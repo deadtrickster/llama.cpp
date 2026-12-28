@@ -325,6 +325,7 @@ struct server_task {
     int64_t restore_wait_started_ms = 0;
     // [arena] when the record first found no room in the state arena: the restore wait's bound runs from here
     int64_t arena_wait_started_ms = 0;
+    int64_t arena_wait_cap_ms     = 0;   // [restore-priced-exit] its bound, priced when it was armed
 
     // [backfill] the cells the waiting restore needs free to launch: its reservation
     size_t restore_wait_need = 0;
@@ -347,6 +348,9 @@ struct server_task {
     uint64_t wait_seen_peer         = 0;
     uint64_t wait_seen_release_done = 0;
     uint64_t restore_wait_stall_pass0 = 0;    // [restore-priced-exit] pass the shortfall last shrank
+    uint64_t restore_wait_stall_due   = 0;    // [restore-priced-exit] pass the stall bound falls due, 0 = none
+    bool     restore_wait_stall_fired = false; // [restore-priced-exit] popped at its stall bound, not relaunched yet
+    bool     restore_wait_priced_out  = false; // [restore-priced-exit] price passed, held: its prefill had no room
     uint64_t wait_seen_rescan       = 0;      // [wait-event] the idle rescan generation at defer time
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a

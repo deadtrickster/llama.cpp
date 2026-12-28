@@ -148,6 +148,15 @@ public:
         return restore_wait_earliest_ms != 0 && now_ms >= restore_wait_earliest_ms;
     }
 
+    // [restore-priced-exit] has a deferred wait reached its stall bound? One load per pass, no lock
+    bool restore_stall_due(uint64_t pass) const {
+        const uint64_t e = restore_stall_earliest.load(std::memory_order_relaxed);
+        return e != 0 && pass >= e;
+    }
+
+    // [restore-priced-exit] the waits whose stall bound is due go back in line to ask again. Returns how many
+    size_t pop_restore_stalls(uint64_t pass);
+
   private:
     std::atomic<uint64_t> wait_hist[n_wait_buckets] = {};
     std::atomic<uint64_t> wait_count{0};
@@ -161,16 +170,24 @@ public:
     int64_t restore_wait_earliest_ms = 0;   // guarded by mutex_tasks; 0 = nothing waiting
     // [wait-event] which events the deferred tasks wait on, O(1) to ask without walking the list
     uint8_t deferred_wait_events = 0;
+    // [restore-priced-exit] the earliest stall bound among deferred waits, in loop passes; written under
+    // mutex_tasks, read by the loop without it
+    std::atomic<uint64_t> restore_stall_earliest{0};
     void recompute_restore_wait_locked() {
         restore_wait_earliest_ms = 0;
         deferred_wait_events     = 0;
+        uint64_t stall_earliest  = 0;
         for (const auto & t : queue_tasks_deferred) {
             deferred_wait_events |= t.wait_events;
+            if (t.restore_wait_stall_due != 0 && (stall_earliest == 0 || t.restore_wait_stall_due < stall_earliest)) {
+                stall_earliest = t.restore_wait_stall_due;
+            }
             if (t.restore_wait_deadline_ms != 0
                     && (restore_wait_earliest_ms == 0 || t.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
                 restore_wait_earliest_ms = t.restore_wait_deadline_ms;
             }
         }
+        restore_stall_earliest.store(stall_earliest, std::memory_order_relaxed);
     }
 
     // [wait-event] the cell head is walked only when the queue changed: a pass that pops nothing must not walk

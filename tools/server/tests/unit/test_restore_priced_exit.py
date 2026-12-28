@@ -246,3 +246,208 @@ def test_a_cut_restore_keeps_drafting_at_the_full_prefill_arms_rate(tmp_path):
         f"{fa} - the draft after a cut is not the draft a full prefill builds")
     assert cut["content"] == full["content"], (
         f"the cut arm's answer differs: {cut['content']!r} vs {full['content']!r}")
+
+
+# [restore-priced-exit] The stall detector is the backstop of a priced cell wait: a wait whose shortfall has not
+# closed for that many passes of the loop is over, whatever its bound says. Relaunches are event-driven, so a wait
+# that no event touches must still reach it: the stall is a deadline on the loop's pass count, not a count kept by
+# relaunches that never come. Here C and D generate and hold the cells, nothing is released and no cells free, and
+# B's restore waits on a bound priced at the prefill of its record, a few hundred ms here, while C's passes are
+# paced at 30 ms. B must leave the wait at its stall bound of one pass, long before its price.
+STALL_PASSES = 1
+STALL = re.compile(r"restore wait timed out after (\d+) ms")
+PRICED = re.compile(r"deferring the launch for up to (\d+) ms - the priced bound")
+
+
+def test_a_priced_cell_wait_no_event_touches_ends_at_its_stall_bound(tmp_path):
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache, exist_ok=True)
+
+    def mk(log_path: str, paced: bool) -> ServerProcess:
+        sp = ServerPreset.tinyllama2()
+        sp.n_slots = 3
+        sp.n_ctx = POOL
+        sp.n_batch = 32
+        sp.kv_unified = True
+        sp.kv_unified_per_slot = 2048
+        sp.n_predict = None
+        sp.temperature = 0.0
+        sp.seed = 42
+        sp.cache_ram = 0
+        sp.cache_tier_disk_mib = 512
+        sp.cache_group_tokens = GROUP_TOKENS
+        sp.cache_record_shape = "grouped"
+        sp.pool_admit = "wait"
+        sp.pool_static = True
+        sp.pool_restore_wait_ms = PRICED_CAP_MS
+        sp.spec_type = "none"
+        sp.n_gpu_layer = 0
+        sp.n_threads = 4
+        sp.debug = True
+        sp.slot_save_path = cache
+        sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_RESTORE_PRICED_EXIT": "1",
+                  "LLAMA_SERVER_TEST_RESTORE_STALL_PASSES": str(STALL_PASSES)}
+        if paced:
+            sp.env["LLAMA_SERVER_TEST_STEP_DELAY_US"] = "30000"
+        sp.log_path = log_path
+        return sp
+
+    sp = mk(str(tmp_path / "write.log"), paced=False)
+    sp.start()
+    try:
+        b_text = _prompt_of(sp, SENT, 1900)
+        _gen(sp, b_text, 4)
+        time.sleep(1.0)
+    finally:
+        sp.stop()
+
+    log_r = str(tmp_path / "read.log")
+    sp = mk(log_r, paced=True)
+    sp.start()
+    try:
+        import threading
+        c_text = _prompt_of(sp, OTHER, 40)
+        d_text = _prompt_of(sp, OTHER, 1200)
+        threads = [threading.Thread(target=lambda: _gen(sp, c_text, 900, cache_prompt=False), daemon=True)]
+        threads[0].start()
+        time.sleep(1.0)
+        # D is evaluated first: B's price is set from a measured prompt rate
+        threads.append(threading.Thread(target=lambda: _gen(sp, d_text, 700, cache_prompt=False), daemon=True))
+        threads[1].start()
+        time.sleep(3.0)
+        b = _gen(sp, b_text + " And then? ", 8)
+        for t in threads:
+            t.join(timeout=600)
+        ref = _gen(sp, b_text + " And then? ", 8, cache_prompt=False)
+    finally:
+        sp.stop()
+
+    text = _log(log_r)
+    m = PRICED.search(text)
+    assert m is not None, "precondition: B's restore never waited on a priced bound:\n" + text[-3000:]
+    bound_ms = int(m.group(1))
+    assert bound_ms >= 150, f"precondition: the priced bound is {bound_ms} ms, too short to tell a stall from it"
+    assert "__TEST_TAG_POOL_RESTORE_STALL_EXIT__" in text, (
+        "B's wait did not end at its stall bound: nothing relaunched it before its price\n" +
+        "\n".join(l for l in text.splitlines() if "restore" in l)[-3000:])
+    waited = [int(x) for x in STALL.findall(text)]
+    assert waited and waited[0] < bound_ms / 2, f"B waited {waited} ms against a {bound_ms} ms price"
+    assert b["content"] == ref["content"], f"{b['content']!r} vs {ref['content']!r}"
+
+
+# [restore-priced-exit] A priced exit from a cell wait switches to a prefill that needs the same cells. In a full
+# static pool that prefill cannot run without parking or moving a generation: it was parked, written to disk and
+# restored again, every one of it inside the decoding seat's steps. The exit now fires only when the prefill can run
+# on free cells, its own seat's or idle residents'; else the wait goes on to its cap. Here one seat decodes while N
+# conversations whose records do not fit come back: no priced exit may cause a park, a move or a restore, and the
+# decoding seat's mean step stays where it is with the flag off.
+N_HELD = 8
+
+
+def _held_arm(tmp_path, cache: str, texts: list, flag: bool) -> tuple:
+    import json as _json
+    import statistics
+    import threading
+    import requests
+
+    log = str(tmp_path / f"held-{int(flag)}.log")
+    sp = ServerPreset.tinyllama2()
+    sp.n_slots = 2
+    sp.n_ctx = POOL
+    sp.n_batch = 256
+    sp.kv_unified = True
+    sp.kv_unified_per_slot = 2048
+    sp.n_predict = None
+    sp.temperature = 0.0
+    sp.seed = 42
+    sp.cache_ram = 0
+    sp.cache_tier_disk_mib = 1024
+    sp.cache_group_tokens = GROUP_TOKENS
+    sp.cache_record_shape = "grouped"
+    sp.pool_admit = "wait"
+    sp.pool_static = True
+    sp.pool_restore_wait_ms = PRICED_CAP_MS
+    sp.spec_type = "none"
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.slot_save_path = cache
+    sp.extra_args = ["--cache-tier-tip-records"]
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    if flag:
+        sp.env["LLAMA_SERVER_RESTORE_PRICED_EXIT"] = "1"
+    sp.log_path = log
+    sp.start()
+    try:
+        _gen(sp, _prompt_of(sp, OTHER, 200), 4, cache_prompt=False)
+        a_text = _prompt_of(sp, OTHER, 1200)
+
+        def waiter(t):
+            try:
+                _gen(sp, t + " And then? ", 4)
+            except Exception:
+                pass
+
+        stamps = []
+        r = requests.post(sp.make_url("/completion"), json={
+            "prompt": a_text, "n_predict": 840, "temperature": 0.0, "seed": 42, "top_k": 1, "cache_prompt": False,
+            "ignore_eos": True, "stream": True}, stream=True, timeout=600)
+        for line in r.iter_lines():
+            if not line.startswith(b"data: "):
+                continue
+            d = _json.loads(line[6:])
+            stamps.append(time.perf_counter())
+            if len(stamps) == 100:
+                for t in texts:
+                    threading.Thread(target=waiter, args=(t,), daemon=True).start()
+            if d.get("stop"):
+                break
+        a_log = _log(log)
+    finally:
+        sp.stop()
+    dts = [stamps[i] - stamps[i - 1] for i in range(300, len(stamps))]
+    return statistics.mean(dts) * 1e6, a_log
+
+
+def test_a_priced_exit_waits_while_its_prefill_has_no_room(tmp_path):
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache, exist_ok=True)
+
+    sp = ServerPreset.tinyllama2()
+    sp.n_slots = 2
+    sp.n_ctx = POOL
+    sp.n_batch = 256
+    sp.kv_unified = True
+    sp.kv_unified_per_slot = 2048
+    sp.n_predict = None
+    sp.cache_ram = 0
+    sp.cache_tier_disk_mib = 1024
+    sp.cache_group_tokens = GROUP_TOKENS
+    sp.cache_record_shape = "grouped"
+    sp.spec_type = "none"
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.slot_save_path = cache
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    sp.log_path = str(tmp_path / "write.log")
+    sp.start()
+    try:
+        texts = [_prompt_of(sp, f"Chapter {i} of the long book, part {i * 7 + 3}. " + SENT, 1900)
+                 for i in range(N_HELD)]
+        for t in texts:
+            _gen(sp, t, 4)
+        time.sleep(1.0)
+    finally:
+        sp.stop()
+
+    off_us, _ = _held_arm(tmp_path, cache, texts, flag=False)
+    on_us, text = _held_arm(tmp_path, cache, texts, flag=True)
+
+    assert text.count("the restore waits") >= N_HELD, "precondition: the restores did not wait for cells"
+    assert "parking the largest prefill" not in text, "a prefill was parked for room"
+    assert "went to disk as record" not in text, "a sequence was moved to disk for room"
+    assert "restore wait timed out" not in text, "a priced exit fired with no room for its prefill"
+    assert text.count("restore wait passed its price") >= 1, (
+        "no priced wait was held: the case proves nothing\n" + "\n".join(
+            l for l in text.splitlines() if "restore" in l)[-3000:])
+    assert on_us <= off_us * 1.3 + 100, (
+        f"the decoding seat's mean step is {on_us:.0f} us with the flag on, {off_us:.0f} us with it off")

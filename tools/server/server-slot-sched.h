@@ -1624,13 +1624,13 @@ struct server_prompt_cache {
     //
     // [restore-priced-exit] the wait a restore is given is priced: the prefill it replaces, not a flat cap.
     //
-    // `restore_price_us_per_token` is the measured cost of one prompt token (the server refreshes it from its own
-    // prompt metrics; 0 = nothing measured yet, and then no install is priced). A sliced install is cut at its
+    // `restore_price_us_per_token` is the measured cost of one prompt token, read from the server's prompt metrics
+    // once per install, when it begins (0 = nothing measured yet, and then no install is priced). A sliced install is cut at its
     // price with the row groups that already landed kept - the seat prefills only the rest of the prompt instead
     // of all of it - and a job that stops landing groups for `install_stall_passes` passes ends the same way. Both
     // are the backstop of the same rule, so neither needs the flat cap to be right
     bool   restore_priced_exit      = false;
-    double restore_price_us_per_token = 0.0;
+    std::function<double()> restore_price_us_per_token;
     int64_t restore_price_cap_ms    = 0;      // the hard cap the priced bound may not pass (0 = the price alone)
     size_t install_stall_passes     = 4000;   // passes of the loop a job may go without landing a group
     uint64_t restores_partial       = 0;
