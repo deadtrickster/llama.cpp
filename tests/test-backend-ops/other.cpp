@@ -5162,8 +5162,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {12288, 5, 1, 1}, 512));
     // a verify batch's block selection at depth: the radix path, the same order in every run
     for (int64_t ncols : {33024, 100352, 202048}) {
-        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 5, 1, 1}, 512, false, true));
-        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 5, 1, 1}, 512, true, true));
+        for (int64_t nrows : {1, 2, 5}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512, false, true));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512, true, true));
+        }
     }
 
     // a sparse-attention indexer during prefill: a microbatch of rows each selecting 2048 of n_kv keys
