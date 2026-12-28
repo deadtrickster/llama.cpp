@@ -169,3 +169,30 @@ def test_copy_wide_widens_on_a_looping_reply(tmp_path):
     assert out["wide"]["content"] == ref
     assert re.search(r"\[spec-copy-wide\] copy verify widened to \d+ tokens", log_of(wide))
     assert mean_draft([out["wide"]]) > mean_draft([out["narrow"]]), (mean_draft([out["wide"]]), mean_draft([out["narrow"]]))
+
+
+def test_copy_resume_keeps_text_and_resumes(tmp_path):
+    # [spec-copy-resume] the looping reply again: after a kept context copy a short match near where it left off is
+    # copied too. Greedy text must not move, and the gate must fire
+    base = make_server(tmp_path, "resume-plain", spec_type=None)
+    base.start()
+    try:
+        ref = complete(base, PROMPTS[1], 400)["content"]
+    finally:
+        base.stop()
+
+    out = {}
+    servers = {}
+    for tag, env in (("off", {}), ("on", {"LLAMA_SPEC_COPY_RESUME": "5"})):
+        sp = make_server(tmp_path, f"resume-{tag}", env, spec_type=None, extra=["--spec-copy", "--spec-copy-prompt"])
+        servers[tag] = sp
+        sp.start()
+        try:
+            out[tag] = complete(sp, PROMPTS[1], 400)
+        finally:
+            sp.stop()
+    assert out["off"]["content"] == ref
+    assert out["on"]["content"] == ref
+    assert "[spec-copy-resume]" not in log_of(servers["off"])
+    assert re.search(r"\[spec-copy-resume\] \d+ resumed copies so far", log_of(servers["on"])), "no copy was resumed"
+    assert out["on"]["timings"].get("draft_n", 0) >= out["off"]["timings"].get("draft_n", 0)

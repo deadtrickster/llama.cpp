@@ -3523,12 +3523,24 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         int32_t      ctx_cooldown = 0; // rounds without context matches after a context copy failed
         bool         last_ctx     = false;
 
+        // [spec-copy-resume] where the last mostly kept context copy left off in ctx, SIZE_MAX = none
+        size_t       resume       = SIZE_MAX;
+        size_t       last_q       = 0;
+
         // [spec-copy-agree] this round's best context match of at least the agreement minimum, 0 = none
         size_t       agree_q = 0;
         int32_t      agree_m = 0;
     };
 
     const int32_t agree_min = common_spec_copy_agree_min();
+
+    // [spec-copy-resume] LLAMA_SPEC_COPY_RESUME=N: after a context copy kept at least half its tokens, a match of N
+    // tokens (MBufo: 5) is enough within 8 tokens before and 512 after where that copy left off. 0 (default) = off
+    const int32_t resume_min = [] {
+        const char * e = getenv("LLAMA_SPEC_COPY_RESUME");
+        return e != nullptr ? std::max(0, atoi(e)) : 0;
+    }();
+    uint64_t n_resumed = 0;
 
     // [spec-copy-wide] the length ladder and its evidence, shared by every sequence
     common_spec_copy_width wide;
@@ -3615,6 +3627,7 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         const size_t nd = s.idx_ctx.n_done;
         if (nd > 0 && (nd > nctx.size() || nd > s.ctx.size() || !std::equal(s.ctx.begin(), s.ctx.begin() + nd, nctx.begin()))) {
             s.idx_ctx.clear();
+            s.resume = SIZE_MAX;
         }
         s.ctx.swap(nctx);
 
@@ -3653,14 +3666,14 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         const llama_tokens * best_src = nullptr;
         size_t  best_q = 0;
         int32_t best_m = 0;
-        auto scan = [&](const index & idx, const llama_tokens & src, int32_t m_min, size_t q_end) {
+        auto scan = [&](const index & idx, const llama_tokens & src, int32_t m_min, size_t q_end, size_t q_lo = 0) {
             auto it = idx.pos.find(k);
             if (it == idx.pos.end()) {
                 return;
             }
             for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
                 const size_t q = *rit;
-                if (q >= q_end) {
+                if (q >= q_end || q < q_lo) {
                     continue;
                 }
                 const int32_t m = match_len(src, q, s.ctx);
@@ -3681,6 +3694,12 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         const bool alone = dp.n_max_copy > 0;
         if (params.from_prompt && alone && s.ctx_cooldown == 0) {
             scan(s.idx_ctx, s.ctx, params.min_match, n);
+            if (best_src == nullptr && resume_min > 0 && s.resume != SIZE_MAX) {
+                scan(s.idx_ctx, s.ctx, resume_min, std::min(n, s.resume + 513), s.resume >= 8 ? s.resume - 8 : 0);
+                if (best_src != nullptr && ++n_resumed % 64 == 1) {
+                    LOG_INF("[spec-copy-resume] %" PRIu64 " resumed copies so far, last over a %d-token match\n", n_resumed, best_m);
+                }
+            }
         }
         if (best_src == nullptr) {
             // [spec-copy-agree] a shorter context match waits for the drafter's first token
@@ -3708,6 +3727,7 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         dp.result->assign(best_src->begin() + best_q, best_src->begin() + best_q + len);
         s.n_last   = len;
         s.last_ctx = best_src == &s.ctx;
+        s.last_q   = best_q;
     }
 
     // the offer, raised along the [spec-copy-wide] ladder when the evidence pays for a longer verify
@@ -3845,6 +3865,9 @@ struct common_speculative_impl_copy : public common_speculative_impl {
             return;
         }
         wide.observe(s.n_last, n_accepted);
+        if (s.last_ctx) {
+            s.resume = 2*n_accepted >= s.n_last ? s.last_q + n_accepted : SIZE_MAX;
+        }
         if (n_accepted >= s.n_last) {
             s.offer = params.n_max;
         } else {
