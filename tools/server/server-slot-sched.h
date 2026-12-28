@@ -708,6 +708,10 @@ struct server_prompt_cache {
     double   spill_pref_tok_per_ms    = 2.0;
     double   spill_write_bytes_per_ms = 1.0e6;
     double   spill_read_bytes_per_ms  = 1.0e6;
+    // samples behind each rate: the first one replaces the default outright, later ones blend into it
+    uint64_t spill_n_pref  = 0;
+    uint64_t spill_n_write = 0;
+    uint64_t spill_n_read  = 0;
     mutable std::mutex spill_cost_mtx;
     std::deque<std::pair<int64_t, uint64_t>> spill_budget_hist;   // (t_us, bytes granted), the last hour
     uint64_t spill_budget_used = 0;

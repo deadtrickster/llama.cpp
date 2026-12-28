@@ -4066,38 +4066,41 @@ static size_t l2_sum(const std::vector<uint64_t> & sizes) {
 static constexpr double SPILL_COST_MARGIN       = 1.25;
 static constexpr double SPILL_COST_ALPHA        = 0.3;
 static constexpr int    SPILL_COST_MIN_PREFILL  = 512;
+// a read or write shorter than this is not a rate: most of it is the call's own overhead
+static constexpr size_t SPILL_COST_MIN_BYTES    = 4096;
 static constexpr int64_t SPILL_BUDGET_WINDOW_US = 3600ll * 1000 * 1000;
 
-static void spill_cost_blend(double & avg, double sample) {
+static void spill_cost_blend(double & avg, uint64_t & n, double sample) {
     if (sample > 0.0 && sample < 1.0e300) {
-        avg = avg * (1.0 - SPILL_COST_ALPHA) + sample * SPILL_COST_ALPHA;
+        avg = n == 0 ? sample : avg * (1.0 - SPILL_COST_ALPHA) + sample * SPILL_COST_ALPHA;
+        n++;
     }
 }
 
-// [spill-cost] what the measured rates are now: prompt tokens per ms of prefill, and the disk round trip of
-// `bytes` (the write plus the read back, at the rates the tier's own runs measured)
+// [spill-cost] the rates the worth gate prices a round trip with, learned from our own runs: prompt tokens per
+// ms of prefill, and the bytes per ms a record write or a restore read took
 void server_prompt_cache::spill_cost_saw_prefill(int n_tokens, double ms) {
     if (!spill_cost || n_tokens < SPILL_COST_MIN_PREFILL || ms <= 0.0) {
         return;
     }
     std::lock_guard<std::mutex> lk(spill_cost_mtx);
-    spill_cost_blend(spill_pref_tok_per_ms, (double) n_tokens / ms);
+    spill_cost_blend(spill_pref_tok_per_ms, spill_n_pref, (double) n_tokens / ms);
 }
 
 void server_prompt_cache::spill_cost_saw_write(size_t bytes, double ms) {
-    if (!spill_cost || bytes == 0 || ms <= 0.0) {
+    if (!spill_cost || bytes < SPILL_COST_MIN_BYTES || ms <= 0.0) {
         return;
     }
     std::lock_guard<std::mutex> lk(spill_cost_mtx);
-    spill_cost_blend(spill_write_bytes_per_ms, (double) bytes / ms);
+    spill_cost_blend(spill_write_bytes_per_ms, spill_n_write, (double) bytes / ms);
 }
 
 void server_prompt_cache::spill_cost_saw_read(size_t bytes, double ms) {
-    if (!spill_cost || bytes == 0 || ms <= 0.0) {
+    if (!spill_cost || bytes < SPILL_COST_MIN_BYTES || ms <= 0.0) {
         return;
     }
     std::lock_guard<std::mutex> lk(spill_cost_mtx);
-    spill_cost_blend(spill_read_bytes_per_ms, (double) bytes / ms);
+    spill_cost_blend(spill_read_bytes_per_ms, spill_n_read, (double) bytes / ms);
 }
 
 // true when re-prefilling the entry costs more than SPILL_COST_MARGIN times the disk round trip of its bytes
@@ -7126,6 +7129,12 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
 
     state.read_ms = (ggml_time_us() - t_read) / 1000; // what the restore's phase line prices
 
+    // [spill-cost] a whole-state restore is a read-rate sample: every byte of the state came out of the file. A
+    // grouped record's file is only its partial (install_groups() samples that restore as a whole instead)
+    if (ok && state.groups.empty()) {
+        spill_cost_saw_read(bytes_to_restore(state), (double) state.read_ms);
+    }
+
     if (!ok) {
         // whatever the read managed to write before it failed goes: the entry is a stub again and the caller
         // installs nothing. Corrupt is the only answer that lets its file go
@@ -7660,9 +7669,6 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         o->stats.add(SS_RESTORE_GBPS, sched_stats::tier_bucket(meta.from_peer ? 2 : 1, meta.n_tokens),
                      (bytes_read / 1e9) / (t_ms / 1000.0), ggml_time_ms());
     }
-    // [spill-cost] the read rate the worth gate prices a round trip with: what this read took in over what it took.
-    // A slow drive, or a peer over a slow link, shows up here first and the next write is priced against it
-    spill_cost_saw_read(bytes_read, t_ms);
 
     if (bytes_ckpt_store > 0) {
         SRV_INF(" - L2:   + of those, %.3f MiB were checkpoint states read from the checkpoint store and %.3f MiB "
@@ -8737,6 +8743,10 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
 
     // [l2-wear] the record's rows and its partial went into a sequence: it has been read
     state.read_by_restore = true;
+
+    // [spill-cost] a grouped restore is a read-rate sample: the record's own read plus this install, over the bytes
+    // the restore took in (its payload and its rows). The worth gate prices the write's round trip with it
+    spill_cost_saw_read(bytes_to_restore(state), (double) state.read_ms + t_ms);
 
     return true;
 }
