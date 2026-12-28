@@ -336,3 +336,16 @@ def test_a_shutdown_write_the_spill_gates_would_refuse_still_lands(tmp_path):
         f"restored from the record this shutdown wrote. Read server:\n" +
         "\n".join(l for l in read_log.splitlines() if "L2:" in l or "restored" in l)[-3000:])
     assert RESTORED.search(read_log), f"no restore of any record:\n{read_log[-3000:]}"
+
+
+def test_a_stop_past_its_time_budget_stops_writing(tmp_path):
+    """The shutdown flush may not keep the supervisor waiting: with a write slower than the budget, the next
+    sequence is left unwritten and the log says so, instead of the stop overrunning its timeout."""
+    env = {"LLAMA_SERVER_L2_WRITE_DELAY_MS": "1500", "LLAMA_SERVER_SHUTDOWN_FLUSH_SECONDS": "1"}
+    log, prompt, _ = suspend_and_stop(tmp_path, "budget", cache_ram=256, env=env)
+    text = read(log)
+
+    assert OFFLOADED.search(text), f"nothing was suspended:\n{text[-3000:]}"
+    assert "shutdown time budget" in text, (
+        "the shutdown flush had a 1 s budget and a 1.5 s write, and never reported reaching the budget:\n" +
+        "\n".join(l for l in text.splitlines() if "flush" in l or "L2:" in l)[-3000:])

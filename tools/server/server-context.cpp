@@ -3183,6 +3183,7 @@ private:
                     : c(c), prev_flush(c.shutdown_flush), prev_deadline(c.shutdown_deadline_us) {
                 c.shutdown_flush = exiting;
                 if (exiting) {
+                    c.shutdown_keep = true;   // stays: the exit path (destroy) must keep a held record too
                     static const int64_t secs = [] {
                         const char * v = std::getenv("LLAMA_SERVER_SHUTDOWN_FLUSH_SECONDS");
                         if (v != nullptr && *v != '\0') {
@@ -3319,14 +3320,14 @@ private:
             }
 
             n_live++;
-            if (prompt_cache->shutdown_out_of_time()) {
-                n_skipped++;
-                continue;
-            }
             // one write in flight at this point, so the permit is free for the next and the last chance does not
             // come back "permit full" on a conversation it could still have written
             if (exiting) {
                 prompt_cache->wait_writes();
+            }
+            if (prompt_cache->shutdown_out_of_time()) {
+                n_skipped++;
+                continue;
             }
             // the sequence's own write-through cursor: a conversation whose rows the request already wrote to
             // disk is adopted here instead of copied out of the pool a second time, which is what makes the
