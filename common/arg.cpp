@@ -14,6 +14,7 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -2383,12 +2384,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_RT_BG_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-tier-dir"}, "DIR",
+        {"--cache-tier-dir"}, "DIR[@MIB|@ro]",
         "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "
         "and records are spread over them, a group lives in exactly one, and --cache-tier-disk-mib stays one budget across "
-        "all of them. --slot-save-path is always one of them",
+        "all of them. --slot-save-path is always one of them. [dir-caps] DIR@MIB gives the device a budget of its own: "
+        "new records and packs go to the device with the most room under its cap, and the total is the sum of the caps "
+        "(--cache-tier-disk-mib is then ignored). DIR@ro (or DIR@0) is read-only: its records stay readable and are "
+        "evicted with the rest, nothing new is written there. Once one directory has a cap, every pool directory needs one",
         [](common_params & params, const std::string & value) {
-            params.cache_dirs.push_back(value);
+            std::string dir = value;
+            int64_t     cap = -1;
+            const size_t at = value.rfind('@');
+            if (at != std::string::npos && value.find('/', at) == std::string::npos) {
+                const std::string suf = value.substr(at + 1);
+                if (suf == "ro") {
+                    cap = 0;
+                } else if (!suf.empty() && suf.size() <= 12 &&
+                           std::all_of(suf.begin(), suf.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                    cap = std::stoll(suf);
+                } else {
+                    throw std::invalid_argument("--cache-tier-dir " + value + ": the suffix after '@' is a cap in MiB or 'ro'");
+                }
+                dir = value.substr(0, at);
+                if (dir.empty()) {
+                    throw std::invalid_argument("--cache-tier-dir " + value + ": no directory before '@'");
+                }
+            }
+            params.cache_dirs.push_back(dir);
+            params.cache_dir_caps.push_back(cap);
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

@@ -309,6 +309,16 @@ public:
     // out, and everything that places bytes - a pack, a record - asks before it writes there
     bool dir_takes_writes(size_t d) const;
 
+    // [dir-caps] the room each directory has left under its own cap, as the caller counts it; ROOM_READ_ONLY takes a
+    // directory out of placement for good. Once set, a new group goes to the device with the most room, less what
+    // this store placed since, ties to the least written-to this run. Never set = placement by bytes written alone
+    static constexpr int64_t ROOM_READ_ONLY = INT64_MIN;
+    void set_dir_room(const std::vector<int64_t> & room);
+    // add to out[d] the payload this store holds in directory d, plus what it has placed there and not indexed yet
+    void add_bytes_by_dir(std::vector<uint64_t> & out) const;
+    // whether any of these ids sits in a pack of directory d
+    bool any_in_dir(const std::vector<cache_group_id> & ids, size_t d) const;
+
     // read a group's payload. `verify` recomputes the hash and fails on a mismatch: a torn page then costs one
     // pass over bytes that were read from disk anyway, and the caller treats it as a lost group (the restore
     // fails and the seat prefills) instead of restoring rows that are not the conversation's
@@ -772,6 +782,9 @@ private:
     std::vector<char> dead_;     // 1 while a device is out of placement: it refused the bytes and its wait has not run out
     std::vector<int64_t> dead_until_; // when a refused device is tried again
     std::vector<int>   refusals_;     // how many times in a row: the second refusal waits longer than the first
+    std::vector<int64_t>  room_;       // [dir-caps] per directory, from set_dir_room(); empty = no caps
+    std::vector<uint64_t> since_room_; // bytes placed per directory since room_ was set
+    std::vector<uint64_t> inflight_;   // bytes placed per directory whose groups are not indexed yet
 
     // which directory a new pack goes to: the least written-to so far among the devices that are not waiting out a
     // refusal, ties to the lower index. A device whose wait ran out is back in placement here. dirs_.size() when

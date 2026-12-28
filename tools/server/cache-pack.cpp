@@ -635,6 +635,8 @@ cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32
     dead_.push_back(0);
     dead_until_.push_back(0);
     refusals_.push_back(0);
+    since_room_.push_back(0);
+    inflight_.push_back(0);
 }
 
 cache_pack_store::cache_pack_store(std::vector<std::string> dirs, std::string model_key, int32_t n_window,
@@ -660,6 +662,8 @@ cache_pack_store::cache_pack_store(std::vector<std::string> dirs, std::string mo
     dead_.assign(dirs_.size(), 0);
     dead_until_.assign(dirs_.size(), 0);
     refusals_.assign(dirs_.size(), 0);
+    since_room_.assign(dirs_.size(), 0);
+    inflight_.assign(dirs_.size(), 0);
     model_key_ = std::move(model_key);
     prefix_    = std::move(prefix);
     read_only_ = read_only;
@@ -772,6 +776,8 @@ bool cache_pack_store::open(std::string & err) {
     packs_.clear();
     std::fill(current_.begin(), current_.end(), -1);
     std::fill(appended_.begin(), appended_.end(), 0);
+    std::fill(since_room_.begin(), since_room_.end(), 0);
+    std::fill(inflight_.begin(), inflight_.end(), 0);
     std::fill(dead_.begin(), dead_.end(), 0);
     std::fill(dead_until_.begin(), dead_until_.end(), 0);
     std::fill(refusals_.begin(), refusals_.end(), 0);
@@ -1178,6 +1184,28 @@ size_t cache_pack_store::least_busy_dir() {
             dead_[d] = 0;
         }
 
+        if (!room_.empty()) {
+            // [dir-caps] the most room under the cap; a read-only directory is never placed onto. When every
+            // device is at its cap this is still the one least over it, and its own trim evicts after the write
+            if (room_[d] == ROOM_READ_ONLY) {
+                continue;
+            }
+
+            if (best == dirs_.size()) {
+                best = d;
+                continue;
+            }
+
+            const int64_t r  = room_[d] - (int64_t) since_room_[d];
+            const int64_t rb = room_[best] - (int64_t) since_room_[best];
+
+            if (r > rb || (r == rb && appended_[d] < appended_[best])) {
+                best = d;
+            }
+
+            continue;
+        }
+
         if (best == dirs_.size() || appended_[d] < appended_[best]) {
             best = d;
         }
@@ -1214,7 +1242,59 @@ void cache_pack_store::dir_refused(int d, const std::string & why) {
 bool cache_pack_store::dir_takes_writes(size_t d) const {
     std::lock_guard<std::mutex> lock(mtx_);
 
+    if (d < room_.size() && room_[d] == ROOM_READ_ONLY) {
+        return false;
+    }
+
     return d >= dead_.size() || !dead_[d] || now_us() >= dead_until_[d];
+}
+
+void cache_pack_store::set_dir_room(const std::vector<int64_t> & room) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    if (room.size() != dirs_.size()) {
+        return;
+    }
+
+    room_ = room; // same size every call: no allocation once set
+    std::fill(since_room_.begin(), since_room_.end(), 0);
+}
+
+void cache_pack_store::add_bytes_by_dir(std::vector<uint64_t> & out) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    if (out.size() < dirs_.size()) {
+        return;
+    }
+
+    for (const auto & [id, e] : index_) {
+        if (e.pack >= 0 && (size_t) e.pack < packs_.size()) {
+            out[(size_t) packs_[e.pack].dir] += e.size;
+        }
+    }
+
+    for (size_t d = 0; d < dirs_.size(); ++d) {
+        out[d] += inflight_[d];
+    }
+}
+
+bool cache_pack_store::any_in_dir(const std::vector<cache_group_id> & ids, size_t d) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    for (const auto & id : ids) {
+        if (id.hash_hi == 0 && id.hash_lo == 0) {
+            continue;
+        }
+
+        const auto it = index_.find(own(id));
+
+        if (it != index_.end() && it->second.pack >= 0 && (size_t) it->second.pack < packs_.size() &&
+            (size_t) packs_[it->second.pack].dir == d) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 int64_t cache_pack_store::now_us() {
@@ -1239,6 +1319,7 @@ void cache_pack_store::drop_pack(cache_pack_store::pack & p) {
 
     if (d < appended_.size()) {
         appended_[d] -= std::min(appended_[d], p.cursor);
+        since_room_[d] -= std::min(since_room_[d], p.cursor);
     }
 
     if (d < current_.size() && current_[d] >= 0 && (size_t) current_[d] < packs_.size() &&
@@ -1574,6 +1655,7 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
 
         p.cursor = padded;
         appended_[p.dir] += padded - offset; // the bytes this group took, which is what the placement weighs
+        since_room_[p.dir] += padded - offset;
         refusals_[p.dir]  = 0; // it took bytes: the next refusal starts its wait from the beginning
 
         std::error_code ec;
@@ -1716,6 +1798,8 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
 
                 p.cursor = s.padded;
                 appended_[p.dir] += s.padded - s.offset; // the bytes this group took, which is what the placement weighs
+                since_room_[p.dir] += s.padded - s.offset;
+                inflight_[p.dir]   += s.padded - s.offset;
 
                 slots.push_back(s);
             }
@@ -1780,6 +1864,11 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
             for (size_t d = 0; d < dirs_.size(); ++d) {
                 if (by_device[d].empty()) {
                     continue;
+                }
+
+                // indexed below, or handed back to placement: either way no longer in flight
+                for (const size_t s : by_device[d]) {
+                    inflight_[d] -= std::min(inflight_[d], slots[s].padded - slots[s].offset);
                 }
 
                 if (n_done[d] > 0 && !took[d]) {

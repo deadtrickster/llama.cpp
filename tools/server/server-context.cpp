@@ -4421,15 +4421,73 @@ private:
             };
 
             std::vector<std::string> pool_dirs;
+            // [dir-caps] parallel to pool_dirs: -1 = no cap of its own, 0 = read-only, N = MiB. A directory named
+            // twice takes the cap one of its mentions gives, so a launcher's plain DIR and a later DIR@ro agree
+            std::vector<int64_t> pool_caps;
 
-            for (const auto & d : params_base.cache_dirs) {
-                if (std::none_of(pool_dirs.begin(), pool_dirs.end(), [&](const std::string & x) { return same_path(x, d); })) {
+            for (size_t i = 0; i < params_base.cache_dirs.size(); ++i) {
+                const auto & d   = params_base.cache_dirs[i];
+                const int64_t cap = i < params_base.cache_dir_caps.size() ? params_base.cache_dir_caps[i] : -1;
+                const auto   it  = std::find_if(pool_dirs.begin(), pool_dirs.end(), [&](const std::string & x) { return same_path(x, d); });
+                if (it == pool_dirs.end()) {
                     pool_dirs.push_back(d);
+                    pool_caps.push_back(cap);
+                    continue;
                 }
+                int64_t & had = pool_caps[it - pool_dirs.begin()];
+                if (cap >= 0 && had >= 0 && cap != had) {
+                    SRV_ERR("--cache-tier-dir %s is given two different caps (%lld and %lld MiB)\n", d.c_str(),
+                            (long long) had, (long long) cap);
+                    return false;
+                }
+                had = cap >= 0 ? cap : had;
             }
 
             if (std::none_of(pool_dirs.begin(), pool_dirs.end(), [&](const std::string & x) { return same_path(x, params_base.slot_save_path); })) {
                 pool_dirs.insert(pool_dirs.begin(), params_base.slot_save_path);
+                pool_caps.insert(pool_caps.begin(), -1);
+            }
+
+            if (std::any_of(pool_caps.begin(), pool_caps.end(), [](int64_t c) { return c >= 0; })) {
+                uint64_t total = 0;
+                size_t   first_writable = pool_dirs.size();
+                for (size_t d = 0; d < pool_dirs.size(); ++d) {
+                    if (pool_caps[d] < 0) {
+                        SRV_ERR("--cache-tier-dir: %s has no cap while another pool directory has one; name it as "
+                                "%s@MIB or %s@ro\n", pool_dirs[d].c_str(), pool_dirs[d].c_str(), pool_dirs[d].c_str());
+                        return false;
+                    }
+                    if (pool_caps[d] > 0 && first_writable == pool_dirs.size()) {
+                        first_writable = d;
+                    }
+                    total += (uint64_t) pool_caps[d] << 20;
+                    prompt_cache->dir_caps.push_back((uint64_t) pool_caps[d] << 20);
+                }
+                if (first_writable == pool_dirs.size()) {
+                    SRV_ERR("%s", "--cache-tier-dir: every pool directory is read-only, the disk tier has nowhere to write\n");
+                    return false;
+                }
+                if (params_base.cache_disk_mib > 0 && ((uint64_t) params_base.cache_disk_mib << 20) != total) {
+                    SRV_WRN(" - L2: --cache-tier-disk-mib %d is ignored: the budget is the sum of the per-directory caps, "
+                            "%.0f MiB\n", params_base.cache_disk_mib, total / (1024.0 * 1024.0));
+                }
+                prompt_cache->limit_disk = total;
+                prompt_cache->ingest_dir = first_writable;
+                for (size_t d = 0; d < pool_dirs.size(); ++d) {
+                    SRV_INF(" - L2: device %zu %s: %s\n", d + 1, pool_dirs[d].c_str(),
+                            pool_caps[d] == 0 ? "read-only (no new records or packs)"
+                                              : string_format("cap %lld MiB", (long long) pool_caps[d]).c_str());
+                }
+                // the sessions log, the preamble list and the key lock live in disk_dir: on a read-only directory
+                // they move to the first writable one, and what the old one held is read from there once
+                const auto ssp = std::find_if(pool_dirs.begin(), pool_dirs.end(),
+                        [&](const std::string & x) { return same_path(x, params_base.slot_save_path); });
+                if (ssp != pool_dirs.end() && pool_caps[ssp - pool_dirs.begin()] == 0) {
+                    prompt_cache->meta_legacy_dir = prompt_cache->disk_dir;
+                    prompt_cache->disk_dir        = pool_dirs[first_writable];
+                    SRV_INF(" - L2: --slot-save-path %s is read-only: the tier's own files go to %s\n",
+                            params_base.slot_save_path.c_str(), prompt_cache->disk_dir.c_str());
+                }
             }
 
             prompt_cache->disk_dirs = std::move(pool_dirs);
@@ -4767,6 +4825,11 @@ private:
             // to run trim_disk() - which on an idle server is never
             if (prompt_cache->bytes_reclaimable() > 0) {
                 prompt_cache->reclaim_packs();
+            }
+
+            // [dir-caps] each device under its own cap from the start, and the stores told how much room each has
+            if (!prompt_cache->dir_caps.empty()) {
+                prompt_cache->trim_disk();
             }
 
             // [shard] the records this box writes, served read-only to the other boxes
