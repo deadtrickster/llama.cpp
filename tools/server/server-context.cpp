@@ -780,12 +780,17 @@ struct server_slot;
 //
 // Everything reset() clears and seat_acquire() does not restore is silent corruption of a resumed
 // generation, visible only as a subtly different completion, so the mid-flight fields mirror reset() exactly.
+// [work-protect] prompt tokens the server has computed, all slots together (the serving thread only)
+static uint64_t g_prompt_work = 0;
+
 struct server_sequence {
     llama_seq_id  seq_id = -1;      // -1: OFFLOADED, no cells
     server_slot * slot   = nullptr; // the seat, while seated (idle or running)
 
     // LRU for eviction: last launch, release or re-seat
     int64_t t_last_used = 0;
+    // [work-protect] g_prompt_work at that moment
+    uint64_t work_last_used = 0;
 
     // [hint] the conversation's own hint, carried from the request that last ran on it: the absolute instant
     // its next turn is expected at. 0 not soon, > 0 that instant, -1 unknown. The pool's eviction order reads
@@ -1975,8 +1980,9 @@ struct server_slot {
             s.task                   = std::move(task);
         }
 
-        s.slot        = nullptr;
-        s.t_last_used = ggml_time_us();
+        s.slot           = nullptr;
+        s.t_last_used    = ggml_time_us();
+        s.work_last_used = g_prompt_work;
 
         seq    = nullptr;
         seq_id = -1;
@@ -2012,8 +2018,9 @@ struct server_slot {
         seq    = &s;
         seq_id = s.seq_id;
 
-        s.slot        = this;
-        s.t_last_used = ggml_time_us();
+        s.slot           = this;
+        s.t_last_used    = ggml_time_us();
+        s.work_last_used = g_prompt_work;
 
         prompt = std::move(s.prompt);
         s.prompt.clear();
@@ -4541,8 +4548,9 @@ private:
         seqs.emplace_back();
         auto & s = seqs.back();
 
-        s.seq_id      = id;
-        s.t_last_used = ggml_time_us();
+        s.seq_id         = id;
+        s.t_last_used    = ggml_time_us();
+        s.work_last_used = g_prompt_work;
         s.prompt.tokens.has_mtmd = mctx != nullptr;
 
         return s;
@@ -4596,6 +4604,14 @@ private:
         return need == SEQ_NEED_ID ? "id-bound" : "token-bound";
     }
 
+    // [work-protect] LLAMA_SERVER_WORK_PROTECT=1: a resident conversation is kept behind every unprotected one while
+    // the prompt tokens computed since its last use are fewer than its own length. Rebuilding it would cost more
+    // than everything that ran since. From MBufo retention.cpp WorkProtected. Off by default
+    static bool seq_work_protected(const server_sequence & s, size_t n_tokens) {
+        static const bool on = getenv("LLAMA_SERVER_WORK_PROTECT") != nullptr && atoi(getenv("LLAMA_SERVER_WORK_PROTECT")) != 0;
+        return on && n_tokens > 0 && g_prompt_work - s.work_last_used < n_tokens;
+    }
+
     // finished sequences nobody is decoding, cheapest to give up first for `need`
     std::vector<server_sequence *> seq_evictable(seq_need need = SEQ_NEED_ID) {
         std::vector<server_sequence *> res;
@@ -4626,6 +4642,11 @@ private:
             }
             const size_t na = seq_prompt(*a).tokens.size();
             const size_t nb = seq_prompt(*b).tokens.size();
+            const bool pa = seq_work_protected(*a, na);
+            const bool pb = seq_work_protected(*b, nb);
+            if (pa != pb) {
+                return pb;
+            }
             if ((na == 0) != (nb == 0)) {
                 return na == 0;
             }
@@ -14576,6 +14597,7 @@ private:
 
                         metrics_queue_prompt(n_tokens_out);
                         slot.stats.n_prompt_processed += n_tokens_out;
+                        g_prompt_work += n_tokens_out;
                         slot.stats.update_prompt_last();
 
                         // add the mtmd chunk to cache
@@ -16529,6 +16551,7 @@ private:
             }
 
             n_prompt_tokens++;
+            g_prompt_work++;
 
             auto * slot = get_slot_by_seq_id(t.seq_id);
             if (slot != nullptr && slot->stats.is_set()) {

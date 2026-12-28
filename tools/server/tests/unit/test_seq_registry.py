@@ -166,6 +166,39 @@ def test_id_pressure_evicts_lru_and_keeps_the_rest_resident():
     assert "purging sequence" in _log(log) or "purging slot" in _log(log), "no eviction was logged"
 
 
+@pytest.mark.parametrize("protect", [False, True])
+def test_work_protect_keeps_a_deep_conversation(protect):
+    """[work-protect] three ids, four conversations. A is long and the least recently used; B is short; X has a
+    prompt longer than B. When C needs an id, LRU takes A. With LLAMA_SERVER_WORK_PROTECT=1, A is protected (the
+    prompt work since its last use, B + X, is less than its length) and so is X (no work since); B is not (X's
+    prompt alone outweighs it), so B goes and A's next turn is served from its cells."""
+    log = server_log_path()
+    sp = _mk(log, n_slots=1, seq_max=3)
+    if protect:
+        sp.env = {"LLAMA_SERVER_WORK_PROTECT": "1"}
+    sp.start(timeout_seconds=120)
+    try:
+        _wait_ready(sp)
+        toks_a = _tokens(sp, " ".join([PROMPT_A] * 12))
+        toks_b = _tokens(sp, PROMPT_B)
+        toks_x = _tokens(sp, " ".join([PROMPT_C] * 5))
+        toks_c = _tokens(sp, "A completely different story about a lighthouse keeper and his cat")
+        assert len(toks_x) > len(toks_b) + 16 and len(toks_a) > len(toks_b) + len(toks_x) + 16
+
+        a = _gen(sp, toks_a, 16)
+        b = _gen(sp, toks_b, 16)
+        _gen(sp, toks_x, 16)
+        _gen(sp, toks_c, 16)
+        a2 = _gen(sp, toks_a + a["tokens"], 4)["timings"]
+    finally:
+        sp.stop()
+
+    if protect:
+        assert a2["cache_n"] == len(toks_a) + 16 - 1, f"A was evicted though protected: {a2}"
+    else:
+        assert a2["cache_n"] == 0, f"precondition: plain LRU should have evicted A: {a2}"
+
+
 MAMBA_GGUF = os.path.join(os.environ.get("LLAMA_CACHE", "tmp"), "models--Felladrin--gguf-mamba-130m-hf",
                           "snapshots", "83ef2222e1a0437d26bda213537afc195a53b3ad", "mamba-130m-hf.Q8_0.gguf")
 
