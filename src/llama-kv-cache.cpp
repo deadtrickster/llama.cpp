@@ -4180,6 +4180,21 @@ const slot_info_vec_t *   sinfos_in) {
     }
 }
 
+void llama_kv_cache::state_span_undo(llama_seq_id seq_id, const slot_info_vec_t & sinfos) {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other || seq_id < 0) {
+        return;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+
+    for (const auto & sinfo : sinfos) {
+        if (!sinfo.empty()) {
+            state_clear(seq_id, strm, sinfo, /*rm_seq*/ false);
+        }
+    }
+}
+
 void llama_kv_cache::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
     state_read_span_sinfo(io, seq_id, nullptr, nullptr);
 }

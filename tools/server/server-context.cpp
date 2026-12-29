@@ -3282,7 +3282,7 @@ private:
     double  plan_cell_bytes   = 0.0;
     size_t  plan_dev_model    = 0, plan_dev_ctx = 0, plan_dev_compute = 0, plan_host = 0;
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
-    uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
+    uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0, n_ladder_relaunches = 0;
     uint64_t n_restore_arena_waits = 0;   // [arena] restores that waited for room in the state arena
     uint64_t n_restore_wait_unchanged = 0; // [wait-event] relaunches of a waiting restore skipped: its event did not move
     // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
@@ -6544,6 +6544,16 @@ private:
             // "invalid seq_id-agnostic kv cell", then 1090 failed restores of the same 68777192 bytes), so the
             // resume takes the row-group install a cached prompt's restore takes and the conversation comes back
             if (st.main_is_partial || !st.groups.empty()) {
+                // [install-cells] this install takes its cells in one call: the cells a sliced install in flight was
+                // granted are not free to it, and a later resume pass tries again
+                if (prompt_cache->install_reserved_cells() > 0) {
+                    const int64_t own = std::max<int64_t>(0, llama_memory_seq_n_cells(llama_get_memory(ctx_tgt), id));
+                    if ((size_t) st.prompt.n_tokens() > pool_cells_free() + (size_t) own) {
+                        SRV_WRN("[install-cells] task %d's record of %d tokens waits: %zu cells are free beside the "
+                                "installs in flight\n", s.task->id, st.prompt.n_tokens(), pool_cells_free());
+                        return SEQ_CACHE_TRANSIENT;
+                    }
+                }
                 // TODO(l2-yield): this resume blocks the loop for the whole install, so install_groups() reads through
                 // the reserve ring; make it yield like the sliced restore. Record: hands-off
                 // fleet/windows/2026-12-24/results-darwin-leti-gate.md, "Second owner: L2 restore read buffers"
@@ -11011,24 +11021,36 @@ private:
         if (resuming) {
             server_req_task_restoring(task);
             bool not_ready = false;
+            bool relaunch  = false;
 
             if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), /*cells_avail*/ 0,
                     slots.size(), &not_ready, fetch_key)) {
-                // the install is gone (it was cancelled, or its seat could not be held): what it wrote is already
-                // rolled back, and the caller prefills this prompt from the top
-                n_install_lost++;
-                SLT_WRN(slot, "%s", "[restore-wait] the install was lost: this prompt is prefilled from the top\n");
                 slot.prompt_clear();
+
+                if (prompt_cache->load_ladder_relaunch) {
+                    // [ladder] the install failed and asked for its restore again: that is a new restore, so it
+                    // goes through the room check below and waits for cells like any other
+                    relaunch = true;
+                    n_ladder_relaunches++;
+                    SLT_WRN(slot, "%s", "[ladder] the install asked for its restore again: the room is checked anew\n");
+                } else {
+                    // the install is gone (it was cancelled, or its seat could not be held): what it wrote is
+                    // already rolled back, and the caller prefills this prompt from the top
+                    n_install_lost++;
+                    SLT_WRN(slot, "%s", "[restore-wait] the install was lost: this prompt is prefilled from the top\n");
+                }
             }
 
-            prompt_cache->update();
+            if (!relaunch) {
+                prompt_cache->update();
 
-            if (not_ready) {
-                if (seat_held != nullptr) {
-                    *seat_held = true;
+                if (not_ready) {
+                    if (seat_held != nullptr) {
+                        *seat_held = true;
+                    }
+
+                    return false;
                 }
-
-                return false;
             }
 
             slot.installing_restore = false;
@@ -11037,9 +11059,17 @@ private:
                 slot.seq->installing = false;
             }
 
-            take_over(slot, task);
+            if (!relaunch) {
+                take_over(slot, task);
 
-            return true;
+                return true;
+            }
+
+            if (fetch_key != nullptr) {
+                *fetch_key = 0;
+            }
+            // the seat holds nothing of this conversation now: there is nothing to save
+            do_save = false;
         }
 
         // the save/load decision is otherwise invisible below INFO: every step of
@@ -11159,6 +11189,11 @@ private:
                     // when it falls due, even if no event moves
                     if (restore_priced_exit() && task.restore_wait_stall_pass0 != 0) {
                         task.restore_wait_stall_due = task.restore_wait_stall_pass0 + restore_stall_passes();
+                        // a bound that fell due and did not end the wait (the prefill has no room either) is asked
+                        // again a bound later, not on every pass: idle passes are microseconds
+                        if (task.restore_wait_stall_due <= loop_pass) {
+                            task.restore_wait_stall_due = loop_pass + restore_stall_passes();
+                        }
                     }
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
@@ -15976,10 +16011,13 @@ private:
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
-                        "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans\n",
+                        "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans, "
+                        "%llu installs asked again, %llu installs waited in place for cells\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
                         (unsigned long long) n_install_lost, (unsigned long long) n_restore_arena_waits,
-                        (unsigned long long) n_restore_wait_unchanged, (unsigned long long) n_wait_rescans);
+                        (unsigned long long) n_restore_wait_unchanged, (unsigned long long) n_wait_rescans,
+                        (unsigned long long) n_ladder_relaunches,
+                        (unsigned long long) (prompt_cache ? prompt_cache->n_install_cell_waits.load() : 0));
                 SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
                         "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
                         "tier waits skipped for a busy seat: %llu, moves staged %llu (completed %llu), write-downs staged "

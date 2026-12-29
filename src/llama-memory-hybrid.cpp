@@ -390,19 +390,18 @@ void llama_memory_hybrid::state_span_n_rows(llama_seq_id seq_id, llama_pos p0, l
 }
 
 void llama_memory_hybrid::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    llama_kv_cache::slot_info_vec_t sinfos_attn;
+
     try {
-        mem_attn->state_read_span(io, seq_id);
+        mem_attn->state_read_span_sinfo(io, seq_id, &sinfos_attn, nullptr);
 
         if (mem_idx) {
             mem_idx->state_read_span(io, seq_id);
         }
     } catch (...) {
-        // the indexer rows select the attention rows, so a window one of the two has and the other does not is a
-        // model attending to rows it cannot name. as in state_read(), the sequence is left empty in both
-        mem_attn->state_clear(seq_id);
-        if (mem_idx) {
-            mem_idx->state_clear(seq_id);
-        }
+        // the indexer rows select the attention rows, so both must hold the same windows: the failed span is undone
+        // in the attention cache (the indexer undid its own), and the groups before it stay for the caller to keep
+        mem_attn->state_span_undo(seq_id, sinfos_attn);
 
         throw;
     }
