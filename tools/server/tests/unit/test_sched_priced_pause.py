@@ -541,3 +541,54 @@ def test_nothing_running_and_nothing_launching_is_forced_whatever_the_waiters_cl
     for tag in ("a", "b0", "b1", "g1"):
         assert tag in run.out, f"{tag} never finished: nothing ran and nothing launched\n" + _lines(log, "[sched]")
     assert "__TEST_TAG_IDLE_FORCED__" in text, "the release path was never forced"
+
+
+def test_an_older_suspended_sequence_does_not_keep_the_paused_victim_off_a_seat(tmp_path):
+    # [idle-progress] lu3 19:52: a paused victim held the next reservation, the head it was paused for finished, and
+    # nothing ran. An older suspended sequence came first in the resume order; it could not take a seat while new
+    # work was deferred, and its "the younger ones cannot either" ended the pass before the victim was asked. The work
+    # behind the victim waited on the victim. Here a parked prefill is the older one; the watchdog is off
+    log = os.path.join(str(tmp_path), "server.log")
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152, n_slots=2,
+             env={"LLAMA_SERVER_ANTI_CHURN": "1", "LLAMA_SERVER_IDLE_STUCK_MS": "600000"})
+    sp.start()
+    try:
+        pg1 = _prompt_of(sp, SENT_G1, N_G)
+        pp_ = _prompt_of(sp, SENT_G2, 600)
+        pa = _prompt_of(sp, SENT_A, N_A)
+        first = _gen(sp, pa, A_REPLY, cache=True)
+        follow = pa + first["content"] + " And what happened next? "
+        behind = [_prompt_of(sp, SENT_C + f" Part {i}. ", 400) for i in range(2)]
+        run = Run()
+
+        def go(tag, prompt, n, cache):
+            run.sent[tag] = time.time()
+            run.out[tag] = _gen(sp, prompt, n, cache)
+            run.done[tag] = time.time()
+
+        threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False))]
+        threads[0].start()
+        _wait_decoded(sp, 1, 60)
+        for tag, prompt, n, cache in (("p", pp_, 8, False), ("a", follow, 64, True)):
+            t = threading.Thread(target=go, args=(tag, prompt, n, cache))
+            t.start()
+            threads.append(t)
+            time.sleep(0.1)
+        deadline = time.time() + 60
+        while not _paused(log) and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        for i, p in enumerate(behind):
+            t = threading.Thread(target=go, args=(f"b{i}", p, 8, True))
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join(timeout=90)
+        text = _log(log)
+    finally:
+        sp.stop()
+    assert _paused(log), "precondition: nothing was paused:\n" + _lines(log, "[priced-pause]")
+    assert "__TEST_TAG_POOL_PARK_PREFILL__" in text or "__TEST_TAG_POOL_SUSPEND__" in text, \
+        "precondition: no older sequence was suspended:\n" + _lines(log, "[pool]", "park")
+    for tag in ("g1", "p", "a", "b0", "b1"):
+        assert tag in run.out, f"{tag} never finished: the victim was never asked\n" + _lines(log, "[sched]", "[priced-pause]")
