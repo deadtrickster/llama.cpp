@@ -117,3 +117,24 @@ LLAMA_SERVER_BIN_PATH=../../../cmake-build-release/bin/llama-server python bench
               --max-prompt-tokens 256 \
               --max-tokens 256
 ```
+
+### Where the server's memory is
+
+`alloc-count.c` counts heap calls. `alloc-live.c` answers what holds the memory: it is an `LD_PRELOAD` shim that
+attributes every live heap chunk to its allocation stack and every anonymous `mmap` to its caller, and on
+`SIGUSR2` writes a dump with the per-site live bytes, `mallinfo2` and `/proc/self/smaps`.
+
+```shell
+gcc -O2 -shared -fPIC -o <bin>/libllama-alloc-live.so tools/server/bench/alloc-live.c
+# one traced server: conversations through /v1/chat/completions, large /tokenize bodies, a dump after each phase
+python3 tools/server/bench/alloc-live-drive.py --bin <bin> --model model.gguf --port 29951 --out /tmp/al --tag run1 \
+    --phase1 40x3x2000 --phase2 40x3x2000 --big 24x40000 -- <server args>
+# the heap per site now, and the mappings
+python3 tools/server/bench/alloc-live.py /tmp/al/run1.d.2
+# what grew between two dumps, and the allocation traffic of the window
+python3 tools/server/bench/alloc-live.py --group /tmp/al/run1.d.1 /tmp/al/run1.d.2
+```
+
+Build the server with debug info (`-DCMAKE_BUILD_TYPE=RelWithDebInfo`) so `addr2line` names the frames. The
+tracer's own tables are a few hundred MiB of anonymous memory: the report takes them out of its figures. The
+findings made with it on the darwin shape are in `docs/halo-memory-residuals.md`.
