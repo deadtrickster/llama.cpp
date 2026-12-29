@@ -17,8 +17,8 @@ class is green at the sha where its test first passes. Times are CET, 2026-12-29
 | 17:15:3x | lu2, then lu3 | vABswa | gone after kill | earlyoom SIGKILLed lu2; the id resolved but the deepest record (47360 of 55731) was below the 90% floor, so `gone` | `test_delta_partial.py::test_a_delta_after_its_owner_was_killed_runs_partial_and_answers_like_the_full_request` | c78c601323 |
 | 17:18, 17:58 | - | - | unknown_id after kill/restart | the box that made the id died before any record carried it | `test_delta_partial.py::test_a_stub_resolves_an_id_whose_box_died_right_after_the_final` | c78c601323; no 30 s wait on a dead owner 396647ced7 |
 | 15:35:12, 17:52:43 | - | - | router key reorder | the router's takeover re-serialized the body with sorted keys; the params key hashed tool JSON as bytes: `params_changed` | `test_delta_turns.py::test_tools_with_their_keys_reordered_continue_the_delta`, `test-delta-turns` params key check | 0b5ad724d2 |
-| chaos soak | test | - | peer in its down window | a sidecar whose model server was just killed is marked down for 5-120 s; the flush and the stub read skipped it, so an id its box made answered unknown_id though the box was back up | `test_delta_chaos.py::test_chaos_soak_500_turns_with_kills_restarts_and_takeovers` (86 409s before) | this branch, see below |
-| chaos soak | test | - | probe during a graceful stop | a delta that reached a stopping server answered 409 gone when its probe went unanswered | as above (1 409 before) | this branch, see below |
+| chaos soak | test | - | peer in its down window | a sidecar whose model server was just killed is marked down for 5-120 s; the flush and the stub read skipped it, so an id its box made answered unknown_id though the box was back up | `test_delta_chaos.py::test_chaos_soak_500_turns_with_kills_restarts_and_takeovers` (86 409s before) | 4c806c07cb |
+| chaos soak | test | - | probe during a graceful stop | a delta that reached a stopping server answered 409 gone when its probe went unanswered | as above (1 409 before) | 4c806c07cb |
 
 ## Cross-class tests
 
