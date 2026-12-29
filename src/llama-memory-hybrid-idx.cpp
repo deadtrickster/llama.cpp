@@ -411,7 +411,7 @@ void llama_memory_hybrid_idx::state_read_span(llama_io_read_i & io, llama_seq_id
     llama_kv_cache::slot_info_vec_t sinfos_attn;
 
     try {
-        get_mem_attn()->state_read_span_sinfo(io, seq_id, mem_idx ? &sinfos_attn : nullptr, nullptr);
+        get_mem_attn()->state_read_span_sinfo(io, seq_id, &sinfos_attn, nullptr);
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write_span_rows
         if (mem_idx) {
@@ -435,9 +435,13 @@ void llama_memory_hybrid_idx::state_read_span(llama_io_read_i & io, llama_seq_id
             }
         }
     } catch (...) {
-        // a half-restored set of caches is the one state the indexer cannot repair on its own: a span restore
-        // gives up the conversation when a group fails and the seat prefills it, so this is the state all agree on
-        state_drop(seq_id);
+        // only this span goes, from both caches, so they agree again and the groups before it stay for the caller
+        // to keep. A whole-sequence drop here zeroes every cell of the conversation one memset at a time
+        if (mem_idx) {
+            mem_idx->state_span_undo(seq_id, sinfos_attn);
+            mem_idx_stale_set(seq_id, 0);
+        }
+        get_mem_attn()->state_span_undo(seq_id, sinfos_attn);
 
         throw;
     }
