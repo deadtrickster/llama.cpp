@@ -1,4 +1,5 @@
 import glob
+import json
 import os
 import time
 
@@ -124,3 +125,41 @@ def test_a_peer_whose_records_are_on_another_key_is_named_in_the_log(tmp_path, s
         said = [l for l in f.read().splitlines() if "peer records under another model or geometry" in l]
     assert said and theirs in said[0], f"B did not name the key of the records it skipped ({theirs}): {said}"
     assert len(said) == 1, f"said on every refresh, not once: {said}"
+
+
+def test_a_record_restored_into_a_larger_pool_answers_byte_identically(tmp_path, started):
+    """The key no longer names the pool size, so a record written at one pool size installs into another. Nothing
+    of a sequence's state depends on the pool: the same record restored into a pool of SEAT and of 3 * SEAT gives
+    the same tokens and the same top-5 log-probabilities, byte for byte."""
+    da = str(tmp_path / "a")
+    a = unified(da, str(tmp_path / "a.log"), SEAT)
+    a.start()
+    started.append(a)
+    turn1 = FOX * 6
+    r1 = complete(a, turn1)
+    turn2 = turn1 + r1["content"] + MORE
+    complete(a, turn2)
+    a.stop()
+    assert records(da), f"precondition: no record in {da}"
+
+    side = Sidecar([da], str(tmp_path / "sidecar.log")).start()
+    started.append(side)
+
+    got = {}
+    for name, pool in (("same", SEAT), ("larger", 3 * SEAT)):
+        sp = unified(str(tmp_path / name), str(tmp_path / f"{name}.log"), pool, ["--cache-tier-peer-url", side.base])
+        sp.start()
+        started.append(sp)
+        res = sp.make_request("POST", "/completion", data={
+            "prompt": turn2 + " Then", "n_predict": 8, "cache_prompt": True, "n_probs": 5, "temperature": 0.0})
+        assert res.status_code == 200, res.body
+        got[name] = res.body
+        sp.stop()
+
+    same, larger = got["same"], got["larger"]
+    assert same["timings"]["cache_n"] > 0, f"precondition: the same-size reader restored nothing: {same['timings']}"
+    assert larger["timings"]["cache_n"] == same["timings"]["cache_n"], \
+        f"the larger pool restored another depth: {larger['timings']} against {same['timings']}"
+    assert larger["content"] == same["content"]
+    assert json.dumps(larger["completion_probabilities"], sort_keys=True) == \
+        json.dumps(same["completion_probabilities"], sort_keys=True), "the log-probabilities differ"

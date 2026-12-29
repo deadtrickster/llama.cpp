@@ -3761,7 +3761,8 @@ private:
     }
 
     // pool_total: the content key as it was before it named the per-sequence window, read as an alias
-    std::string build_prompt_cache_model_key(bool legacy = false, bool pool_total = false) const {
+    // ctx_total: with pool_total, the pool size the old key is computed for (0: this box's own)
+    std::string build_prompt_cache_model_key(bool legacy = false, bool pool_total = false, int64_t ctx_total = 0) const {
         std::string desc;
         {
             char buf[256] = {0};
@@ -3790,7 +3791,7 @@ private:
             if (by_content && !pool_total && params_base.kv_unified) {
                 fp += "|n_ctx_slot=" + std::to_string(n_ctx_slot());
             } else {
-                fp += "|n_ctx="  + std::to_string(n_ctx);
+                fp += "|n_ctx="  + std::to_string(pool_total && ctx_total > 0 ? ctx_total : (int64_t) n_ctx);
             }
         }
         fp += "|type_k=" + std::to_string((int) params_base.cache_type_k);
@@ -4563,6 +4564,15 @@ private:
                 if (by_pool != prompt_cache->model_key && by_pool != legacy) {
                     prompt_cache->model_key_aliases.push_back(by_pool);
                     also = " and " + by_pool + " (pool size)";
+                }
+                // the pool sizes the fleet ran before: a peer's history stays readable whatever its -c was
+                for (const int32_t n : params_base.cache_key_legacy_ctx) {
+                    const std::string k = build_prompt_cache_model_key(false, true, n);
+                    if (k != prompt_cache->model_key && std::find(prompt_cache->model_key_aliases.begin(),
+                            prompt_cache->model_key_aliases.end(), k) == prompt_cache->model_key_aliases.end()) {
+                        prompt_cache->model_key_aliases.push_back(k);
+                        also += " and " + k + " (pool " + std::to_string(n) + ")";
+                    }
                 }
                 SRV_INF(" - L2: model key %s (%s), also reading %s (path)%s\n", prompt_cache->model_key.c_str(),
                         params_base.cache_model_key.c_str(), legacy.c_str(), also.c_str());
@@ -13366,8 +13376,11 @@ private:
                         const std::string mine   = build_prompt_cache_model_key();
 
                         // a file this pool wrote before the key named the window is still this geometry
+                        static const std::vector<std::string> none;
+                        const auto & al = prompt_cache ? prompt_cache->model_key_aliases : none;
                         if (!theirs.empty() && theirs != mine &&
-                                theirs != build_prompt_cache_model_key(/*legacy*/ false, /*pool_total*/ true)) {
+                                theirs != build_prompt_cache_model_key(/*legacy*/ false, /*pool_total*/ true) &&
+                                std::find(al.begin(), al.end(), theirs) == al.end()) {
                             SLT_WRN(*slot, "'%s' was written under another geometry (%s; this server is %s): not "
                                     "restored, and not removed\n", filepath.c_str(), theirs.c_str(), mine.c_str());
 

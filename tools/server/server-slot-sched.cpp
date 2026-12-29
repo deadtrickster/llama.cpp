@@ -14053,9 +14053,14 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
     if (rec != nullptr) {
         name = rec->meta;
 
-        const std::string want = std::string(L2_SPILL_PREFIX) + model_key + "-";
+        // a peer that still writes under an alias key (another pool size, before the key named the window) forwards
+        // records of the same geometry: they are taken as they are named
+        bool keyed = name.rfind(std::string(L2_SPILL_PREFIX) + model_key + "-", 0) == 0;
+        for (const auto & a : model_key_aliases) {
+            keyed = keyed || name.rfind(std::string(L2_SPILL_PREFIX) + a + "-", 0) == 0;
+        }
 
-        if (name.rfind(want, 0) != 0 || name.find('/') != std::string::npos || name.size() < 6 ||
+        if (!keyed || name.find('/') != std::string::npos || name.size() < 6 ||
             name.compare(name.size() - 6, 6, ".spill") != 0) {
             unpin_frames();
             reply = "not this model's record: " + name;

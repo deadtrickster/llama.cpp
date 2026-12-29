@@ -921,6 +921,7 @@ struct common_params {
     // Records under the path key stay readable. "portable": content plus the --shard files, without n_ctx and the
     // slot count
     std::string cache_model_key = "path";
+    std::vector<int32_t> cache_key_legacy_ctx; // [shard] pool sizes whose old content keys stay readable
     // [shard] read-only record endpoints for peers, one listener per HOST:PORT (a Thunderbolt address)
     std::vector<std::string> cache_serve;
     // [shard] the endpoints also take records forwarded by a reader that restored a conversation from here
