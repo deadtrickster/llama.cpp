@@ -2856,6 +2856,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_MODEL_KEY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-key-legacy-ctx"}, "N[,N...]",
+        "[shard] read the records written under the content key of a unified pool of N cells, from before the key "
+        "named the seat window instead of the pool size. Repeatable or comma separated; every box of a fleet lists "
+        "every pool size its peers ran, so a resize never hides a record (default: none)",
+        [](common_params & params, const std::string & value) {
+            std::stringstream ss(value);
+            std::string       item;
+            while (std::getline(ss, item, ',')) {
+                if (!item.empty()) {
+                    params.cache_key_legacy_ctx.push_back(std::stoi(item));
+                }
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_KEY_LEGACY_CTX").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-serve"}, "HOST:PORT",
         "[shard] serve this box's cache records read-only to peers on HOST:PORT (bind it to a private link). "
         "Repeatable. Requires --slot-save-path",
