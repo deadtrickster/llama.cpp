@@ -1458,7 +1458,7 @@ struct server_slot {
 
     // [mover] `not_ready`: the record is being read on the mover thread and the caller must hand the seat back and
     // defer the task. False is a completed attempt - restored, or a miss that prefills
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, size_t cells_avail, size_t n_seqs, bool * not_ready, uint64_t * fetch_key) {
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const server_lora_id & lora_new, size_t cells_avail, size_t n_seqs, bool * not_ready, uint64_t * fetch_key) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key, cells_avail, n_seqs);
         tr_restored = res && prompt_cache.loaded_state ? prompt.n_tokens() : 0;
         tr_peer     = res && prompt_cache.loaded_state && prompt_cache.loaded_from_peer;
@@ -3190,10 +3190,13 @@ private:
     backfill_rate eta_turn_s;        // first token to release
     backfill_rate eta_typ_tokens;    // a request's prompt
     backfill_rate eta_fixed_s;       // what a request that waited for nothing took beyond its restore and prefill
+    backfill_rate eta_prefill_busy[5];   // eta_prefill_tps beside 0, 1, 2, 3, 4+ decoding seats
+    eta_turns     eta_turn_hist;     // the lengths finished turns ran to
     eta_snapshot  eta_snap;
     server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
     int64_t       eta_built_ms = 0;
     bool          eta_dirty    = true;   // a seat, the line or a rate changed since the last publish
+    int64_t       eta_saved_ms = 0;      // the measured rates last written to --slot-save-path, 0 not yet loaded
 
     // reserved once, so a decision allocates nothing
     std::vector<backfill_holder> pp_holders;
@@ -3210,6 +3213,9 @@ private:
     // [shard] the read-only record endpoints (--cache-tier-serve), and the model's content id, computed once
     std::unique_ptr<cache_vfs_server> cache_serve_srv;
     mutable std::string               content_id_cache;
+    // [lora-id] the adapter config a request without a "lora" field runs at startup: the one the disk tier and its
+    // model key are for. POST /lora-adapters changes the default later, never this
+    server_lora_id                    lora_startup;
 
     server_metrics metrics;
 
@@ -3945,6 +3951,12 @@ private:
             }
         }
 
+        // [lora-id] the adapter config the records are made under. Base adds nothing, so a server with an adapter
+        // loaded at scale 0 shares the key, records and peers of one without it
+        if (!lora_startup.base()) {
+            fp += "|lora=" + lora_startup.key;
+        }
+
         // FNV-1a, same as the spill-name hash
         uint64_t h = 0xcbf29ce484222325ull;
         for (unsigned char c : fp) {
@@ -4101,6 +4113,28 @@ private:
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
+
+        // [lora-id] upstream keeps the file scale here and only skips applying it to the context, so a request without
+        // a "lora" field still ran every adapter at 1.0. The scale is the default a request gets: with
+        // --lora-init-without-apply that default is 0, base, as its help and GET /lora-adapters say
+        if (!params_base.lora_adapters.empty()) {
+            if (params_base.lora_init_without_apply) {
+                for (auto & la : params_base.lora_adapters) {
+                    la.scale = 0.0f;
+                }
+            }
+            lora_startup = lora_identity(params_base.lora_adapters);
+            for (size_t i = 0; i < params_base.lora_adapters.size(); ++i) {
+                const auto & la = params_base.lora_adapters[i];
+                SRV_INF("lora: adapter %zu '%s' content %s, default scale %g\n", i, la.path.c_str(),
+                        lora_content_id(la).c_str(), la.scale);
+            }
+            SRV_INF("lora: a request without a \"lora\" field runs %s%s\n", lora_startup.c_str(),
+                    params_base.lora_init_without_apply ? " (--lora-init-without-apply)"
+                    : lora_startup.base() ? "" : " (the adapters at their file scales; --lora-init-without-apply makes it base)");
+        } else {
+            lora_startup = {};
+        }
 
         if (model_tgt == nullptr) {
             SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
@@ -4622,6 +4656,7 @@ private:
 
             prompt_cache->disk_dirs = std::move(pool_dirs);
             prompt_cache->model_key      = build_prompt_cache_model_key();
+            prompt_cache->disk_lora      = lora_startup;
             if (const std::string build = prompt_cache_build_identity(); !build.empty()) {
                 SRV_INF(" - L2: model key %s carries build %s\n", prompt_cache->model_key.c_str(), build.c_str());
             }
@@ -5776,7 +5811,8 @@ private:
     // spilled to this replica's disk, a record in a peer's directory - with the depth each would actually
     // resume from and what that costs. Read-only by construction: every call here is const on the cache and
     // reads sequences and nothing else. See docs/HARNESS-HINTS.md
-    json cache_probe(const server_tokens & tokens, bool media) {
+    // lora: the adapter config the request would run under; a state of another config is no warm state for it
+    json cache_probe(const server_tokens & tokens, bool media, const server_lora_id & lora) {
         // measured on this box: a host-to-device copy of a whole state, and one stream of buffered NVMe
         constexpr double copy_bps = 25e9;
         constexpr double disk_bps = 8e9;
@@ -5804,7 +5840,7 @@ private:
                 continue;
             }
             const auto & p = seq_prompt(s).tokens;
-            if (p.empty()) {
+            if (p.empty() || lora_should_clear_cache(seq_prompt(s).lora, lora)) {
                 continue;
             }
             const int lcp = (int) p.get_common_prefix(tokens);
@@ -5832,7 +5868,7 @@ private:
                 if (st.dropped || st.broken) {
                     continue;   // a launch clears a dropped entry and cannot install one whose rows are gone
                 }
-                if (lora_should_clear_cache(st.prompt.lora, params_base.lora_adapters)) {
+                if (lora_should_clear_cache(st.prompt.lora, lora)) {
                     continue;   // made under another lora config: a launch would clear it
                 }
                 const int lcp = (int) st.prompt.tokens.get_common_prefix(tokens);
@@ -5871,7 +5907,7 @@ private:
         // cannot tell a restore from a preamble matching a preamble, which is how a 158/208 "Warm" read
         // ended in a 212k-token prefill
         const auto choice = prompt_cache
-            ? prompt_cache->probe_choice(tokens, params_base.lora_adapters, ctx_tgt)
+            ? prompt_cache->probe_choice(tokens, lora, ctx_tgt)
             : server_prompt_cache::l2_choice{};
 
         out["best_lcp_tokens"]   = choice.lcp;
@@ -7933,6 +7969,7 @@ private:
             // [priced-pause] what a turn generates, for requests that name no budget, and its wall-clock rate
             eta_dirty = true;
             if (slot.stats.n_gen > 0 && slot.task && !slot.task->is_child()) {
+                eta_turn_hist.add((double) slot.stats.n_gen);
                 if (slot.stats.t_prompt_last > 0 && slot.stats.n_gen >= 16) {
                     eta_turn_s.add((ggml_time_us() - slot.stats.t_prompt_last) / 1e6);
                 }
@@ -8258,7 +8295,7 @@ private:
                 return false;
             }
             if ((t.type == SERVER_TASK_TYPE_COMPLETION || t.type == SERVER_TASK_TYPE_INFILL) && !t.tokens.empty()) {
-                prompt_cache->touch_for(t.tokens, get_task_lora(t));
+                prompt_cache->touch_for(t.tokens, get_task_lora_id(t));
                 n++;
             }
             return true;
@@ -10488,7 +10525,7 @@ private:
         }
 
         // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+        const int32_t n_have = are_lora_equal(slot.prompt.lora, lora_identity(task_loras)) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -11068,7 +11105,7 @@ private:
 
         take(slot.prompt.tokens);
 
-        if (const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task))) {
+        if (const auto * st = prompt_cache->best_for(task.tokens, get_task_lora_id(task))) {
             take(st->prompt.tokens);
         }
 
@@ -11184,7 +11221,7 @@ private:
             bool not_ready = false;
             bool relaunch  = false;
 
-            if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), /*cells_avail*/ 0,
+            if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora_id(task), /*cells_avail*/ 0,
                     slots.size(), &not_ready, fetch_key)) {
                 slot.prompt_clear();
 
@@ -11258,7 +11295,7 @@ private:
                 anti_churn_touch_waiting();
                 // [keep] the entry the restore below is about to read is not a victim of this save's room making
                 // (#34873). Address only - the entry may be gone by the end of the save
-                const auto lora_save = get_task_lora(task);
+                const auto lora_save = get_task_lora_id(task);
                 const server_prompt_cache_state * keep = do_load ? prompt_cache->best_for(task.tokens, lora_save) : nullptr;
                 server_prompt_cache::keep_guard keep_guard(*prompt_cache, keep);
 
@@ -11385,7 +11422,7 @@ private:
                 }
             }
 
-            const auto lora = get_task_lora(task);
+            const auto lora = get_task_lora_id(task);
 
             bool not_ready = false;
 
@@ -11635,6 +11672,10 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    server_lora_id get_task_lora_id(const server_task & task) const {
+        return lora_identity(get_task_lora(task));
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         // a seat launched outside get_available_slot() (child tasks) may hold no sequence yet
         if (!slot.bound() && seq_new_for(slot, "launch") == nullptr) {
@@ -11643,12 +11684,13 @@ private:
         }
 
         auto task_loras = get_task_lora(task);
+        const server_lora_id task_lora_id = lora_identity(task_loras);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
-        if (!are_lora_equal(task_loras, slot.prompt.lora)) {
+        if (!are_lora_equal(task_lora_id, slot.prompt.lora)) {
             // if lora has changed, check to see if the cache should be cleared
-            if (lora_should_clear_cache(slot.prompt.lora, task_loras)) {
-                SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.prompt.lora.size(), task_loras.size());
+            if (lora_should_clear_cache(slot.prompt.lora, task_lora_id)) {
+                SLT_INF(slot, "LoRA config %s -> %s: the seat's state is not reused\n", slot.prompt.lora.c_str(), task_lora_id.c_str());
                 slot.prompt.clear();
             } else {
                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
@@ -11710,7 +11752,7 @@ private:
             }
         }
 
-        slot.prompt.lora = slot.lora;
+        slot.prompt.lora = lora_identity(slot.lora);
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
@@ -12195,7 +12237,8 @@ private:
 
     // [delta] the record of a response id in every tier, deepest state first; tokens rebuilt from the entry that carries
     // a record read from disk. A peer that wrote since the last listing is listed again (rate-limited)
-    server_delta_record_ptr delta_find(const std::string & id) {
+    // lora_out: the adapter config of the state that carries the record
+    server_delta_record_ptr delta_find(const std::string & id, server_lora_id * lora_out = nullptr) {
         server_delta_record_ptr best;
         size_t best_n = 0;
         const auto consider = [&](const server_prompt & p) {
@@ -12209,6 +12252,9 @@ private:
                 if (auto rr = server_delta_resolve(r, p.tokens)) {
                     best   = std::move(rr);
                     best_n = p.tokens.size();
+                    if (lora_out != nullptr) {
+                        *lora_out = p.lora;
+                    }
                     return;
                 }
             }
@@ -12329,6 +12375,9 @@ private:
             if (s.offloaded()) {
                 break;  // its state left the cells: the tier's entries below are where it is
             }
+            if (prompt.lora != prompt_cache->disk_lora) {
+                return answer("none", 0);   // [lora-id] a config the disk tier does not hold: never written here
+            }
             if (seq_running(s) || s.mid_flight() || seq_installing(s)) {
                 return answer("busy", prompt.tokens.size());
             }
@@ -12345,6 +12394,9 @@ private:
             }
             if (st.from_peer && !st.writing) {
                 continue;   // a peer's record this box indexed: that peer answers for it
+            }
+            if (st.prompt.lora != prompt_cache->disk_lora) {
+                return answer("none", 0);   // [lora-id] RAM only, see disk_lora
             }
             if (!st.writing && st.resident && !st.spilled()) {
                 const size_t staged = prompt_cache->spill(st, /*release_ram*/ false, L2_WEAR_TIP);
@@ -12366,7 +12418,8 @@ private:
         for (auto it = delta_flush_seqs.begin(); it != delta_flush_seqs.end();) {
             server_sequence * s = seq_by_id(it->first);
             if (s == nullptr || s->offloaded() || !delta_link_is(seq_prompt(*s).delta, it->second) ||
-                    seq_prompt(*s).tokens.has_media() || delta_durable(it->second)) {
+                    seq_prompt(*s).tokens.has_media() || seq_prompt(*s).lora != prompt_cache->disk_lora ||
+                    delta_durable(it->second)) {
                 it = delta_flush_seqs.erase(it);
                 continue;
             }
@@ -12462,6 +12515,11 @@ private:
         }
         const auto rec = slot.task->delta_link->get();
         if (!rec || rec->id.empty() || rec->media) {
+            return false;
+        }
+        // [lora-id] a state the disk tier does not hold never becomes durable: the final goes now, without the id
+        if (slot.prompt.lora != prompt_cache->disk_lora) {
+            res->delta_not_durable = true;
             return false;
         }
         delta_flush_add(slot.seq->seq_id, rec->id);
@@ -13511,7 +13569,7 @@ private:
         if (!prompt_cache || task.type != SERVER_TASK_TYPE_COMPLETION || task.tokens.empty() || task.fetch_key != 0) {
             return false;
         }
-        const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
+        const auto * st = prompt_cache->best_for(task.tokens, get_task_lora_id(task));
         if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
             prompt_cache->watch_next = task.watch;
             task.fetch_key = prompt_cache->submit_fetch_key(*st);
@@ -13961,9 +14019,11 @@ private:
                             if (task.delta_lookup_refresh && prompt_cache) {
                                 prompt_cache->refresh_peers(/*force*/ true);
                             }
-                            res->delta = delta_find(task.delta_lookup_id);
+                            res->delta    = delta_find(task.delta_lookup_id, &res->delta_lora);
+                            res->req_lora = get_task_lora_id(task);
                         } else {
-                            res->data = cache_probe(task.tokens, task.cache_probe_media);
+                            res->data = cache_probe(task.tokens, task.cache_probe_media,
+                                                    task.cache_probe_lora_set ? task.cache_probe_lora : get_task_lora_id(task));
                         }
                         queue_results.send(std::move(res));
                     } catch (const std::exception & e) {
@@ -14023,6 +14083,14 @@ private:
 
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
+
+                    // [lora-id] a slot file is named by the model key, which names the startup adapter config only
+                    if (slot->prompt.lora != lora_startup) {
+                        send_error(task, string_format("Unable to save slot: its state was made under LoRA config %s, "
+                                   "slot files hold %s only", slot->prompt.lora.c_str(), lora_startup.c_str()),
+                                   ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
 
                     std::vector<char> packed;
                     try {
@@ -14177,6 +14245,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->prompt.lora   = lora_startup;
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -15211,7 +15280,8 @@ private:
             return false;
         }
         const auto & prompt = seq_prompt(s);
-        if (prompt.tokens.empty()) {
+        // [lora-id] a state of a LoRA config the disk tier does not hold is never written: no drain can land
+        if (prompt.tokens.empty() || prompt.lora != prompt_cache->disk_lora) {
             return false;
         }
         return prompt_cache->released.empty() || !prompt_cache->is_released(prompt);
@@ -15881,12 +15951,43 @@ private:
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
+    // [eta] when a running seat gives its seat and cells back: its own decode rate, and what the finished turns say a
+    // generation that has made this many tokens still has ahead (capped by its budget); a typical turn only until a
+    // turn has finished. Separate from pp_finish_s, which prices the pause and must not move with the estimate
+    double eta_finish_s(const server_slot & s) const {
+        const double gen = pp_seq_tps(&s);
+        if (gen <= 0.0) {
+            return BACKFILL_NEVER;
+        }
+        const int32_t rem  = s.n_remaining();
+        double        left = eta_turn_hist.expected_left((double) s.stats.n_gen, rem >= 0 ? (double) rem : -1.0);
+        if (left < 0.0) {
+            left = pp_tokens_left(s);
+        }
+        if (left < 0.0) {
+            return BACKFILL_NEVER;
+        }
+        double fin = left / gen;
+        if (s.state != SLOT_STATE_GENERATING && s.task) {
+            const double  pp          = eta_prefill_tps.set ? eta_prefill_tps.value : 0.0;
+            const int32_t prompt_left = std::max(0, s.task->n_tokens() - s.prompt.n_tokens());
+            fin = prompt_left == 0 ? fin : pp > 0.0 ? fin + prompt_left / pp : BACKFILL_NEVER;
+        }
+        return fin;
+    }
+
     // [eta] the rates the schedule is priced at, each measured on real requests: a prefill of 512 tokens or more, a
     // turn of 16 tokens or more, a restore. Until then an estimate that needs it is not known, rather than priced off
     // a health check's few tokens
     eta_rates eta_rates_now() const {
         eta_rates r;
         r.prefill_tps = eta_prefill_tps.set ? eta_prefill_tps.value : 0.0;
+        for (int i = 0; i < 5; ++i) {
+            r.prefill_tps_busy[i] = eta_prefill_busy[i].set ? eta_prefill_busy[i].value : 0.0;
+        }
+        for (const auto & o : slots) {
+            r.busy += o.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
         if (prompt_cache) {
             const double local = prompt_cache->restore_cps_src[0] > 0.0 ? prompt_cache->restore_cps_src[0]
                                : prompt_cache->restore_cps_set ? prompt_cache->restore_cps : 0.0;
@@ -15904,8 +16005,126 @@ private:
     // [eta] the schedule as the loop holds it, priced and published for the HTTP threads: the running seats with
     // their predicted ends, the paused generations, the line in arrival order, then the admission gate. After a pass
     // that changed a seat, the line or a rate, else every 100 ms, from fixed arrays: nothing allocated
+    // [eta] the measured rates survive a restart: written to --slot-save-path every 5 min, read back at the first
+    // publish, so a box that just came back empty is priced at once instead of answering "not known" while it is
+    // the emptiest box in the pool. Fresh measurements replace them by the EWMA as requests come
+    std::string eta_rates_path() const {
+        return params_base.slot_save_path.empty() ? std::string() : params_base.slot_save_path + "/eta-rates.txt";
+    }
+
+    // what the rates were measured on: the model file, the ubatch, the draft length, the pool and its seat cap, and
+    // the file's own schema. Rates measured on any other shape do not price this one
+    std::string eta_rates_key() const {
+        char k[96];
+        snprintf(k, sizeof(k), "eta-rates-v2 ub=%d nmax=%d ctx=%u seats=%u model=", (int) llama_n_ubatch(ctx_tgt),
+                 common_speculative_n_max(&params_base.speculative), (unsigned) llama_n_ctx(ctx_tgt),
+                 (unsigned) seat_cap());
+        std::string key = k;
+        const std::string & m = params_base.model.path;
+        key += m.substr(m.find_last_of('/') == std::string::npos ? 0 : m.find_last_of('/') + 1);
+        for (auto & c : key) {
+            c = c == '\n' ? ' ' : c;
+        }
+        return key;
+    }
+
+    void eta_rates_io(int64_t now) {
+        static const int64_t every_ms = [] {
+            const char * v = std::getenv("LLAMA_SERVER_ETA_SAVE_MS");   // tests
+            return v != nullptr ? std::max<int64_t>(50, std::atoll(v)) : (int64_t) 300000;
+        }();
+        const bool first = eta_saved_ms == 0;
+        if (!first && now - eta_saved_ms < every_ms) {
+            return;
+        }
+        eta_saved_ms = now;
+        const std::string path = eta_rates_path();
+        if (path.empty()) {
+            return;
+        }
+        backfill_rate * rs[] = { &eta_prefill_tps, &eta_fill_s, &eta_turn_s, &eta_typ_tokens, &eta_fixed_s, &bf_turn_tokens,
+                                 &eta_prefill_busy[0], &eta_prefill_busy[1], &eta_prefill_busy[2], &eta_prefill_busy[3],
+                                 &eta_prefill_busy[4] };
+        constexpr int n_rs = (int) (sizeof(rs) / sizeof(rs[0]));
+        if (first) {
+            FILE * f = fopen(path.c_str(), "r");
+            if (f == nullptr) {
+                return;
+            }
+            char line[512];
+            const bool  got  = fgets(line, sizeof(line), f) != nullptr;
+            const std::string want = eta_rates_key();
+            std::string have = got ? std::string(line) : std::string();
+            while (!have.empty() && (have.back() == '\n' || have.back() == '\r')) {
+                have.pop_back();
+            }
+            if (have != want) {
+                fclose(f);
+                SRV_INF("[eta] rates in %s are for another shape (%s), not this one (%s): not used\n", path.c_str(),
+                        have.c_str(), want.c_str());
+                return;
+            }
+            double v[n_rs + 2 + eta_turns::N_BINS + 1] = {};
+            int n = 0;
+            while (n < (int) (sizeof(v) / sizeof(v[0])) && fscanf(f, "%lf", &v[n]) == 1) {
+                n++;
+            }
+            fclose(f);
+            if (n < n_rs + 2) {
+                return;
+            }
+            for (int i = 0; i < n_rs; ++i) {
+                if (!rs[i]->set) {
+                    rs[i]->add(v[i]);
+                }
+            }
+            if (prompt_cache) {
+                for (int i = 0; i < 2; ++i) {
+                    if (prompt_cache->restore_cps_src[i] <= 0.0 && v[n_rs + i] > 0.0) {
+                        prompt_cache->restore_cps_src[i] = v[n_rs + i];
+                    }
+                }
+            }
+            if (n == n_rs + 2 + eta_turns::N_BINS + 1 && eta_turn_hist.total <= 0.0) {
+                for (int i = 0; i < eta_turns::N_BINS; ++i) {
+                    eta_turn_hist.w[i] = v[n_rs + 2 + i];
+                }
+                eta_turn_hist.total = v[n_rs + 2 + eta_turns::N_BINS];
+            }
+            SRV_INF("[eta] rates read from %s: prefill %.0f t/s, turn %.1f s, fixed %.2f s, restore %.0f/%.0f t/s, "
+                    "%.0f turns\n", path.c_str(), v[0], v[2], v[4], v[n_rs], v[n_rs + 1], eta_turn_hist.total);
+            eta_dirty = true;
+            return;
+        }
+        if (!eta_prefill_tps.set) {
+            return;
+        }
+        double src[2] = { 0.0, 0.0 };
+        if (prompt_cache) {
+            src[0] = prompt_cache->restore_cps_src[0];
+            src[1] = prompt_cache->restore_cps_src[1];
+        }
+        const std::string tmp = path + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "w");
+        if (f == nullptr) {
+            return;
+        }
+        fprintf(f, "%s\n", eta_rates_key().c_str());
+        for (const auto * r : rs) {
+            fprintf(f, "%.6f ", r->set ? r->value : 0.0);
+        }
+        fprintf(f, "%.6f %.6f\n", src[0], src[1]);
+        for (const double w : eta_turn_hist.w) {
+            fprintf(f, "%.6f ", w);
+        }
+        fprintf(f, "%.6f\n", eta_turn_hist.total);
+        fclose(f);
+        std::rename(tmp.c_str(), path.c_str());
+    }
+
     void eta_publish() {
         const int64_t now = ggml_time_ms();
+        eta_rates_io(now);
         if (!eta_dirty && now - eta_built_ms < 100) {
             return;
         }
@@ -15938,11 +16157,13 @@ private:
         s.tail.reset(std::max(seats, n_run), pool, free_cells);
         for (const auto & sl : slots) {
             if (sl.is_processing() && sl.task) {
-                s.tail.hold(pp_finish_s(sl), (size_t) sl.prompt.n_tokens());
+                s.tail.hold(eta_finish_s(sl), (size_t) sl.prompt.n_tokens());
             }
         }
 
-        // paused generations come back before new work, at the measured resume rate
+        // paused generations come back before new work, at the measured resume rate; they and the line the scheduler
+        // already holds wait their turn, only a new arrival may backfill
+        s.tail.no_backfill = true;
         int n_paused = 0;
         for (auto & sq : seqs) {
             if (!sq.mid_flight() || sq.seated()) {
@@ -15950,7 +16171,7 @@ private:
             }
             const size_t cells = seq_prompt(sq).tokens.size();
             const double back  = bf_resume_cps.set ? cells / bf_resume_cps.value : r.restore_s(cells, ETA_SRC_DISK);
-            const eta_parts p  = eta_place_fill(s.tail, cells + (size_t) r.turn_tokens, back, r.turn_s > 0.0);
+            const eta_parts p  = eta_place_fill(s.tail, cells + (size_t) r.turn_tokens, back, r.turn_s > 0.0, r.turn_s);
             eta_commit(s.tail, p, r.turn_s);
             n_paused++;
         }
@@ -15973,9 +16194,10 @@ private:
         const int    n_typ = (n_total - n_in) + n_gate;
         const size_t typ   = (size_t) (r.typ_tokens + r.turn_tokens);
         for (int i = 0; i < n_typ; ++i) {
-            const eta_parts p = eta_place_fill(s.tail, typ, r.fill_s, r.fill_s > 0.0);
+            const eta_parts p = eta_place_fill(s.tail, typ, r.fill_s, r.fill_s > 0.0, r.turn_s);
             eta_commit(s.tail, p, r.turn_s);
         }
+        s.tail.no_backfill = false;
         s.n_running = n_run;
         s.n_waiting = n_paused + n_total;
         s.n_gate    = n_gate;
@@ -15984,11 +16206,16 @@ private:
         s.n_held = 0;
         for (const auto & sq : seqs) {
             const auto & pr = seq_prompt(sq);
-            if (pr.tokens.empty()) {
+            // a sequence a turn is running on is not there for the next one
+            if (pr.tokens.empty() || seq_running(sq) || sq.mid_flight()) {
                 continue;
             }
+            uint32_t ck = 0;
+            for (const auto & c : pr.checkpoints) {
+                ck = std::max(ck, (uint32_t) c->n_tokens);
+            }
             for (const auto & id : pr.sessions) {
-                eta_snapshot::held_t h = { eta_key_hash(id.data(), id.size()), (uint32_t) pr.tokens.size(),
+                eta_snapshot::held_t h = { eta_key_hash(id.data(), id.size()), (uint32_t) pr.tokens.size(), ck,
                                            (uint8_t) (sq.offloaded() ? ETA_SRC_RAM : ETA_SRC_VRAM) };
                 if (s.n_held < ETA_MAX_HELD) {
                     s.held[s.n_held++] = h;
@@ -16042,7 +16269,7 @@ private:
         // a sequence in memory that covers all but a short prefill leaves the cache nothing worth its lookup, which
         // walks every entry (measured 4-20 ms of loop time on lu2)
         if (prompt_cache && cached + 8192 < tokens.size()) {
-            const auto * st = prompt_cache->best_for(tokens, get_task_lora(task));
+            const auto * st = prompt_cache->best_for(tokens, get_task_lora_id(task));
             if (st != nullptr) {
                 const int    lcp = (int) st->prompt.tokens.get_common_prefix(tokens);
                 const size_t d   = (size_t) std::max(0, prompt_cache->restorable_depth(*st, lcp));
@@ -16092,8 +16319,14 @@ private:
         const double  wait_ms = slot.t_seated_us > tk.t_arrive_us ? (slot.t_seated_us - tk.t_arrive_us) / 1000.0 : 0.0;
         const double  fill_ms = std::max(0.0, act_ms - wait_ms);
         const double  pms     = st.t_prompt_ms();
+        int busy = 0;   // seats decoding beside this prefill as it ends
+        for (const auto & o : slots) {
+            busy += &o != &slot && o.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
         if (st.n_prompt_processed >= 512 && pms > 0.0) {
-            eta_prefill_tps.add(st.n_prompt_processed / (pms / 1000.0));
+            const double tps = st.n_prompt_processed / (pms / 1000.0);
+            eta_prefill_tps.add(tps);
+            eta_prefill_busy[std::min(busy, 4)].add(tps);
         }
         eta_fill_s.add(fill_ms / 1000.0);
         // a request estimated to start at once: what it took beyond the model is the fixed part every request pays
@@ -16110,11 +16343,11 @@ private:
         }
         SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
                 "prefill %.0f, fixed %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
-                "prefilled %llu, restored %lld%s; lookup %d us\n",
+                "prefilled %llu, restored %lld%s; lookup %d us; busy %d\n",
                 tk.id, act_ms, est, tk.eta_start_ms, tk.eta_seat_ms, tk.eta_restore_ms, eta_src_str((eta_src) tk.eta_src),
                 tk.eta_cached, tk.eta_prefill_ms, tk.eta_fixed_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
                 (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed,
-                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us);
+                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us, busy);
     }
 
     void publish_live() {
@@ -18714,7 +18947,7 @@ private:
                                     // what it shares with this seat, so keep_first(n_past) below keeps only tokens the
                                     // request really has
                                     const auto consider = [&](const server_prompt & other, int id) {
-                                        if (other.tokens.empty() || other.tokens.has_media() || !are_lora_equal(other.lora, slot.lora)) {
+                                        if (other.tokens.empty() || other.tokens.has_media() || !are_lora_equal(other.lora, slot.prompt.lora)) {
                                             return;
                                         }
 
@@ -24555,6 +24788,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
         // a map with no entries throws the first time anything asks it for a chunk
         task.tokens = probe_media ? std::move(probe_tokens) : server_tokens(ids, false);
         task.cache_probe_media = probe_media;
+        // [lora-id] the config the request would run under, as /completion reads it
+        if (body.contains("lora") && body.at("lora").is_array()) {
+            task.params.lora = parse_lora_request(body.at("lora"));
+        }
         res->rd.post_task(std::move(task), true); // high priority: a lookup, not work
     }
 
@@ -24589,11 +24826,15 @@ json server_routes::ingest_chat(const server_http_req & req, std::vector<raw_buf
 }
 
 // [delta] the depth each tier holds of a prompt: the cache probe, run on the loop like a request
-json server_routes::delta_probe(const server_http_req & req, server_tokens tokens) {
+json server_routes::delta_probe(const server_http_req & req, server_tokens tokens, const server_lora_id * lora) {
     auto res = create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id     = res->rd.get_new_id();
     task.cache_probe_media = tokens.has_media();
+    if (lora != nullptr) {
+        task.cache_probe_lora_set = true;
+        task.cache_probe_lora     = *lora;
+    }
     task.tokens = std::move(tokens);
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
@@ -24618,30 +24859,37 @@ static llama_tokens delta_token_view(const server_tokens & t) {
 }
 
 std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id,
-                                                                bool refresh) const {
+                                                                bool refresh, delta_lora_info * lora) const {
     // a lookup reads no state of the routes; the response generator is only its channel to the loop
     auto res = const_cast<server_routes *>(this)->create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id                   = res->rd.get_new_id();
     task.delta_lookup_id      = id;
     task.delta_lookup_refresh = refresh;
+    if (lora != nullptr) {
+        task.params.lora = lora->req_scales;
+    }
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
     const auto * probe = dynamic_cast<const server_task_result_cache_probe *>(result.get());
+    if (probe != nullptr && probe->delta && lora != nullptr) {
+        lora->rec = probe->delta_lora;
+        lora->req = probe->req_lora;
+    }
     return probe != nullptr ? probe->delta : nullptr;
 }
 
 // [delta-peer] an id made on a peer whose record is not here yet: every peer is asked to write what it holds, and the
 // request waits for the record
 std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const server_http_req & req, const std::string & id,
-                                                                     json & extra) const {
+                                                                     json & extra, delta_lora_info * lora) const {
     if (params.delta_peer_wait_ms <= 0 || params.cache_peer_url.empty() || id.empty() || id.size() > 128) {
         return nullptr;
     }
     const int64_t t0 = ggml_time_ms();
 
     // a record a peer wrote since the last listing, which the rate limit kept this box from seeing
-    if (auto rec = delta_lookup(req, id, /*refresh*/ true)) {
+    if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
         SRV_INF("[delta-peer] %s: found on a peer's disk by a fresh listing, %lld ms\n", id.c_str(),
                 (long long) (ggml_time_ms() - t0));
         extra["peer"] = "listed";
@@ -24732,7 +24980,7 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
             t_asked = ggml_time_ms();
             if (!ask()) {
                 // the record may have landed between the listing and the answer
-                if (auto rec = delta_lookup(req, id, /*refresh*/ true)) {
+                if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
                     return rec;
                 }
                 SRV_INF("[delta-peer] %s: no peer holds it (%s), %lld ms\n", id.c_str(),
@@ -24740,7 +24988,7 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
                 return nullptr;
             }
         }
-        if (auto rec = delta_lookup(req, id, /*refresh*/ true)) {
+        if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
             SRV_INF("[delta-peer] %s: %s, the record landed after %lld ms (%d asks)\n", id.c_str(),
                     extra.value("peer", std::string()).c_str(), (long long) (ggml_time_ms() - t0), n_asks);
             return rec;
@@ -24803,7 +25051,7 @@ static bool delta_verify() {
 // [delta] what a delta body is refused for without rendering anything: the record, the hash, the tail, the server.
 // false with a reason is a 409 resend_full, false without one a 400 (message says why)
 bool server_routes::delta_check(const server_http_req & req, const json & body, bool touch, server_delta_record_ptr & prev,
-                                std::string & reason, std::string & message, json & extra) const {
+                                std::string & reason, std::string & message, json & extra, delta_lora_info * lora) const {
     if (!body.at("previous_response_id").is_string()) {
         reason  = "unknown_id";
         message = "previous_response_id must be a string";
@@ -24811,9 +25059,14 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
     }
     const std::string prev_id = body.at("previous_response_id").get<std::string>();
     (void) touch;
-    prev = delta_lookup(req, prev_id);
+    delta_lora_info lora_local;
+    delta_lora_info & li = lora != nullptr ? *lora : lora_local;
+    if (body.contains("lora") && body.at("lora").is_array()) {
+        li.req_scales = parse_lora_request(body.at("lora"));
+    }
+    prev = delta_lookup(req, prev_id, false, &li);
     if (!prev) {
-        prev = delta_from_peers(req, prev_id, extra);
+        prev = delta_from_peers(req, prev_id, extra, &li);
     }
     if (!prev) {
         reason  = "unknown_id";
@@ -24830,6 +25083,13 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
         const ingest_conv * own = req.ingest != nullptr && req.ingest->req.conv_lock.owns_lock() ? req.ingest->req.conv : nullptr;
         extra["full_hits_prefix"] = ingest_get_config().enabled &&
                                     (own != nullptr ? ingest_conv_ready(*own) : ingest_conv_holds(key));
+        return false;
+    }
+    // [lora-id] the previous turn's state was computed under another adapter config: nothing of it is this request's
+    if (li.rec != li.req) {
+        reason  = "lora_changed";
+        message = string_format("the state of %s was made under LoRA config %s, this request runs %s: send the whole "
+                                "conversation", prev_id.c_str(), li.rec.c_str(), li.req.c_str());
         return false;
     }
     const std::string hash = json_value(body, "conversation_hash", std::string());
@@ -25098,7 +25358,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         server_delta_record_ptr prev;
         std::string reason, message;
         json extra = json::object();
-        if (!delta_check(req, body, /*touch*/ true, prev, reason, message, extra)) {
+        delta_lora_info dlora;
+        if (!delta_check(req, body, /*touch*/ true, prev, reason, message, extra, &dlora)) {
             if (reason.empty()) {
                 auto res = create_response();
                 res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
@@ -25204,7 +25465,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
 
         const int64_t tp0 = ggml_time_us();
-        const json probe = delta_probe(req, dtoks.clone());
+        const json probe = delta_probe(req, dtoks.clone(), &dlora.req);
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
         const int need = delta_need(*prev);
         // an unanswered probe (client gone, probe error) has no tiers: "gone, deepest 0" would read as a lost state
@@ -25303,13 +25564,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_session_release(cons
 std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const server_http_req & req) {
     auto res = create_response();
     const std::string id = req.get_param("response_id");
-    auto rec = params.delta_turns ? delta_lookup(req, id) : nullptr;
+    delta_lora_info dlora;
+    auto rec = params.delta_turns ? delta_lookup(req, id, false, &dlora) : nullptr;
     if (!rec) {
         res->status = 404;
         res->data = safe_json_to_str({{ "response_id", id }, { "tier", "gone" }});
         return res;
     }
-    const json probe = delta_probe(req, delta_record_tokens(*rec, ctx_server.mctx != nullptr));
+    const json probe = delta_probe(req, delta_record_tokens(*rec, ctx_server.mctx != nullptr), &dlora.rec);
     const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec));
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();

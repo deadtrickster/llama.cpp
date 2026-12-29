@@ -797,6 +797,7 @@ struct l2_section_ref {
 
 static const uint32_t L2_DELTA_MAGIC    = 0x31544C44; // "DLT1", the delta record at the end of a header
 static const uint32_t L2_DELTA_PARENT   = 0x32544C44; // "DLT2", after it: the record of the response it continued
+static const uint32_t L2_LORA_MAGIC     = 0x3141524C; // "LRA1", the adapter config of a non-base record, after the deltas
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
@@ -1043,6 +1044,9 @@ struct l2_spill_index_entry {
     std::vector<uint64_t> ckpt_state_bytes;
     bool deep_reuse = false; // persisted so granularity survives a restart
 
+    // [lora-id] the adapter config the record was made under, base when the header names none
+    server_lora_id lora;
+
     // v5: the row groups the record's rows live in, in window order. Empty for a v2-v4 record,
     // whose bulk follows the header in the file itself
     std::vector<cache_group_id> groups;
@@ -1214,6 +1218,14 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
                 w.put_bytes(pblob.data(), pblob.size());
             }
         }
+    }
+
+    // [lora-id] a base record writes nothing here, so a record without it is base: the records of every build before
+    // this field were base or keyed apart. A reader that predates it stops at the delta, and never sees such a record
+    // anyway: the model key names the config
+    if (!state.prompt.lora.base()) {
+        w.put(L2_LORA_MAGIC);
+        w.put_bytes(state.prompt.lora.key.data(), state.prompt.lora.key.size());
     }
 
     const uint64_t header_bytes = w.buf.size();
@@ -1561,20 +1573,24 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
         }
     }
 
-    // [delta] optional; one that does not parse is no record, not a bad header
+    // [delta] [lora-id] optional tagged blobs; a delta that does not parse is no record, not a bad header
     uint32_t ext = 0;
     std::vector<char> blob;
-    if (r.get(ext) && ext == L2_DELTA_MAGIC && r.get_bytes(blob)) {
-        if (auto rec = server_delta_deserialize(blob.data(), blob.size())) {
-            out->delta = std::make_shared<server_delta_link>();
-            out->delta->set_record(std::move(rec));
-            out->delta->set_final();
-            std::vector<char> pblob;
-            if (r.get(ext) && ext == L2_DELTA_PARENT && r.get_bytes(pblob)) {
-                if (auto par = server_delta_deserialize(pblob.data(), pblob.size())) {
+    while (r.get(ext) && r.get_bytes(blob)) {
+        if (ext == L2_DELTA_MAGIC) {
+            if (auto rec = server_delta_deserialize(blob.data(), blob.size())) {
+                out->delta = std::make_shared<server_delta_link>();
+                out->delta->set_record(std::move(rec));
+                out->delta->set_final();
+            }
+        } else if (ext == L2_DELTA_PARENT) {
+            if (out->delta) {
+                if (auto par = server_delta_deserialize(blob.data(), blob.size())) {
                     out->delta->set_parent(std::move(par));
                 }
             }
+        } else if (ext == L2_LORA_MAGIC) {
+            out->lora.key.assign(blob.begin(), blob.end());
         }
     }
 
@@ -2241,6 +2257,7 @@ static bool l2_salvage_tmp(const std::string & tmp_path, const std::string & dir
 
     st.prompt.deep_reuse = idx.deep_reuse;
     st.prompt.delta      = idx.delta;
+    st.prompt.lora       = idx.lora;
 
     for (const size_t i : ckpt_ok) {
         auto c = std::make_shared<common_prompt_checkpoint>();
@@ -4587,8 +4604,22 @@ void server_prompt_cache::spill_refusal_forget(const server_tokens & tokens) {
     }
 }
 
+bool server_prompt_cache::disk_lora_ok(const server_prompt & prompt) const {
+    if (prompt.lora == disk_lora) {
+        return true;
+    }
+    static std::mutex            mtx;
+    static std::set<std::string> said;
+    std::lock_guard<std::mutex>  lock(mtx);
+    if (said.insert(prompt.lora.key).second) {
+        SRV_INF(" - L2: states made under LoRA config %s stay in RAM: the disk tier holds %s only\n",
+                prompt.lora.c_str(), disk_lora.c_str());
+    }
+    return false;
+}
+
 size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram, int trigger) {
-    if (disk_dir.empty()) {
+    if (disk_dir.empty() || !disk_lora_ok(state.prompt)) {
         return 0;
     }
 
@@ -4914,7 +4945,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // write-through off means no snapshot per boundary. The one caller that still writes is the seat save of a
     // context with no RAM tier to hold the state, and it says so: no other path writes this shape with wt off
     if (disk_dir.empty() || (wt_tokens <= 0 && !from_seat) || n_tokens <= 0 ||
-            n_tokens > (int) prompt.tokens.size()) {
+            n_tokens > (int) prompt.tokens.size() || !disk_lora_ok(prompt)) {
         return 0;
     }
 
@@ -5184,7 +5215,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     std::vector<cache_group_id> & draft_out = draft_out_ptr != nullptr ? *draft_out_ptr : draft_local;
     draft_out.clear();
 
-    if (!groups_enabled(ctx_tgt) || n_tokens <= 0 || n_tokens > (int) prompt.tokens.size()) {
+    if (!groups_enabled(ctx_tgt) || n_tokens <= 0 || n_tokens > (int) prompt.tokens.size() || !disk_lora_ok(prompt)) {
         return 0;
     }
 
@@ -6277,7 +6308,7 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
     return job;
 }
 
-const server_prompt_cache_state * server_prompt_cache::best_for(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora) const {
+const server_prompt_cache_state * server_prompt_cache::best_for(const server_tokens & tokens, const server_lora_id & lora) const {
     server_prompt empty;
     int      lcp = 0;
     const auto it = find_better(empty, tokens, lora, lcp);
@@ -9713,7 +9744,8 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
             stub.tokens = prompt.tokens.clone();
         }
         stub.checkpoints.clear();
-        stub.lora.clear();
+        // [lora-id] the index stands for the record, made under the entry's config: a cleared one read as base
+        stub.lora         = prompt.lora;
         stub.pinned_n_tokens.clear();
         stub.preamble_pin = -1;
         stub.turn_start_n_tokens.clear();
@@ -12077,6 +12109,7 @@ void server_prompt_cache::index_disk() {
         state.prompt.tokens     = std::move(c.idx->tokens);
         state.prompt.deep_reuse = c.idx->deep_reuse;
         state.prompt.delta      = c.idx->delta;
+        state.prompt.lora       = c.idx->lora;
 
         // keep the metadata of the checkpoints this file can restore from, in header order with the byte counts
         // unspill() slices by, in the one shape a live write and a scan both describe
@@ -12193,6 +12226,7 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
     state.prompt.tokens     = std::move(idx.tokens);
     state.prompt.deep_reuse = idx.deep_reuse;
     state.prompt.delta      = idx.delta;
+    state.prompt.lora       = idx.lora;
 
     l2_set_spilled_ckpts(state, idx.checkpoints, idx.ckpt_state_bytes, idx.ckpt_named);
 
@@ -12975,7 +13009,7 @@ bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_
     return f_keep >= 0.25f || (state_recurrent && restorable > 0);
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, l2_choice * out) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new, int & lcp, l2_choice * out) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
@@ -13129,7 +13163,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     return it_best;
 }
 
-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new, int32_t n_ctx_slot) const {
     int lcp = 0;
     if (find_better(prompt, tokens_new, lora_new, lcp) != states.cend()) {
         return true;
@@ -13140,7 +13174,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
 
-const server_prompt_cache_state * server_prompt_cache::find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+const server_prompt_cache_state * server_prompt_cache::find(const server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new) const {
     int lcp = 0;
 
     const auto it = find_better(prompt, tokens_new, lora_new, lcp);
@@ -13150,7 +13184,7 @@ const server_prompt_cache_state * server_prompt_cache::find(const server_prompt 
 
 // [anti-churn] the waiting-prefix touch: the ranking find_better applies to an empty seat (a request that has
 // not landed yet), without its trace lines - this is asked for every queued request
-bool server_prompt_cache::touch_for(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) {
+bool server_prompt_cache::touch_for(const server_tokens & tokens_new, const server_lora_id & lora_new) {
     if (tokens_new.empty() || states.empty()) {
         return false;
     }
@@ -13201,7 +13235,7 @@ static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
     return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
 }
 
-server_prompt_cache::l2_choice server_prompt_cache::probe_choice(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora, llama_context * ctx_tgt) const {
+server_prompt_cache::l2_choice server_prompt_cache::probe_choice(const server_tokens & tokens, const server_lora_id & lora, llama_context * ctx_tgt) const {
     // an empty seat, which is what a request that has not landed yet is: the same find_better a launch
     // ranks with, keep floor and all, so the probe cannot price a depth the launcher would refuse
     l2_choice out;
@@ -13224,7 +13258,7 @@ server_prompt_cache::l2_choice server_prompt_cache::probe_choice(const server_to
     return out;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, size_t cells_avail, size_t n_seqs) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, size_t cells_avail, size_t n_seqs) {
     // a peer supersedes records while we run: the deeper one lands and the older file it replaces is unlinked
     // under it. A view of that file must not cost the whole prompt - drop it, re-list past the rate limit, and
     // let the record that superseded it, or the next best entry, answer. Own records keep the
@@ -13284,7 +13318,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
-bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead, size_t cells_avail, size_t n_seqs) {
+bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead, size_t cells_avail, size_t n_seqs) {
     int lcp_best = 0;
 
     loaded_groups.clear();
@@ -13758,7 +13792,7 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
-server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
+server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const server_lora_id & lora, const server_prompt_cache * prompt_cache) const {
     const server_slot_info * ret = nullptr;
 
     bool update_cache = false;
@@ -14625,6 +14659,7 @@ void server_prompt_cache::poll_ingest() {
             state.prompt.tokens     = std::move(idx.tokens);
             state.prompt.deep_reuse = idx.deep_reuse;
             state.prompt.delta      = idx.delta;
+            state.prompt.lora       = idx.lora;
             state.prompt.checkpoints.clear();
 
             l2_set_spilled_ckpts(state, idx.checkpoints, idx.ckpt_state_bytes, idx.ckpt_named);

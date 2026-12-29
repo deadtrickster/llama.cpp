@@ -894,19 +894,67 @@ static void test_lora_helpers(testing & t) {
         t.assert_equal("default id/scale", 0.0f, defaults.at(-1));
     });
 
+    using lora_list = std::vector<common_adapter_lora_info>;
+
     t.test("are_lora_equal", [&](testing & t) {
-        t.assert_true("both empty",   are_lora_equal({}, {}));
-        t.assert_true("same",         are_lora_equal({make(p0, 1.0f)}, {make(p0, 1.0f)}));
-        t.assert_true("diff scale",   !are_lora_equal({make(p0, 1.0f)}, {make(p0, 0.5f)}));
-        t.assert_true("diff ptr",     !are_lora_equal({make(p0, 1.0f)}, {make(p1, 1.0f)}));
-        t.assert_true("diff size",    !are_lora_equal({make(p0, 1.0f)}, {}));
+        t.assert_true("both empty",   are_lora_equal(lora_list{}, lora_list{}));
+        t.assert_true("same",         are_lora_equal(lora_list{make(p0, 1.0f)}, lora_list{make(p0, 1.0f)}));
+        t.assert_true("diff scale",   !are_lora_equal(lora_list{make(p0, 1.0f)}, lora_list{make(p0, 0.5f)}));
+        t.assert_true("diff ptr",     !are_lora_equal(lora_list{make(p0, 1.0f)}, lora_list{make(p1, 1.0f)}));
+        t.assert_true("diff size",    !are_lora_equal(lora_list{make(p0, 1.0f)}, lora_list{}));
+        // a scale-0 adapter is not applied: the config is base
+        t.assert_true("zero is base", are_lora_equal(lora_list{make(p0, 0.0f)}, lora_list{}));
+        t.assert_true("zeros skipped", are_lora_equal(lora_list{make(p0, 0.0f), make(p1, 1.0f)}, lora_list{make(p1, 1.0f)}));
     });
 
     t.test("lora_should_clear_cache", [&](testing & t) {
         // the adapter pointer is only read when the configs differ
-        t.assert_true("both empty", !lora_should_clear_cache({}, {}));
-        t.assert_true("same",       !lora_should_clear_cache({make(p0, 1.0f)}, {make(p0, 1.0f)}));
-        t.assert_true("to no lora", lora_should_clear_cache({make(p0, 0.0f)}, {}));
+        t.assert_true("both empty", !lora_should_clear_cache(lora_list{}, lora_list{}));
+        t.assert_true("same",       !lora_should_clear_cache(lora_list{make(p0, 1.0f)}, lora_list{make(p0, 1.0f)}));
+        t.assert_true("zero to no lora", !lora_should_clear_cache(lora_list{make(p0, 0.0f)}, lora_list{}));
+    });
+
+    t.test("lora_identity", [&](testing & t) {
+        // the content of the file names an adapter, not its path or its pointer
+        const auto dir = std::filesystem::temp_directory_path() / ("lora-id-" + std::to_string(getpid()));
+        std::filesystem::create_directories(dir);
+        const auto put = [&](const char * name, const char * text) {
+            std::ofstream((dir / name).string(), std::ios::binary) << text;
+            return (dir / name).string();
+        };
+        const std::string fa  = put("a.gguf", "adapter a");
+        const std::string fa2 = put("a2.gguf", "adapter a");
+        const std::string fb  = put("b.gguf", "adapter b");
+
+        auto at = [](const std::string & path, float scale) {
+            common_adapter_lora_info info;
+            info.path  = path;
+            info.scale = scale;
+            info.ptr   = nullptr;
+            return info;
+        };
+
+        t.assert_true("empty is base",  lora_identity({}).base());
+        t.assert_true("zeros are base", lora_identity({at(fa, 0.0f), at(fb, 0.0f)}).base());
+        t.assert_true("one is not base", !lora_identity({at(fa, 1.0f)}).base());
+        t.assert_true("same bytes, same id", lora_identity({at(fa, 1.0f)}) == lora_identity({at(fa2, 1.0f)}));
+        t.assert_true("other bytes",    lora_identity({at(fa, 1.0f)}) != lora_identity({at(fb, 1.0f)}));
+        t.assert_true("other scale",    lora_identity({at(fa, 1.0f)}) != lora_identity({at(fa, 0.5f)}));
+        t.assert_true("zero ignored",   lora_identity({at(fa, 1.0f), at(fb, 0.0f)}) == lora_identity({at(fa, 1.0f)}));
+        t.assert_true("order ignored",  lora_identity({at(fa, 1.0f), at(fb, 0.5f)}) == lora_identity({at(fb, 0.5f), at(fa, 1.0f)}));
+        t.assert_equal("content id", (size_t) 32, lora_content_id(at(fa, 1.0f)).size());
+
+        const server_lora_id base;
+        const server_lora_id a1 = lora_identity({at(fa, 1.0f)});
+        const server_lora_id al = { lora_content_id(at(fa, 1.0f)) + ":1:a" };
+        t.assert_true("not alora",       !lora_all_alora(a1) && !lora_all_alora(base));
+        t.assert_true("alora",           lora_all_alora(al));
+        t.assert_true("base to adapter", lora_should_clear_cache(base, a1));
+        t.assert_true("adapter to base", lora_should_clear_cache(a1, base));
+        t.assert_true("base to alora",   !lora_should_clear_cache(base, al));
+        t.assert_true("same id",         !lora_should_clear_cache(a1, a1));
+
+        std::filesystem::remove_all(dir);
     });
 
     t.test("lora_get_enabled_ids", [&](testing & t) {

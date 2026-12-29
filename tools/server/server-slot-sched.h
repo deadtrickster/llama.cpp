@@ -41,9 +41,9 @@ struct server_prompt {
     // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
-    // the lora config that the tokens were processed with, it follows the state to the prompt cache and back
-    // TODO: slot files do not store it
-    std::vector<common_adapter_lora_info> lora;
+    // [lora-id] the adapter config that the tokens were processed with. It follows the state to the prompt cache, its
+    // index stubs and its record header, and back
+    server_lora_id lora;
 
     // n_tokens of the checkpoints that survive distance-based thinning: placed where a prompt diverged from
     // the cached one with no checkpoint at or below the divergence, so the next prompt sharing that prefix
@@ -462,7 +462,7 @@ struct server_prompt_cache_disk {
     int32_t min_tokens = 0;
 
     // the lora config at startup, the disk only holds the states made with it
-    std::vector<common_adapter_lora_info> lora;
+    server_lora_id lora;
 
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
@@ -1013,6 +1013,13 @@ struct server_prompt_cache {
     // models can share a disk_dir and their entries can never be mistaken for each other
     std::string model_key = "unknown";
 
+    // [lora-id] the adapter config the disk tier holds, fixed at startup and named by model_key: records, packs and
+    // peers carry this one only. A state made under another config lives in RAM and is never written
+    server_lora_id disk_lora;
+
+    // a state under disk_lora may be written; logs the first refusal of each other config
+    bool disk_lora_ok(const server_prompt & prompt) const;
+
     // [shard] other keys this model's records and packs were written under: read, superseded and reaped like the
     // key's own, never written. The path key, under --cache-tier-model-key content
     std::vector<std::string> model_key_aliases;
@@ -1344,7 +1351,7 @@ struct server_prompt_cache {
 
     // the entry a launch would take for this prompt, from an empty seat. Read-only, and quiet: used to submit a
     // deferred task's read at the moment it is deferred, so reads run in parallel instead of one per seat handover
-    const server_prompt_cache_state * best_for(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora) const;
+    const server_prompt_cache_state * best_for(const server_tokens & tokens, const server_lora_id & lora) const;
 
     // [probe] what a launch would do with a prompt, priced from an empty seat: the entry it takes, or the
     // closest one it refused, and the depth a restore resumes from. A ratio of matched tokens to prompt
@@ -1364,7 +1371,7 @@ struct server_prompt_cache {
     // uses, plus the one refusal load() adds on top of the ranking (a recurrent state written at an entry's
     // tip has no position for a request that does not go past it). ctx_tgt may be null, which prices a
     // non-recurrent model
-    l2_choice probe_choice(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora,
+    l2_choice probe_choice(const server_tokens & tokens, const server_lora_id & lora,
                            llama_context * ctx_tgt) const;
 
     // a spilled state comes back in units of this many MiB, and `restore_yield` runs each unit with the task
@@ -2009,29 +2016,29 @@ struct server_prompt_cache {
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
     // `out`, when given, is filled with the choice this ranking made (or the closest entry it refused) - see l2_choice
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, l2_choice * out = nullptr) const;
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new, int & lcp, l2_choice * out = nullptr) const;
 
     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new, int32_t n_ctx_slot) const;
 
     // the entry load() would restore for `tokens_new` into a slot holding `prompt`, or nullptr: the same
     // choice load() makes, exposed so the caller can make room for it BEFORE load() asks the KV cache for
     // the cells (state_read_meta finds them all or fails, and then the conversation is prefilled)
-    const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+    const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new) const;
 
     // [anti-churn] make the entry a launch would restore for `tokens_new` the most recently used one, so it is the
     // last LRU victim while the request waits for its seat. Same ranking as find_better with an empty seat, quiet:
     // this runs for every queued request of every refresh pass. false: no entry of this cache matches it
-    bool touch_for(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new);
+    bool touch_for(const server_tokens & tokens_new, const server_lora_id & lora_new);
 
     // restore the result of find_better into the slot `id_slot`. A from_peer entry whose file the peer reaped
     // under a deeper record is dropped and the match retried after a forced listing, a few times at most.
     // `cells_avail`/`n_seqs`: the cells free now and the sequence count - what a retry may install into
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr, uint64_t * fetch_key = nullptr, size_t cells_avail = 0, size_t n_seqs = 0);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr, uint64_t * fetch_key = nullptr, size_t cells_avail = 0, size_t n_seqs = 0);
 
     // one pick-and-read attempt. `peer_dead`: the winning entry was a peer's view and its file is gone, so the
     // caller may re-list and try the match again
-    bool load_once(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead, size_t cells_avail, size_t n_seqs);
+    bool load_once(server_prompt & prompt, const server_tokens & tokens_new, const server_lora_id & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead, size_t cells_avail, size_t n_seqs);
 
     void update();
 
@@ -2103,7 +2110,7 @@ struct server_slot_sched {
     // lora: the lora config of the task
     // prompt_cache: nullptr if disabled
     // no slot while a request is paused
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const server_lora_id & lora, const server_prompt_cache * prompt_cache) const;
 
     // id_slot: the slot of the task
     // n_have: tokens of the task that its slot already has
