@@ -7,6 +7,8 @@ Requires=llama-cache-serve.socket
 After=llama-cache-serve.socket
 
 [Service]
+# the io_uring loop registers its 32 x 1 MiB buffers, which locks them
+LimitMEMLOCK=infinity
 Type=simple
 # the two addresses llama-server used to serve on: the Thunderbolt address and the LAN one, exactly as the
 # launcher's --cache-serve named them. The peer lists them in --cache-tier-peer-url and the router in
@@ -19,8 +21,7 @@ ExecStart=/home/dead/darwin-fork/deploy/llama-cache-serve \
 	--zstd
 Restart=always
 RestartSec=2
-# a forwarded record goes through a fixed 16 MiB queue and the readers use 8 MiB buffers: the serve costs the same
-# whatever the size of the record, and it must never be what a stalled forward takes the box's memory with
+# the serve's memory is fixed at start (--max-conns, --buffers x --chunk-kib): it costs the same whatever the load
 MemoryMax=1G
 # reads of the tier are the model server's second priority on the same disk
 Nice=5

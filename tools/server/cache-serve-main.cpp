@@ -7,6 +7,8 @@
 //
 //   llama-cache-serve --dir DIR [--dir DIR ...] --listen HOST:PORT [--listen HOST:PORT ...]
 //                     [--key KEY ...] [--forward http://127.0.0.1:PORT] [--zstd] [--pending-wait-ms N]
+//                     [--max-conns N] [--buffers N] [--chunk-kib N] [--idle-ms N] [--no-direct] [--send-zc]
+//                     [--splice] [--async-send] [--legacy]
 //
 // --dir     one of the server's own cache directories, in the server's order: d0 is the first. A record is named
 //           by its directory index, so the order is part of the name a peer indexes.
@@ -19,7 +21,14 @@
 // --zstd    answer the wire's compressed fetch (the server's --cache-tier-wire-zstd).
 // --pending-wait-ms  how long a read of a record the writer said it is writing waits for it to land, in ms
 //           (default 10000; 0 turns off both the wait and the listing of pending records)
+// --max-conns, --buffers, --chunk-kib  the serve's whole memory: connections held at once (past it one is answered
+//           503), file buffers in the pool and their size. Allocated at start, nothing per request
+// --send-zc send ranges with SENDMSG_ZC: a NIC that does scatter-gather reads the buffer itself (loopback copies)
+// --splice  ranges move page cache -> pipe -> socket in the kernel's io_uring workers: no copy in this process
+// --async-send  range sends run in the kernel's io_uring workers instead of on the data thread
+// --legacy  serve with the httplib thread pool instead of the io_uring loop (a refused io_uring exits instead)
 
+#include "cache-serve-uring.h"
 #include "cache-vfs.h"
 
 #include <cpp-httplib/httplib.h>
@@ -32,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -58,7 +68,9 @@ void usage(const char * argv0) {
     fprintf(stderr,
             "%s: this box's disk cache tier served read-only, with no model loaded\n"
             "usage: %s --dir DIR [--dir DIR ...] --listen HOST:PORT [--listen HOST:PORT ...]\n"
-            "          [--key KEY ...] [--forward http://127.0.0.1:PORT] [--zstd] [--pending-wait-ms N]\n",
+            "          [--key KEY ...] [--forward http://127.0.0.1:PORT] [--zstd] [--pending-wait-ms N]\n"
+            "          [--max-conns N] [--buffers N] [--chunk-kib N] [--idle-ms N] [--no-direct] [--send-zc] [--splice]\n"
+            "          [--async-send] [--legacy]\n",
             argv0, argv0);
 }
 
@@ -67,28 +79,7 @@ void usage(const char * argv0) {
 // server's accept() names its one model key because it computed it; this process has no model, and the reader
 // opens only the records of the key it reads, so the key in the name decides and --key only narrows it
 bool tier_name(const std::string & name, const std::vector<std::string> & keys) {
-    const auto ends = [&](const char * suf) {
-        const size_t n = strlen(suf);
-        return name.size() > n && name.compare(name.size() - n, n, suf) == 0;
-    };
-
-    const auto any = [&](const std::string & lead) {
-        return (name.rfind("l2p-" + lead, 0) == 0 && ends(".spill")) ||
-               ((name.rfind("pkp-" + lead, 0) == 0 || name.rfind("pkc-" + lead, 0) == 0) &&
-                (ends(".pack") || ends(".log") || ends(".holes")));
-    };
-
-    if (keys.empty()) {
-        return any("");
-    }
-
-    for (const auto & k : keys) {
-        if (any(k + "-")) {
-            return true;
-        }
-    }
-
-    return false;
+    return cache_serve_tier_name(name.data(), name.size(), keys);
 }
 
 // bytes in flight between the peer that sends a record and the server that appends it
@@ -236,21 +227,11 @@ int fwd_small(const std::string & base, const std::string & route, const std::st
     return res->status;
 }
 
-std::atomic<bool> g_stop{false};
-
-void on_signal(int) {
-    g_stop = true;
-}
-
 } // namespace
 
 int main(int argc, char ** argv) {
-    std::vector<std::string> dirs;
-    std::vector<std::string> listen;
-    std::vector<std::string> keys;
-    std::string              forward;
-    bool                     zstd            = false;
-    int                      pending_wait_ms = 10000;
+    cache_serve_config cfg;
+    bool               legacy = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -263,20 +244,38 @@ int main(int argc, char ** argv) {
             while (d.size() > 1 && d.back() == '/') {
                 d.pop_back();
             }
-            dirs.push_back(d);
+            cfg.dirs.push_back(d);
         } else if (a == "--listen" && i + 1 < argc) {
-            listen.push_back(argv[++i]);
+            cfg.listen.push_back(argv[++i]);
         } else if (a == "--key" && i + 1 < argc) {
-            keys.push_back(argv[++i]);
+            cfg.keys.push_back(argv[++i]);
         } else if (a == "--forward" && i + 1 < argc) {
-            forward = argv[++i];
-            while (!forward.empty() && forward.back() == '/') {
-                forward.pop_back();
+            cfg.forward = argv[++i];
+            while (!cfg.forward.empty() && cfg.forward.back() == '/') {
+                cfg.forward.pop_back();
             }
         } else if (a == "--zstd") {
-            zstd = true;
+            cfg.zstd = true;
         } else if (a == "--pending-wait-ms" && i + 1 < argc) {
-            pending_wait_ms = std::atoi(argv[++i]);
+            cfg.pending_wait_ms = std::atoi(argv[++i]);
+        } else if (a == "--max-conns" && i + 1 < argc) {
+            cfg.max_conns = std::atoi(argv[++i]);
+        } else if (a == "--buffers" && i + 1 < argc) {
+            cfg.buffers = std::atoi(argv[++i]);
+        } else if (a == "--chunk-kib" && i + 1 < argc) {
+            cfg.chunk = (size_t) std::atoll(argv[++i]) << 10;
+        } else if (a == "--idle-ms" && i + 1 < argc) {
+            cfg.idle_ms = std::atoi(argv[++i]);
+        } else if (a == "--no-direct") {
+            cfg.direct = false;
+        } else if (a == "--send-zc") {
+            cfg.send_zc = true;
+        } else if (a == "--splice") {
+            cfg.splice = true;
+        } else if (a == "--async-send") {
+            cfg.async_send = true;
+        } else if (a == "--legacy") {
+            legacy = true;
         } else {
             fprintf(stderr, "llama-cache-serve: unknown or incomplete argument %s\n", a.c_str());
             usage(argv[0]);
@@ -284,90 +283,116 @@ int main(int argc, char ** argv) {
         }
     }
 
-    if (dirs.empty() || listen.empty()) {
+    if (cfg.dirs.empty() || cfg.listen.empty()) {
         usage(argv[0]);
         return 2;
     }
 
-    for (const auto & d : dirs) {
+    for (const auto & d : cfg.dirs) {
         if (access(d.c_str(), R_OK) != 0) {
             note("--dir %s is not readable yet: a directory that is not there reads as no entry here", d.c_str());
         }
     }
 
-    if (zstd && !cache_vfs_set_compress(true)) {
+    if (cfg.zstd && !cache_vfs_compress_built()) {
         note("--zstd: this build has no zstd, fetches stay uncompressed");
+        cfg.zstd = false;
     }
 
-    cache_vfs_set_pending_wait_ms(pending_wait_ms);
+    // SIGINT and SIGTERM are taken by sigwait below: every thread started from here has them blocked
+    sigset_t sigs;
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGINT);
+    sigaddset(&sigs, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
+    signal(SIGPIPE, SIG_IGN);
 
-    const auto accept = [keys](const std::string & name) { return tier_name(name, keys); };
+    std::unique_ptr<cache_serve_uring> uring;
+    std::unique_ptr<cache_vfs_server>  srv;
 
-    // the write routes: a peer that restored a conversation from here forwards its own records back, and the only
-    // process that may append to the store is the model server. This one never opens a file of the tier for writing
-    cache_vfs_server::ingest_fn ingest = [forward](const cache_vfs_server::body_reader & read, std::string & reply) {
-        if (forward.empty()) {
-            reply = "llama-cache-serve: this process serves the tier read-only and has no --forward server";
-            return 503;
-        }
-
-        const int status = fwd_post(forward, "/cache/v1/ingest", read, reply);
-        if (status != 200) {
-            note("ingest: the model server answered %d: %s", status, reply.c_str());
-        }
-
-        return status;
-    };
-
-    cache_vfs_server::release_fn release = [forward](const std::string & body, std::string & reply) {
-        if (forward.empty()) {
-            reply = "llama-cache-serve: this process serves the tier read-only and has no --forward server";
-            return 503;
-        }
-
-        const int status = fwd_small(forward, "/cache/v1/release", body, reply);
-        if (status != 200) {
-            note("release: the model server answered %d: %s", status, reply.c_str());
-        }
-
-        return status;
-    };
-
-    cache_vfs_server srv(dirs, accept, ingest, release);
-
-    int bound = 0;
-
-    for (const auto & addr : listen) {
+    if (!legacy) {
+        uring = std::make_unique<cache_serve_uring>(cfg);
         std::string err;
-        if (srv.start(addr, err)) {
-            bound++;
-            note("serving %zu cache director%s read-only on %s%s", dirs.size(), dirs.size() == 1 ? "y" : "ies",
-                 addr.c_str(), forward.empty() ? "" : " (forwarding writes to the model server)");
+        if (!uring->start(err)) {
+            // no silent fallback: a sidecar that quietly serves through the thread pool is a different deployment.
+            // systemd restarts it; --legacy is the explicit way to run without io_uring
+            note("%s - exiting (run with --legacy to serve without io_uring)", err.c_str());
+            return 1;
         } else {
-            note("--listen %s: %s", addr.c_str(), err.c_str());
+            note("one io_uring loop: %d connections, %d buffers of %zu KiB", cfg.max_conns, cfg.buffers,
+                 cfg.chunk >> 10);
         }
     }
 
-    if (bound == 0) {
-        note("no address bound: nothing is served");
-        return 1;
+    if (legacy) {
+        if (cfg.zstd) {
+            cache_vfs_set_compress(true);
+        }
+        cache_vfs_set_pending_wait_ms(cfg.pending_wait_ms);
+
+        const auto keys   = cfg.keys;
+        const auto accept = [keys](const std::string & name) { return tier_name(name, keys); };
+        const auto forward = cfg.forward;
+
+        // the write routes: a peer that restored a conversation from here forwards its own records back, and the
+        // only process that may append to the store is the model server
+        cache_vfs_server::ingest_fn ingest = [forward](const cache_vfs_server::body_reader & read, std::string & reply) {
+            if (forward.empty()) {
+                reply = "llama-cache-serve: this process serves the tier read-only and has no --forward server";
+                return 503;
+            }
+            const int status = fwd_post(forward, "/cache/v1/ingest", read, reply);
+            if (status != 200) {
+                note("ingest: the model server answered %d: %s", status, reply.c_str());
+            }
+            return status;
+        };
+
+        cache_vfs_server::release_fn release = [forward](const std::string & body, std::string & reply) {
+            if (forward.empty()) {
+                reply = "llama-cache-serve: this process serves the tier read-only and has no --forward server";
+                return 503;
+            }
+            const int status = fwd_small(forward, "/cache/v1/release", body, reply);
+            if (status != 200) {
+                note("release: the model server answered %d: %s", status, reply.c_str());
+            }
+            return status;
+        };
+
+        srv = std::make_unique<cache_vfs_server>(cfg.dirs, accept, ingest, release);
+
+        int bound = 0;
+        for (const auto & addr : cfg.listen) {
+            std::string err;
+            if (srv->start(addr, err)) {
+                bound++;
+                note("serving %zu cache director%s read-only on %s%s", cfg.dirs.size(),
+                     cfg.dirs.size() == 1 ? "y" : "ies", addr.c_str(),
+                     cfg.forward.empty() ? "" : " (forwarding writes to the model server)");
+            } else {
+                note("--listen %s: %s", addr.c_str(), err.c_str());
+            }
+        }
+        if (bound == 0) {
+            note("no address bound: nothing is served");
+            return 1;
+        }
     }
 
-    for (const auto & d : dirs) {
+    for (const auto & d : cfg.dirs) {
         note("  directory %s", d.c_str());
     }
 
-#if defined(SIGPIPE)
-    signal(SIGPIPE, SIG_IGN);
-#endif
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    int sig = 0;
+    sigwait(&sigs, &sig);
 
-    while (!g_stop.load()) {
-        usleep(200 * 1000);
+    if (uring) {
+        uring->stop();
     }
-
-    srv.stop();
+    if (srv) {
+        srv->stop();
+    }
     note("stopped");
 
     return 0;
