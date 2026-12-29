@@ -37,6 +37,8 @@ bool cache_vfs_stat(const std::string & path, uint64_t & size, int64_t * mtime =
 // An xattr, not atime: relatime moves atime on the server's own reads, so a restart would read every record as used
 int64_t cache_vfs_last_use(const std::string & path);
 void    cache_vfs_mark_use(const std::string & path);
+// the same for a record wherever it is: a peer's is marked by its serve, which an older serve answers 404 to
+void    cache_vfs_note_use(const std::string & path);
 
 // exactly n bytes at off, or false
 bool cache_vfs_pread(const std::string & path, uint64_t off, size_t n, void * dst, std::string & err);

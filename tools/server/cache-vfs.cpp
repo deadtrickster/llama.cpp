@@ -459,6 +459,22 @@ int64_t cache_vfs_last_use(const std::string & path) {
     return 0;
 }
 
+void cache_vfs_note_use(const std::string & path) {
+    std::string base;
+    std::string name;
+    int         d = 0;
+
+    if (!vfs_split(path, base, d, name)) {
+        cache_vfs_mark_use(path);
+        return;
+    }
+
+    std::string body;
+    std::string err;
+    int         status = 0;
+    vfs_get(base, "/cache/v1/use/" + std::to_string(d) + "/" + name, body, status, err);
+}
+
 void cache_vfs_mark_use(const std::string & path) {
 #if defined(__linux__)
     if (cache_vfs_remote(path)) {
@@ -1384,6 +1400,26 @@ struct cache_vfs_server::impl {
             res.set_content(name + "\t" + std::to_string(size) + "\t" + std::to_string(mtime) + "\n", "text/plain");
         });
 
+        // [trim] a peer's restore of a record is a use of it: marked on the file, where the owner's trim reads it.
+        // A route of its own, so the reads that only index a record's header are not uses
+        s.Get(R"(/cache/v1/use/(\d+)/([^/]+))", [this](const httplib::Request & req, httplib::Response & res) {
+            size_t d = 0;
+            const std::string name = req.matches[2];
+
+            if (!dir_ok(req.matches[1], d) || !name_ok(name) || name.rfind("l2p-", 0) != 0) {
+                res.status = 404;
+                return;
+            }
+            const std::string path = dirs[d] + "/" + name;
+            struct stat st {};
+            if (::stat(path.c_str(), &st) != 0) {
+                res.status = 404;
+                return;
+            }
+            cache_vfs_mark_use(path);
+            res.set_content("ok\n", "text/plain");
+        });
+
         s.Get(R"(/cache/v1/file/(\d+)/([^/]+))", [this](const httplib::Request & req, httplib::Response & res) {
             size_t d = 0;
             const std::string name = req.matches[2];
@@ -1433,11 +1469,6 @@ struct cache_vfs_server::impl {
                 ::close(fd);
                 res.status = 404;
                 return;
-            }
-
-            // a peer starting to read a record is a use of it: the owner's trim passes it by for its recent window
-            if (off == 0 && name.rfind("l2p-", 0) == 0) {
-                cache_vfs_mark_use(path);
             }
 
             // a group the owner punched: its bytes are gone for every reader of this directory, and the zero page

@@ -7801,6 +7801,11 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
 
     const int64_t t_start = ggml_time_us();
 
+    // [trim] a restore from a peer is a use of its record, and the owner's trim reads that from the file's mark
+    if (meta.from_peer) {
+        cache_vfs_note_use(meta.spill_path);
+    }
+
     // [shard] a peer's record over the network reads through the same stream, straight into the sink's buffers
     const auto     fp = cache_vfs_istream(meta.spill_path);
     std::istream & f  = *fp;

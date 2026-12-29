@@ -53,7 +53,11 @@ def trim_env(mib_per_min: int, recent_min: int = 30) -> dict:
 
 
 def peer_read(side: Sidecar, path: str) -> None:
-    res = side.get(f"/cache/v1/file/0/{os.path.basename(path)}", params={"off": 0, "len": 64})
+    """what a peer's restore asks first: the use of the record, then its bytes"""
+    name = os.path.basename(path)
+    res = side.get(f"/cache/v1/use/0/{name}")
+    assert res.status_code == 200, res.text
+    res = side.get(f"/cache/v1/file/0/{name}", params={"off": 0, "len": 64})
     assert res.status_code == 200, res.text
 
 
