@@ -1856,14 +1856,20 @@ bool cache_pack_store::write_stream_at(const pack & p, const cache_group_id & id
     const bool ok = fill(buf, CAP, put) && at == n;
     ::close(fd);
 
+    if (!ok && err.empty()) {
+        fail("");
+        why = "the source changed under the read";   // the producer stopped; the device took everything it was given
+        return false;
+    }
     if (!ok) {
-        return fail(err.empty() ? "the group's bytes did not come out whole (" + p.path + ")" : err + " (" + p.path + ")");
+        return fail(err + " (" + p.path + ")");
     }
     // test hook: a slow device, a group at a time, as append_groups has it
     if (const char * delay = std::getenv("LLAMA_SERVER_L2_GROUP_DELAY_MS")) {
         std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(delay)));
     }
     if (valid && !valid()) {
+        fail("");
         why = "the source changed under the read";
         return false;   // the bytes are a dead tail: nothing indexes them
     }
@@ -1945,6 +1951,9 @@ bool cache_pack_store::append_stream(const cache_group_id & id, size_t n, const 
     inflight_[dir] -= std::min(inflight_[dir], padded - offset);
     if (!ok && why == "the source changed under the read") {
         err = why;      // the device is fine: only this group's bytes went stale
+        if (offset == 0) {
+            drop_pack(packs_[pack_index]);
+        }
         return false;
     }
     if (!ok) {
