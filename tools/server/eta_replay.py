@@ -92,8 +92,10 @@ def replay(e, a):
     worst = max(terms, key=lambda k: abs(terms[k]))
     why = ""
     if worst == "wait":
-        late = [h for h in e["seats"] if h["task"] in released and released[h["task"]] > h["finish_s"] * 1000 + 5000]
-        early = [h for h in e["seats"] if h["task"] in released and released[h["task"]] + 5000 < h["finish_s"] * 1000]
+        def off(h):
+            return max(1000.0, 0.25 * h["finish_s"] * 1000)
+        late = [h for h in e["seats"] if h["task"] in released and released[h["task"]] > h["finish_s"] * 1000 + off(h)]
+        early = [h for h in e["seats"] if h["task"] in released and released[h["task"]] + off(h) < h["finish_s"] * 1000]
         jumped = [ev for ev in ahead if ev[2] in (1, 2) and ev[1] not in line]
         if late:
             why = f"{len(late)} holder(s) ran past their predicted end (turn-length model)"
