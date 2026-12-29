@@ -2,6 +2,7 @@
 #include <deque>
 #include <list>
 #include <map>
+#include <optional>
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -25787,6 +25788,11 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
         li.req_scales = parse_lora_request(body.at("lora"));
     }
     prev = delta_lookup(req, prev_id, false, &li);
+    // one bound for the peer wait and the stub read: a frozen peer must not get --delta-peer-wait-ms twice
+    std::optional<cache_vfs_deadline> delta_bound;
+    if (params.delta_peer_wait_ms > 0) {
+        delta_bound.emplace(params.delta_peer_wait_ms);
+    }
     if (!prev) {
         prev = delta_from_peers(req, prev_id, extra, &li);
     }
