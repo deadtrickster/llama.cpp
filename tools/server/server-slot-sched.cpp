@@ -50,8 +50,6 @@
 #include <iterator>
 #include <regex>
 
-std::atomic<uint64_t> g_cache_read_units{0};
-
 //
 // server_prompt
 //

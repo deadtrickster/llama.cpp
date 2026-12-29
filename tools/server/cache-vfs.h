@@ -9,6 +9,11 @@
 #include <utility>
 #include <vector>
 
+// [idle-progress] process-wide: units of a record read back, and bytes received from peers. A read still moving is
+// progress, and the server's idle watchdog must not force a release under it
+extern std::atomic<uint64_t> g_cache_read_units;
+extern std::atomic<uint64_t> g_cache_peer_bytes_in;
+
 //
 // [shard] the files of the disk tier, wherever they are. A local path is the directory it always was; a path
 // that starts with http:// names a directory another box serves read-only (--cache-tier-serve), and its bytes come

@@ -29,6 +29,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+std::atomic<uint64_t> g_cache_read_units{0};
+std::atomic<uint64_t> g_cache_peer_bytes_in{0};
+
 #if !defined(_WIN32)
 #  include <fcntl.h>
 #  include <sys/resource.h>
@@ -981,6 +984,7 @@ static bool vfs_pread_any(const std::string & base, const std::string & route_ba
                     return r.status == 200;
                 },
                 [&](const char * data, size_t len) {
+                    g_cache_peer_bytes_in.fetch_add(len, std::memory_order_relaxed);
                     if (z) {
                         return unz.feed(data, len);
                     }

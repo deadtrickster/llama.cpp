@@ -9156,10 +9156,11 @@ private:
     // for LLAMA_SERVER_IDLE_STUCK_MS (3000) is a stall whatever the sources say, and the release path is forced
     uint64_t n_progress          = 0;   // seats launched or resumed
     uint64_t idle_progress_seen  = 0;
-    // seats launched or resumed, record units read, groups installed and bytes written: an install or a read that is
+    // seats launched or resumed, record units read, peer bytes received, groups installed and bytes written: an install or a read that is
     // still moving bytes is progress, and the watchdog fires only when none of it moved
     uint64_t idle_progress_now() const {
-        uint64_t p = n_progress + g_cache_read_units.load(std::memory_order_relaxed);
+        uint64_t p = n_progress + g_cache_read_units.load(std::memory_order_relaxed) +
+                     g_cache_peer_bytes_in.load(std::memory_order_relaxed);
         if (prompt_cache) {
             p += prompt_cache->n_groups_installed.load() + prompt_cache->written_total();
         }
