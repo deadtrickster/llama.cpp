@@ -12389,6 +12389,7 @@ private:
         for (auto it = delta_held_finals.begin(); it != delta_held_finals.end();) {
             const bool durable = delta_durable(it->id);
             if (!durable && now - it->t_start_ms < params_base.delta_durable_ms) {
+                delta_make_durable(it->id);
                 ++it;
                 continue;
             }
@@ -12402,6 +12403,25 @@ private:
             }
             queue_results.send(std::move(it->res));
             it = delta_held_finals.erase(it);
+        }
+    }
+
+    // [delta-durable] wherever the state of a held id went (its seat, a RAM entry the seat was saved to), it is written
+    void delta_make_durable(const std::string & id) {
+        for (auto & st : prompt_cache->states) {
+            if (st.dropped || st.broken || !delta_link_is(st.prompt.delta, id)) {
+                continue;
+            }
+            if (!st.writing && st.resident && !st.spilled()) {
+                prompt_cache->spill(st, /*release_ram*/ false, L2_WEAR_TIP);
+            }
+            return;
+        }
+        for (auto & sq : seqs) {
+            if (!sq.offloaded() && delta_link_is(seq_prompt(sq).delta, id)) {
+                delta_flush_add(sq.seq_id, id);
+                return;
+            }
         }
     }
 

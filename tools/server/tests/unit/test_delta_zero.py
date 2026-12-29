@@ -170,6 +170,10 @@ def test_soak_500_random_delta_turns_over_three_boxes(tmp_path):
             t.join(timeout=1800)
         print("soak:", counts["turns"], "turns, hits", counts["hits"])
         assert not counts["409"], f"{len(counts['409'])} 409s: {counts['409'][:5]}"
+        # and no turn lost its id to a record that did not land in time: every turn after the first is a delta
+        assert counts["hits"].get("full", 0) == 0, counts["hits"]
+        lost = [n for n in names if "did not reach a disk" in pool.log(n)]
+        assert not lost, f"finals sent without their id on {lost}"
     finally:
         pool.stop()
 
@@ -206,5 +210,47 @@ def test_an_owner_down_at_the_turn_end_does_not_lose_the_turn(tmp_path):
         a.add_user("What happened next?")
         st = state_of(a.turn())
         assert st["reused"] > st["prefilled"], st
+    finally:
+        pool.stop()
+
+
+def test_a_delta_sent_the_instant_the_answer_ends_hits_on_any_box(tmp_path):
+    """y continues a conversation x owns. Another conversation waits for y's only seat, so the seat goes the moment
+    the answer ends and the state leaves as a forward to x. The client's next delta goes out the instant the answer
+    is in its hands: on another box first, then on y itself"""
+    pool = Pool(tmp_path, ["x", "y", "z"], extra={"y": HOLD_TIP + ["--cache-ram", "1"]},
+                env={"LLAMA_SERVER_TEST_STEP_DELAY_US": "20000"})
+    try:
+        a = Conversation(pool.srv("x"), "Instant")
+        state_of(a.turn())
+        a.add_user("Continue the story.")
+        state_of(a.turn())
+        time.sleep(2)   # x's reply-end record lands: y restores from it and forwards to x
+
+        a.server = pool.srv("y")
+        a.add_user("And then?")
+        b = Conversation(pool.srv("y"), "Waiting")
+        tb = threading.Thread(target=lambda: state_of(b.turn()))
+        res = {}
+        ta = threading.Thread(target=lambda: res.update(r=a.turn()))
+        ta.start()
+        time.sleep(0.05)
+        tb.start()      # queued behind a: it takes the seat when a's answer ends
+        ta.join(timeout=120)
+        r = res["r"]
+        if r.status_code == 409:
+            r = a.turn(delta=False)
+        state_of(r)
+
+        a.server = pool.srv("z")
+        a.add_user("Instantly, on z.")
+        st = state_of(a.turn())
+        assert st["reused"] > st["prefilled"], st
+
+        a.server = pool.srv("y")
+        a.add_user("Instantly, back on y.")
+        st = state_of(a.turn())
+        assert st["reused"] > st["prefilled"], st
+        tb.join(timeout=120)
     finally:
         pool.stop()
