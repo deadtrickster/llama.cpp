@@ -6449,6 +6449,7 @@ private:
 
                 bytes_in  = st.spill_bytes;
                 groups_in = st.groups.size();
+                seq_wt_adopt(s, st);
                 seq_cache_let_go(st);
                 return SEQ_CACHE_GROUPED;
             }
@@ -6474,6 +6475,28 @@ private:
         }
 
         return SEQ_CACHE_LOST;   // the record the write-down named is no longer in the tier
+    }
+
+    // the rows a resume installed are its record's, so the written point starts where that list ends. Left at 0, the
+    // idle walk after the turn stages every window again only to find each one in the packs already
+    void seq_wt_adopt(server_sequence & s, const server_prompt_cache_state & st) {
+        const int gt = prompt_cache->group_tokens;
+        if (gt <= 0 || st.groups.empty() || (st.from_peer && prompt_cache->forward_of(st.prompt).empty())) {
+            return;   // a peer's groups are the peer's to name, as install_seat_cursor() keeps them
+        }
+        const int n = (int) st.prompt.tokens.size();
+        if (n > (int) s.prompt.tokens.size() || (int) st.prompt.tokens.get_common_prefix(s.prompt.tokens) < n) {
+            return;   // a record of another prompt names rows this one does not have
+        }
+        const int windows = l2_list_windows(st.groups);
+        if (windows * gt <= s.wt_n_tokens && !s.wt_groups.empty()) {
+            return;   // the sequence's own cursor is as far already
+        }
+        s.wt_groups       = st.groups;
+        s.wt_draft_groups = st.draft_groups;
+        s.wt_n_tokens     = windows * gt;
+        s.wt_n_whole      = wt_pos_of(s.prompt.tokens, n) / gt;
+        s.wt_n_recorded   = s.prompt.tokens.has_media() ? n : windows * gt;
     }
 
     // [pool-drop] the read a resume made of its own record stays on disk; its RAM is the state arena's, which the next
