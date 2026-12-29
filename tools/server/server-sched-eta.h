@@ -35,7 +35,8 @@ struct eta_rates {
     double fill_s      = 0.0;                   // seat to first token of a request nothing is known about
     double typ_tokens  = 0.0;                   // its prompt
 
-    // seconds to restore `cached` tokens from `src`: an unmeasured source is priced as local disk, then as prefill
+    // seconds to restore `cached` tokens from `src`: an unmeasured source is priced as local disk, and with no restore
+    // measured at all it is not known
     double restore_s(size_t cached, eta_src src) const;
     double prefill_s(size_t n) const;
 };

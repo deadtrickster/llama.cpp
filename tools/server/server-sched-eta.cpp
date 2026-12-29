@@ -48,9 +48,6 @@ double eta_rates::restore_s(size_t cached, eta_src src) const {
     if (tps <= 0.0) {
         tps = restore_tps[ETA_SRC_DISK];
     }
-    if (tps <= 0.0) {
-        tps = prefill_tps;
-    }
     return tps > 0.0 ? cached / tps : ETA_INF;
 }
 
