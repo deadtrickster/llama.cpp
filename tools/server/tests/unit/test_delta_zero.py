@@ -254,3 +254,63 @@ def test_a_delta_sent_the_instant_the_answer_ends_hits_on_any_box(tmp_path):
         tb.join(timeout=120)
     finally:
         pool.stop()
+
+
+def test_a_retry_of_the_previous_turn_resolves_after_the_next_turn_superseded_it(tmp_path):
+    """turn 2 continued turn 1's id on x and its record superseded turn 1's. A client retry of turn 2 names turn 1's
+    id again, after x's seat went to another conversation, and arrives on y: turn 2's record carries the id it
+    continued, so the retry resolves"""
+    pool = Pool(tmp_path, ["x", "y"], extra={"x": ["--cache-ram", "1"], "y": []})
+    try:
+        a = Conversation(pool.srv("x"), "Retry")
+        state_of(a.turn())
+        id1, hash1, sent1 = a.prev_id, a.prev_hash, a.sent
+        a.add_user("Continue the story.")
+        state_of(a.turn())
+        b = Conversation(pool.srv("x"), "Other")
+        state_of(b.turn())          # x's seat goes to another conversation: turn 2 lives in its record only
+        time.sleep(1)
+
+        # the retry: the same tail as turn 2, on turn 1's id
+        tail = a.history[sent1:sent1 + 2]
+        body, _ = body_bytes(tail, previous_response_id=id1, conversation_hash=hash1)
+        st = state_of(requests.post(pool.srv("y").make_url("/v1/chat/completions"), data=body, timeout=300,
+                                    headers={"Content-Type": "application/json"}))
+        assert st["reused"] > st["prefilled"], st
+    finally:
+        pool.stop()
+
+
+def test_a_retry_after_an_answer_cut_by_a_dying_server_hits_elsewhere(tmp_path):
+    """x dies in the middle of turn 3's answer: the client never got turn 3's id, so its retry names turn 2's, and it
+    goes to y at once. Turn 2's id was handed out only with its record on x's disk, which x's sidecar still serves"""
+    pool = Pool(tmp_path, ["x", "y"], extra={"x": HOLD_TIP, "y": HOLD_TIP},
+                env={"LLAMA_SERVER_TEST_STEP_DELAY_US": "20000"})
+    try:
+        history = [SYSTEM, {"role": "user", "content": "Tell me a story about a server that stops."}]
+        b1, h1 = plain_body(history)
+        r1 = post_body(pool.srv("x"), b1)
+        id1 = state_of(r1)["response_id"]
+        reply1 = {"role": "assistant", "content": r1.json()["choices"][0]["message"]["content"]}
+
+        tail = [reply1, {"role": "user", "content": "Go on, at length."}]
+        b3, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1, max_tokens=300, ignore_eos=True,
+                           stream=True)
+        events, done = [], threading.Event()
+        t = threading.Thread(target=stream_chat, args=(pool.srv("x"), b3, events, done))
+        t.start()
+        deadline = time.time() + 60
+        while time.time() < deadline and len(events) < 5:
+            time.sleep(0.02)
+        assert len(events) >= 5, "precondition: the answer never started streaming"
+        pool.srv("x").process.kill()
+        pool.srv("x").process.wait()
+        done.wait(timeout=30)
+        assert not [i for i in ids_in(events) if i], "precondition: the cut answer handed out an id"
+
+        # the retry names the last complete turn's id
+        b3r, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1)
+        st = state_of(post_body(pool.srv("y"), b3r))
+        assert st["reused"] > st["prefilled"], st
+    finally:
+        pool.stop()
