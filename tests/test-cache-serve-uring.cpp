@@ -24,6 +24,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 // allocations made on a thread that asked to be counted: the serve's data thread
@@ -199,6 +200,11 @@ static std::vector<std::string> mix() {
         "/cache/v1/stat/0/" + RECORD + ".tmp",
         "/cache/v1/stat/0/junk.txt",
         "/cache/v1/stat/0/l2p-k1-9-ffffffffffffffff.spill",
+        "/cache/v1/use/0/" + RECORD,
+        "/cache/v1/use/0/" + PACK,
+        "/cache/v1/use/0/junk.txt",
+        "/cache/v1/use/0/l2p-k1-9-ffffffffffffffff.spill",
+        "/cache/v1/use/7/" + RECORD,
         "/cache/v1/file/0/" + RECORD,
         "/cache/v1/file/0/" + RECORD + "?off=0&len=1",
         "/cache/v1/file/0/" + RECORD + "?off=4095&len=8193",
@@ -298,6 +304,21 @@ int main() {
     // 1. same answers
     for (const auto & r : mix()) {
         compare(oldc, newc, r);
+    }
+
+    // a peer's use reaches the owner's trim through the file's xattr, whichever serve answered it
+    {
+        const std::string rec = g_dir + "/" + RECORD;
+        cache_vfs_mark_use(rec);
+        if (cache_vfs_last_use(rec) > 0) {
+            removexattr(rec.c_str(), "user.llama.used");
+            CHECK(cache_vfs_last_use(rec) == 0, "use mark not removed");
+            const answer u = get(newc, "/cache/v1/use/0/" + RECORD);
+            CHECK(u.status == 200, "use: uring %d", u.status);
+            CHECK(cache_vfs_last_use(rec) > 0, "use: uring answered 200 without marking the record");
+        } else {
+            fprintf(stderr, "note: this filesystem keeps no user xattrs; the use mark is not checked\n");
+        }
     }
 
     // 2. the client code: list, stat and big ranges, through the tier's own reader

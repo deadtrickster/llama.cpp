@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1167,6 +1168,9 @@ struct cache_serve_uring::impl {
         } else if (get && split("/cache/v1/stat/", true)) {
             c.rt = R_STAT;
             route_stat(c);
+        } else if (get && split("/cache/v1/use/", true)) {
+            c.rt = R_STAT;
+            route_use(c);
         } else if (get && split("/cache/v1/file/", true)) {
             c.rt = R_FILE;
             route_file(c);
@@ -1310,6 +1314,24 @@ struct cache_serve_uring::impl {
         const int n = snprintf(b, sizeof(b), "%.*s\t%llu\t%lld\n", (int) c.name_len, c.name,
                                (unsigned long long) s.st_size, (long long) mtime_ns(s));
         respond(c, 200, "text/plain", b, (size_t) n);
+    }
+
+    // [trim] a peer's restore of a record is a use of it, marked on the file where the owner's trim reads it
+    void route_use(conn & c) {
+        if (!dir_ok(c) || !name_ok(c.name, c.name_len) || c.name_len < 4 || memcmp(c.name, "l2p-", 4) != 0) {
+            respond(c, 404, "text/plain", nullptr, 0);
+            return;
+        }
+        make_path(c);
+        struct stat s {};
+        if (::stat(c.path, &s) != 0 || !S_ISREG(s.st_mode)) {
+            respond(c, 404, "text/plain", nullptr, 0);
+            return;
+        }
+        char      v[24];
+        const int n = snprintf(v, sizeof(v), "%lld", (long long) time(nullptr));
+        ::setxattr(c.path, "user.llama.used", v, (size_t) n, 0);
+        respond(c, 200, "text/plain", "ok\n", 3);
     }
 
     void route_stats(conn & c) {
