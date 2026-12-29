@@ -796,6 +796,7 @@ struct l2_section_ref {
 };
 
 static const uint32_t L2_DELTA_MAGIC    = 0x31544C44; // "DLT1", the delta record at the end of a header
+static const uint32_t L2_DELTA_PARENT   = 0x32544C44; // "DLT2", after it: the record of the response it continued
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
@@ -1203,6 +1204,13 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
         if (!blob.empty()) {
             w.put(L2_DELTA_MAGIC);
             w.put_bytes(blob.data(), blob.size());
+            // a branch that continues the same id, or a resend of it, finds it here once this record supersedes its own
+            const server_delta_record_ptr par = state.prompt.delta->parent();
+            const std::string pblob = par ? server_delta_serialize(*par, state.prompt.tokens) : std::string();
+            if (!pblob.empty()) {
+                w.put(L2_DELTA_PARENT);
+                w.put_bytes(pblob.data(), pblob.size());
+            }
         }
     }
 
@@ -1559,6 +1567,12 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
             out->delta = std::make_shared<server_delta_link>();
             out->delta->set_record(std::move(rec));
             out->delta->set_final();
+            std::vector<char> pblob;
+            if (r.get(ext) && ext == L2_DELTA_PARENT && r.get_bytes(pblob)) {
+                if (auto par = server_delta_deserialize(pblob.data(), pblob.size())) {
+                    out->delta->set_parent(std::move(par));
+                }
+            }
         }
     }
 
@@ -13894,6 +13908,10 @@ static bool l2_forward_send(const std::string & owner, l2_fwd_body & body, std::
 // conversation's owner and writes it here. A 409 is the owner asking for windows it lacks: the first is answered by a
 // resend, the second in a row falls back
 void server_prompt_cache::fwd_failed(const l2_write_job & job) {
+    if (!job.forward.empty() && job.seq >= 0 &&
+            std::find(fwd_refused_seqs.begin(), fwd_refused_seqs.end(), job.seq) == fwd_refused_seqs.end()) {
+        fwd_refused_seqs.push_back(job.seq);
+    }
     if (!peer_fallback || job.forward.empty() || job.seq < 0) {
         return;
     }

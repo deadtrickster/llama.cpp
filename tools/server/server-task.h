@@ -670,6 +670,9 @@ struct server_task_result_cmpl_final : server_task_result {
     common_chat_input content;
     llama_tokens tokens;
 
+    // [delta-durable] the turn's state did not reach a disk in time: its id is not handed out
+    bool delta_not_durable = false;
+
     bool stream;
     bool include_usage;
     server_slot_stats stats;
@@ -938,8 +941,6 @@ struct server_task_result_cache_probe : server_task_result {
 
     // [delta] the record a delta_lookup_id asked for, with its tokens; nullptr when no tier holds it
     std::shared_ptr<server_delta_record> delta;
-    // [delta-peer] the measured prompt rate, tokens/s (0: none yet): what a full resend would cost
-    double pp_tps = 0.0;
 
     virtual json to_json() override;
 };
