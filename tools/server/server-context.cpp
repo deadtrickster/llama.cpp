@@ -586,8 +586,9 @@ static size_t server_proc_field_kib(const char * path, const char * key) {
     return (size_t) std::strtoull(p, nullptr, 10);
 }
 
+// MemAvailable less CmaFree: free CMA pages are counted there, but only movable allocations can take them
 static size_t server_mem_available() {
-    return server_proc_field_kib("/proc/meminfo", "MemAvailable:") << 10;
+    return common_mem_available();
 }
 
 static size_t server_rss_bytes() {
@@ -5294,6 +5295,14 @@ private:
         SRV_INF("[mem-plan] per kept graph: host %.1f MiB measured, %s; per device graph: %.1f MiB measured, %s\n",
                 n_new > 0 ? host / MiB / n_new : 0.0, planned_kept.c_str(),
                 !devs.empty() && n_shapes > 0 ? dev / MiB / n_shapes : 0.0, planned_map.c_str());
+        // the next plan of this shape prices these lines from here
+        if (n_fail == 0) {
+            common_mem_plan_measured m;
+            m.kept_graph_host = n_new > 0 ? std::max<int64_t>(host / n_new, 0) : -1;
+            m.dev_warm        = devs.empty() ? -1 : std::max<int64_t>(dev, 0);
+            m.dev_graphs      = devs.empty() ? 0 : n_shapes;
+            common_mem_plan_measured_write(params_base, m);
+        }
     }
 
     // unlike load_model(), this is only called once during initialization
@@ -11023,12 +11032,13 @@ private:
         const double floor_pred = params_base.mem_plan_floor > 0 ? (double) params_base.mem_plan_floor : (double) margin;
         SRV_INF("[mem-plan] device: weights %.2f, state %.2f (%.2f KiB per cell over %u cells), compute %.2f GiB | "
                 "host buffers %.2f GiB | MemAvailable now %.2f, lowest %.2f GiB %lld s ago (rss %.2f then) | "
-                "at a %d MiB margin: %+lld cells, -c %lld | floor predicted %.2f, lowest %.2f GiB (%+.2f)\n",
+                "at a %d MiB margin: %+lld cells, -c %lld | floor predicted %.2f, lowest %.2f GiB (%+.2f) | "
+                "CmaFree %.2f GiB, left out of MemAvailable\n",
                 plan_dev_model / GiB, plan_dev_ctx / GiB, plan_cell_bytes / 1024.0, n_cells, plan_dev_compute / GiB,
                 plan_host / GiB, server_mem_available() / GiB, avail_min / GiB,
                 (long long) ((ggml_time_ms() - t_avail_min_ms) / 1000), rss_at_avail_min / GiB,
                 params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells,
-                floor_pred / GiB, avail_min / GiB, (avail_min - floor_pred) / GiB);
+                floor_pred / GiB, avail_min / GiB, (avail_min - floor_pred) / GiB, common_mem_cma_free() / GiB);
     }
 
     void cache_idle_slots(int32_t id_slot_keep = -1, bool for_cells = false) {
