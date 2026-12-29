@@ -3158,7 +3158,8 @@ private:
     backfill_rate  bf_move_bpc;      // bytes a move writes per cell
     backfill_class bf_classes[3];
     uint64_t       n_bf_parked       = 0;   // backfills the head moved out at its reservation
-    uint64_t       n_restore_overdue = 0;   // [zero-reprefill] restore waits that passed their bound and kept waiting
+    uint64_t       n_restore_overdue = 0;
+    uint64_t       n_prefetch_skipped_resident = 0;   // [row-prefetch] reads not started: a sequence in memory covers them   // [zero-reprefill] restore waits that passed their bound and kept waiting
     size_t         restore_need_seen = 0;   // the last restore's total need, for the task that waits for it
     int            restore_asker_id  = -1;  // the task launching a restore now
     server_task_arrival restore_asker_arrival; // [queue-since] its arrival key, for "a later arrival"
@@ -13533,6 +13534,24 @@ private:
             return false;
         }
         const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
+        // [row-prefetch] a sequence in memory that covers what the record would give back is where the launch resumes:
+        // reading the record anyway was 758 row groups (~200k tokens) per delta turn of a seated conversation (lu1
+        // 16:00, f_keep 1.000, on its seat)
+        if (st != nullptr && st->spilled() && !st->resident) {
+            const int lcp   = (int) st->prompt.tokens.get_common_prefix(task.tokens);
+            const int depth = prompt_cache->restorable_depth(*st, lcp);
+            for (const auto & sq : seqs) {
+                if (sq.offloaded()) {
+                    continue;
+                }
+                const auto & p = seq_prompt(sq).tokens;
+                if (!p.empty() && (int) p.get_common_prefix(task.tokens) >= depth) {
+                    n_prefetch_skipped_resident++;
+                    SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_SKIPPED_RESIDENT__\n");
+                    return true;
+                }
+            }
+        }
         if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
             prompt_cache->watch_next = task.watch;
             task.fetch_key = prompt_cache->submit_fetch_key(*st);
@@ -16447,6 +16466,7 @@ private:
 
     void update_slots() {
         loop_pass++;
+        cache_vfs_mark_loop_thread();
         // [session-release] a release that waited for its turns is looked at once the pass is over
         struct session_release_guard {
             server_context_impl * self;
@@ -24809,6 +24829,8 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         return nullptr;
     }
     const int64_t t0 = ggml_time_ms();
+    // [loop-io] every peer call below ends with the bound: an unreachable peer held this wait 144 s against 20 s
+    cache_vfs_deadline deadline(params.delta_peer_wait_ms);
 
     // a record a peer wrote since the last listing, which the rate limit kept this box from seeing
     if (auto rec = delta_lookup(req, id, /*refresh*/ true)) {
@@ -24834,8 +24856,10 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
     int64_t t_active = ggml_time_ms();
     const auto ask = [&]() {
         std::vector<std::thread> threads;
+        const int64_t left_ms = std::max<int64_t>(1, params.delta_peer_wait_ms - (ggml_time_ms() - t0));
         for (auto & p : peers) {
-            threads.emplace_back([&p, &id]() {
+            threads.emplace_back([&p, &id, left_ms]() {
+                cache_vfs_deadline bound(left_ms);
                 std::string reply, err;
                 const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
                 p.state = "unreachable";

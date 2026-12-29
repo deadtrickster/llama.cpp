@@ -134,6 +134,36 @@ std::string cache_vfs_base(const std::string & path) {
 // not cost every request a connect timeout
 static std::mutex                     g_down_mtx;
 static std::map<std::string, int64_t> g_down_until;
+static std::map<std::string, int>     g_down_fails;   // failures in a row, for the window's backoff
+
+// [loop-io] see cache_vfs_mark_loop_thread()
+static thread_local bool    t_loop_thread = false;
+static thread_local int64_t t_deadline_us = 0;
+
+void cache_vfs_mark_loop_thread() {
+    t_loop_thread = true;
+}
+
+cache_vfs_deadline::cache_vfs_deadline(int64_t ms) : prev_us(t_deadline_us) {
+    const int64_t d = vfs_now_us() + ms * 1000;
+    t_deadline_us = prev_us != 0 ? std::min(prev_us, d) : d;
+}
+
+cache_vfs_deadline::~cache_vfs_deadline() {
+    t_deadline_us = prev_us;
+}
+
+// the time a request from this thread may take, < 0 when its deadline passed; 0 = no bound
+static int64_t vfs_budget_us() {
+    // the loop's own bound: a listing or a header over a working link is milliseconds, and the bound is the time
+    // without a byte, not the transfer's length
+    constexpr int64_t loop_us = 300 * 1000;
+    if (t_deadline_us == 0) {
+        return t_loop_thread ? loop_us : 0;
+    }
+    const int64_t rem = t_deadline_us - vfs_now_us();
+    return rem > 0 ? (t_loop_thread ? std::min<int64_t>(rem, loop_us) : rem) : -1;
+}
 
 // [hol] bumped when a peer goes down or its down window ends: waits priced against its records ask again
 static std::atomic<uint64_t> g_peer_epoch{0};
@@ -156,14 +186,42 @@ static bool vfs_is_down(const std::string & base) {
     return false;
 }
 
+// the window starts when the failed request returned, and doubles per failure in a row: a window no longer than the
+// read timeout let every request of one refresh try the hung peer again (lu1/lu3 16:00: 78.6 s and 90.1 s on the loop)
 static void vfs_mark_down(const std::string & base) {
     std::lock_guard<std::mutex> lk(g_down_mtx);
     const bool was_up = g_down_until.find(base) == g_down_until.end();
-    g_down_until[base] = vfs_now_us() + 5 * 1000 * 1000;
+    const int  fails  = std::min(++g_down_fails[base], 6);
+    g_down_until[base] = vfs_now_us() + std::min<int64_t>((int64_t) 5000000 << (fails - 1), 120000000);
     if (was_up) {
         g_peer_epoch++;
     }
 }
+
+static void vfs_mark_up(const std::string & base) {
+    std::lock_guard<std::mutex> lk(g_down_mtx);
+    g_down_fails.erase(base);
+}
+
+// a request bounded by this thread's budget: the client's timeouts for this call only
+struct vfs_bound {
+    httplib::Client & c;
+    bool              on = false;
+    vfs_bound(httplib::Client & c_, int64_t budget_us) : c(c_) {
+        if (budget_us > 0) {
+            on = true;
+            const int64_t conn = std::min<int64_t>(budget_us, 300 * 1000);
+            c.set_connection_timeout(0, (time_t) conn);
+            c.set_read_timeout((time_t) (budget_us / 1000000), (time_t) (budget_us % 1000000));
+        }
+    }
+    ~vfs_bound() {
+        if (on) {
+            c.set_connection_timeout(0, 500 * 1000);
+            c.set_read_timeout(5, 0);
+        }
+    }
+};
 
 //
 // [stripe] the paths to one peer: its base URL and any --cache-tier-peer-alt. A read goes to the path that would finish
@@ -318,9 +376,18 @@ static bool vfs_get(const std::string & base, const std::string & route, std::st
         if (vfs_is_down(url)) {
             continue;
         }
+        const int64_t budget = vfs_budget_us();
+        if (budget < 0) {
+            err = url + route + ": the caller's deadline passed";
+            return false;
+        }
         tried = true;
 
-        auto res = vfs_client(url).Get(route);
+        httplib::Result res;
+        {
+            vfs_bound b(vfs_client(url), budget);
+            res = vfs_client(url).Get(route);
+        }
 
         if (!res) {
             err = url + route + ": " + httplib::to_string(res.error());
@@ -328,6 +395,7 @@ static bool vfs_get(const std::string & base, const std::string & route, std::st
             cache_vfs_stats().failures++;
             continue;
         }
+        vfs_mark_up(url);
 
         status = res->status;
         body   = std::move(res->body);
@@ -889,6 +957,13 @@ static bool vfs_pread_any(const std::string & base, const std::string & route_ba
             hdrs.emplace("X-Cache-Z", "1");
         }
 
+        const int64_t budget = vfs_budget_us();
+        if (budget < 0) {
+            vfs_done(base, pi, want, 0, 0);
+            err = url + route + ": the caller's deadline passed";
+            return false;
+        }
+        vfs_bound bound(vfs_client(url), budget);
         auto res = vfs_client(url).Get(route, hdrs,
                 [&](const httplib::Response & r) {
                     status = r.status;
@@ -919,6 +994,7 @@ static bool vfs_pread_any(const std::string & base, const std::string & route_ba
         unz_us   += unz.us;
 
         if (res && status == 200 && got == want && (!z || (!unz.bad && unz.pend.empty()))) {
+            vfs_mark_up(url);
             st.bytes += n;
             st.bytes_wire += wire_all;
             st.requests++;
@@ -948,7 +1024,8 @@ static bool vfs_pread_any(const std::string & base, const std::string & route_ba
         }
 
         const bool conn = !res && vfs_conn_error(res.error());
-        const bool more = conn && !was_down && vfs_now_us() - t_begin + backoff <= vfs_retry_us();
+        const bool more = conn && !was_down && vfs_now_us() - t_begin + backoff <= vfs_retry_us() &&
+                          (t_deadline_us == 0 || vfs_now_us() + backoff < t_deadline_us);
 
         if (!more) {
             if (conn) {
@@ -1245,11 +1322,21 @@ bool cache_vfs_post(const std::string & base, const std::string & route,
 
     const int64_t t0 = vfs_now_us();
 
-    auto res = vfs_client(url).Post(route, total, provider, "application/octet-stream");
+    const int64_t budget = vfs_budget_us();
+    if (budget < 0) {
+        err = url + route + ": the caller's deadline passed";
+        return false;
+    }
+    httplib::Result res;
+    {
+        vfs_bound b(vfs_client(url), budget);
+        res = vfs_client(url).Post(route, total, provider, "application/octet-stream");
+    }
 
     if (!res) {
         err = url + route + ": " + httplib::to_string(res.error());
-        if (res.error() == httplib::Error::Connection) {
+        if (res.error() == httplib::Error::Connection || res.error() == httplib::Error::ConnectionTimeout ||
+                res.error() == httplib::Error::Read) {
             vfs_mark_down(url);
         }
         cache_vfs_stats().failures++;

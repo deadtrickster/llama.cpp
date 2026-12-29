@@ -12224,6 +12224,14 @@ bool server_prompt_cache::refresh_peers(bool force) {
     // said before the scan: a listing that throws on one odd file must not make every later request pay to scan the same directories again
     peer_listed_us = now;
 
+    // [loop-io] the refresh runs on the decode loop: all of its peer requests together get one budget, and what it did
+    // not reach is read on a later refresh. A hung peer held the loop 78.6 s here (lu1 16:00, lu2 frozen)
+    static const int64_t budget_ms = [] {
+        const char * e = std::getenv("LLAMA_CACHE_PEER_REFRESH_BUDGET_MS");
+        return e != nullptr ? std::max<int64_t>(10, std::atoll(e)) : (int64_t) 500;
+    }();
+    cache_vfs_deadline deadline(budget_ms);
+
     struct candidate {
         std::string path;
         size_t      bytes = 0;
