@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-context.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1187,6 +1188,10 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     ctx_params.n_threads_batch = 4;
     if (!encode) {
         ctx_params.n_ubatch = 64;
+        // LLAMA_ARCHS_UBATCH=<n>: another ubatch size, to compare the logits of two partitions of one batch
+        if (const char * ub = getenv("LLAMA_ARCHS_UBATCH")) {
+            ctx_params.n_ubatch = (uint32_t) atoi(ub);
+        }
     }
     if (moe_cache_size > 0) {
         // the MoE cache is only used for small ubatches
@@ -1199,6 +1204,17 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (!lctx) {
         throw std::runtime_error("failed to create llama context");
     }
+    // LLAMA_ARCHS_LAYER_INP=<il,...>: these layer inputs go to the device buffer (LLAMA_ARCHS_LAYER_INP_HOST=1: to
+    // host memory), and get_logits appends them
+    if (const char * li = getenv("LLAMA_ARCHS_LAYER_INP"); li != nullptr && !encode) {
+        for (const std::string & s : string_split<std::string>(li, ',')) {
+            const uint32_t il = (uint32_t) std::stoul(s);
+            if (il < llama_model_n_layer(model.get())) {
+                llama_set_embeddings_layer_inp(lctx.get(), il, true);
+            }
+        }
+        llama_set_embeddings_layer_inp_dev(lctx.get(), getenv("LLAMA_ARCHS_LAYER_INP_HOST") == nullptr);
+    }
     return std::make_pair(std::move(model), std::move(lctx));
 }
 
@@ -1209,8 +1225,10 @@ static std::vector<float> get_logits(
     const uint32_t n_tokens = tokens.size();
     common_batch batch(lctx);
     GGML_ASSERT(n_tokens <= n_ctx);
+    // LLAMA_ARCHS_OUT_LAST=1: logits of the last token only, as a prompt prefill asks for them
+    static const bool out_last = getenv("LLAMA_ARCHS_OUT_LAST") != nullptr && atoi(getenv("LLAMA_ARCHS_OUT_LAST")) != 0;
     for (uint32_t pos = 0; pos < n_tokens; pos++) {
-        batch.add(tokens[pos], pos, 0, true);
+        batch.add(tokens[pos], pos, 0, !out_last || encode || pos + 1 == n_tokens);
     }
     if (encode) {
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get())) {
@@ -1223,10 +1241,25 @@ static std::vector<float> get_logits(
 
     std::vector<float> ret;
     ret.reserve(n_tokens*n_vocab);
-    for (uint32_t i = 0; i < n_tokens; i++) {
+    for (uint32_t i = out_last && !encode ? n_tokens - 1 : 0; i < n_tokens; i++) {
         const float * logits_ith = llama_get_logits_ith(lctx, i);
         for (uint32_t j = 0; j < n_vocab; j++) {
             ret.push_back(logits_ith[j]);
+        }
+    }
+    // the batch's rows of the layer inputs, see LLAMA_ARCHS_LAYER_INP
+    if (const ggml_tensor * t = lctx->get_layer_inp_dev(); t != nullptr && !encode) {
+        const size_t n = ret.size();
+        ret.resize(n + (size_t) t->ne[0]*n_tokens);
+        ggml_backend_tensor_get(t, ret.data() + n, 0, (size_t) n_tokens*t->nb[1]);
+    } else if (const char * li = getenv("LLAMA_ARCHS_LAYER_INP"); li != nullptr && !encode) {
+        const size_t n_embd = llama_model_n_embd(model);
+        for (const std::string & s : string_split<std::string>(li, ',')) {
+            const uint32_t il = (uint32_t) std::stoul(s);
+            const float * h = il < llama_model_n_layer(model) ? llama_get_embeddings_layer_inp(lctx, il) : nullptr;
+            if (h != nullptr) {
+                ret.insert(ret.end(), h, h + n_embd*n_tokens);
+            }
         }
     }
     return ret;
@@ -1717,6 +1750,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             dev_configs.back().hybrid_overrides = hybrid_ovr;
             max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
         }
+        // LLAMA_ARCHS_LAYER_SPLIT=1: the layers over three plain devices, the output on the last (a dock chain)
+        if (target_backend == nullptr && devices_meta.size() >= 3 && getenv("LLAMA_ARCHS_LAYER_SPLIT") != nullptr) {
+            const std::vector<ggml_backend_dev_t> devs3(devices_meta.begin(), devices_meta.begin() + 3);
+            dev_configs.emplace_back(devs3, "Layer x3", LLAMA_SPLIT_MODE_LAYER);
+            max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+        }
         // two groups, the layout of two pairs of cards
         if (target_backend == nullptr && devices_meta.size() >= 4) {
             const std::vector<ggml_backend_dev_t> devs4(devices_meta.begin(), devices_meta.begin() + 4);
@@ -1844,6 +1883,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         test_executed = true;
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, hybrid);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
+                        // LLAMA_ARCHS_DUMP=<prefix>: the device logits to <prefix>-<arch>-<config>-<device>.bin, to compare runs bytewise
+                        if (const char * dump = getenv("LLAMA_ARCHS_DUMP")) {
+                            std::string path = std::string(dump) + "-" + llm_arch_name(arch) + "-" + config_name + "-" + dc.label + ".bin";
+                            for (char & c : path) {
+                                c = (c == ' ' || c == ':' || c == '(' || c == ')') ? '_' : c;
+                            }
+                            if (FILE * f = fopen(path.c_str(), "wb")) {
+                                fwrite(logits_dev.data(), sizeof(float), logits_dev.size(), f);
+                                fclose(f);
+                            }
+                        }
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";

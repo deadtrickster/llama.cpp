@@ -197,6 +197,8 @@ llama_build_and_test(test-longterm-pin.cpp LABEL behavior)
 llama_build_and_test(test-cuda-graph-cache.cpp LABEL behavior)
 # [indexer-rows] needs a CUDA device, so it is built and not registered: run it by hand in a GPU window
 llama_build(test-cuda-indexer-rows.cpp)
+# [pf-group] the first rows of a prefill matmul on R*G rows against R rows alone; run on the GPU by hand
+llama_build(test-row-invariance.cpp)
 llama_build_and_test(test-cuda-graph-spares.cpp LABEL behavior)
 # compiles llama-pread.cpp in: the prefetch is internal to libllama
 if (NOT WIN32)

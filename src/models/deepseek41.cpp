@@ -1482,6 +1482,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inpL = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(inpL, "hc_init", -1);
 
+    // padded layer inputs, expanded at the end of the graph, see the DSpark target features below
+    std::vector<ggml_tensor *> layer_inp_pads;
+
     // single-pass mHC: the pre-mix used to collapse the stream lags one sublayer
     ggml_tensor * pre_prev = nullptr;
 
@@ -1614,15 +1617,33 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         // DSpark target features: mean over the hc copies of the layer input
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             ggml_tensor * li = build_hc_mean(inpL);
-            if (il > prune_layer_id && n_slice_rows < n_slice_tokens) {
+            const bool pad = il > prune_layer_id && n_slice_rows < n_slice_tokens;
+            if (pad) {
+                // the mean of the kept rows here, on this layer's device; the zero rows at the end of the graph, on
+                // the device of the buffer that stores them, so only the kept rows cross devices
+                ggml_build_forward_expand(gf, li);
                 const int64_t offset = n_slice_tokens - n_slice_rows;
                 li = ggml_reshape_3d(ctx0, li, n_embd, n_slice_rows, n_stream);
                 li = ggml_pad_ext(ctx0, li, 0, 0, offset, 0, 0, 0, 0, 0);
+                if (cparams.embeddings_layer_inp_dev && layer_inp_dev != nullptr && layer_inp_dev->buffer != nullptr) {
+                    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer_inp_dev->buffer));
+                    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                        if (ggml_backend_get_device(backend) == dev && ggml_backend_supports_op(backend, li)) {
+                            ggml_backend_sched_set_tensor_backend(sched, li, backend);
+                            break;
+                        }
+                    }
+                }
                 li = ggml_reshape_2d(ctx0, li, n_embd, n_tokens);
             }
             res->t_layer_inp[il] = li;
             cb(res->t_layer_inp[il], "layer_inp", il);
-            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+            if (pad) {
+                layer_inp_pads.push_back(li);
+            } else {
+                ggml_build_forward_expand(gf, li);
+            }
         }
 
         ggml_tensor * residual = inpL;
@@ -1710,5 +1731,10 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cur = build_lora_mm(model.output, cur);
         cb(cur, "result_output", -1);
         res->t_logits = cur;
+    }
+
+    // after the last layer: a pad pinned mid-graph pulls the next ops of its layer onto the output device
+    for (ggml_tensor * li : layer_inp_pads) {
+        ggml_build_forward_expand(gf, li);
     }
 }
