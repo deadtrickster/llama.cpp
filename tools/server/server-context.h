@@ -189,6 +189,10 @@ private:
     bool delta_check(const server_http_req & req, const json & body, bool touch, std::shared_ptr<server_delta_record> & prev,
                      std::string & reason, std::string & message, json & extra, delta_lora_info * lora = nullptr) const;
     std::string delta_backend; // [delta] this backend's identity in its response ids: host and port
+    // [delta-stub] the id's record with its tokens, written at the turn's end beside the disk tier, and read back
+    // from this box's or a peer's directory when no tier holds the id
+    void delta_stub_write(const std::shared_ptr<server_delta_record> & rec) const;
+    std::shared_ptr<server_delta_record> delta_from_stub(const std::string & id) const;
 
   public:
     // [delta] the delta refusals a body earns before it waits at the admission gate, see server_http_context::post_ingest
