@@ -354,3 +354,45 @@ def test_a_retry_after_an_answer_cut_by_a_graceful_stop_hits_elsewhere(tmp_path)
         stopper.join(timeout=120)
     finally:
         pool.stop()
+
+
+def test_a_record_written_mid_turn_from_a_restored_seat_carries_the_id(tmp_path):
+    """turn 1 is restored from disk after a restart, turn 2 continues it and writes records while it prefills, and
+    the server dies before turn 2 ends. The client retries turn 2 on turn 1's id: the records turn 2 left must carry
+    that id (the seat's record came from disk and is resolved before it is written again), or the one they superseded
+    must still be there"""
+    srv = make_server(tmp_path, disk=True, extra_env={"LLAMA_SERVER_TEST_STEP_DELAY_US": "20000"})
+    srv.cache_wt_tokens = 32
+    srv.cache_group_tokens = 32
+    srv.start()
+    try:
+        history = [SYSTEM, {"role": "user", "content": "Tell me a story about a restart."}]
+        b1, h1 = plain_body(history)
+        r1 = post_body(srv, b1)
+        id1 = state_of(r1)["response_id"]
+        reply1 = {"role": "assistant", "content": r1.json()["choices"][0]["message"]["content"]}
+        srv.stop()          # graceful: turn 1 is on disk
+        srv.start()
+
+        tail = [reply1, {"role": "user", "content": "A long note. " + "The quick brown fox jumps over the lazy dog. " * 40}]
+        b2, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1, max_tokens=300, ignore_eos=True,
+                           stream=True)
+        events, done = [], threading.Event()
+        t = threading.Thread(target=stream_chat, args=(srv, b2, events, done))
+        t.start()
+        deadline = time.time() + 60
+        while time.time() < deadline and len(events) < 5:
+            time.sleep(0.02)
+        assert len(events) >= 5, "precondition: turn 2 never started streaming"
+        time.sleep(0.5)     # its write-through records land
+        srv.process.kill()
+        srv.process.wait()
+        done.wait(timeout=30)
+        srv.stop()
+
+        srv.start()
+        b2r, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1)
+        st = state_of(post_body(srv, b2r))
+        assert st["reused"] > 0, st
+    finally:
+        srv.stop()

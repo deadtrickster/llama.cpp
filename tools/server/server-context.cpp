@@ -12287,9 +12287,14 @@ private:
         if (!prompt_cache) {
             return answer("none", 0);
         }
-        // our own record, or one forwarded to the conversation's owner and taken there: the asker lists it
+        // our own record, or one forwarded to the conversation's owner and taken there: the asker lists it. A record
+        // that continued the id carries it as its parent, and resolves it as well
         for (const auto & st : prompt_cache->states) {
-            if (!st.dropped && !st.broken && st.spilled() && !st.writing && delta_link_is(st.prompt.delta, id)) {
+            if (st.dropped || st.broken || !st.spilled() || st.writing || !st.prompt.delta) {
+                continue;
+            }
+            const auto par = st.prompt.delta->parent();
+            if (delta_link_is(st.prompt.delta, id) || (par && par->id == id)) {
                 return answer("disk", st.prompt.tokens.size());
             }
         }

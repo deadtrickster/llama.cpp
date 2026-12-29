@@ -1199,13 +1199,15 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
     // that does not know it stops before it and seeks past the header. Media is named by the chunk ids the record's
     // own tokens carry; a record whose media sits past this record's tokens is not written here
     if (state.prompt.delta) {
-        const server_delta_record_ptr rec = state.prompt.delta->get();
+        // a record read back from disk names its tokens by count and hash: it is resolved against this state's own
+        // tokens first, or a seat restored from it writes records that carry no id at all
+        const server_delta_record_ptr rec = server_delta_resolve(state.prompt.delta->get(), state.prompt.tokens);
         const std::string blob = rec ? server_delta_serialize(*rec, state.prompt.tokens) : std::string();
         if (!blob.empty()) {
             w.put(L2_DELTA_MAGIC);
             w.put_bytes(blob.data(), blob.size());
             // a branch that continues the same id, or a resend of it, finds it here once this record supersedes its own
-            const server_delta_record_ptr par = state.prompt.delta->parent();
+            const server_delta_record_ptr par = server_delta_resolve(state.prompt.delta->parent(), state.prompt.tokens);
             const std::string pblob = par ? server_delta_serialize(*par, state.prompt.tokens) : std::string();
             if (!pblob.empty()) {
                 w.put(L2_DELTA_PARENT);
@@ -7615,6 +7617,18 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
                 it->prompt.tokens.size() >= state.prompt.tokens.size()) {
             ++it;
             continue;
+        }
+        // [delta] a record whose delta id the successor does not carry stays when the successor names no id it
+        // continued: a build without that field, or a state that held none. Dropping it makes the id unknown everywhere
+        if (it->prompt.delta && it->prompt.delta->get()) {
+            const std::string & old_id = it->prompt.delta->get()->id;
+            const auto succ = state.prompt.delta ? state.prompt.delta->get() : nullptr;
+            const auto spar = state.prompt.delta ? state.prompt.delta->parent() : nullptr;
+            const bool carried = (succ && succ->id == old_id) || (spar && spar->id == old_id);
+            if (!carried && !spar) {
+                ++it;
+                continue;
+            }
         }
         const size_t n_old = it->prompt.tokens.size();
         const int len = n_old == 0 ? 0 : it->prompt.tokens.get_common_prefix(state.prompt.tokens);
