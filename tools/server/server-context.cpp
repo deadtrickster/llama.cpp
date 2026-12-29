@@ -3194,6 +3194,7 @@ private:
     server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
     int64_t       eta_built_ms = 0;
     bool          eta_dirty    = true;   // a seat, the line or a rate changed since the last publish
+    int64_t       eta_saved_ms = 0;      // the measured rates last written to --slot-save-path, 0 not yet loaded
 
     // reserved once, so a decision allocates nothing
     std::vector<backfill_holder> pp_holders;
@@ -15873,8 +15874,80 @@ private:
     // [eta] the schedule as the loop holds it, priced and published for the HTTP threads: the running seats with
     // their predicted ends, the paused generations, the line in arrival order, then the admission gate. After a pass
     // that changed a seat, the line or a rate, else every 100 ms, from fixed arrays: nothing allocated
+    // [eta] the measured rates survive a restart: written to --slot-save-path every 5 min, read back at the first
+    // publish, so a box that just came back empty is priced at once instead of answering "not known" while it is
+    // the emptiest box in the pool. Fresh measurements replace them by the EWMA as requests come
+    std::string eta_rates_path() const {
+        return params_base.slot_save_path.empty() ? std::string() : params_base.slot_save_path + "/eta-rates.txt";
+    }
+
+    void eta_rates_io(int64_t now) {
+        static const int64_t every_ms = [] {
+            const char * v = std::getenv("LLAMA_SERVER_ETA_SAVE_MS");   // tests
+            return v != nullptr ? std::max<int64_t>(50, std::atoll(v)) : (int64_t) 300000;
+        }();
+        const bool first = eta_saved_ms == 0;
+        if (!first && now - eta_saved_ms < every_ms) {
+            return;
+        }
+        eta_saved_ms = now;
+        const std::string path = eta_rates_path();
+        if (path.empty()) {
+            return;
+        }
+        backfill_rate * rs[] = { &eta_prefill_tps, &eta_fill_s, &eta_turn_s, &eta_typ_tokens, &eta_fixed_s, &bf_turn_tokens };
+        double src[2] = { 0.0, 0.0 };
+        if (first) {
+            FILE * f = fopen(path.c_str(), "r");
+            if (f == nullptr) {
+                return;
+            }
+            double v[8] = {};
+            const int n = fscanf(f, "%lf %lf %lf %lf %lf %lf %lf %lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+            fclose(f);
+            if (n != 8) {
+                return;
+            }
+            for (int i = 0; i < 6; ++i) {
+                if (!rs[i]->set) {
+                    rs[i]->add(v[i]);
+                }
+            }
+            if (prompt_cache) {
+                for (int i = 0; i < 2; ++i) {
+                    if (prompt_cache->restore_cps_src[i] <= 0.0 && v[6 + i] > 0.0) {
+                        prompt_cache->restore_cps_src[i] = v[6 + i];
+                    }
+                }
+            }
+            SRV_INF("[eta] rates read from %s: prefill %.0f t/s, turn %.1f s, fixed %.2f s, restore %.0f/%.0f t/s\n",
+                    path.c_str(), v[0], v[2], v[4], v[6], v[7]);
+            eta_dirty = true;
+            return;
+        }
+        if (!eta_prefill_tps.set) {
+            return;
+        }
+        if (prompt_cache) {
+            src[0] = prompt_cache->restore_cps_src[0];
+            src[1] = prompt_cache->restore_cps_src[1];
+        }
+        const std::string tmp = path + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "w");
+        if (f == nullptr) {
+            return;
+        }
+        for (const auto * r : rs) {
+            fprintf(f, "%.6f ", r->set ? r->value : 0.0);
+        }
+        fprintf(f, "%.6f %.6f\n", src[0], src[1]);
+        fclose(f);
+        std::rename(tmp.c_str(), path.c_str());
+    }
+
     void eta_publish() {
         const int64_t now = ggml_time_ms();
+        eta_rates_io(now);
         if (!eta_dirty && now - eta_built_ms < 100) {
             return;
         }

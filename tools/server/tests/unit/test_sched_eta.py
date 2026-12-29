@@ -1,4 +1,5 @@
 import http.client
+import os
 import json
 import re
 import socket
@@ -224,3 +225,19 @@ def test_a_conversation_held_here_is_priced_from_memory():
     other = eta(n=400, d=0, key="conv-eta-2")
     assert other["src"] == "none" and other["d"] == 0, other
     assert other["prefill_ms"] >= held["prefill_ms"], (held, other)
+
+
+def test_measured_rates_survive_a_restart():
+    global server
+    server.slot_save_path = take_tmpdir("llama-eta-rates-")
+    server.env = {**server.env, "LLAMA_SERVER_ETA_SAVE_MS": "200"}
+    server.start()
+    assert eta(n=1000)["known"] is False, "nothing measured yet"
+    warm()
+    time.sleep(0.6)
+    warm(1)   # a pass after the interval writes the file
+    assert os.path.exists(os.path.join(server.slot_save_path, "eta-rates.txt"))
+    server.stop()
+    server.start()
+    body = eta(n=1000)
+    assert body["known"] is True and body["prefill_tps"] > 0, body
