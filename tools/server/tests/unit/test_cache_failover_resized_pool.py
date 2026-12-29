@@ -4,7 +4,7 @@ import time
 
 import pytest
 from utils import *
-from test_cache_serve_sidecar import FOX, MORE, Sidecar, complete, make_server, records
+from test_cache_serve_sidecar import FOX, MORE, Sidecar, complete, key_of, make_server, records
 
 # [failover] box A serves a conversation and is restarted; its last turn is written by the stop's flush and its
 # sidecar serves the directory while A is down. Box B, started before the stop with A's sidecar as its peer, gets
@@ -90,3 +90,33 @@ def test_a_turn_flushed_at_stop_is_restored_at_depth_by_the_peer(tmp_path, start
          f"{shallow} tokens, last turn {depth}, pool {SEAT} on A and {pool_b} on B. A flushed "
          f"{[os.path.basename(p) for p in flushed]}")
     assert got["content"] == cold["content"], "the restore from the peer answered something else"
+
+
+def test_a_peer_whose_records_are_on_another_key_is_named_in_the_log(tmp_path, started):
+    """A key that still differs (here the path key against the content key) is a geometry this box cannot read,
+    and the log says so instead of refreshing to "0 new records indexed" in silence."""
+    da = str(tmp_path / "a")
+    a = unified(da, str(tmp_path / "a.log"), SEAT)
+    a.start()
+    complete(a, FOX * 6)
+    a.stop()
+    assert records(da), f"precondition: no record in {da}"
+    theirs = key_of(da)
+
+    side = Sidecar([da], str(tmp_path / "sidecar.log")).start()
+    started.append(side)
+
+    b = make_server(str(tmp_path / "b"), str(tmp_path / "b.log"), ["--cache-tier-peer-url", side.base])
+    b.n_ctx = SEAT
+    b.kv_unified = True
+    b.kv_unified_per_slot = SEAT
+    b.start()
+    started.append(b)
+    complete(b, FOX * 6)
+    b.stop()
+
+    with open(str(tmp_path / "b.log"), errors="replace") as f:
+        text = f.read()
+    said = [l for l in text.splitlines() if "peer records under another model or geometry" in l]
+    assert said and theirs in said[0], f"B did not name the key of the records it skipped ({theirs}): {said}"
+    assert len(said) == 1, f"said on every refresh, not once: {said}"
