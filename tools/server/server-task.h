@@ -322,6 +322,7 @@ struct server_task {
     float   eta_seat_ms   = 0.0f;    // a seat alone
     float   eta_restore_ms = 0.0f;
     float   eta_prefill_ms = 0.0f;
+    float   eta_fixed_ms  = 0.0f;
     int32_t eta_ahead     = 0;
     int32_t eta_cached    = 0;       // tokens it restores
     int32_t eta_lookup_us = 0;       // what finding them cost the loop
