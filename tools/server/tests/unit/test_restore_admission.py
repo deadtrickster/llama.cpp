@@ -249,7 +249,9 @@ def test_a_restore_wait_past_its_bound_keeps_the_state_and_pauses_for_its_cells(
     sp.slot_save_path = cache_dir
     sp.extra_args = (sp.extra_args or []) + ["--sched-priced-pause"]
     sp.env.update({"LLAMA_SERVER_PRICED_PAUSE_MIN_GEN": "1", "LLAMA_SERVER_PRICED_PAUSE_MIN_SEATED_MS": "0",
-                   "LLAMA_SERVER_RESTORE_OVERDUE_RECHECK_MS": "50"})
+                   "LLAMA_SERVER_RESTORE_OVERDUE_RECHECK_MS": "50",
+                   # B's turn lasts seconds, as a real generation does: the cells come through the pause, not B's end
+                   "LLAMA_SERVER_TEST_STEP_DELAY_US": "40000"})
     sp.start()
     try:
         out: dict = {}
