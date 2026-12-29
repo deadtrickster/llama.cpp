@@ -44,11 +44,15 @@ def _greedy(sp: ServerProcess) -> list:
 
 
 def _mem_available_mib() -> int:
+    """MemAvailable less CmaFree, as the plan reads it"""
+    fields = {}
     with open("/proc/meminfo") as f:
         for line in f:
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) // 1024
-    pytest.skip("no MemAvailable")
+            k, v = line.split(":", 1)
+            fields[k] = int(v.split()[0])
+    if "MemAvailable" not in fields:
+        pytest.skip("no MemAvailable")
+    return max(0, fields["MemAvailable"] - fields.get("CmaFree", 0)) // 1024
 
 
 def test_plan_ceiling_and_greedy_unchanged(tmp_path):
