@@ -180,8 +180,14 @@ private:
     // [delta] chat completions with delta turns enabled, docs/delta-turns.md
     std::unique_ptr<server_res_generator> handle_chat_delta(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_delta_state(const server_http_req & req);
+    // [lora-id] the adapter config of the state carrying a record, and of the request asking for it
+    struct delta_lora_info {
+        std::map<int, float> req_scales;   // the asking body's "lora", empty = the server's default
+        server_lora_id       rec;
+        server_lora_id       req;
+    };
     bool delta_check(const server_http_req & req, const json & body, bool touch, std::shared_ptr<server_delta_record> & prev,
-                     std::string & reason, std::string & message, json & extra) const;
+                     std::string & reason, std::string & message, json & extra, delta_lora_info * lora = nullptr) const;
     std::string delta_backend; // [delta] this backend's identity in its response ids: host and port
 
   public:
@@ -189,13 +195,15 @@ private:
     server_http_res_ptr precheck_chat(const server_http_req & req) const;
 
   private:
-    json delta_probe(const server_http_req & req, server_tokens tokens);
+    // lora: probe under this adapter config, nullptr = the server's default
+    json delta_probe(const server_http_req & req, server_tokens tokens, const server_lora_id * lora = nullptr);
     // the record of a response id, from whichever tier holds its state (seat, RAM, disk, peer); nullptr when none does
     std::shared_ptr<server_delta_record> delta_lookup(const server_http_req & req, const std::string & id,
-                                                      bool refresh = false, double * pp_tps = nullptr) const;
+                                                      bool refresh = false, double * pp_tps = nullptr,
+                                                      delta_lora_info * lora = nullptr) const;
     // [delta-peer] an id no tier here holds: the peers are asked to write it, and its record is waited for
     std::shared_ptr<server_delta_record> delta_from_peers(const server_http_req & req, const std::string & id,
-                                                          json & extra) const;
+                                                          json & extra, delta_lora_info * lora = nullptr) const;
     std::unique_ptr<server_res_generator> handle_session_release(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);

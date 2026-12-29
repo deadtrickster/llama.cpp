@@ -160,6 +160,32 @@ bool are_lora_equal(
 // get the ids of all enabled loras
 std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras);
 
+// [lora-id] the adapter config a state was computed under: every adapter with a nonzero scale, by the content of its
+// file and its scale, sorted. Empty = base. A pointer dies with the process and a scale-0 adapter is base, so neither
+// is part of it. It goes into cache entries, record headers and the disk tier's model key
+struct server_lora_id {
+    std::string key;
+
+    bool base() const { return key.empty(); }
+    bool operator==(const server_lora_id & o) const { return key == o.key; }
+    bool operator!=(const server_lora_id & o) const { return key != o.key; }
+
+    // for logs: "base" or the key
+    const char * c_str() const { return key.empty() ? "base" : key.c_str(); }
+};
+
+// the content id of an adapter's file (XXH3-128 of its bytes), computed once per adapter and kept
+std::string lora_content_id(const common_adapter_lora_info & la);
+
+server_lora_id lora_identity(const std::vector<common_adapter_lora_info> & loras);
+
+// every adapter in the id is an aLoRA (base => false)
+bool lora_all_alora(const server_lora_id & id);
+
+bool are_lora_equal(const server_lora_id & l1, const server_lora_id & l2);
+
+bool lora_should_clear_cache(const server_lora_id & current, const server_lora_id & next);
+
 //
 // server_tokens
 //

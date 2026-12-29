@@ -8,6 +8,7 @@
 #include "chat.h"
 #include "base64.hpp"
 #include "hash/hash.h"
+#include "hash/xxhash/xxhash.h"
 
 #include "server-common.h"
 
@@ -343,19 +344,124 @@ std::map<int, float> parse_lora_request(const json & data) {
     return lora;
 }
 
+// a scale-0 adapter is not applied (llama_context drops it), so two lists differing only in those are the same config
 bool are_lora_equal(
         const std::vector<common_adapter_lora_info> & l1,
         const std::vector<common_adapter_lora_info> & l2) {
-    if (l1.size() != l2.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < l1.size(); ++i) {
+    size_t i = 0;
+    size_t j = 0;
+    while (true) {
+        while (i < l1.size() && l1[i].scale == 0.0f) {
+            i++;
+        }
+        while (j < l2.size() && l2[j].scale == 0.0f) {
+            j++;
+        }
+        if (i == l1.size() || j == l2.size()) {
+            return i == l1.size() && j == l2.size();
+        }
         // we don't check lora.path to reduce the time complexity
-        if (l1[i].scale != l2[i].scale || l1[i].ptr != l2[i].ptr) {
+        if (l1[i].scale != l2[j].scale || l1[i].ptr != l2[j].ptr) {
             return false;
         }
+        i++;
+        j++;
+    }
+}
+
+std::string lora_content_id(const common_adapter_lora_info & la) {
+    static std::mutex mtx;
+    static std::unordered_map<std::string, std::string> by_path;
+
+    std::lock_guard<std::mutex> lock(mtx);
+
+    const auto it = by_path.find(la.path);
+    if (it != by_path.end()) {
+        return it->second;
+    }
+
+    std::string id;
+    std::ifstream f(la.path, std::ios::binary);
+    if (f) {
+        XXH3_state_t * st = XXH3_createState();
+        XXH3_128bits_reset(st);
+        std::vector<char> buf(1 << 20);
+        while (f) {
+            f.read(buf.data(), (std::streamsize) buf.size());
+            const std::streamsize n = f.gcount();
+            if (n > 0) {
+                XXH3_128bits_update(st, buf.data(), (size_t) n);
+            }
+        }
+        const XXH128_hash_t h = XXH3_128bits_digest(st);
+        XXH3_freeState(st);
+        if (!f.bad()) {
+            char hex[33];
+            snprintf(hex, sizeof(hex), "%016llx%016llx", (unsigned long long) h.high64, (unsigned long long) h.low64);
+            id = hex;
+        }
+    }
+    if (id.empty()) {
+        // an adapter whose file cannot be read again is still one adapter: its path names it, and no other file can
+        // share that id with it
+        id = "path:" + la.path;
+        SRV_WRN("lora: cannot read '%s' to name its content, its states are keyed by the path\n", la.path.c_str());
+    }
+
+    by_path.emplace(la.path, id);
+    return id;
+}
+
+server_lora_id lora_identity(const std::vector<common_adapter_lora_info> & loras) {
+    std::vector<std::string> parts;
+    for (const auto & la : loras) {
+        if (la.scale == 0.0f) {
+            continue;
+        }
+        const bool alora = la.ptr != nullptr && llama_adapter_get_alora_n_invocation_tokens(la.ptr) > 0;
+        // %.9g gives a float back bit for bit
+        parts.push_back(lora_content_id(la) + string_format(":%.9g", la.scale) + (alora ? ":a" : ""));
+    }
+    std::sort(parts.begin(), parts.end());
+
+    server_lora_id id;
+    for (const auto & p : parts) {
+        if (!id.key.empty()) {
+            id.key += ',';
+        }
+        id.key += p;
+    }
+    return id;
+}
+
+bool lora_all_alora(const server_lora_id & id) {
+    if (id.base()) {
+        return false;
+    }
+    size_t start = 0;
+    while (start <= id.key.size()) {
+        size_t end = id.key.find(',', start);
+        if (end == std::string::npos) {
+            end = id.key.size();
+        }
+        if (end - start < 2 || id.key.compare(end - 2, 2, ":a") != 0) {
+            return false;
+        }
+        start = end + 1;
     }
     return true;
+}
+
+bool are_lora_equal(const server_lora_id & l1, const server_lora_id & l2) {
+    return l1 == l2;
+}
+
+bool lora_should_clear_cache(const server_lora_id & current, const server_lora_id & next) {
+    if (current == next) {
+        return false;
+    }
+
+    return !(current.base() || lora_all_alora(current)) || !lora_all_alora(next);
 }
 
 std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras) {

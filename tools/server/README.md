@@ -676,6 +676,8 @@ These words will not be included in the completion, so make sure to add them to 
 
 `lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.
 
+A request without a `lora` field runs the global scales of `/lora-adapters`: every adapter at its file scale (1.0 for `--lora`), or the base model with `--lora-init-without-apply`. Upstream documents the second but keeps the file scale under the flag, so its requests without the field run the adapters; this server sets the global scales to 0 under the flag. Cached state is keyed by the adapter config, each adapter by the content of its file and its scale, scale 0 being base: a request never reuses state made under another config, in RAM, on disk, from a peer or through `previous_response_id` (409 `lora_changed`). The disk tier, its peers and slot files hold the config a request without the field runs at startup, which is part of the cache model key; states of other configs stay in RAM.
+
 **Response format**
 
 - Note: In streaming mode (`stream`), only `content`, `tokens` and `stop` will be returned until end of completion. Responses are sent using the [Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) standard. Note: the browser's `EventSource` interface cannot be used due to its lack of `POST` request support.
@@ -1426,7 +1428,7 @@ Always `200`, idempotent, and an unknown id answers zeros:
 
 This endpoint returns the loaded LoRA adapters. You can add adapters using `--lora` when starting the server, for example: `--lora my_adapter_1.gguf --lora my_adapter_2.gguf ...`
 
-By default, all adapters will be loaded with scale set to 1. To initialize all adapters scale to 0, add `--lora-init-without-apply`
+By default, all adapters will be loaded with scale set to 1. To initialize all adapters scale to 0, add `--lora-init-without-apply`: a request without a `lora` field then runs the base model.
 
 Please note that this value will be overwritten by the `lora` field for each request.
 
