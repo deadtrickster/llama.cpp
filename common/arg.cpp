@@ -5669,6 +5669,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THREADS_HTTP"));
     add_opt(common_arg(
+        {"--malloc-arena-max"}, "N",
+        "[malloc-arena-max] glibc gives a thread that mallocs while every arena is busy an arena of its own, and an "
+        "arena keeps its high-water mark for the life of the process: the HTTP and worker threads of a server under "
+        "load hold one each. N bounds the count (mallopt M_ARENA_MAX, before any thread exists); -1 = 8 under "
+        "--mem-static, glibc's own (8 x the cores) otherwise, 0 = glibc's own",
+        [](common_params & params, int value) {
+            params.malloc_arena_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MALLOC_ARENA_MAX"));
+    add_opt(common_arg(
         {"--http-admit"}, "N",
         string_format("[admit] POSTs of 64 KiB or more are parsed, rendered and tokenized only once admitted against "
             "--http-admit-mib; the rest wait holding their raw body. A request leaves the count once its work is posted. "

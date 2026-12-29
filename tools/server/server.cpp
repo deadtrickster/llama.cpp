@@ -23,6 +23,9 @@
 #include <atomic>
 #include <clocale>
 #include <exception>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -1148,6 +1151,18 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+
+#if defined(__GLIBC__)
+    // [malloc-arena-max] before any thread of this process mallocs: glibc hands a thread that mallocs while every
+    // arena is busy an arena of its own, and an arena keeps its high-water mark for the life of the process
+    {
+        const int n = params.malloc_arena_max >= 0 ? params.malloc_arena_max : (params.mem_static ? 8 : 0);
+        if (n > 0) {
+            mallopt(M_ARENA_MAX, n);
+            SRV_INF("glibc arenas: at most %d (mallopt M_ARENA_MAX)\n", n);
+        }
+    }
+#endif
 
     // [near-superseded] the dry run: what the startup scan would reap from the directories given, read-only, before
     // a model is loaded and before anything of the tier is opened. No unlink, no rename, no pack store
