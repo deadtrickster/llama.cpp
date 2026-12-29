@@ -3837,6 +3837,18 @@ private:
         cache_vfs_server::ingest_fn ingest;
         if (params_base.cache_serve_ingest) {
             ingest = [this](const cache_vfs_server::body_reader & read, std::string & reply) {
+                // [test] LLAMA_SERVER_TEST_INGEST_REFUSE_MS=N: every forward is read, held N ms and refused as an
+                // owner that lacks groups the record names
+                static const int64_t refuse_ms = [] {
+                    const char * e = getenv("LLAMA_SERVER_TEST_INGEST_REFUSE_MS");
+                    return e != nullptr ? (int64_t) atoll(e) : (int64_t) -1;
+                }();
+                if (refuse_ms >= 0) {
+                    read([](const char *, size_t) { return true; });
+                    std::this_thread::sleep_for(std::chrono::milliseconds(refuse_ms));
+                    reply = "missing 2 group(s) the record names (test)";
+                    return 409;
+                }
                 return prompt_cache->ingest(read, reply);
             };
         }
@@ -25341,6 +25353,14 @@ json server_routes::ingest_chat(const server_http_req & req, std::vector<raw_buf
 
 // [delta] the depth each tier holds of a prompt: the cache probe, run on the loop like a request
 json server_routes::delta_probe(const server_http_req & req, server_tokens tokens, const server_lora_id * lora) {
+    // [test] LLAMA_SERVER_TEST_DELTA_PROBE_FAIL=N: the first N probes go unanswered
+    static std::atomic<int> probe_fail{ [] {
+        const char * e = getenv("LLAMA_SERVER_TEST_DELTA_PROBE_FAIL");
+        return e != nullptr ? atoi(e) : 0;
+    }() };
+    if (probe_fail.load() > 0 && probe_fail.fetch_sub(1) > 0) {
+        return json();
+    }
     auto res = create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id     = res->rd.get_new_id();
