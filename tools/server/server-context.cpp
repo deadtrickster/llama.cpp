@@ -8020,7 +8020,7 @@ private:
             // [priced-pause] what a turn generates, for requests that name no budget, and its wall-clock rate
             eta_dirty = true;
             if (slot.stats.n_gen > 0 && slot.task && !slot.task->is_child()) {
-                if (slot.stats.t_prompt_last > 0) {
+                if (slot.stats.t_prompt_last > 0 && slot.stats.n_gen >= 16) {
                     eta_turn_s.add((ggml_time_us() - slot.stats.t_prompt_last) / 1e6);
                 }
                 bf_turn_tokens.add((double) slot.stats.n_gen);
@@ -15751,10 +15751,12 @@ private:
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
-    // [eta] the rates the schedule is priced at: a request's own, else the loop's batch rates
+    // [eta] the rates the schedule is priced at, each measured on real requests: a prefill of 512 tokens or more, a
+    // turn of 16 tokens or more, a restore. Until then an estimate that needs it is not known, rather than priced off
+    // a health check's few tokens
     eta_rates eta_rates_now() const {
         eta_rates r;
-        r.prefill_tps = eta_prefill_tps.set ? eta_prefill_tps.value : bf_prompt_tps.set ? bf_prompt_tps.value : 0.0;
+        r.prefill_tps = eta_prefill_tps.set ? eta_prefill_tps.value : 0.0;
         if (prompt_cache) {
             const double local = prompt_cache->restore_cps_src[0] > 0.0 ? prompt_cache->restore_cps_src[0]
                                : prompt_cache->restore_cps_set ? prompt_cache->restore_cps : 0.0;
@@ -15762,8 +15764,7 @@ private:
             r.restore_tps[ETA_SRC_PEER] = prompt_cache->restore_cps_src[1];
         }
         r.turn_tokens = bf_turn_tokens.set ? bf_turn_tokens.value : 0.0;
-        const double gen = pp_seq_tps(nullptr);
-        r.turn_s     = eta_turn_s.set ? eta_turn_s.value : r.turn_tokens > 0.0 && gen > 0.0 ? r.turn_tokens / gen : 0.0;
+        r.turn_s     = eta_turn_s.set ? eta_turn_s.value : 0.0;
         r.fill_s     = eta_fill_s.set ? eta_fill_s.value : 0.0;
         r.typ_tokens = eta_typ_tokens.set ? eta_typ_tokens.value : 0.0;
         return r;
