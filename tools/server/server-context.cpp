@@ -3214,6 +3214,7 @@ private:
     int64_t  pp_recheck_ms = 0;   // a wait decision's bound: when the head asks again on its own
     uint64_t n_pp_verdict[5] = {};   // per pause_verdict
     uint64_t n_pp_resumed = 0, n_pp_kept = 0;
+    uint64_t n_pp_released_stuck = 0;   // [cells-source] reservations released: the victim could not come back, nothing ran
     // [eta] measured from what requests saw at their first token, and the schedule rebuilt in place every publish
     backfill_rate eta_prefill_tps;   // prompt tokens per second of one request's own prefill
     backfill_rate eta_fill_s;        // seat to first token
@@ -9112,6 +9113,31 @@ private:
         h.started_ms = 1;   // aged: spare cells only
         h.arrival    = pp.arrival;
         return true;
+    }
+
+    // [cells-source] a seat is running: the only thing that frees cells or ids on its own
+    bool pool_has_runner() const {
+        for (const auto & sl : slots) {
+            if (sl.is_processing()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // [cells-source] a paused victim holds the next reservation, and work behind it waits for it. When it cannot come
+    // back and nothing runs that could make room, the reservation waits on nothing: it is released, the work behind
+    // it runs (and frees what it frees), and the victim asks again as any suspended generation does
+    void pp_release_if_stuck(const server_sequence & s, bool runner, const char * why) {
+        if (runner || !pp.active || s.task == nullptr || s.task->id != pp.victim_task) {
+            return;
+        }
+        pp.active = false;
+        n_pp_released_stuck++;
+        SRV_WRN("[priced-pause] task %d cannot come back now (%s) and no seat is running: its reservation is released, "
+                "the work behind it runs and it asks again\n", s.task->id, why);
+        SRV_DBG("%s", "__TEST_TAG_PRICED_PAUSE_RELEASED_STUCK__\n");
+        queue_tasks.pop_all_deferred();
     }
 
     // [priced-pause] the victim does not resume into the cells it gave up before the head it gave them to is in
@@ -17600,8 +17626,11 @@ private:
                 }
 
                 // [anti-churn] a moved sequence resumes only after a release or more free cells since it moved:
-                // a timer is not a change, and a resume into the same pool is parked again in the same second
-                if (anti_churn_enabled() && !pool_changed_since(s.move_mark)) {
+                // a timer is not a change, and a resume into the same pool is parked again in the same second.
+                // [cells-source] with nothing running no change can come: waiting on one is waiting on nothing (lu3
+                // 17:34, a paused victim and the work behind it held 40 s+ with every seat idle)
+                const bool runner = pool_has_runner();
+                if (anti_churn_enabled() && !pool_changed_since(s.move_mark) && runner) {
                     continue;
                 }
 
@@ -17646,7 +17675,7 @@ private:
                 if (s.offloaded() && !force && s.t_next_resume_ms > ggml_time_ms()) {
                     // [pool-drop] a dropped sequence waits for cells to free, not for a clock. [priced-pause] So does a
                     // paused victim: it holds the next reservation, and a backoff would let it sleep through the release
-                    if (!(s.dropped || pp_reserved) || !pool_changed_since(s.move_mark)) {
+                    if (!(s.dropped || pp_reserved) || !runner || !pool_changed_since(s.move_mark)) {
                         continue;
                     }
                 }
@@ -17672,6 +17701,7 @@ private:
                         const size_t held = pool_cells_held();
                         if (need > pool_cells_free() + evictable ||
                                 (held > evictable ? held - evictable : 0) + need > (size_t) llama_n_ctx(ctx_tgt)) {
+                            pp_release_if_stuck(s, runner, "its cells cannot be had beside what is resident");
                             continue;
                         }
                     }
@@ -17679,6 +17709,19 @@ private:
                     // first) - never another yielded generation's, that would only move the problem along. Past the
                     // deadline, a running generation's (RULE 1).
                     llama_seq_id id = seq_id_acquire(/*allow_offload*/ false, "resuming a suspended generation", /*urgent*/ force);
+                    // test only: the victim's first resumes with no seat running find no id, as a save told "not
+                    // now" left them on lu3 (the write of the release that freed the id still in flight)
+                    {
+                        static int fail_left = [] {
+                            const char * e = std::getenv("LLAMA_SERVER_TEST_RESUME_ID_FAIL_IDLE");
+                            return e != nullptr ? std::atoi(e) : 0;
+                        }();
+                        if (fail_left > 0 && pp_reserved && !runner && id >= 0) {
+                            fail_left--;
+                            // an id is only taken when a sequence is bound to it: dropping it gives it back
+                            id = -1;
+                        }
+                    }
                     if (id < 0 && force) {
                         taken = pool_preempt_running(/*offload*/ true, s, "is past its suspension deadline and needs an id");
                         if (taken != nullptr) {
@@ -17694,6 +17737,7 @@ private:
                             if (pp_reserved) {
                                 s.move_mark = pool_mark_now(SIZE_MAX);
                             }
+                            pp_release_if_stuck(s, runner, "it could not get a sequence id");
                             s.t_next_resume_ms = ggml_time_ms() + std::min<int64_t>(
                                     200LL << std::min(s.n_resume_failures, 7), 30000);
                             if (aged && queue_tasks.n_deferred() > 0) {

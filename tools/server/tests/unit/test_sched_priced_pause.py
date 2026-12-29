@@ -420,3 +420,47 @@ def test_a_victim_that_cannot_move_is_not_chosen(tmp_path):
         assert run.out["a"]["timings"].get("predicted_n", 0) == A_REPLY
     finally:
         sp.stop()
+
+
+def test_a_paused_victim_never_waits_on_nothing(tmp_path):
+    # [cells-source] lu3 17:34: the head a victim was paused for finished, no seat was running, and the victim's
+    # first try to come back found no sequence id (a save told "not now"). It then waited for a pool change that
+    # nothing running could make, holding its reservation, and the work behind it waited on it: /health 503,
+    # "no decode", 40 s+. With no seat running the victim asks again on its own, and if it still cannot come back
+    # its reservation is released so the work behind it runs
+    log = os.path.join(str(tmp_path), "server.log")
+    # one generation in a pool that cannot hold it beside A's return: it is the victim, and once A's short turn
+    # ends nothing runs
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152,
+             env={"LLAMA_SERVER_TEST_RESUME_ID_FAIL_IDLE": "1", "LLAMA_SERVER_ANTI_CHURN": "1"})
+    sp.start()
+    try:
+        pg1 = _prompt_of(sp, SENT_G1, N_G)
+        pg2 = _prompt_of(sp, SENT_G2, N_G)
+        pa = _prompt_of(sp, SENT_A, N_A)
+        first = _gen(sp, pa, A_REPLY, cache=True)
+        follow = pa + first["content"] + " And what happened next? "
+        run = Run()
+
+        def go(tag, prompt, n, cache):
+            run.sent[tag] = time.time()
+            run.out[tag] = _gen(sp, prompt, n, cache)
+            run.done[tag] = time.time()
+
+        threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False))]
+        for t in threads:
+            t.start()
+        _wait_decoded(sp, 1, TRIGGER)
+        ta = threading.Thread(target=go, args=("a", follow, A_REPLY, True))
+        ta.start()
+        threads.append(ta)
+        for t in threads:
+            t.join(timeout=180)
+        text = _log(log)
+    finally:
+        sp.stop()
+    assert _paused(log), "precondition: nothing was paused:\n" + _lines(log, "[priced-pause]")
+    for tag in ("g1", "a"):
+        assert tag in run.out, f"{tag} never finished: the victim or the work behind it waited on nothing\n" + \
+            _lines(log, "[priced-pause]", "resum")
+    assert "__TEST_TAG_PRICED_PAUSE_RESUMED__" in text or "__TEST_TAG_PRICED_PAUSE_RELEASED_STUCK__" in text
