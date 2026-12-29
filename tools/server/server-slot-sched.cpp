@@ -9432,6 +9432,7 @@ void server_prompt_cache::install_report(l2_install_job & job) {
     SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
             (int) job.it->prompt.n_tokens(), job.n_fetched, job.n_fetched == 1 ? "" : "s",
             job.bytes / (1024.0 * 1024.0), job.it->data.main.size() / (1024.0 * 1024.0), src, t_ms);
+    note_restore_rate(job.it->prompt.n_tokens(), t_ms);
 
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
@@ -9987,6 +9988,7 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
     SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
             (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
             state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
+    note_restore_rate(state.prompt.n_tokens(), t_ms);
 
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than

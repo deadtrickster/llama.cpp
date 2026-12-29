@@ -83,11 +83,149 @@ static void test_overrun_feedback() {
     CHECK(c.share() < 0.05);
 }
 
+// the forecast over a caller's array sorts it in place and agrees with the vector form
+static void test_forecast_span() {
+    backfill_holder h[3] = { { 9.0, 300 }, { 2.0, 100 }, { 5.0, 200 } };
+    const auto f = backfill_forecast_span(50, 300, h, 3);
+    CHECK(f.reserve_s == 5.0 && f.spare == 50);
+    CHECK(h[0].finish_s == 2.0 && h[2].finish_s == 9.0);
+}
+
+// [priced-pause] the lu2 shape: two long generations hold the pool, a returning conversation is short of their cells
+static pause_ask lu2_ask() {
+    pause_ask a;
+    a.need        = 60000;
+    a.reserve_s   = 300.0;    // the generations end in five minutes
+    a.head_turn_s = 20.0;     // the head's own turn
+    a.write_cps   = 40000.0;
+    a.read_cps    = 20000.0;
+    a.n_unblocked = 1;
+    return a;
+}
+
+static pause_candidate gen(int id, size_t cells, size_t durable, int64_t n_gen, double seated_s, double finish_s) {
+    pause_candidate c;
+    c.id       = id;
+    c.cells    = cells;
+    c.durable  = durable;
+    c.n_gen    = n_gen;
+    c.seated_s = seated_s;
+    c.finish_s = finish_s;
+    return c;
+}
+
+static void test_pause_waits_its_bound_first() {
+    const pause_rules r;
+    pause_ask a = lu2_ask();
+    const pause_candidate c[1] = { gen(0, 190000, 180000, 4000, 600.0, 300.0) };
+
+    // the first look never pauses: the head has waited nothing
+    a.waited_s = 0.0;
+    auto d = pause_decide(a, c, 1, r);
+    CHECK(d.verdict == PAUSE_WAIT && d.victim == 0);
+    // cost = tail 10000/40000 + restore 190000/20000 + lost min(300, 20)
+    CHECK(near(d.cost_s, 0.25 + 9.5 + 20.0, 1e-9));
+    CHECK(near(d.bound_s, d.cost_s, 1e-9));
+    CHECK(near(d.benefit_s, 300.0 - 0.25, 1e-9));
+
+    // past the bound, the reservation still far: pause
+    a.waited_s = d.bound_s;
+    d = pause_decide(a, c, 1, r);
+    CHECK(d.verdict == PAUSE_TAKE && d.victim == 0);
+}
+
+static void test_pause_not_when_the_reservation_is_near() {
+    const pause_rules r;
+    pause_ask a = lu2_ask();
+    a.waited_s  = 1000.0;
+    a.reserve_s = 25.0;   // a generation about to finish: waiting is cheaper
+    const pause_candidate c[1] = { gen(0, 190000, 180000, 4000, 600.0, 25.0) };
+    const auto d = pause_decide(a, c, 1, r);
+    CHECK(d.verdict == PAUSE_NEAR);
+    CHECK(d.benefit_s <= d.cost_s);
+}
+
+static void test_pause_rules_prune() {
+    const pause_rules r;   // 256 tokens, 30 s
+    pause_ask a = lu2_ask();
+    a.waited_s = 1000.0;
+    pause_candidate c[4] = {
+        gen(0, 190000, 0, 100, 600.0, 300.0),    // inside its first tokens
+        gen(1, 190000, 0, 4000, 5.0, 300.0),     // restored 5 s ago
+        gen(2, 1000, 0, 4000, 600.0, 300.0),     // too small alone
+        gen(3, 190000, 0, 4000, 600.0, 300.0),
+    };
+    c[3].n_gen_floor = 5000;   // resumed, owed a turn
+    auto d = pause_decide(a, c, 4, r);
+    CHECK(d.verdict == PAUSE_NO_VICTIM && d.victim == -1);
+    CHECK(d.n_pruned[PAUSE_FIRST_TOKENS] == 1 && d.n_pruned[PAUSE_FRESH] == 1);
+    CHECK(d.n_pruned[PAUSE_TOO_SMALL] == 1 && d.n_pruned[PAUSE_TURN_FLOOR] == 1);
+
+    c[3].n_gen_floor = 0;
+    d = pause_decide(a, c, 4, r);
+    CHECK(d.verdict == PAUSE_TAKE && d.victim == 3);
+}
+
+static void test_pause_picks_the_cheapest() {
+    const pause_rules r;
+    pause_ask a = lu2_ask();
+    a.waited_s = 1000.0;
+    const pause_candidate c[3] = {
+        gen(0, 200000, 0, 4000, 600.0, 300.0),        // nothing durable: the whole tail to write
+        gen(1, 200000, 199000, 4000, 600.0, 300.0),   // write-through kept it durable
+        gen(2, 120000, 0, 4000, 600.0, 300.0),        // small, but all of it to write
+    };
+    auto d = pause_decide(a, c, 3, r);
+    CHECK(d.verdict == PAUSE_TAKE && d.victim == 2);   // 3 + 6 < 0.025 + 10
+    a.write_cps = 4000.0;                              // slow writes: durable state wins
+    d = pause_decide(a, c, 3, r);
+    CHECK(d.verdict == PAUSE_TAKE && d.victim == 1);
+}
+
+static void test_pause_cold_and_unknown() {
+    const pause_rules r;
+    pause_ask a = lu2_ask();
+    a.waited_s = 1000.0;
+    const pause_candidate c[1] = { gen(0, 190000, 0, 4000, 600.0, BACKFILL_NEVER) };
+
+    pause_ask b = a;
+    b.read_cps = 0.0;
+    CHECK(pause_decide(b, c, 1, r).verdict == PAUSE_COLD);
+
+    // no budget known: the reservation is unknown, the victim's wait is the head's turn, and the pause is taken
+    b = a;
+    b.reserve_s = BACKFILL_NEVER;
+    auto d = pause_decide(b, c, 1, r);
+    CHECK(d.verdict == PAUSE_TAKE && near(d.lost_s, 20.0, 1e-9));
+
+    // nothing known about either side: not priced
+    b.head_turn_s = BACKFILL_NEVER;
+    CHECK(pause_decide(b, c, 1, r).verdict == PAUSE_COLD);
+}
+
+// more waiters unblocked lower the bound, and with it the wait before the pause
+static void test_pause_bound_per_waiter() {
+    const pause_rules r;
+    pause_ask a = lu2_ask();
+    const pause_candidate c[1] = { gen(0, 190000, 0, 4000, 600.0, 300.0) };
+    const double b1 = pause_decide(a, c, 1, r).bound_s;
+    a.n_unblocked = 3;
+    const double b3 = pause_decide(a, c, 1, r).bound_s;
+    CHECK(near(b3, b1 / 3.0, 1e-9));
+}
+
 int main() {
     test_rate_converges_on_a_change();
     test_forecast();
     test_decide();
     test_overrun_feedback();
+    test_forecast_span();
+    test_pause_waits_its_bound_first();
+    test_pause_not_when_the_reservation_is_near();
+    test_pause_rules_prune();
+    test_pause_picks_the_cheapest();
+    test_pause_cold_and_unknown();
+    test_pause_bound_per_waiter();
     printf("test-server-backfill: ok\n");
     return 0;
 }

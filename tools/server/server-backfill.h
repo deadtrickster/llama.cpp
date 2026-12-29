@@ -32,6 +32,8 @@ struct backfill_forecast {
 };
 
 backfill_forecast backfill_forecast_of(size_t free_now, size_t need, std::vector<backfill_holder> holders);
+// the same, sorting the caller's holders in place: nothing allocated
+backfill_forecast backfill_forecast_span(size_t free_now, size_t need, backfill_holder * holders, size_t n);
 
 // a later arrival, as predicted at its launch
 struct backfill_candidate {
@@ -64,3 +66,69 @@ struct backfill_class {
     void   overran();
     double share() const { return overrun.set ? overrun.value : 0.0; }
 };
+
+// [priced-pause] a head waiting for cells may pause one running generation for them, as a priced decision taken
+// after a bounded wait. Ski rental: the head waits until what it waited equals the bound B, the cheapest pause's
+// cost per waiter unblocked, and pauses then only if the reservation is still further away than B plus the
+// victim's tail write. Waiting is always the first move.
+
+struct pause_rules {
+    int64_t min_gen      = 256;    // never a generation inside its first N tokens
+    double  min_seated_s = 30.0;   // never one restored or resumed in the last T seconds
+};
+
+// a running generation that could be paused
+struct pause_candidate {
+    int     id          = -1;               // seat id, for the log
+    size_t  cells       = 0;                // what pausing it frees
+    size_t  durable     = 0;                // of those, already on disk: only the rest is written
+    int64_t n_gen       = 0;                // tokens its task generated so far
+    int64_t n_gen_floor = 0;                // a resumed generation's owed turn, 0 for none
+    double  seated_s    = 0.0;              // since it was seated, restored or resumed
+    double  finish_s    = BACKFILL_NEVER;   // predicted to its own end
+};
+
+struct pause_ask {
+    size_t need        = 0;                // cells the head is short
+    double reserve_s   = BACKFILL_NEVER;   // when running work frees `need` on its own
+    double waited_s    = 0.0;              // what the head has waited so far
+    double head_turn_s = BACKFILL_NEVER;   // the head's predicted turn: the longest the victim waits for it
+    double write_cps   = 0.0;              // cells per second a pause writes, <= 0 not measured
+    double read_cps    = 0.0;              // cells per second a resume reads back, <= 0 not measured
+    int    n_unblocked = 1;                // waiters the pause lets in, the head included
+};
+
+enum pause_verdict : uint8_t {
+    PAUSE_WAIT      = 0,   // the head has not waited its bound yet
+    PAUSE_NEAR      = 1,   // the reservation is closer than the bound: waiting costs less than pausing
+    PAUSE_NO_VICTIM = 2,   // no candidate survives the rules and frees enough on its own
+    PAUSE_COLD      = 3,   // a rate the price needs is not measured
+    PAUSE_TAKE      = 4,
+};
+
+enum pause_prune : uint8_t {
+    PAUSE_OK = 0,
+    PAUSE_FIRST_TOKENS,   // inside its first min_gen tokens
+    PAUSE_FRESH,          // seated, restored or resumed within min_seated_s
+    PAUSE_TURN_FLOOR,     // a resumed generation that has not run the turn its copy is owed
+    PAUSE_TOO_SMALL,      // frees less than the head needs
+    PAUSE_PRUNE_COUNT,
+};
+
+struct pause_decision {
+    pause_verdict verdict   = PAUSE_NO_VICTIM;
+    int           victim    = -1;               // index of the cheapest candidate, -1 when none survived
+    double        bound_s   = BACKFILL_NEVER;   // B: the cheapest pause's cost per waiter unblocked
+    double        cost_s    = BACKFILL_NEVER;   // tail + restore + lost
+    double        benefit_s = 0.0;              // waiters x (reservation - tail)
+    double        tail_s    = 0.0;              // writing what is not durable yet
+    double        restore_s = 0.0;              // reading it all back at its resume
+    double        lost_s    = 0.0;              // the victim's own wait: the head's turn or the reservation
+    int           n_pruned[PAUSE_PRUNE_COUNT] = {};
+};
+
+const char * pause_verdict_str(pause_verdict v);
+const char * pause_prune_str(pause_prune p);
+
+pause_prune    pause_prune_of(const pause_candidate & c, const pause_ask & a, const pause_rules & r);
+pause_decision pause_decide(const pause_ask & a, const pause_candidate * c, size_t n, const pause_rules & r);

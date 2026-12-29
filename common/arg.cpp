@@ -5622,6 +5622,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_EXPLAIN_LOG"));
     add_opt(common_arg(
+        {"--sched-priced-pause"},
+        "[priced-pause] under --pool-admit wait, a returning conversation that waits for pool cells may pause one running\n"
+        "generation once it has waited the priced bound B (the cheapest pause's tail write, restore and lost decode\n"
+        "time per waiter unblocked) and the cells' reservation is still further away than B. Waiting stays the first move\n"
+        "(default: disabled)",
+        [](common_params & params) {
+            params.sched_priced_pause = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_PRICED_PAUSE"));
+    add_opt(common_arg(
         {"--sched-stats"},
         "[sched] collect moving rates per shape (prefill tok/s by depth, decode ms by rows, restore GB/s, move, park "
         "and resume ms) with a trust measure, at GET /sched/stats and /metrics. Observation only",
