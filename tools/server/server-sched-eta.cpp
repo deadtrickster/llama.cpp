@@ -183,9 +183,34 @@ void eta_board::publish(const eta_snapshot & s) {
     snap_.valid = true;
 }
 
-eta_parts eta_board::probe(size_t n_tokens, size_t cached, eta_src src, int64_t now_ms, eta_meta * meta) const {
+uint64_t eta_key_hash(const char * s, size_t n) {
+    uint64_t h = 1469598103934665603ULL;   // FNV-1a
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint8_t) s[i];
+        h *= 1099511628211ULL;
+    }
+    return h == 0 ? 1 : h;
+}
+
+eta_parts eta_board::probe(size_t n_tokens, size_t cached, eta_src src, int64_t now_ms, eta_meta * meta,
+                           uint64_t key, size_t * cached_out, eta_src * src_out) const {
     std::lock_guard<std::mutex> lk(mtx_);
     eta_parts p;
+    if (key != 0) {
+        for (int i = 0; i < snap_.n_held; ++i) {
+            if (snap_.held[i].key == key) {
+                cached = std::min(n_tokens, (size_t) snap_.held[i].depth);
+                src    = (eta_src) snap_.held[i].src;
+                break;
+            }
+        }
+    }
+    if (cached_out != nullptr) {
+        *cached_out = cached;
+    }
+    if (src_out != nullptr) {
+        *src_out = src;
+    }
     if (!snap_.valid) {
         return p;
     }

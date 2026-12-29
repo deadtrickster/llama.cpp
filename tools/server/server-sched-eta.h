@@ -11,6 +11,7 @@
 
 constexpr int ETA_MAX_WAITERS = 64;    // listed one by one; more are placed as typical requests
 constexpr int ETA_MAX_JOBS    = 160;   // seats with work, and everything the line ahead starts
+constexpr int ETA_MAX_HELD    = 32;    // conversations held in memory, by session key
 
 enum eta_src : uint8_t {
     ETA_SRC_NONE = 0,   // nothing saved: the whole prompt is prefilled
@@ -98,9 +99,19 @@ struct eta_snapshot {
         int32_t pos;          // 1-based place in the line
     } listed[ETA_MAX_WAITERS];
 
+    // conversations whose state is still in this box's memory, by the hash of their session key
+    int n_held = 0;
+    struct held_t {
+        uint64_t key;
+        uint32_t depth;
+        uint8_t  src;     // ETA_SRC_VRAM or ETA_SRC_RAM
+    } held[ETA_MAX_HELD];
+
     // seconds to `task`'s first token from the snapshot, < 0 when it is not listed or not known
     double eta_of(int32_t task, int32_t * pos = nullptr) const;
 };
+
+uint64_t eta_key_hash(const char * s, size_t n);
 
 // what a probe answers beside its parts: the box as the snapshot saw it
 struct eta_meta {
@@ -119,8 +130,10 @@ struct eta_meta {
 class eta_board {
 public:
     void publish(const eta_snapshot & s);
-    // a new arrival placed behind the published line, its times counted from now_ms
-    eta_parts probe(size_t n_tokens, size_t cached, eta_src src, int64_t now_ms, eta_meta * meta) const;
+    // a new arrival placed behind the published line, its times counted from now_ms. A session key whose
+    // conversation this box still holds in memory overrides the caller's depth and source with what it holds
+    eta_parts probe(size_t n_tokens, size_t cached, eta_src src, int64_t now_ms, eta_meta * meta,
+                    uint64_t key = 0, size_t * cached_out = nullptr, eta_src * src_out = nullptr) const;
     // ms to `task`'s first token as of now_ms, -1 when not known
     int64_t eta_ms(int32_t task, int64_t now_ms) const;
 

@@ -3182,6 +3182,7 @@ private:
     eta_snapshot  eta_snap;
     server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
     int64_t       eta_built_ms = 0;
+    bool          eta_dirty    = true;   // a seat, the line or a rate changed since the last publish
 
     // reserved once, so a decision allocates nothing
     std::vector<backfill_holder> pp_holders;
@@ -7866,6 +7867,7 @@ private:
                 bf_class_of(slot.backfill_lane).finished_in_time();
             }
             // [priced-pause] what a turn generates, for requests that name no budget, and its wall-clock rate
+            eta_dirty = true;
             if (slot.stats.n_gen > 0 && slot.task && !slot.task->is_child()) {
                 if (slot.stats.t_prompt_last > 0) {
                     eta_turn_s.add((ggml_time_us() - slot.stats.t_prompt_last) / 1e6);
@@ -11708,6 +11710,7 @@ private:
             send_partial_response(slot, {}, false, true);
         }
         slot.t_seated_us = ggml_time_us();
+        eta_dirty = true;
 
         // [queue-pos] the wait ends here: the timings carry it, the histogram counts it, the stream says so
         slot.stats.t_gate_us = slot.task->t_gate_us;
@@ -13073,6 +13076,7 @@ private:
         if (prefetch) {
             anti_churn_touch_waiting();
         }
+        eta_dirty = true;
         queue_tasks.defer(std::move(task));
     }
 
@@ -15375,13 +15379,14 @@ private:
     }
 
     // [eta] the schedule as the loop holds it, priced and published for the HTTP threads: the running seats with
-    // their predicted ends, the paused generations, the line in arrival order, then the admission gate. At most every
-    // 100 ms, from fixed arrays: nothing allocated
+    // their predicted ends, the paused generations, the line in arrival order, then the admission gate. After a pass
+    // that changed a seat, the line or a rate, else every 100 ms, from fixed arrays: nothing allocated
     void eta_publish() {
         const int64_t now = ggml_time_ms();
-        if (now - eta_built_ms < 100) {
+        if (!eta_dirty && now - eta_built_ms < 100) {
             return;
         }
+        eta_dirty    = false;
         eta_built_ms = now;
         eta_snapshot & s = eta_snap;
         s.t_ms  = now;
@@ -15405,7 +15410,9 @@ private:
             pool       = pool_size();
             free_cells = pool_cells_free() + evictable;
         }
-        s.tail.reset(std::max<int>((int) seat_cap(), n_run), pool, free_cells);
+        // a unified pool grows its seats up to the cap; fixed slots are what they are
+        const int seats = params_base.kv_unified ? (int) seat_cap() : (int) slots.size();
+        s.tail.reset(std::max(seats, n_run), pool, free_cells);
         for (const auto & sl : slots) {
             if (sl.is_processing() && sl.task) {
                 s.tail.hold(pp_finish_s(sl), (size_t) sl.prompt.n_tokens());
@@ -15449,6 +15456,30 @@ private:
         s.n_running = n_run;
         s.n_waiting = n_paused + n_total;
         s.n_gate    = n_gate;
+
+        // conversations still in memory, deepest first kept when there are more than the table holds
+        s.n_held = 0;
+        for (const auto & sq : seqs) {
+            const auto & pr = seq_prompt(sq);
+            if (pr.tokens.empty()) {
+                continue;
+            }
+            for (const auto & id : pr.sessions) {
+                eta_snapshot::held_t h = { eta_key_hash(id.data(), id.size()), (uint32_t) pr.tokens.size(),
+                                           (uint8_t) (sq.offloaded() ? ETA_SRC_RAM : ETA_SRC_VRAM) };
+                if (s.n_held < ETA_MAX_HELD) {
+                    s.held[s.n_held++] = h;
+                } else {
+                    int lo = 0;
+                    for (int i = 1; i < s.n_held; ++i) {
+                        lo = s.held[i].depth < s.held[lo].depth ? i : lo;
+                    }
+                    if (s.held[lo].depth < h.depth) {
+                        s.held[lo] = h;
+                    }
+                }
+            }
+        }
         eta_board_get().publish(s);
     }
 
@@ -15500,6 +15531,7 @@ private:
 
     // [eta] the estimate a request is held to: made when the loop first sees it, behind the published line
     void eta_first_sight(server_task & task) {
+        eta_dirty = true;
         const int64_t t0 = ggml_time_us();
         size_t  cached = 0;
         eta_src src    = ETA_SRC_NONE;
@@ -15522,6 +15554,7 @@ private:
 
     // [eta] the estimate against the first token: one line per request, and the rates the next estimates use
     void eta_first_token(const server_slot & slot) {
+        eta_dirty = true;
         if (!slot.task || slot.task->is_child() || slot.task->eta_t_us == 0 || slot.task->t_arrive_us <= 0) {
             return;
         }

@@ -177,6 +177,19 @@ static void test_board() {
     CHECK(b.eta_ms(7, 1000) == 4000 && b.eta_ms(7, 2500) == 2500 && b.eta_ms(7, 9000) == 0);
     CHECK(b.eta_ms(8, 1000) == -1);
 
+    // a conversation this box holds in memory is priced from there, whatever the caller said
+    eta_snapshot h = s;
+    h.n_held  = 1;
+    h.held[0] = { eta_key_hash("conv-1", 6), 800, ETA_SRC_VRAM };
+    b.publish(h);
+    size_t  d_used = 0;
+    eta_src s_used = ETA_SRC_NONE;
+    p = b.probe(1000, 0, ETA_SRC_NONE, 1000, &m, eta_key_hash("conv-1", 6), &d_used, &s_used);
+    CHECK(d_used == 800 && s_used == ETA_SRC_VRAM && near(p.restore_s, 0.0) && near(p.total_s, 10.2));
+    p = b.probe(1000, 0, ETA_SRC_NONE, 1000, &m, eta_key_hash("conv-2", 6), &d_used, &s_used);
+    CHECK(d_used == 0 && s_used == ETA_SRC_NONE && near(p.total_s, 11.0));
+    b.publish(s);
+
     char buf[1024];
     const int len = eta_format_json(buf, sizeof(buf), b.probe(1000, 500, ETA_SRC_PEER, 1000, &m), m, 1000, 500, ETA_SRC_PEER);
     CHECK(len > 0 && (size_t) len < sizeof(buf) && buf[0] == '{' && buf[len - 1] == '}');

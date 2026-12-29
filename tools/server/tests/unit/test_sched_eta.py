@@ -41,6 +41,7 @@ class Stream:
                                 "ignore_eos": True, "stream": True, "cache_prompt": False})
         self.headers = {}
         self.lines: list[str] = []
+        self.times: list[float] = []
         self.got_headers = threading.Event()
         self.got_data = threading.Event()
         self.done = threading.Event()
@@ -66,6 +67,7 @@ class Stream:
                 line = raw.decode(errors="replace").rstrip("\r\n")
                 if line:
                     self.lines.append(line)
+                    self.times.append(time.time())
                     if line.startswith("data:"):
                         self.got_data.set()
         except (OSError, http.client.HTTPException, ValueError, AttributeError):
@@ -84,11 +86,15 @@ class Stream:
         self.conn.close()
 
     def etas(self) -> list[int]:
+        return [e for _, e in self.etas_at()]
+
+    def etas_at(self) -> list[tuple[float, int]]:
+        """(when the line came, eta ms) per queued line"""
         out = []
-        for l in self.lines:
+        for t, l in zip(self.times, self.lines):
             m = re.match(r"^: queued \d+/\d+ eta_ms=(-?\d+)$", l)
             if m:
-                out.append(int(m.group(1)))
+                out.append((t, int(m.group(1))))
         return out
 
 
@@ -185,9 +191,10 @@ def test_queued_streams_carry_an_eta_that_grows_down_the_line():
     hc = int(c.headers.get("x-llama-queue-eta-ms", "-2"))
     assert hb != -2 and hc != -2, (b.headers, c.headers)
     wait_for(lambda: b.etas() and c.etas(), 10, "eta comments")
-    eb, ec = b.etas()[-1], c.etas()[-1]
+    (tb, eb), (tc, ec) = b.etas_at()[-1], c.etas_at()[-1]
     assert eb >= 0 and ec >= 0, (b.lines[:4], c.lines[:4])
-    assert ec >= eb, (eb, ec)
+    # the lines came at different times: C's first token, as a wall-clock time, is not before B's
+    assert tc + ec / 1000 >= tb + eb / 1000 - 0.05, (tb, eb, tc, ec)
 
     # the endpoint places a new request behind both
     body = eta(n=50)
@@ -198,3 +205,21 @@ def test_queued_streams_carry_an_eta_that_grows_down_the_line():
     assert b.done.wait(60) and c.done.wait(60)
     lines = {t: (act, est) for t, act, est in eta_lines()}
     assert len(lines) >= 5, lines
+    # B and C were estimated behind A's seat, not into a free one
+    waited = [est for act, est in lines.values() if act >= 100 and est is not None]
+    assert len(waited) >= 2 and all(e >= 20 for e in waited), lines
+
+
+def test_a_conversation_held_here_is_priced_from_memory():
+    global server
+    server.start()
+    warm()
+    res = server.make_request("POST", "/completion", headers={"X-Session-Id": "conv-eta-1"}, data={
+        "prompt": "Once upon a time held " + "the fox ran " * 40, "n_predict": 8, "temperature": 0.0})
+    assert res.status_code == 200, res.body
+    held = eta(n=400, d=0, key="conv-eta-1")
+    assert held["src"] == "vram" and held["d"] > 0, held
+    assert held["restore_ms"] == 0, held
+    other = eta(n=400, d=0, key="conv-eta-2")
+    assert other["src"] == "none" and other["d"] == 0, other
+    assert other["prefill_ms"] >= held["prefill_ms"], (held, other)
