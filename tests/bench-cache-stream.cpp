@@ -11,6 +11,7 @@
 // --pass-ms the loop's pass length between install slices (0 = a loop with nothing else to do)
 // --share PCT  [install-share] each slice may take PCT% of the pass before it, waiting for groups inside it
 // --interleave K  read the packs round robin, K groups of each at a time (0 = pack after pack)
+// --peer URL  read DIR back through a serve that is already running over it (a llama-cache-serve), not one in process
 
 #include "cache-pack.h"
 #include "cache-vfs.h"
@@ -65,6 +66,7 @@ int main(int argc, char ** argv) {
     int         install_us = 1100;
     int         reps       = 3;
     size_t      interleave = 0;
+    std::string peer;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -95,6 +97,9 @@ int main(int argc, char ** argv) {
             install_us = std::atoi(v());
         } else if (a == "--interleave") {
             interleave = std::strtoull(v(), nullptr, 10);
+        } else if (a == "--peer") {
+            peer = v();
+            http = true;
         } else if (a == "--reps") {
             reps = std::atoi(v());
         } else {
@@ -161,7 +166,12 @@ int main(int argc, char ** argv) {
     std::unique_ptr<cache_vfs_server> srv;
     std::string                       src = dir;
 
-    if (http) {
+    if (!peer.empty()) {
+        src = peer + "/d0";
+        if (rate > 0.0) {
+            cache_vfs_set_rate(rate);
+        }
+    } else if (http) {
         int port = 0;
         for (int tries = 0; tries < 50 && !srv; ++tries) {
             port = 20000 + (int) ((now_us() / 7 + tries * 131) % 20000);

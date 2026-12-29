@@ -19,8 +19,7 @@ ExecStart=/home/dead/darwin-fork/deploy/llama-cache-serve \
 	--zstd
 Restart=always
 RestartSec=2
-# a forwarded record goes through a fixed 16 MiB queue and the readers use 8 MiB buffers: the serve costs the same
-# whatever the size of the record, and it must never be what a stalled forward takes the box's memory with
+# the serve's memory is fixed at start (--max-conns, --buffers x --chunk-kib): it costs the same whatever the load
 MemoryMax=1G
 # reads of the tier are the model server's second priority on the same disk
 Nice=5

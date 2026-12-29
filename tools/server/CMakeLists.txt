@@ -131,7 +131,7 @@ target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
 set(TARGET llama-cache-serve)
 
-add_executable(${TARGET} cache-serve-main.cpp cache-vfs.cpp)
+add_executable(${TARGET} cache-serve-main.cpp cache-serve-uring.cpp cache-vfs.cpp)
 target_compile_definitions(${TARGET} PRIVATE LLAMA_CACHE_SERVE_STANDALONE)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
 target_link_libraries(${TARGET} PRIVATE cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
