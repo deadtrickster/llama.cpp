@@ -162,6 +162,12 @@ struct ingest_stats {
     uint64_t verify_fail = 0;
     uint64_t bytes_matched = 0;
     uint64_t bytes_scanned = 0;
+    uint64_t span_tokenized = 0;  // bytes tokenized to count message spans (verify runs not counted)
+    uint64_t span_direct    = 0;  // span offsets that cut a special token and were counted by their own tokenization
+    // the last request: path, host time and heap calls (heap calls need the counting shim preloaded)
+    uint64_t last_hit    = 0;
+    uint64_t last_us     = 0;
+    uint64_t last_allocs = 0;
 };
 
 // One admitted request: owns a ring for the body's life in the handler, the scan tables, and (when the
@@ -267,10 +273,18 @@ uint64_t      ingest_slot_lease(ingest_slot * s);
 // the conversation for a key, found or recycled (LRU), returned locked
 ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mutex> & lock);
 
+// [delta] a full body under this key would take the byte-prefix path: the previous turn's bytes are kept for it
+bool ingest_conv_holds(const std::string & key);
+// the same for a conversation whose lock the caller holds
+bool ingest_conv_ready(const ingest_conv & c);
+// [session-release] forget what is kept for the key's next turn; waits for a request reading it. true when held
+bool ingest_forget_conv(const std::string & key);
+
 // chunk hashes and message ends of the request's body, kept for the next turn
 void ingest_commit_bytes(ingest_request & r);
 
 ingest_stats ingest_get_stats();
+void         ingest_set_last(bool hit, uint64_t us, uint64_t allocs);
 void         ingest_count(uint64_t ingest_stats::*field, uint64_t n = 1);
 
 // stub of a parsed message: same keys and structure, long strings cut around a sentinel
@@ -284,6 +298,11 @@ void ingest_hash(const char * data, size_t n, uint64_t & h0, uint64_t & h1);
 // (--chat-input-special) as one string, which is tokenized here in segments cut before special tokens
 void ingest_tokenize_full(const llama_vocab * vocab, const common_chat_prompt & prompt, bool whole,
                           ingest_tokenized & out);
+
+// the tokens of the prompt's first `chars` bytes tokenized as one string with special tokens parsed (how a session
+// counts a message span), taken from a whole-prompt ingest_tokenize_full(): the segments before the offset and a
+// tokenization of the rest of its segment. -1 when the offset cuts a special token, or the tokens are per part
+int32_t ingest_prefix_tokens(const llama_vocab * vocab, const ingest_tokenized & tok, size_t chars, size_t * tokenized = nullptr);
 
 // tokens of a stub-prefix render: template parts equal to the previous prompt's and stub input parts reuse the
 // previous tokens; the rest is tokenized. false when a stub appears after the first differing part

@@ -11,7 +11,11 @@ add_library(${TARGET} STATIC
     server-task.h
     server-queue.cpp
     server-queue.h
+    server-req-metrics.cpp
+    server-req-metrics.h
     server-common.cpp
+    server-media.cpp
+    server-media.h
     server-delta.cpp
     server-delta.h
     server-common.h
@@ -35,9 +39,13 @@ add_library(${TARGET} STATIC
     server-slot-sched.h
     server-rt-sched.cpp
     server-rt-sched.h
+    server-backfill.cpp
+    server-backfill.h
     server-rt-trace.cpp
     server-rt-trace.h
     server-loop-guard.h
+    server-sched-observe.cpp
+    server-sched-observe.h
     server-ingest.cpp
     server-ingest.h
     server-ingest-chat.cpp
@@ -117,3 +125,22 @@ add_executable(${TARGET} ingest-bench.cpp)
 target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PRIVATE server-context ${CMAKE_DL_LIBS})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# [serve] this box's disk cache tier served read-only by a process with no model loaded, so a peer can read it
+# while the model server restarts
+
+set(TARGET llama-cache-serve)
+
+add_executable(${TARGET} cache-serve-main.cpp cache-vfs.cpp)
+target_compile_definitions(${TARGET} PRIVATE LLAMA_CACHE_SERVE_STANDALONE)
+target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
+target_link_libraries(${TARGET} PRIVATE cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+if (LLAMA_ZSTD_INCLUDE AND LLAMA_ZSTD_LIB)
+    target_include_directories(${TARGET} PRIVATE ${LLAMA_ZSTD_INCLUDE})
+    target_compile_definitions(${TARGET} PRIVATE LLAMA_CACHE_ZSTD)
+    target_link_libraries(${TARGET} PRIVATE ${LLAMA_ZSTD_LIB})
+endif()
+if(LLAMA_TOOLS_INSTALL)
+    install(TARGETS ${TARGET} RUNTIME)
+endif()

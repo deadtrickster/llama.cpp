@@ -3,15 +3,18 @@
 #include "common.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_set>
 #include <list>
+#include <limits>
 #include <map>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "server-delta.h"
 #include "mtmd-helper.h"
 
 
@@ -32,6 +35,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_CACHE_PROBE, // read-only warmth check, see docs/HARNESS-HINTS.md
+    SERVER_TASK_TYPE_SESSION_RELEASE, // DELETE /v1/sessions/<id>: drop what one session holds
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -216,6 +220,34 @@ struct server_task_watch {
     }
 };
 
+// [queue-since] the arrival key the queue orders arrivals by: the effective arrival time, then the defer sequence
+// as a tie-break that survives a re-defer. An undeferred task (seq -1) is the newest arrival of its millisecond
+struct server_task_arrival {
+    int64_t ms  = 0;
+    int     seq = -1;
+
+    int seq_key() const { return seq < 0 ? std::numeric_limits<int>::max() : seq; }
+
+    bool operator<(const server_task_arrival & o) const {
+        return ms != o.ms ? ms < o.ms : seq_key() < o.seq_key();
+    }
+    bool operator<=(const server_task_arrival & o) const { return !(o < *this); }
+};
+
+struct server_req_unit;
+
+// [wait-event] what a launch deferred on a wait waits for, and the event counters when it was deferred. It
+// is looked at again only when one of these changed or its own bound passed (server_context::wait_changed)
+enum : uint8_t {
+    WAIT_EV_RELEASE      = 1 << 0,  // a seat was released
+    WAIT_EV_CELLS        = 1 << 1,  // pool cells were freed
+    WAIT_EV_WRITE        = 1 << 2,  // a write landed
+    WAIT_EV_ARENA        = 1 << 3,  // state arena room came back
+    WAIT_EV_PEER         = 1 << 4,  // a peer record appeared or went away
+    WAIT_EV_FETCH        = 1 << 5,  // the read this task waits for landed
+    WAIT_EV_RELEASE_DONE = 1 << 6,  // a release drain finished or gave up
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -247,6 +279,12 @@ struct server_task {
     // placeholders and carries no media map to read it back from
     bool cache_probe_media = false;
 
+    // [delta] SERVER_TASK_TYPE_CACHE_PROBE: find the record of this response id in every tier instead of probing
+    std::string delta_lookup_id;
+
+    // [delta] the record of this task's response: the seat takes it when the response finishes
+    std::shared_ptr<server_delta_link> delta_link;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
@@ -269,7 +307,9 @@ struct server_task {
     // [admission] what serving this task costs, from where its conversation's state lives. -1 is unstamped:
     // a server that is not ranking does not price anything (see server_queue::pop_deferred_task)
     int     residency     = -1;
-    int64_t t_deferred_ms = 0;   // the FIRST defer: the aging bound is counted from it, not from the last
+    // [queue-since] the arrival the queue orders by and counts age from: the FIRST defer stamps it (server_queue::defer),
+    // and a request resent with X-Queue-Since carries its original enqueue time here instead
+    int64_t t_deferred_ms = 0;
     int     defer_seq     = -1;  // arrival order among deferred tasks, kept across a re-defer
     // [mover] the record this task is waiting to have read (0 = none). The queue will not move it to the main
     // queue until that read is done, so the task that was popped is the task whose bytes arrived
@@ -283,6 +323,35 @@ struct server_task {
     // [pool-restore-wait] when that wait was armed, for the landed and timed-out lines. The budget itself
     // lives on the conversation's cache entry - see restore_wait_spent
     int64_t restore_wait_started_ms = 0;
+    // [arena] when the record first found no room in the state arena: the restore wait's bound runs from here
+    int64_t arena_wait_started_ms = 0;
+    int64_t arena_wait_cap_ms     = 0;   // [restore-priced-exit] its bound, priced when it was armed
+
+    // [backfill] the cells the waiting restore needs free to launch: its reservation
+    size_t restore_wait_need = 0;
+
+    // [io-wait] LLAMA_SERVER_IO_WAIT_SKIP: what holds this launch is bytes moving - a read on the mover, or a write
+    // it owes landing - not pool cells. It is not the head of the line and holds no reservation while it waits
+    bool io_wait = false;
+    // [restore-priced-exit] the passes of the loop this wait has gone without the shortfall shrinking, and the
+    // shortfall it saw last time. The stall detector behind the priced bound: a wait that is not closing is over
+    // whatever the clock says, and a wait whose price could not be computed still ends here
+    size_t  restore_wait_stall_passes = 0;
+    size_t  restore_wait_stall_need   = 0;
+    // [wait-event] what this deferred launch waits for and the counters it saw at defer time
+    uint8_t  wait_events            = 0;
+    bool     wait_armed             = false;  // deferred on a wait: relaunch on an event only
+    uint64_t wait_seen_release      = 0;
+    size_t   wait_seen_free         = 0;
+    uint64_t wait_seen_landed       = 0;
+    size_t   wait_seen_arena        = 0;
+    uint64_t wait_seen_peer         = 0;
+    uint64_t wait_seen_release_done = 0;
+    uint64_t restore_wait_stall_pass0 = 0;    // [restore-priced-exit] pass the shortfall last shrank
+    uint64_t restore_wait_stall_due   = 0;    // [restore-priced-exit] pass the stall bound falls due, 0 = none
+    bool     restore_wait_stall_fired = false; // [restore-priced-exit] popped at its stall bound, not relaunched yet
+    bool     restore_wait_priced_out  = false; // [restore-priced-exit] price passed, held: its prefill had no room
+    uint64_t wait_seen_rescan       = 0;      // [wait-event] the idle rescan generation at defer time
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
@@ -300,11 +369,15 @@ struct server_task {
     // demotion loses anything, and only --prefill-priority reads this at all
     int     priority       = 0;
 
-    // [rt-trace] when the request arrived, and the salted hash of its X-Session-Id (empty: none)
+    // [rt-trace] when the request arrived (before the HTTP admission gate), and the salted hash of its X-Session-Id
+    // (empty: none)
     int64_t     t_arrive_us = 0;
+    int64_t     t_gate_us   = 0;   // [admit] of the wait from t_arrive_us to the seat, the part spent at the gate
 
     // [queue-pos] set for a streaming request: the loop marks restore progress and the seat here
     std::shared_ptr<server_task_watch> watch;
+    // [req-metrics] this task's unit in the request account, null for tasks not tied to an HTTP request
+    std::shared_ptr<server_req_unit> runit;
     std::string trace_key;
 
     // [shard] X-Cache-Owner: the base URL of the box the router says holds this conversation. A local miss lists
@@ -312,6 +385,11 @@ struct server_task {
     std::string cache_owner;
     // [shard] X-Cache-Takeover: 1 - become the writer of the conversation restored from that owner
     bool cache_takeover = false;
+
+    // [session-release] X-Session-Id as sent, the conversation this request belongs to. For
+    // SERVER_TASK_TYPE_SESSION_RELEASE, the session to drop, and whether its preamble entries stay
+    std::string session_id;
+    bool        session_keep_preamble = false;
 
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
@@ -372,6 +450,15 @@ struct server_task {
 
     int32_t n_tokens() const {
         return tokens.size();
+    }
+
+    // [queue-since] the arrival time ordering reads; a task not yet deferred is a fresh arrival
+    int64_t arrive_ms() const {
+        return t_deferred_ms > 0 ? t_deferred_ms : ggml_time_ms();
+    }
+
+    server_task_arrival arrival_key() const {
+        return { arrive_ms(), defer_seq };
     }
 
     bool need_embd() const {
@@ -446,7 +533,7 @@ struct server_task {
         copy.id_parent = id_parent;
         copy.params    = params;
         copy.type      = type;
-        copy.tokens    = tokens.clone();
+        copy.tokens    = tokens.clone(/* with_data */ true);
         copy.id_slot   = -1; // child tasks cannot specify slot
 
         // use different sampling seed for each child
@@ -477,6 +564,14 @@ struct result_prompt_progress {
     int32_t cache = 0;
     int32_t processed = 0;
     int64_t time_ms = 0;
+
+    // [queue-pos] the prefill's ETA from its own rate: tokens it computed (not the cached ones) per ms. -1: none yet
+    int64_t eta_ms() const {
+        const int64_t computed = (int64_t) processed - cache;
+        return computed > 0 && time_ms > 0
+            ? (int64_t) ((double) std::max<int64_t>(0, (int64_t) total - processed) * (double) time_ms / (double) computed)
+            : -1;
+    }
 
     json to_json() const;
 };
@@ -826,7 +921,33 @@ struct server_task_result_slots : server_task_result {
 struct server_task_result_cache_probe : server_task_result {
     json data = json::object();
 
+    // [delta] the record a delta_lookup_id asked for, with its tokens; nullptr when no tier holds it
+    std::shared_ptr<server_delta_record> delta;
+
     virtual json to_json() override;
+};
+
+// [session-release] what DELETE /v1/sessions/<id> dropped on the loop. lineage is filled by the route
+struct server_task_result_session_release : server_task_result {
+    int    seats        = 0;
+    int    ram_entries  = 0;
+    int    disk_records = 0;
+    int    lineage      = 0;
+    size_t cells        = 0;
+    size_t bytes_freed  = 0;
+    bool   deferred     = false;
+
+    virtual json to_json() override {
+        return json {
+            { "seats",        seats },
+            { "ram_entries",  ram_entries },
+            { "disk_records", disk_records },
+            { "lineage",      lineage },
+            { "bytes_freed",  bytes_freed },
+            { "deferred",     deferred },
+            { "cells",        cells },
+        };
+    }
 };
 
 struct server_task_result_slot_save_load : server_task_result {

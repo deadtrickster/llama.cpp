@@ -1,5 +1,6 @@
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-req-metrics.h"
 
 #include "log.h"
 
@@ -42,6 +43,7 @@ int server_queue::post(server_task && task, bool front) {
     } else {
         queue_tasks.push_back(std::move(task));
     }
+    invalidate_cell_head_locked();
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
@@ -75,6 +77,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             queue_tasks.push_back(std::move(task));
         }
     }
+    invalidate_cell_head_locked();
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
@@ -100,6 +103,15 @@ void server_queue::defer(server_task && task) {
             && (restore_wait_earliest_ms == 0 || task.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
         restore_wait_earliest_ms = task.restore_wait_deadline_ms;
     }
+    deferred_wait_events |= task.wait_events;
+    if (task.restore_wait_stall_due != 0) {
+        const uint64_t e = restore_stall_earliest.load(std::memory_order_relaxed);
+        if (e == 0 || task.restore_wait_stall_due < e) {
+            restore_stall_earliest.store(task.restore_wait_stall_due, std::memory_order_relaxed);
+        }
+    }
+    invalidate_cell_head_locked();
+    server_req_task_deferred(task);
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -141,13 +153,18 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
             const int64_t now   = ggml_time_ms();
             bool          ranking = false;
             const auto ready = [&](const server_task & t) {
-                // [pool-restore-wait] a launch waiting for pool cells is ready when its bound passes and
-                // not before: its retry is asked for by the expiry check, and treating it as ready while
+                // [mover] its read landed: that is the event it waited for, whatever its cell bound says
+                if (t.fetch_key != 0) {
+                    return !fetch_ready || fetch_ready(t.fetch_key);
+                }
+                // [pool-restore-wait] a launch waiting for a wait other than a read is ready when its bound
+                // passes and not before: its retry is asked for by its event, and treating it as ready while
                 // it waits would make every unrelated pop cycle it through a defer and a re-defer
                 if (t.restore_wait_deadline_ms != 0) {
                     return now >= t.restore_wait_deadline_ms;
                 }
-                return t.fetch_key == 0 || !fetch_ready || fetch_ready(t.fetch_key);
+                // [wait-event] a waiter whose event did not move would go straight back and the wake would be lost
+                return !t.wait_armed || !wait_ready || wait_ready(t);
             };
 
             // asked once per task, outside the comparison, so a ranking function that is not free cannot
@@ -171,29 +188,31 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
             }
 
             if (ranking) {
-                int     best_lane = INT32_MAX;
-                int     best_rank = INT32_MAX;
-                int64_t best_seq  = INT64_MAX;
+                int                    best_lane = INT32_MAX;
+                int                    best_rank = INT32_MAX;
+                server_task_arrival    best_arr  = { INT64_MAX, -1 };
                 size_t  i = 0;
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it, ++i) {
                     const int lane = priced[i].first;
                     const int rank = priced[i].second;
-                    // an aged tie is broken by the arrival sequence, not by where the task sits in the list: a
-                    // re-deferred task goes to the back, so list order would let it jump a task that waited longer
+                    const server_task_arrival arr = it->arrival_key();
+                    // an aged tie is broken by arrival, not by where the task sits in the list: a re-deferred
+                    // task goes to the back, so list order would let it jump a task that arrived earlier
                     if (lane < best_lane || (lane == best_lane && (rank < best_rank ||
-                            (rank == best_rank && it->defer_seq < best_seq)))) {
+                            (rank == best_rank && arr < best_arr)))) {
                         best_lane = lane;
                         best_rank = rank;
-                        best_seq  = it->defer_seq;
+                        best_arr  = arr;
                         pick      = it;
                     }
                 }
             } else {
-                // arrival order, and nothing else: the oldest by its first defer
-                int64_t best_seq = INT64_MAX;
+                // arrival order, and nothing else: the earliest arrival (first defer, or X-Queue-Since)
+                server_task_arrival best_arr = { INT64_MAX, -1 };
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-                    if (ready(*it) && it->defer_seq < best_seq) {
-                        best_seq = it->defer_seq;
+                    const server_task_arrival arr = it->arrival_key();
+                    if (ready(*it) && arr < best_arr) {
+                        best_arr = arr;
                         pick     = it;
                     }
                 }
@@ -211,8 +230,10 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
         QUE_DBG("pop deferred task, id_task = %d, state rank %d, waited %lld ms, %zu deferred\n",
                 pick->id, pick->residency, (long long) (ggml_time_ms() - pick->t_deferred_ms),
                 queue_tasks_deferred.size());
+        server_req_task_queued(*pick);
         queue_tasks.emplace_front(std::move(*pick));
         queue_tasks_deferred.erase(pick);
+        invalidate_cell_head_locked();
         recompute_restore_wait_locked();
     }
 
@@ -220,18 +241,130 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
     condition_tasks.notify_one();
 }
 
-size_t server_queue::pop_restore_waits() {
+size_t server_queue::pop_restore_waits(uint8_t events) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    if ((deferred_wait_events & events) == 0) {
+        return 0;
+    }
     size_t n = 0;
+    // [backfill] the heads go first, in arrival order: a later arrival popped by the same event must not take the
+    // cells a head is about to ask for
+    std::deque<server_task> heads;
     for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
-        if (it->restore_wait_deadline_ms == 0) {
+        if ((it->wait_events & events) == 0) {
             ++it;
             continue;
         }
-        queue_tasks.push_back(std::move(*it));
+        server_req_task_queued(*it);
+        heads.push_back(std::move(*it));
         it = queue_tasks_deferred.erase(it);
         n++;
     }
+    for (auto it = heads.rbegin(); it != heads.rend(); ++it) {
+        queue_tasks.push_front(std::move(*it));
+    }
+    if (n > 0) {
+        invalidate_cell_head_locked();
+        recompute_restore_wait_locked();
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+    return n;
+}
+
+size_t server_queue::pop_restore_stalls(uint64_t pass) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    size_t n = 0;
+    std::deque<server_task> heads;
+    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
+        if (it->restore_wait_stall_due == 0 || it->restore_wait_stall_due > pass) {
+            ++it;
+            continue;
+        }
+        // spent here: a task deferred again before its launch (no seat) must not be popped on every pass
+        it->restore_wait_stall_due   = 0;
+        it->restore_wait_stall_fired = true;
+        server_req_task_queued(*it);
+        heads.push_back(std::move(*it));
+        it = queue_tasks_deferred.erase(it);
+        n++;
+    }
+    for (auto it = heads.rbegin(); it != heads.rend(); ++it) {
+        queue_tasks.push_front(std::move(*it));
+    }
+    // recomputed even when nothing was due: a stale earliest bound must not make every pass walk the list
+    recompute_restore_wait_locked();
+    if (n > 0) {
+        invalidate_cell_head_locked();
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+    return n;
+}
+
+size_t server_queue::pop_deferred_if(const std::function<bool(const server_task &)> & pred) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    size_t n = 0;
+    std::deque<server_task> picked;
+    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
+        if (!pred(*it)) {
+            ++it;
+            continue;
+        }
+        server_req_task_queued(*it);
+        picked.push_back(std::move(*it));
+        it = queue_tasks_deferred.erase(it);
+        n++;
+    }
+    for (auto it = picked.rbegin(); it != picked.rend(); ++it) {
+        queue_tasks.push_front(std::move(*it));
+    }
+    if (n > 0) {
+        invalidate_cell_head_locked();
+        recompute_restore_wait_locked();
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+    return n;
+}
+
+server_queue::cell_head_info server_queue::cell_head() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (!cell_head_dirty) {
+        return cell_head_cache;
+    }
+    cell_head_info h;
+    for (const auto * q : { &queue_tasks_deferred, &queue_tasks }) {
+        for (const auto & w : *q) {
+            if (w.restore_wait_deadline_ms == 0 || w.io_wait) {
+                continue;
+            }
+            const int                 lane = std::max(0, w.lane);
+            const server_task_arrival arr  = w.arrival_key();
+            if (!h.set || lane < h.lane || (lane == h.lane && arr < h.arrival)) {
+                h.set        = true;
+                h.id         = w.id;
+                h.lane       = lane;
+                h.need       = w.restore_wait_need;
+                h.started_ms = w.restore_wait_started_ms;
+                h.arrival    = arr;
+            }
+        }
+    }
+    cell_head_cache = h;
+    cell_head_dirty = false;
+    return h;
+}
+
+size_t server_queue::pop_all_deferred() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    const size_t n = queue_tasks_deferred.size();
+    for (auto & t : queue_tasks_deferred) {
+        server_req_task_queued(t);
+        queue_tasks.push_back(std::move(t));
+    }
+    queue_tasks_deferred.clear();
+    invalidate_cell_head_locked();
     if (n > 0) {
         recompute_restore_wait_locked();
         time_last_task = ggml_time_ms();
@@ -290,6 +423,7 @@ bool server_queue::process_new_tasks(bool is_yielding) {
         }
         server_task task = std::move(queue_tasks.front());
         queue_tasks.pop_front();
+        invalidate_cell_head_locked();
         lock.unlock();
 
         QUE_DBG("processing task, id = %d\n", task.id);
@@ -398,6 +532,7 @@ void server_queue::yield_run(void * work, void (*fn)(void *)) {
             queue_tasks.push_front(std::move(queue_tasks_unhandled.back()));
             queue_tasks_unhandled.pop_back();
         }
+        invalidate_cell_head_locked();
 
         // make sure to avoid idle timeout here
         time_last_task = ggml_time_ms();
@@ -469,7 +604,8 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty() || next_response) {
+            if (!running || !queue_tasks.empty() || next_response || wake_requested) {
+                wake_requested = false;
                 break; // go back to process new tasks or terminate
             }
 
@@ -513,9 +649,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || next_response || !running);
+                    return (!queue_tasks.empty() || next_response || !running || wake_requested);
                 });
                 if (res) {
+                    wake_requested = false;
                     break; // new task arrived or terminate
                 }
                 if (periodic_wake) {
@@ -538,6 +675,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
     worker_stop();
 }
 
+void server_queue::wake() {
+    wake_requested = true;
+    condition_tasks.notify_one();
+}
+
 void server_queue::cleanup_pending_task(int id_target) {
     // no need lock because this is called exclusively by post()
     auto rm_func = [id_target](const server_task & task) {
@@ -550,16 +692,42 @@ void server_queue::cleanup_pending_task(int id_target) {
             cancelled_next = (cancelled_next + 1) % n_cancelled_keys;
         }
     }
+    // [hol] a cancelled head of the line: the launches waiting behind it ask again
+    bool head_gone = false;
+    for (const auto * q : { &queue_tasks, &queue_tasks_deferred }) {
+        for (const auto & t : *q) {
+            head_gone |= t.id == id_target && t.restore_wait_deadline_ms != 0;
+        }
+    }
+    // [req-metrics] a removed task's request is done being served here: its unit enters the response tail
+    for (const auto * q : { &queue_tasks, &queue_tasks_unhandled, &queue_tasks_deferred }) {
+        for (const auto & t : *q) {
+            if (t.id == id_target) {
+                server_req_task_released(t);
+                for (const auto & child : t.child_tasks) {
+                    server_req_task_released(child);
+                }
+            }
+        }
+    }
     queue_tasks.erase(
         std::remove_if(queue_tasks.begin(),           queue_tasks.end(),           rm_func),
         queue_tasks.end());
-    queue_tasks_deferred.erase(
-        std::remove_if(queue_tasks_deferred.begin(),  queue_tasks_deferred.end(),  rm_func),
-        queue_tasks_deferred.end());
     // a task declined while yielding is not in queue_tasks yet, but it can still be cancelled
     queue_tasks_unhandled.erase(
         std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
         queue_tasks_unhandled.end());
+    queue_tasks_deferred.erase(
+        std::remove_if(queue_tasks_deferred.begin(),  queue_tasks_deferred.end(),  rm_func),
+        queue_tasks_deferred.end());
+    if (head_gone) {
+        for (auto & t : queue_tasks_deferred) {
+            server_req_task_queued(t);
+            queue_tasks.push_back(std::move(t));
+        }
+        queue_tasks_deferred.clear();
+    }
+    invalidate_cell_head_locked();
     // [pool-restore-wait] a cancelled launch must not keep the loop waking for its bound
     recompute_restore_wait_locked();
 }
@@ -579,7 +747,9 @@ static bool task_waits(const server_task & t) {
 
 void server_queue::queue_position(const std::unordered_set<int> & ids, int & pos, int & depth) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    int mine = -1;
+    // [queue-since] the place is arrival order, the same key pop_deferred_task picks by
+    bool                mine_set = false;
+    server_task_arrival mine;
     depth = 0;
     const auto scan = [&](const std::deque<server_task> & q) {
         for (const auto & t : q) {
@@ -587,8 +757,12 @@ void server_queue::queue_position(const std::unordered_set<int> & ids, int & pos
                 continue;
             }
             depth++;
-            if (ids.count(t.id) != 0 && (mine < 0 || t.defer_seq < mine)) {
-                mine = t.defer_seq;
+            if (ids.count(t.id) != 0) {
+                const server_task_arrival arr = t.arrival_key();
+                if (!mine_set || arr < mine) {
+                    mine_set = true;
+                    mine     = arr;
+                }
             }
         }
     };
@@ -596,12 +770,12 @@ void server_queue::queue_position(const std::unordered_set<int> & ids, int & pos
     scan(queue_tasks);
     scan(queue_tasks_unhandled);
     pos = 0;
-    if (mine < 0) {
+    if (!mine_set) {
         return;
     }
     const auto ahead = [&](const std::deque<server_task> & q) {
         for (const auto & t : q) {
-            if (task_waits(t) && t.defer_seq <= mine) {
+            if (task_waits(t) && t.arrival_key() <= mine) {
                 pos++;
             }
         }
@@ -729,13 +903,25 @@ static server_task_result_ptr make_result_terminated(const std::unordered_set<in
     return res;
 }
 
-server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
-    while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
-        condition_results.wait(lock, [&]{
-            return !running || !queue_results.empty();
-        });
+void server_response::notify_readers_locked(int id_task) {
+    for (auto * r : readers) {
+        if (r->ids->count(id_task) != 0) {
+            r->cv.notify_one();
+        }
+    }
+}
 
+void server_response::notify_all_readers_locked() {
+    for (auto * r : readers) {
+        r->cv.notify_one();
+    }
+}
+
+server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    reader_wait  w{ &id_tasks, {} };
+    reader_scope scope(readers, &w);
+    while (true) {
         for (size_t i = 0; i < queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
@@ -748,6 +934,8 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
             RES_DBG("%s", "queue result stop\n");
             return make_result_terminated(id_tasks);
         }
+
+        w.cv.wait(lock);
     }
 
     // should never reach here
@@ -759,9 +947,10 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
 
 server_task_result_ptr server_response::recv_with_timeout_ms(const std::unordered_set<int> & id_tasks, int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lock(mutex_results);
+    reader_wait  w{ &id_tasks, {} };
+    reader_scope scope(readers, &w);
     while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
-
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
@@ -775,8 +964,7 @@ server_task_result_ptr server_response::recv_with_timeout_ms(const std::unordere
             return make_result_terminated(id_tasks);
         }
 
-        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
-        if (cr_res == std::cv_status::timeout) {
+        if (w.cv.wait_until(lock, deadline) == std::cv_status::timeout) {
             return nullptr;
         }
     }
@@ -797,8 +985,9 @@ void server_response::send(server_task_result_ptr && result) {
         if (result->id == id_task) {
             RES_DBG("task id = %d pushed to result queue\n", result->id);
 
+            const int id = result->id;
             queue_results.emplace_back(std::move(result));
-            condition_results.notify_all();
+            notify_readers_locked(id);
             return;
         }
     }
@@ -812,13 +1001,13 @@ void server_response::broadcast(server_task_result_ptr && result) {
         res_copy->id = id_task; // override id with target task id
         queue_results.emplace_back(std::move(res_copy));
     }
-    condition_results.notify_all();
+    notify_all_readers_locked();
 }
 
 void server_response::terminate() {
     std::unique_lock<std::mutex> lock(mutex_results);
     running = false;
-    condition_results.notify_all();
+    notify_all_readers_locked();
 }
 
 //
@@ -829,6 +1018,7 @@ void server_response_reader::post_task(server_task && task, bool front) {
     GGML_ASSERT(id_tasks.empty() && "post_task() can only be called once per reader");
     GGML_ASSERT(!task.is_parent() && "not supported, use post_tasks() instead");
     task.index = 0;
+    server_req_metrics_attach_task(task);
     id_tasks.insert(task.id);
     states.push_back(task_result_state());
     queue_results.add_waiting_task_id(task.id);
@@ -850,6 +1040,7 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
         }
     }
     GGML_ASSERT(states.size() == id_tasks.size());
+    server_req_metrics_attach_tasks(tasks);
     queue_results.add_waiting_task_ids(id_tasks);
     queue_tasks.post(std::move(tasks), front);
 }

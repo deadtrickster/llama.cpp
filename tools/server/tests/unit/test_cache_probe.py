@@ -352,7 +352,7 @@ def test_a_staged_read_is_given_back():
         while time.time() < deadline:
             _turn(sp, _tokens(sp, "tick"), 1)
             time.sleep(0.5)
-            lines = [l for l in _read(log).splitlines() if "[mem]" in l]
+            lines = [l for l in _read(log).splitlines() if "[mem] rss" in l]   # the staging figure's line of several
             if lines:
                 last = lines[-1]
                 m = re.search(r"staging ([\d.]+) MiB \(peak ([\d.]+)\)", last)
@@ -400,7 +400,7 @@ def test_a_cancelled_restore_gives_its_staging_back():
         while time.time() < deadline:
             _turn(sp, _tokens(sp, "tick"), 1)
             time.sleep(0.5)
-            lines = [l for l in _read(log).splitlines() if "[mem]" in l]
+            lines = [l for l in _read(log).splitlines() if "[mem] rss" in l]   # the staging figure's line of several
             if lines:
                 last = lines[-1]
                 m = re.search(r"staging ([\d.]+) MiB \(peak ([\d.]+)\)", last)

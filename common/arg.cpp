@@ -14,6 +14,7 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -1366,6 +1367,7 @@ static const std::pair<const char *, const char *> common_cache_tier_renamed_fla
     { "--cache-peer-mbps", "--cache-tier-peer-mbps" },
     { "--cache-peer-refresh-ms", "--cache-tier-peer-refresh-ms" },
     { "--cache-peer-streams", "--cache-tier-peer-streams" },
+    { "--cache-read-workers", "--cache-tier-read-workers" },
     { "--cache-peer-url", "--cache-tier-peer-url" },
     { "--cache-peer-whole", "--cache-tier-peer-whole" },
     { "--cache-pin-preamble", "--cache-tier-pin-preamble" },
@@ -1381,6 +1383,7 @@ static const std::pair<const char *, const char *> common_cache_tier_renamed_fla
     { "--cache-restore-min-tokens", "--cache-tier-restore-min-tokens" },
     { "--cache-restore-unit-mib", "--cache-tier-restore-unit-mib" },
     { "--cache-serve", "--cache-tier-serve" },
+    { "--cache-serve-advertise", "--cache-tier-serve-advertise" },
     { "--cache-serve-ingest", "--cache-tier-serve-ingest" },
     { "--cache-shed-unwritten-ckpt", "--cache-tier-shed-unwritten-ckpt" },
     { "--cache-spill-checkpoint-mib", "--cache-tier-spill-checkpoint-mib" },
@@ -2381,12 +2384,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_RT_BG_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-tier-dir"}, "DIR",
+        {"--cache-tier-dir"}, "DIR[@MIB|@ro]",
         "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "
         "and records are spread over them, a group lives in exactly one, and --cache-tier-disk-mib stays one budget across "
-        "all of them. --slot-save-path is always one of them",
+        "all of them. --slot-save-path is always one of them. [dir-caps] DIR@MIB gives the device a budget of its own: "
+        "new records and packs go to the device with the most room under its cap, and the total is the sum of the caps "
+        "(--cache-tier-disk-mib is then ignored). DIR@ro (or DIR@0) is read-only: its records stay readable and are "
+        "evicted with the rest, nothing new is written there. Once one directory has a cap, every pool directory needs one",
         [](common_params & params, const std::string & value) {
-            params.cache_dirs.push_back(value);
+            std::string dir = value;
+            int64_t     cap = -1;
+            const size_t at = value.rfind('@');
+            if (at != std::string::npos && value.find('/', at) == std::string::npos) {
+                const std::string suf = value.substr(at + 1);
+                if (suf == "ro") {
+                    cap = 0;
+                } else if (!suf.empty() && suf.size() <= 12 &&
+                           std::all_of(suf.begin(), suf.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                    cap = std::stoll(suf);
+                } else {
+                    throw std::invalid_argument("--cache-tier-dir " + value + ": the suffix after '@' is a cap in MiB or 'ro'");
+                }
+                dir = value.substr(0, at);
+                if (dir.empty()) {
+                    throw std::invalid_argument("--cache-tier-dir " + value + ": no directory before '@'");
+                }
+            }
+            params.cache_dirs.push_back(dir);
+            params.cache_dir_caps.push_back(cap);
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
@@ -2847,6 +2872,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-serve-advertise"}, "URL",
+        "[shard] the URL another box reaches this box's records on when the listener is not the address to tell it: "
+        "llama-cache-serve holds the public address and this server keeps the writes on loopback. Names "
+        "X-Cache-Owner-Now (default: the first --cache-tier-serve address)",
+        [](common_params & params, const std::string & value) {
+            params.cache_serve_advertise = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-peer-url"}, "URL",
         "[shard] another box's --cache-tier-serve endpoint (http://HOST:PORT). Its records are matched on a miss and "
         "restored by streaming them into RAM; nothing of them is written here. Repeatable",
@@ -2919,9 +2953,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-read-workers"}, "N",
+        "[read-workers] a restore reads its row groups with N threads that each take the next group, whatever pack it "
+        "is in. 0 = one thread per pack file, which reads about one group at a time when a record spans many packs "
+        "(default: 0)",
+        [](common_params & params, int value) {
+            params.cache_read_workers = std::max(0, std::min(value, 64));
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-peer-alt"}, "BASE,ALT[,ALT]",
         "[stripe] more URLs of the --cache-tier-peer-url BASE (its LAN address, a relay): fetches are spread over all of "
-        "them by measured throughput. Repeatable",
+        "them by measured throughput. An ALT ending in @N carries at most N requests at once and is used past that "
+        "only when every other path is down (a LAN that also carries client streams). Repeatable",
         [](common_params & params, const std::string & value) {
             params.cache_peer_alt.push_back(value);
         }
@@ -3087,6 +3131,42 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_stage_mib = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_TIER_STAGE_MIB"));
+    add_opt(common_arg(
+        {"--restore-install-share"}, "PCT",
+        "[install-share] a sliced restore may take PCT percent of the loop pass before its slice, so it advances with "
+        "wall time while other seats run long passes (prefill chunks). The read ahead (--restore-prefetch-mib, the "
+        "ring) bounds what one slice can install. 0 = the flat --restore-install-slice-ms only (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 90) {
+                throw std::invalid_argument("--restore-install-share must be 0..90");
+            }
+            params.restore_install_share = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_INSTALL_SHARE"));
+    add_opt(common_arg(
+        {"--restore-prefetch-mib"}, "N",
+        "[row-prefetch] a restore deferred for pool cells reads its row groups into a fixed arena of N MiB while it "
+        "waits, so the install starts on rows in memory once the cells are granted. 0 = the rows are read after the "
+        "grant (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--restore-prefetch-mib must be non-negative");
+            }
+            params.restore_prefetch_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_PREFETCH_MIB"));
+    add_opt(common_arg(
+        {"--restore-peer-wait-ms"}, "N",
+        "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
+        "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "
+        "back and the prompt prefilled at the first failed read (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--restore-peer-wait-ms must be non-negative");
+            }
+            params.restore_peer_wait_ms = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_PEER_WAIT_MS"));
     add_opt(common_arg(
         {"--restore-install-slice-ms"}, "N",
         string_format("[restore-slice] install a grouped restore in slices of at most N ms of install work per loop "
@@ -5444,20 +5524,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THREADS_HTTP"));
     add_opt(common_arg(
         {"--http-admit"}, "N",
-        string_format("[admit] POSTs of 64 KiB or more are parsed, rendered and tokenized only once admitted, N at a "
-            "time; the rest wait holding their raw body. Interactive before batch (X-Llama-Priority), then arrival "
-            "order. -1 = the seats + 4, 0 = no gate (default: %d)", params.http_admit),
+        string_format("[admit] POSTs of 64 KiB or more are parsed, rendered and tokenized only once admitted against "
+            "--http-admit-mib; the rest wait holding their raw body. A request leaves the count once its work is posted. "
+            "Interactive before batch (X-Llama-Priority), then arrival order. -1 = bytes only, N > 0 = also at most N "
+            "requests, 0 = no gate (default: %d)", params.http_admit),
         [](common_params & params, int value) {
             params.http_admit = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HTTP_ADMIT"));
     add_opt(common_arg(
         {"--http-admit-mib"}, "N",
-        string_format("[admit] raw request bytes admitted at once; one request alone is always admitted (default: %d)", params.http_admit_mib),
+        string_format("[admit] raw request bytes being parsed past the gate at once; one request alone is always "
+            "admitted (default: %d)", params.http_admit_mib),
         [](common_params & params, int value) {
             params.http_admit_mib = std::max(0, value);
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HTTP_ADMIT_MIB"));
+    add_opt(common_arg(
+        {"--media-store-chunks"}, "N",
+        string_format("[media-store] decoded image/audio chunks the server holds at once, shared by every prompt; its "
+            "byte cap is N times the largest chunk the projector makes. A request whose media does not fit waits. "
+            "0 = no store and no cap (default: %d)", params.media_store_chunks),
+        [](common_params & params, int value) {
+            params.media_store_chunks = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_STORE_CHUNKS"));
+    add_opt(common_arg(
+        {"--media-store-mib"}, "N",
+        string_format("[media-store] the media store's byte cap instead of the one --media-store-chunks gives (default: %d)",
+            params.media_store_mib),
+        [](common_params & params, int value) {
+            params.media_store_mib = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_STORE_MIB"));
     add_opt(common_arg(
         {"--http-wait-mib"}, "N",
         string_format("[admit] raw request bytes the waiting requests may hold; a request over it is answered 503 with "
@@ -5492,6 +5591,41 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
     add_opt(common_arg(
+        {"--sched-explain"}, "N",
+        string_format("[sched] keep the last N scheduling decisions as EXPLAIN records at GET /sched/explain: candidates, "
+            "the rule that pruned each, the estimates and the choice (default: %d, 0 = off). Observation only",
+            params.sched_explain),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--sched-explain must be >= 0");
+            }
+            params.sched_explain = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_EXPLAIN"));
+    add_opt(common_arg(
+        {"--sched-explain-log"},
+        "[sched] log one compact line per EXPLAIN record (needs --sched-explain)",
+        [](common_params & params) {
+            params.sched_explain_log = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_EXPLAIN_LOG"));
+    add_opt(common_arg(
+        {"--sched-stats"},
+        "[sched] collect moving rates per shape (prefill tok/s by depth, decode ms by rows, restore GB/s, move, park "
+        "and resume ms) with a trust measure, at GET /sched/stats and /metrics. Observation only",
+        [](common_params & params) {
+            params.sched_stats = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_STATS"));
+    add_opt(common_arg(
+        {"--sched-shadow"},
+        "[sched] beside each recorded decision, compute what the cost model would choose and count the "
+        "disagreements; never changes a decision (implies --sched-stats)",
+        [](common_params & params) {
+            params.sched_shadow = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_SHADOW"));
+    add_opt(common_arg(
         {"--props"},
         string_format("enable changing global properties via POST /props (default: %s)", params.endpoint_props ? "enabled" : "disabled"),
         [](common_params & params) {
@@ -5516,7 +5650,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DELTA_TURNS"));
     add_opt(common_arg(
         {"--delta-turns-mib"}, "N",
-        string_format("host memory for delta-turn records (prompt tokens and history windows), MiB (default: %d)", params.delta_turns_mib),
+        "unused, kept so launchers that pass it still start: delta-turn records ride the prompt cache's entries and records",
         [](common_params & params, int value) {
             params.delta_turns_mib = value;
         }

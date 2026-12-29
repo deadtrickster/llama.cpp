@@ -3,6 +3,7 @@
 #include "server-http.h"
 #include "server-ingest.h"
 #include "server-slot-sched.h"
+#include "server-sched-observe.h"
 #include "server-models.h"
 #include "server-service.h"
 #include "server-cors-proxy.h"
@@ -222,7 +223,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy
     ctx_http.post("/completions",              ex_wrapper(routes.post_completions));
     ctx_http.post("/v1/completions",           ex_wrapper(routes.post_completions_oai));
-    ctx_http.post_ingest("/chat/completions",  ex_wrapper(routes.post_chat_completions));
+    // [delta] a delta refusal is answered before a streaming request waits at the gate, so it keeps its 409
+    const auto chat_precheck = ex_wrapper([&routes](const server_http_req & r) { return routes.precheck_chat(r); });
+    ctx_http.post_ingest("/chat/completions",  ex_wrapper(routes.post_chat_completions), chat_precheck);
     // [ingest] counters of the byte-match path, for tests and benches
     ctx_http.get ("/ingest/stats",             ex_wrapper([](const server_http_req &) {
         const ingest_stats st = ingest_get_stats();
@@ -237,10 +240,60 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
             {"verify_fail",   st.verify_fail},
             {"bytes_matched", st.bytes_matched},
             {"bytes_scanned", st.bytes_scanned},
+            {"span_tokenized", st.span_tokenized},
+            {"span_direct",   st.span_direct},
+            {"span_real_renders", common_chat_span_real_renders()},
+            {"last_hit",      st.last_hit},
+            {"last_us",       st.last_us},
+            {"last_allocs",   st.last_allocs},
         });
         return res;
     }));
-    ctx_http.post_ingest("/v1/chat/completions", ex_wrapper(routes.post_chat_completions));
+    // [sched] the last scheduling decisions (EXPLAIN) and the measured rates; 501 unless --sched-explain/--sched-stats
+    ctx_http.get ("/sched/explain",            ex_wrapper([](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        const sched_observer * o = sched_observer_get();
+        if (o == nullptr || !o->explain) {
+            res->status = 501;
+            res->data   = "{\"error\":\"start the server with --sched-explain N\"}";
+            return res;
+        }
+        const auto num = [&](const char * key, long long def) {
+            const std::string v = req.get_param(key);
+            return v.empty() ? def : std::atoll(v.c_str());
+        };
+        sched_explain_ring::filter f;
+        f.n    = (size_t) std::clamp<long long>(num("n", 100), 0, (long long) o->ring.capacity());
+        f.task = (int32_t) num("task", -1);
+        f.slot = (int32_t) num("slot", -1);
+        f.since    = (uint64_t) std::max<long long>(0, num("since", 0));
+        f.disagree = num("disagree", 0) != 0;
+        const std::string type = req.get_param("type");
+        for (int t = 0; t < SD_COUNT && !type.empty(); ++t) {
+            if (type == sched_decision_name((uint8_t) t)) {
+                f.type = t;
+            }
+        }
+        if (!type.empty() && f.type < 0) {
+            res->status = 400;
+            res->data   = "{\"error\":\"unknown type\"}";
+            return res;
+        }
+        res->data = o->explain_json(f);
+        return res;
+    }));
+    ctx_http.get ("/sched/stats",              ex_wrapper([](const server_http_req &) {
+        auto res = std::make_unique<server_http_res>();
+        const sched_observer * o = sched_observer_get();
+        if (o == nullptr) {
+            res->status = 501;
+            res->data   = "{\"error\":\"start the server with --sched-stats or --sched-explain N\"}";
+            return res;
+        }
+        res->data = o->stats_json(ggml_time_ms());
+        return res;
+    }));
+    ctx_http.post_ingest("/v1/chat/completions", ex_wrapper(routes.post_chat_completions), chat_precheck);
     ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
     ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
@@ -279,6 +332,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/v1/cache/probe",            ex_wrapper(routes.post_cache_probe));
     // [delta] the state a response id names, docs/delta-turns.md
     ctx_http.get ("/v1/delta/:response_id",     ex_wrapper(routes.get_delta_state));
+    ctx_http.del ("/v1/sessions/:id",           ex_wrapper(routes.delete_session));
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();

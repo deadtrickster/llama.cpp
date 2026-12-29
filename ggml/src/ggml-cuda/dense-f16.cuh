@@ -25,9 +25,9 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
 // converting. nullptr when off or not applicable. Returns void * so CUDA builds see no _Float16.
 void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * src, int64_t M, int64_t K, int64_t * ld);
 // GGML_HIP_DENSE_W8A8: the buffer prepare returned is Gufo's tiled Q8 layout (w8a8-gufo.cuh), not f16 rows
-bool ggml_cuda_dense_x_tiled(int device);
+bool ggml_cuda_dense_x_tiled(const ggml_backend_cuda_context & ctx);
 // forget the copy dense_x_prepare announced, when the caller ends up not writing it
-void ggml_cuda_dense_x_release(int device);
+void ggml_cuda_dense_x_release(const ggml_backend_cuda_context & ctx);
 
 // GGML_HIP_HC_PRE_GEMM (with STRATA_DENSE + Q8ACT): the hc_up Q8_0 MUL_MAT and the gated DSV4_HC_PRE that
 // reads its output in one GEMM with the stream mean as epilogue. True when it ran (pre's output written).
@@ -53,9 +53,9 @@ int ggml_cuda_hc_upmix_xn_mode();
 void * ggml_cuda_hc_xn_f16(ggml_backend_cuda_context & ctx, int64_t nt, int64_t k);
 // the per-device rs buffer for nt tokens (grown as needed, stream-ordered reuse)
 float * ggml_cuda_hc_xn_rs(ggml_backend_cuda_context & ctx, int64_t nt);
-void ggml_cuda_hc_xn_set(int device, const ggml_cuda_hc_xn_skip & s);
+void ggml_cuda_hc_xn_set(const ggml_backend_cuda_context & ctx, const ggml_cuda_hc_xn_skip & s);
 // the record when xn is the skipped tensor's data, else nullptr
-const ggml_cuda_hc_xn_skip * ggml_cuda_hc_xn_find(int device, const void * xn);
+const ggml_cuda_hc_xn_skip * ggml_cuda_hc_xn_find(const ggml_backend_cuda_context & ctx, const void * xn);
 // the hc_up MUL_MAT + gated HC_PRE pair that GGML_HIP_HC_UPMIX takes (same checks as the launcher)
 bool ggml_cuda_hc_upmix_takes(const ggml_tensor * mm, const ggml_tensor * pre, int cc);
 

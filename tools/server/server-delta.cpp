@@ -1,9 +1,17 @@
 #include "server-delta.h"
 
+#include <chrono>
+#include <unordered_set>
+#include <deque>
+#include <random>
+
 #include "hash/hash.h"
+#include "hash/xxhash/xxhash.h"
 #include "log.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <string_view>
@@ -35,46 +43,333 @@ size_t server_delta_record::bytes() const {
     return n;
 }
 
-void server_delta_store::put(server_delta_record_ptr rec) {
-    const size_t cost = rec->bytes();
+void server_delta_link::set_record(server_delta_record_ptr r) {
     std::lock_guard<std::mutex> lock(mtx);
-    auto it = map.find(rec->id);
-    if (it != map.end()) {
-        bytes -= (*it->second)->bytes();
-        lru.erase(it->second);
-        map.erase(it);
-    }
-    lru.push_front(std::move(rec));
-    map[lru.front()->id] = lru.begin();
-    bytes += cost;
-    while (bytes > budget && lru.size() > 1) {
-        const auto & last = lru.back();
-        bytes -= last->bytes();
-        map.erase(last->id);
-        lru.pop_back();
-    }
+    rec = std::move(r);
 }
 
-server_delta_record_ptr server_delta_store::get(const std::string & id, bool touch) {
+void server_delta_link::set_final() {
     std::lock_guard<std::mutex> lock(mtx);
-    auto it = map.find(id);
-    if (it == map.end()) {
+    final = true;
+}
+
+server_delta_record_ptr server_delta_link::get() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return final ? rec : nullptr;
+}
+
+void server_delta_link::set_parent(server_delta_record_ptr r) {
+    std::lock_guard<std::mutex> lock(mtx);
+    par = std::move(r);
+}
+
+server_delta_record_ptr server_delta_link::parent() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return final ? par : nullptr;
+}
+
+bool server_delta_link::has_parent() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return par != nullptr;
+}
+
+server_delta_record_ptr server_delta_link::prev() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return par;
+}
+
+
+namespace {
+struct delta_writer {
+    std::string out;
+    template <typename T> void put(const T & v) { out.append(reinterpret_cast<const char *>(&v), sizeof(T)); }
+    void put_str(const std::string & v) {
+        put((uint64_t) v.size());
+        out.append(v);
+    }
+    void put_tokens(const llama_token * p, size_t n) {
+        put((uint64_t) n);
+        out.append(reinterpret_cast<const char *>(p), n * sizeof(llama_token));
+    }
+};
+
+struct delta_reader {
+    const char * p;
+    const char * end;
+    template <typename T> bool get(T & v) {
+        if ((size_t) (end - p) < sizeof(T)) {
+            return false;
+        }
+        memcpy(&v, p, sizeof(T));
+        p += sizeof(T);
+        return true;
+    }
+    bool get_str(std::string & v) {
+        uint64_t n = 0;
+        if (!get(n) || (uint64_t) (end - p) < n) {
+            return false;
+        }
+        v.assign(p, (size_t) n);
+        p += n;
+        return true;
+    }
+    bool get_tokens(llama_tokens & v) {
+        uint64_t n = 0;
+        if (!get(n) || (uint64_t) (end - p) / sizeof(llama_token) < n) {
+            return false;
+        }
+        v.resize((size_t) n);
+        memcpy(v.data(), p, (size_t) n * sizeof(llama_token));
+        p += n * sizeof(llama_token);
+        return true;
+    }
+};
+
+constexpr uint32_t DELTA_REC_VERSION = 3;
+}
+
+// the record's prompt as the server tokenizes it: with its media chunks when it has any
+static server_tokens delta_prompt_of(const server_delta_record & rec, bool has_mtmd) {
+    return rec.media ? rec.media->clone() : server_tokens(*rec.tokens, has_mtmd);
+}
+
+std::string server_delta_serialize(const server_delta_record & rec, const server_tokens & record_tokens) {
+    if (!rec.tokens || rec.id.empty()) {
+        return std::string();
+    }
+    server_tokens prompt;
+    server_tokens::prompt_hash hash = {};
+    size_t lcp = 0;
+    try {
+        prompt = delta_prompt_of(rec, record_tokens.has_mtmd);
+        lcp = prompt.get_common_prefix(record_tokens);
+        if (lcp < std::min(prompt.size(), record_tokens.size())) {
+            // the state continues the record's conversation but re-tokenizes its seam differently (the generation
+            // prompt's last token met the reply's first one here and not in the record). Past the record's stable
+            // history prefix its own tokens are the extra the reader puts back after the shared one
+            if (rec.media != nullptr || rec.n_stable < 0 || lcp < (size_t) rec.n_stable || lcp == 0) {
+                return std::string();
+            }
+        }
+        // the text past the record; media there has no chunk in the record to name
+        for (size_t i = lcp; i < prompt.size(); i++) {
+            if (prompt[i] == LLAMA_TOKEN_NULL) {
+                return std::string();
+            }
+        }
+        server_tokens head = record_tokens.clone();
+        head.keep_first(lcp);
+        hash = head.get_hash();
+    } catch (const std::exception &) {
+        return std::string();
+    }
+    delta_writer w;
+    w.put(DELTA_REC_VERSION);
+    w.put_str(rec.id);
+    w.put_str(rec.body_hash);
+    w.put_str(rec.params_key);
+    w.put((int32_t) lcp);
+    w.put(hash);
+    w.put((uint8_t) (rec.media ? 1 : 0));
+    w.put((uint64_t) (prompt.size() - lcp));
+    for (size_t i = lcp; i < prompt.size(); i++) {
+        w.put((llama_token) prompt[i]);
+    }
+    w.put(rec.n_stable);
+    w.put_str(rec.seam);
+    w.put(rec.seam_mark);
+    w.put(rec.n_seam);
+    w.put((uint8_t) (rec.single ? 1 : 0));
+    w.put((uint64_t) rec.cuts.size());
+    for (const auto & c : rec.cuts) {
+        w.put(c.first);
+        w.put(c.second);
+    }
+    w.put_str(rec.window.dump());
+    w.put((uint64_t) rec.n_keep);
+    w.put((uint64_t) rec.n_drop);
+    w.put((uint64_t) rec.n_hist);
+    w.put((uint64_t) rec.spans.spans.size());
+    for (const auto & sp : rec.spans.spans) {
+        w.put((int32_t) sp.role);
+        w.put((uint64_t) sp.pos);
+        w.put((uint64_t) sp.len);
+    }
+    w.put(rec.spans.preamble_end);
+    w.put((uint64_t) rec.spans.lead_ends.size());
+    for (const int32_t e : rec.spans.lead_ends) {
+        w.put(e);
+    }
+    return w.out;
+}
+
+server_delta_record_ptr server_delta_deserialize(const char * data, size_t n) {
+    delta_reader r { data, data + n };
+    auto rec = std::make_shared<server_delta_record>();
+    uint32_t version = 0;
+    uint8_t  single  = 0;
+    uint8_t  media   = 0;
+    uint64_t n_cuts = 0, n_keep = 0, n_drop = 0, n_hist = 0, n_spans = 0, n_lead = 0;
+    std::string window;
+    if (!r.get(version) || version != DELTA_REC_VERSION || !r.get_str(rec->id) || !r.get_str(rec->body_hash) ||
+        !r.get_str(rec->params_key) || !r.get(rec->n_tokens_rec) || rec->n_tokens_rec < 0 || !r.get(rec->hash_rec) || !r.get(media) || !r.get_tokens(rec->extra) ||
+        !r.get(rec->n_stable) || !r.get_str(rec->seam) || !r.get(rec->seam_mark) || !r.get(rec->n_seam) ||
+        !r.get(single) || !r.get(n_cuts) || n_cuts > (uint64_t) (r.end - r.p) / 8) {
         return nullptr;
     }
-    if (touch) {
-        lru.splice(lru.begin(), lru, it->second);
+    rec->single    = single != 0;
+    rec->media_rec = media != 0;
+    for (uint64_t i = 0; i < n_cuts; i++) {
+        std::pair<int32_t, int32_t> c;
+        if (!r.get(c.first) || !r.get(c.second)) {
+            return nullptr;
+        }
+        rec->cuts.push_back(c);
     }
-    return *it->second;
+    if (!r.get_str(window) || !r.get(n_keep) || !r.get(n_drop) || !r.get(n_hist) || !r.get(n_spans) ||
+        n_spans > (uint64_t) (r.end - r.p) / 20) {
+        return nullptr;
+    }
+    rec->window = json::parse_no_throw(window);
+    if (rec->window.is_discarded() || !rec->window.is_array()) {
+        return nullptr;
+    }
+    rec->n_keep = (size_t) n_keep;
+    rec->n_drop = (size_t) n_drop;
+    rec->n_hist = (size_t) n_hist;
+    for (uint64_t i = 0; i < n_spans; i++) {
+        int32_t  role = 0;
+        uint64_t pos = 0, len = 0;
+        if (!r.get(role) || !r.get(pos) || !r.get(len)) {
+            return nullptr;
+        }
+        rec->spans.add((common_chat_role) role, (size_t) pos, (size_t) len);
+    }
+    if (!r.get(rec->spans.preamble_end) || !r.get(n_lead) || n_lead > 2) {
+        return nullptr;
+    }
+    for (uint64_t i = 0; i < n_lead; i++) {
+        int32_t e = 0;
+        if (!r.get(e)) {
+            return nullptr;
+        }
+        rec->spans.lead_ends.push_back(e);
+    }
+    rec->t_made_ms = rec->t_used_ms = delta_now_ms();
+    return rec;
 }
 
-size_t server_delta_store::size() const {
-    std::lock_guard<std::mutex> lock(mtx);
-    return lru.size();
+server_delta_record_ptr server_delta_resolve(const server_delta_record_ptr & rec, const server_tokens & entry_tokens) {
+    if (!rec || rec->tokens) {
+        return rec;
+    }
+    if ((size_t) rec->n_tokens_rec > entry_tokens.size()) {
+        return nullptr;
+    }
+    server_tokens head;
+    try {
+        head = entry_tokens.clone();
+        head.keep_first(rec->n_tokens_rec);
+    } catch (const std::exception &) {
+        return nullptr; // the cut falls inside a media chunk: not the tokens the record was written with
+    }
+    if (head.get_hash() != rec->hash_rec) {
+        return nullptr;
+    }
+    auto out = std::make_shared<server_delta_record>(*rec);
+    auto t = std::make_shared<llama_tokens>();
+    t->reserve(head.size() + rec->extra.size());
+    for (size_t i = 0; i < head.size(); i++) {
+        t->push_back(head[i]);
+    }
+    t->insert(t->end(), rec->extra.begin(), rec->extra.end());
+    if (rec->media_rec) {
+        head.insert(rec->extra.data(), rec->extra.size());
+        out->media = std::make_shared<const server_tokens>(std::move(head));
+    }
+    out->tokens = std::move(t);
+    out->extra.clear();
+    out->n_tokens_rec = -1;
+    out->media_rec    = false;
+    return out;
 }
 
-size_t server_delta_store::bytes_held() const {
-    std::lock_guard<std::mutex> lock(mtx);
-    return bytes;
+static const char * DELTA_ID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+static std::string delta_tag(uint64_t h) {
+    std::string out(6, '0');
+    for (int i = 0; i < 6; i++) {
+        out[i] = DELTA_ID_CHARS[h % 62];
+        h /= 62;
+    }
+    return out;
+}
+
+static const std::string & delta_boot_tag() {
+    static const std::string tag = [] {
+        std::random_device rd;
+        return delta_tag(((uint64_t) rd() << 32) ^ rd() ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count());
+    }();
+    return tag;
+}
+
+static std::string delta_backend_tag(const std::string & backend) {
+    return delta_tag(std::hash<std::string>{}(backend) * 0x9E3779B97F4A7C15ull);
+}
+
+std::string server_delta_new_id(const std::string & backend) {
+    std::random_device rd;
+    std::mt19937_64 gen(((uint64_t) rd() << 32) ^ rd());
+    std::string rnd(20, '0');
+    for (auto & c : rnd) {
+        c = DELTA_ID_CHARS[gen() % 62];
+    }
+    return "chatcmpl-" + delta_backend_tag(backend) + delta_boot_tag() + rnd;
+}
+
+namespace {
+struct delta_finals {
+    std::mutex                      mtx;
+    std::deque<std::string>         order;
+    std::unordered_set<std::string> ids;
+};
+
+delta_finals & finals() {
+    static delta_finals f;
+    return f;
+}
+}
+
+void server_delta_note_final(const std::string & id) {
+    auto & f = finals();
+    std::lock_guard<std::mutex> lock(f.mtx);
+    if (f.ids.insert(id).second) {
+        f.order.push_back(id);
+    }
+    while (f.order.size() > 65536) {
+        f.ids.erase(f.order.front());
+        f.order.pop_front();
+    }
+}
+
+static bool delta_was_final(const std::string & id) {
+    auto & f = finals();
+    std::lock_guard<std::mutex> lock(f.mtx);
+    return f.ids.count(id) > 0;
+}
+
+std::string server_delta_unknown_cause(const std::string & id, const std::string & backend) {
+    static const std::string prefix = "chatcmpl-";
+    if (id.size() != prefix.size() + 32 || id.compare(0, prefix.size(), prefix) != 0) {
+        return "never_seen";
+    }
+    if (id.compare(prefix.size(), 6, delta_backend_tag(backend)) != 0) {
+        return "other_backend";
+    }
+    if (id.compare(prefix.size() + 6, 6, delta_boot_tag()) != 0) {
+        return "restarted";
+    }
+    return delta_was_final(id) ? "evicted" : "cancelled";
 }
 
 //
@@ -264,6 +559,22 @@ bool server_delta_has_media(const json & messages) {
         }
     }
     return false;
+}
+
+json server_delta_media_to_markers(const json & messages, const std::string & marker) {
+    json out = messages;
+    for (auto & m : out) {
+        if (!m.is_object() || !m.contains("content") || !m.at("content").is_array()) {
+            continue;
+        }
+        for (auto & p : m["content"]) {
+            const std::string type = p.is_object() ? p.value("type", std::string()) : std::string();
+            if (type == "image_url" || type == "input_audio" || type == "input_video" || type == "video_url") {
+                p = json { { "type", "media_marker" }, { "text", marker } };
+            }
+        }
+    }
+    return out;
 }
 
 static std::string delta_role(const json & m) {

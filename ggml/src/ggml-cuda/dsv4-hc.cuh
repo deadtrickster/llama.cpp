@@ -35,8 +35,8 @@ bool ggml_cuda_dsv4_hc_norm_inject_ok(const ggml_tensor * post_node, const ggml_
 bool ggml_cuda_hc_res_defer_on();
 bool ggml_cuda_hc_res_bf16_on();
 // [hc-res] the residual a fused combine left as BF16 on this device, or null; reset at the start of a graph
-const void * ggml_cuda_hc_res16_get(int device);
-void ggml_cuda_hc_res16_reset(int device);
+const void * ggml_cuda_hc_res16_get(const ggml_backend_cuda_context & ctx);
+void ggml_cuda_hc_res16_reset(const ggml_backend_cuda_context & ctx);
 // GGML_HIP_HC_DEC: the hyper-connection read of a graph of up to 8 rows, [HC_POST ->] RMS_NORM .. DSV4_HC_PRE.
 // post/post_scale: the SIGMOID -> SCALE -> DSV4_HC_POST in front, or null. False when the shapes do not fit.
 bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * post, const ggml_tensor * post_scale,

@@ -1091,6 +1091,19 @@ static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string
     vctx->id = id;
 }
 
+mtmd_bitmap * mtmd_helper_bitmap_init_placeholder_from_buf(const unsigned char * buf, size_t len) {
+    if (audio_helpers::is_audio_file((const char *) buf, len)) {
+        return nullptr;
+    }
+    int nx, ny;
+    if (!wuffs_image_info_from_memory(buf, len, &nx, &ny) || nx <= 0 || ny <= 0) {
+        return nullptr;
+    }
+    mtmd_bitmap * result = mtmd_bitmap_init(nx, ny, nullptr);
+    mtmd_bitmap_set_id(result, hash_sha256_hex(buf, len).c_str());
+    return result;
+}
+
 int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_helper_init_opt opt, mtmd_helper_media_meta * out) {
     *out = {MTMD_HELPER_MEDIA_TYPE_UNKNOWN, 0, 0, 0, -1.0f, -1};
 

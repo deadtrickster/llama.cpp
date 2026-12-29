@@ -12,6 +12,7 @@
 
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "ctx-state.cuh"
 #include "common.cuh"
 #include "det-hash.cuh"
 
@@ -659,38 +660,21 @@ struct moe_h16_stash {
     int64_t             m      = 0;
 };
 
-static ggml_cuda_moe_sum_pending & moe_sum_pending_for(int device) {
-    static ggml_cuda_moe_sum_pending pd[GGML_CUDA_MAX_DEVICES];
-    return pd[device];
+static const char moe_sum_pending_tag = 0;
+static const char moe_sum_buf_tag     = 0;
+static const char moe_sum_aux_tag     = 0;
+
+static ggml_cuda_moe_sum_pending & moe_sum_pending_for(const ggml_backend_cuda_context & ctx) {
+    return ggml_cuda_ctx_state<ggml_cuda_moe_sum_pending>(ctx, &moe_sum_pending_tag);
 }
 
-// the deferred sum's f16 expert rows: one buffer per device, grown as needed (stream-ordered reuse)
+// the deferred sum's f16 expert rows: one buffer per context, grown as needed (stream-ordered reuse)
 static _Float16 * moe_sum_buf(ggml_backend_cuda_context & ctx, size_t need) {
-    static void * buf[GGML_CUDA_MAX_DEVICES] = {};
-    static size_t cap[GGML_CUDA_MAX_DEVICES] = {};
-    if (cap[ctx.device] < need) {
-        if (buf[ctx.device]) {
-            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-            CUDA_CHECK(cudaFree(buf[ctx.device]));
-        }
-        CUDA_CHECK(cudaMalloc(&buf[ctx.device], need));
-        cap[ctx.device] = need;
-    }
-    return (_Float16 *) buf[ctx.device];
+    return (_Float16 *) ggml_cuda_ctx_scratch(ctx, &moe_sum_buf_tag, need);
 }
 
 static void * moe_sum_buf_aux(ggml_backend_cuda_context & ctx, size_t need) {
-    static void * buf[GGML_CUDA_MAX_DEVICES] = {};
-    static size_t cap[GGML_CUDA_MAX_DEVICES] = {};
-    if (cap[ctx.device] < need) {
-        if (buf[ctx.device]) {
-            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-            CUDA_CHECK(cudaFree(buf[ctx.device]));
-        }
-        CUDA_CHECK(cudaMalloc(&buf[ctx.device], need));
-        cap[ctx.device] = need;
-    }
-    return buf[ctx.device];
+    return ggml_cuda_ctx_scratch(ctx, &moe_sum_aux_tag, need);
 }
 
 // one stash per stream: a second context (an MTP draft, another thread) has its own streams and would otherwise
@@ -1002,7 +986,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
 #undef MOE_F16_LAUNCH_BN
     if (d16 && defer) {
         GGML_ASSERT(shx != nullptr && n_used == 10);
-        ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(ctx.device);
+        ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(ctx);
         GGML_ASSERT(pd.key == nullptr && "moe sum in post: the previous sum was never read");
         pd.key    = dst->data;
         pd.h      = h16p;
@@ -1160,17 +1144,17 @@ void ggml_cuda_moe_f16_reduce_shexp_defer(ggml_backend_cuda_context & ctx, const
     moe_f16_run(ctx, down->src[0], nullptr, down->src[1], down->src[2], out, weights, true, false, shx, sig, true);
 }
 
-const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(int device) {
-    const ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(device);
+const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(const ggml_backend_cuda_context & ctx) {
+    const ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(ctx);
     return pd.key != nullptr ? &pd : nullptr;
 }
 
-void ggml_cuda_moe_sum_pending_clear(int device) {
-    moe_sum_pending_for(device) = {};
+void ggml_cuda_moe_sum_pending_clear(const ggml_backend_cuda_context & ctx) {
+    moe_sum_pending_for(ctx) = {};
 }
 
 void ggml_cuda_moe_sum_materialize(ggml_backend_cuda_context & ctx) {
-    ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(ctx.device);
+    ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(ctx);
     if (pd.key == nullptr) {
         return;
     }
@@ -1294,13 +1278,13 @@ void ggml_cuda_moe_f16_reduce_shexp_defer(ggml_backend_cuda_context & ctx, const
     GGML_ABORT("moe-f16 is HIP only");
 }
 
-const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(int device) {
-    GGML_UNUSED(device);
+const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(const ggml_backend_cuda_context & ctx) {
+    GGML_UNUSED(ctx);
     return nullptr;
 }
 
-void ggml_cuda_moe_sum_pending_clear(int device) {
-    GGML_UNUSED(device);
+void ggml_cuda_moe_sum_pending_clear(const ggml_backend_cuda_context & ctx) {
+    GGML_UNUSED(ctx);
 }
 
 void ggml_cuda_moe_sum_materialize(ggml_backend_cuda_context & ctx) {

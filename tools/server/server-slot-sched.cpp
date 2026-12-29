@@ -1,5 +1,7 @@
 #include "server-slot-sched.h"
+#include "server-delta.h"
 #include "cache-vfs.h"
+#include "server-sched-observe.h"
 
 #include "../../src/llama-ext.h" // staging API: the position-window sequence serializer behind --cache-tier-group-tokens
 
@@ -8,6 +10,7 @@
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
+#define XXH_STATIC_LINKING_ONLY // XXH64_state_t on the stack: a section read in pieces is hashed as it lands
 #include "hash/xxhash/xxhash.h" // the record sections' checksums, the same hash the row groups are named by
 
 #include <algorithm>
@@ -732,6 +735,46 @@ static const uint32_t L2_SPILL_VERSION_STATE16 = 10;
 // dtype f8), a quarter of their f32 bytes. As at v10 the header and manifest are laid out as at v9, and the reader
 // takes the dtype from each section's own tag
 static const uint32_t L2_SPILL_VERSION_STATEF8 = 11;
+// v12: a window may be named by several ids in a row, each at most --cache-group-tokens rows, when its positions hold
+// more rows than that (an image's tokens share a position). Laid out as v11. Written only for a list with such a
+// window, so a build that takes id i for window i never reads one
+static const uint32_t L2_SPILL_VERSION_ROWS = 12;
+
+// the most rows one group holds: a window's own length, so no group is larger than a text window. 0 writes every
+// window whole (test hook LLAMA_SERVER_L2_ROWS_CAP, the layout before v12)
+static uint32_t l2_rows_cap(int32_t group_tokens) {
+    static const int pin = []() {
+        const char * e = std::getenv("LLAMA_SERVER_L2_ROWS_CAP");
+        return e != nullptr ? std::atoi(e) : -1;
+    }();
+
+    if (pin >= 0) {
+        return (uint32_t) pin;
+    }
+
+    return group_tokens > 0 ? (uint32_t) group_tokens : 0;
+}
+
+// the row runs of the windows from window w0 on, rows[i] rows in window w0 + i: one run per window, or
+// ceil(rows / cap) runs of at most cap rows for a window holding more
+static void l2_window_runs(int32_t gt, int w0, const std::vector<uint32_t> & rows, uint32_t cap,
+        std::vector<llama_state_span_rows> & runs) {
+    runs.clear();
+
+    for (int w = 0; w < (int) rows.size(); ++w) {
+        const llama_pos p0 = (llama_pos) (w0 + w) * gt;
+        const llama_pos p1 = p0 + gt;
+
+        if (cap == 0 || rows[w] <= cap) {
+            runs.push_back({ p0, p1, 0, UINT32_MAX });
+            continue;
+        }
+
+        for (uint32_t r = 0; r < rows[w]; r += cap) {
+            runs.push_back({ p0, p1, r, r + cap >= rows[w] ? UINT32_MAX : r + cap });
+        }
+    }
+}
 
 // which section a manifest entry names, in the order the writer lays them down
 enum l2_section_id : uint32_t {
@@ -751,6 +794,7 @@ struct l2_section_ref {
     uint64_t crc    = 0;
 };
 
+static const uint32_t L2_DELTA_MAGIC    = 0x31544C44; // "DLT1", the delta record at the end of a header
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
@@ -861,6 +905,10 @@ struct l2_bytes {
 // one write to disk: the header bytes built on the server thread, and the entry's buffers
 struct server_prompt_cache::l2_write_job {
     uint64_t    uid = 0;
+    // the job names a cache entry and holds it (`loading`) from submit until poll_writes() applies its result: an
+    // erase() met with the write in flight marks the entry dropped instead of freeing it, and the entry can no
+    // longer leave the list between the write starting and its result landing. A chunk job names no entry
+    bool        holds_entry = false;
     std::string path;
     std::string header;           // magic, version, identifying header
     common_state_buf main;
@@ -972,8 +1020,15 @@ struct server_prompt_cache::l2_fetch_job {
     size_t      bytes = 0;          // what the staging holds, counted against stage_bytes_cap
     int64_t     t_done_ms = 0;      // when it finished, for the TTL that drops an unclaimed read
     bool        corrupt = false;    // the record is malformed (a checksum, a torn section): only then may it go
+    bool        arena_full = false; // the state arena had no room for it: the launch waits instead of prefilling
+    bool        peer_down  = false; // [peer-wait] the record's peer did not answer: the launch waits for it
     std::shared_ptr<server_task_watch> watch;   // [queue-pos] the stream waiting on this read
 };
+
+// [arena] set by the last unspill_meta on this thread: it failed for room in the state arena, not for the record
+static thread_local bool l2_arena_refused_tl = false;
+// [peer-wait] the record's peer did not answer: a miss that passes when it is back, not a dead record
+static thread_local bool l2_peer_down_tl = false;
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
 // checkpoint (data_* empty). Cheap to read; the KV bulk that follows it in the file is not
@@ -1008,6 +1063,9 @@ struct l2_spill_index_entry {
     // v9: the draft context's rows per window, in the same window order as `groups`; a zero hash is a window the
     // draft held no rows in
     std::vector<cache_group_id> draft_groups;
+
+    // [delta] the response record the header carries, if any
+    std::shared_ptr<server_delta_link> delta;
 };
 
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
@@ -1054,6 +1112,11 @@ static std::string l2_spill_name(const std::string & model_key, int n_tokens, co
          + "-" + l2_hex64(l2_hash(packed.data(), packed.size()))
          + ".spill";
 }
+
+// [serve-pending] the record this box is in the middle of is the marker a reading peer sees: l2_write_durable
+// writes the header - the record's name, its tokens, its groups - into <name>.tmp, then the row data, then renames
+// it onto <name>. A serve that finds the .tmp and not the record knows a record is coming and waits for it rather
+// than answering a miss, and there is nothing extra to keep in step: a write that fails removes its own .tmp
 
 static void l2_write_header(std::ostream & f, uint32_t version, const server_prompt_cache_state & state,
         const std::vector<char> & packed, const std::vector<uint64_t> & ckpt_bytes,
@@ -1127,6 +1190,18 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
                 w.put(g.hash_hi);
                 w.put(g.hash_lo);
             }
+        }
+    }
+
+    // [delta] the record of the response that left the conversation here, after every field a reader parses: a reader
+    // that does not know it stops before it and seeks past the header. Media is named by the chunk ids the record's
+    // own tokens carry; a record whose media sits past this record's tokens is not written here
+    if (state.prompt.delta) {
+        const server_delta_record_ptr rec = state.prompt.delta->get();
+        const std::string blob = rec ? server_delta_serialize(*rec, state.prompt.tokens) : std::string();
+        if (!blob.empty()) {
+            w.put(L2_DELTA_MAGIC);
+            w.put_bytes(blob.data(), blob.size());
         }
     }
 
@@ -1256,6 +1331,8 @@ static bool l2_prefix_at(const server_prompt & prompt, int n_tokens, server_prom
 
     out.deep_reuse = prompt.deep_reuse;
     out.owner      = prompt.owner;
+    out.delta      = prompt.delta;
+    out.sessions   = prompt.sessions;
 
     return true;
 }
@@ -1277,10 +1354,10 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
         return false;
     }
 
-    if (version < 2 || version > L2_SPILL_VERSION_STATEF8) {
+    if (version < 2 || version > L2_SPILL_VERSION_ROWS) {
         // not ours to interpret and not ours to delete
         SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
-                path.c_str(), version, L2_SPILL_VERSION_STATEF8);
+                path.c_str(), version, L2_SPILL_VERSION_ROWS);
         return false;
     }
 
@@ -1473,6 +1550,17 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
         }
     }
 
+    // [delta] optional; one that does not parse is no record, not a bad header
+    uint32_t ext = 0;
+    std::vector<char> blob;
+    if (r.get(ext) && ext == L2_DELTA_MAGIC && r.get_bytes(blob)) {
+        if (auto rec = server_delta_deserialize(blob.data(), blob.size())) {
+            out->delta = std::make_shared<server_delta_link>();
+            out->delta->set_record(std::move(rec));
+            out->delta->set_final();
+        }
+    }
+
     return true;
 }
 
@@ -1486,7 +1574,8 @@ static bool grouped_record(const l2_spill_index_entry & entry) {
 // active_seconds) before touching any active one, so a busy conversation is not moved to disk while an idle
 // one still holds RAM
 static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
-        std::list<server_prompt_cache_state> & states, int64_t active_seconds) {
+        std::list<server_prompt_cache_state> & states, int64_t active_seconds,
+        const server_prompt_cache_state * keep = nullptr) {
     const int64_t now       = ggml_time_us();
     const int64_t threshold = active_seconds * 1000000;
 
@@ -1494,7 +1583,8 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 1: the LRU resident entry that is already inactive
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (it->loading || !it->resident || it->writing || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
+        if (&*it == keep || it->loading || !it->resident || it->writing ||
+                (active_seconds > 0 && now - it->t_last_used <= threshold)) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -1508,7 +1598,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
     // pass 2: the LRU resident entry, active or not. An entry a restore is installing is not a candidate: spilling
     // it clears the buffers the install is still reading groups out of ([restore-slice])
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->resident || it->writing || it->loading) {
+        if (&*it == keep || !it->resident || it->writing || it->loading) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -1945,26 +2035,31 @@ static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & 
         return false;
     }
 
-    size_t depth  = 0;
-    size_t n_keep = 0;
-
-    for (const auto & g : entry.groups) {
-        // a window with no rows in it covers its positions with nothing for the store to hold
-        if (g.hash_hi != 0 || g.hash_lo != 0) {
-            if (!packs.exists(g)) {
-                break;
-            }
+    // the leading ids the store holds; a window with no rows in it covers its positions with nothing to hold
+    size_t n_scan = 0;
+    for (; n_scan < entry.groups.size(); ++n_scan) {
+        const auto & g = entry.groups[n_scan];
+        if ((g.hash_hi != 0 || g.hash_lo != 0) && !packs.exists(g)) {
+            break;
         }
-
-        depth += (size_t) g.key.n_window;
-        n_keep++;
     }
+
+    // whole windows only: the window the scan stopped in goes, with every id of it that is still there
+    const auto & g0      = entry.groups[std::min(n_scan, entry.groups.size() - 1)];
+    const int    n_whole = n_scan == entry.groups.size() ? l2_list_windows(entry.groups)
+                                                         : (g0.key.n_window > 0 ? g0.key.pos_lo / g0.key.n_window : 0);
+    const size_t n_keep  = l2_list_ids_for(entry.groups, n_whole);
 
     const size_t n_tokens = entry.tokens.size();
 
-    if (n_keep == 0 || depth > n_tokens) {
+    // windows are positions: past a media chunk they hold more tokens than positions
+    const llama_pos pos_keep = (llama_pos) n_whole * entry.groups[0].key.n_window;
+
+    if (n_keep == 0 || pos_keep > entry.tokens.n_pos_of(n_tokens)) {
         return false;
     }
+
+    const size_t depth = entry.tokens.n_tokens_below_pos(pos_keep);
 
     try {
         entry.tokens.keep_first(depth);
@@ -1986,6 +2081,205 @@ static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & 
     SRV_INF(" - L2: salvaged %s: its manifest did not land, so the record is read as the %zu tokens its %zu "
             "whole row group%s hold, of %zu - no tail, no checkpoint states\n",
             path.c_str(), depth, n_keep, n_keep == 1 ? "" : "s", n_tokens);
+
+    return true;
+}
+
+// [salvage] a record whose write was killed: the .tmp holds its header - which names the record, its tokens and the
+// row groups it meant to name - and some of those groups are in the packs. Every group is content-hashed, so the
+// salvage keeps the longest prefix of consecutive groups that verify and writes that back as a complete record of
+// its own, under the name the shortened token list gives it; the torn .tmp goes. A hybrid model's recurrent state
+// exists only at a checkpoint, so for one the cut is the deepest checkpoint whose named state verified too: a
+// prefix of its rows alone is another conversation
+static bool l2_salvage_tmp(const std::string & tmp_path, const std::string & dir, const std::string & model_key,
+        bool has_mtmd, bool state_recurrent, cache_pack_store * packs, cache_pack_store * packs_ckpt) {
+    std::ifstream f(tmp_path, std::ios::binary);
+
+    uint32_t              version = 0;
+    l2_spill_index_entry  idx;
+
+    if (!f || !l2_read_header(f, tmp_path, has_mtmd, &idx, &version, nullptr) || idx.tokens.size() == 0) {
+        return false;
+    }
+
+    if (version < L2_SPILL_VERSION_GROUPS || idx.groups.empty() || packs == nullptr) {
+        return false;
+    }
+
+    // the leading groups, each read back and checked against the id the header names: a torn page or a punched
+    // group fails its hash and ends the prefix there
+    std::vector<uint8_t> buf;
+    std::string          err;
+    size_t               n_scan = 0;
+    for (; n_scan < idx.groups.size(); ++n_scan) {
+        const auto & g = idx.groups[n_scan];
+
+        if (g.hash_hi == 0 && g.hash_lo == 0) {
+            continue;   // a window with no rows in it
+        }
+        if (!packs->read(g, buf, /*verify*/ true, err)) {
+            break;
+        }
+    }
+
+    const auto & g0      = idx.groups[std::min(n_scan, idx.groups.size() - 1)];
+    const int    window  = g0.key.n_window;
+    const int    n_whole = n_scan == idx.groups.size() ? l2_list_windows(idx.groups) : (window > 0 ? g0.key.pos_lo / window : 0);
+    const size_t n_keep  = l2_list_ids_for(idx.groups, n_whole);
+
+    if (n_keep == 0 || window <= 0) {
+        return false;
+    }
+
+    const llama_pos pos_keep = (llama_pos) n_whole * window;
+
+    if (pos_keep > idx.tokens.n_pos_of((int) idx.tokens.size())) {
+        return false;
+    }
+
+    const size_t n_tokens = idx.tokens.size();
+    size_t       depth    = idx.tokens.n_tokens_below_pos(pos_keep);
+
+    // the state a hybrid model's salvage ends in, read out of its checkpoint store below
+    std::vector<uint8_t> tip_state;
+
+    // the checkpoints this record can end at: named (in the checkpoint store) and short of the cut. A hybrid model
+    // has to end at one - its recurrent state does not exist between them
+    std::vector<size_t> ckpt_ok;
+
+    for (size_t i = 0; i < idx.checkpoints.size() && i < idx.ckpt_named.size(); ++i) {
+        const auto & id = idx.ckpt_named[i];
+
+        if ((int64_t) idx.checkpoints[i].n_tokens > (int64_t) depth || (id.hash_hi == 0 && id.hash_lo == 0) || packs_ckpt == nullptr) {
+            continue;
+        }
+        if (packs_ckpt->read(id, buf, /*verify*/ true, err)) {
+            ckpt_ok.push_back(i);
+        }
+    }
+
+    if (state_recurrent) {
+        if (ckpt_ok.empty()) {
+            SRV_INF(" - L2: %s: its write was killed and no checkpoint state it names survived - not salvaged\n",
+                    tmp_path.c_str());
+            return false;
+        }
+
+        // the deepest checkpoint the rows reach, and only the windows under it
+        const size_t i = ckpt_ok.back();
+        depth          = (size_t) idx.checkpoints[i].n_tokens;
+
+        const int n_under = (int) depth / window;
+        const size_t keep_under = l2_list_ids_for(idx.groups, n_under);
+
+        idx.groups.resize(std::min(n_keep, keep_under));
+        if (idx.draft_groups.size() > idx.groups.size()) {
+            idx.draft_groups.resize(idx.groups.size());
+        }
+        ckpt_ok.erase(ckpt_ok.begin(), ckpt_ok.end() - 1);
+
+        // the state at the depth the record now ends at is the checkpoint's: a hybrid model has no state between
+        // checkpoints, so the record carries this one as the state it ends in, not as a resume point inside a
+        // longer one
+        if (!packs_ckpt->read(idx.ckpt_named[i], tip_state, /*verify*/ true, err) || tip_state.empty()) {
+            return false;
+        }
+        ckpt_ok.clear();
+    } else {
+        idx.groups.resize(n_keep);
+        if (idx.draft_groups.size() > n_keep) {
+            idx.draft_groups.resize(n_keep);
+        }
+    }
+
+    if (idx.groups.empty() || depth == 0 || depth > n_tokens) {
+        return false;
+    }
+
+    try {
+        idx.tokens.keep_first((int) depth);
+    } catch (const std::exception & e) {
+        SRV_WRN(" - L2: cannot salvage %s to %zu tokens: %s\n", tmp_path.c_str(), depth, e.what());
+        return false;
+    }
+
+    // the record this one is cut down to, written whole: the header for the shorter token list and the groups that
+    // verified, a manifest over no payload sections (the rows are in the packs, the states are named), and the
+    // trailer. l2_write_durable puts it in place with the rename a whole record has
+    const std::vector<char> packed = idx.tokens.serialize();
+    const std::string       path   = (std::filesystem::path(dir) / l2_spill_name(model_key, (int) depth, packed)).string();
+
+    std::error_code ec;
+
+    if (std::filesystem::exists(path, ec)) {
+        // a later write of the same conversation landed already: it is the better record, and the .tmp has said
+        // what it had to say
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+
+    server_prompt_cache_state st;
+    std::vector<uint64_t>        ckpt_sizes;
+    std::vector<cache_group_id>  ckpt_ids;
+
+    st.prompt.deep_reuse = idx.deep_reuse;
+    st.prompt.delta      = idx.delta;
+
+    for (const size_t i : ckpt_ok) {
+        auto c = std::make_shared<common_prompt_checkpoint>();
+
+        c->n_tokens = idx.checkpoints[i].n_tokens;
+        c->id_task  = idx.checkpoints[i].id_task;
+        c->pos_min  = idx.checkpoints[i].pos_min;
+        c->pos_max  = idx.checkpoints[i].pos_max;
+
+        st.prompt.checkpoints.push_back(c);
+        ckpt_sizes.push_back(i < idx.ckpt_state_bytes.size() ? idx.ckpt_state_bytes[i] : 0);
+        ckpt_ids.push_back(idx.ckpt_named[i]);
+    }
+
+    const std::string header = l2_make_header(version, st, packed, ckpt_sizes, &idx.groups,
+                                               ckpt_ids.empty() ? nullptr : &ckpt_ids,
+                                               idx.draft_groups.empty() ? nullptr : &idx.draft_groups);
+
+    std::string werr;
+
+    const bool ok = l2_write_durable(path, /*direct*/ false, werr, [&](std::ostream & out) {
+        out.write(header.data(), (std::streamsize) header.size());
+
+        // the record's payload: the state it ends in, when a hybrid model's checkpoint supplied one, and the empty
+        // draft section a restore always expects. The rows are in the packs and the states it names are in the
+        // checkpoint store, so nothing else travels in the file
+        l2_section_writer sec(out, (uint64_t) header.size());
+        const std::vector<uint8_t> none;
+
+        sec.put(L2_SECTION_MAIN, tip_state.empty() ? none : tip_state);
+        sec.put(L2_SECTION_DRFT, none);
+
+        // a sectioned record names a checkpoint section whether or not it carries one, and this one names none: the
+        // checkpoint state it ends at travelled as the state in MAIN
+        sec.put(L2_SECTION_CKPT, none);
+
+        const std::string manifest = l2_make_manifest(version, sec.refs, sec.offset);
+        const uint64_t    mlen     = manifest.size();
+
+        out.write(manifest.data(), (std::streamsize) manifest.size());
+        out.write(reinterpret_cast<const char *>(&mlen), sizeof(mlen));
+        out.write(reinterpret_cast<const char *>(&L2_TRAILER_MAGIC), sizeof(L2_TRAILER_MAGIC));
+
+        return out.good();
+    });
+
+    if (!ok) {
+        SRV_WRN(" - L2: %s: could not write the salvaged record (%s)\n", tmp_path.c_str(), werr.c_str());
+        return false;
+    }
+
+    std::filesystem::remove(tmp_path, ec);
+
+    SRV_INF(" - L2: salvaged %s into %s: %zu tokens of %zu, %zu row group%s whose bytes verified%s\n",
+            tmp_path.c_str(), path.c_str(), depth, n_tokens, idx.groups.size(), idx.groups.size() == 1 ? "" : "s",
+            state_recurrent ? ", cut back to the deepest checkpoint state that verified" : "");
 
     return true;
 }
@@ -2134,6 +2428,159 @@ static bool l2_read_section_units(std::istream & f, const std::string & path, co
     return true;
 }
 
+// [l2-arena] one piece of a section read in pieces: where its bytes land, or nullptr for bytes that are read only to be
+// hashed (a state this restore does not keep)
+struct l2_piece {
+    uint8_t * dst;
+    size_t    n;
+};
+
+// the same read as l2_read_section_units(), but the section lands in the callers' buffers piece by piece instead of
+// one buffer of the whole section: the checkpoint section of a record with inline states is several states of
+// ~125 MiB, and each one goes straight into its own arena buffer. Bytes past the pieces, and pieces without a
+// destination, pass through a fixed per-thread scratch so the checksum still covers the whole section
+static bool l2_read_section_pieces(std::istream & f, const std::string & path, const char * name,
+        const l2_section_ref * sec, const std::vector<l2_piece> & pieces, size_t unit_bytes,
+        const std::function<void(const std::function<void()> &)> & run, bool with_crc,
+        const l2_direct_read * direct, uint64_t & n_section) {
+    static constexpr size_t SCRATCH = 4u << 20;
+    thread_local std::unique_ptr<uint8_t[]> scratch;
+
+    uint64_t n = 0;
+    if (!f.read(reinterpret_cast<char *>(&n), sizeof(n))) {
+        SRV_WRN(" - L2: truncated %s section in %s\n", name, path.c_str());
+        return false;
+    }
+    n_section = n;
+
+    if (sec != nullptr && n != sec->len) {
+        SRV_WRN(" - L2: %s section of %s is %llu bytes, the manifest says %llu\n", name, path.c_str(),
+                (unsigned long long) n, (unsigned long long) sec->len);
+        return false;
+    }
+
+    if (!l2_length_fits(f, n, path, name)) {
+        return false;
+    }
+
+    uint64_t want = 0;
+    for (const auto & p : pieces) {
+        want += p.n;
+    }
+    if (want > n) {
+        SRV_WRN(" - L2: truncated %s section in %s: %llu bytes, the header names %llu\n", name, path.c_str(),
+                (unsigned long long) n, (unsigned long long) want);
+        return false;
+    }
+
+    const uint64_t payload_off = (uint64_t) f.tellg();
+    const uint64_t direct_max  = direct != nullptr ? (direct->size & ~(uint64_t) (cache_pack_store::ALIGN - 1)) : 0;
+
+    XXH64_state_t h;
+    XXH64_reset(&h, 0);
+
+    // one stretch of the section into `dst`, at `off` bytes past the payload start
+    const auto read_at = [&](uint8_t * dst, uint64_t off, size_t len) {
+        bool        ok = false;
+        std::string why;
+
+        if (direct != nullptr) {
+            const uint64_t from       = payload_off + off;
+            const size_t   direct_len = from >= direct_max ? 0 : (size_t) std::min<uint64_t>(len, direct_max - from);
+
+            if (direct_len > 0) {
+                run([&] { ok = cache_read_direct(direct->fd, direct->bounce, direct->bounce_n, dst, from, direct_len,
+                                                 direct->size, why); });
+                if (!ok) {
+                    SRV_WRN(" - L2: cannot read the %s section of %s (%llu of %llu bytes): %s\n", name, path.c_str(),
+                            (unsigned long long) off, (unsigned long long) n, why.c_str());
+                    return false;
+                }
+            }
+            if (direct_len < len) {
+                f.seekg((std::streamoff) (from + direct_len));
+                run([&] { ok = (bool) f.read(reinterpret_cast<char *>(dst) + direct_len,
+                                             (std::streamsize) (len - direct_len)); });
+                if (!ok) {
+                    SRV_WRN(" - L2: truncated %s section in %s (%llu of %llu bytes)\n", name, path.c_str(),
+                            (unsigned long long) (off + direct_len), (unsigned long long) n);
+                    return false;
+                }
+            }
+        } else {
+            run([&] { ok = (bool) f.read(reinterpret_cast<char *>(dst), (std::streamsize) len); });
+            if (!ok) {
+                SRV_WRN(" - L2: truncated %s section in %s (%llu of %llu bytes)\n", name, path.c_str(),
+                        (unsigned long long) off, (unsigned long long) n);
+                return false;
+            }
+        }
+
+        XXH64_update(&h, dst, len);
+
+        return true;
+    };
+
+    uint64_t off = 0;
+
+    // a piece with a destination lands in it unit by unit; a piece without one, and the section's remainder, go
+    // through the scratch so they are hashed and dropped
+    const auto take = [&](uint8_t * dst, uint64_t len) {
+        const size_t unit = dst != nullptr ? (unit_bytes > 0 ? unit_bytes : (size_t) len)
+                                           : std::min<size_t>(SCRATCH, unit_bytes > 0 ? unit_bytes : SCRATCH);
+        for (uint64_t k = 0; k < len;) {
+            const size_t step = (size_t) std::min<uint64_t>(unit, len - k);
+            uint8_t *    to   = dst;
+            if (to != nullptr) {
+                to += k;
+            } else {
+                if (!scratch) {
+                    scratch.reset(new uint8_t[SCRATCH]);
+                }
+                to = scratch.get();
+            }
+            if (!read_at(to, off, step)) {
+                return false;
+            }
+            off += step;
+            k   += step;
+        }
+        return true;
+    };
+
+    for (const auto & p : pieces) {
+        if (!take(p.dst, p.n)) {
+            return false;
+        }
+    }
+    if (!take(nullptr, n - off)) {
+        return false;
+    }
+
+    if (direct != nullptr) {
+        f.seekg((std::streamoff) (payload_off + n));
+    }
+
+    uint64_t crc = 0;
+    if (with_crc && !f.read(reinterpret_cast<char *>(&crc), sizeof(crc))) {
+        SRV_WRN(" - L2: truncated %s section in %s: no checksum\n", name, path.c_str());
+        return false;
+    }
+
+    if (with_crc && crc != XXH64_digest(&h)) {
+        SRV_WRN(" - L2: %s section of %s does not match its checksum (%llu bytes)\n", name, path.c_str(),
+                (unsigned long long) n);
+        return false;
+    }
+
+    if (sec != nullptr && crc != sec->crc) {
+        SRV_WRN(" - L2: %s section of %s is not the one its manifest names\n", name, path.c_str());
+        return false;
+    }
+
+    return true;
+}
+
 // least-recently-used entry satisfying `pred`, or end()
 template <typename Pred>
 static std::list<server_prompt_cache_state>::iterator lru_find(
@@ -2180,7 +2627,7 @@ size_t server_prompt_cache::disk_size() const {
 
 // a cache file's key, "<tag>-<16 hex>", or "" for a name that is not one of ours
 static std::string l2_file_key(const std::string & name) {
-    static const char * kinds[] = { "l2p-", "pkp-", "pkc-", "preamble-", "lock-" };
+    static const char * kinds[] = { "l2p-", "pkp-", "pkc-", "preamble-", "sessions-", "lock-" };
 
     for (const char * k : kinds) {
         const size_t n = strlen(k);
@@ -2223,16 +2670,21 @@ void server_prompt_cache::scan_foreign(bool reap) {
         return name.size() > n && name.compare(name.size() - n, n, suf) == 0;
     };
 
+    const auto own = own_dirs();
+
     struct stale_key {
         std::vector<std::string> paths;
         size_t  bytes  = 0;
         int64_t newest = 0;
+        std::vector<size_t> by_dir; // [dir-caps] the same bytes, per directory
     };
     std::map<std::string, stale_key> stale;
 
     size_t foreign = 0;
+    std::vector<size_t> foreign_by_dir(own.size(), 0);
 
-    for (const auto & dir : own_dirs()) {
+    for (size_t di = 0; di < own.size(); ++di) {
+        const auto & dir = own[di];
         std::error_code ec;
         for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
             const std::string path = entry.path().string();
@@ -2256,11 +2708,14 @@ void server_prompt_cache::scan_foreign(bool reap) {
                 auto & sk = stale[key];
                 sk.paths.push_back(path);
                 sk.bytes += bytes;
+                sk.by_dir.resize(own.size(), 0);
+                sk.by_dir[di] += bytes;
                 sk.newest = std::max<int64_t>(sk.newest, (int64_t) sb.st_mtime);
                 continue;
             }
 
             foreign += bytes;
+            foreign_by_dir[di] += bytes;
         }
     }
 
@@ -2273,14 +2728,26 @@ void server_prompt_cache::scan_foreign(bool reap) {
             // another geometry of this model is unreadable here; it goes once nothing holds its key lock
             const std::string lock_path = l2_join(disk_dir, "lock-" + key);
             const int fd = ::open(lock_path.c_str(), O_RDWR | O_CLOEXEC);
-            const bool free = fd < 0 ? errno == ENOENT : ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+            bool free = fd < 0 ? errno == ENOENT : ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+
+            // [dir-caps] a server of that key may still keep its lock in the read-only directory
+            std::string legacy_lock;
+            int         fd_legacy = -1;
+            if (free && !meta_legacy_dir.empty()) {
+                legacy_lock = l2_join(meta_legacy_dir, "lock-" + key);
+                fd_legacy   = ::open(legacy_lock.c_str(), O_RDWR | O_CLOEXEC);
+                free = fd_legacy < 0 ? errno == ENOENT : ::flock(fd_legacy, LOCK_EX | LOCK_NB) == 0;
+            }
 
             if (free) {
                 size_t n = 0;
                 for (const auto & path : sk.paths) {
-                    n += path != lock_path && unlink_own(path, "a stale key of this model") ? 1 : 0;
+                    n += path != lock_path && path != legacy_lock && unlink_own(path, "a stale key of this model") ? 1 : 0;
                 }
                 unlink_own(lock_path, "a stale key's lock");
+                if (!legacy_lock.empty()) {
+                    unlink_own(legacy_lock, "a stale key's lock");
+                }
                 SRV_WRN(" - L2: removed %zu file(s), %.3f GiB, of %s: this model under another key, unused for %lld s\n",
                         n, sk.bytes / (1024.0 * 1024.0 * 1024.0), key.c_str(), (long long) (now - sk.newest));
                 gone = true;
@@ -2288,12 +2755,20 @@ void server_prompt_cache::scan_foreign(bool reap) {
             if (fd >= 0) {
                 close(fd);
             }
+            if (fd_legacy >= 0) {
+                close(fd_legacy);
+            }
         }
 
         if (!gone) {
             foreign += sk.bytes;
+            for (size_t di = 0; di < sk.by_dir.size(); ++di) {
+                foreign_by_dir[di] += sk.by_dir[di];
+            }
         }
     }
+
+    foreign_dir_ = std::move(foreign_by_dir);
 
     if (foreign_bytes != foreign && (foreign > foreign_bytes + (1ull << 30) || foreign + (1ull << 30) < foreign_bytes)) {
         SRV_INF(" - L2: %.3f GiB in the cache directories are not this key's records or packs; charged to --cache-tier-disk-mib\n",
@@ -2601,7 +3076,8 @@ void server_prompt_cache::hold_row_trail(server_prompt_cache_state & state, cons
     state.wt_trail = std::move(held);
 }
 
-std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it,
+                                                                          bool defer_unlink) {
     if (it->loading) {
         // a caller is inside this entry, waiting for its write or installing it. Dropping it here frees what that
         // caller holds - the restore that picked a write-through entry whose own write had not landed yet. Marked
@@ -2625,13 +3101,28 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
                 shared = true;
                 break;
             }
+            // [session-release] a deferred unlink runs after the writer's current job, which may be landing these
+            // same tokens under this same name
+            if (defer_unlink && &other != &*it && other.writing && !other.spilled() &&
+                    other.prompt.tokens.size() == it->prompt.tokens.size() &&
+                    other.prompt.tokens.get_common_prefix(it->prompt.tokens) == it->prompt.tokens.size()) {
+                shared = true;
+                break;
+            }
         }
 
         SRV_INF(" - L2: dropping the file of %d tokens with the entry%s: %s\n",
                 (int) it->prompt.tokens.size(), shared ? " (kept: another entry names it)" : "",
                 it->spill_path.c_str());
 
-        if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
+        if (!shared && defer_unlink) {
+            // the writer thread removes it between its jobs, ahead of any write queued after this
+            {
+                std::lock_guard<std::mutex> lk(l2_mtx);
+                side_unlink.push_back(it->spill_path);
+            }
+            side_kick();
+        } else if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
             // the bytes leave this replica's budget either way, so a file that would not go is a record nothing
             // accounts for and nothing will ever read: say so, or the directory grows silently
             std::error_code ec;
@@ -2759,7 +3250,7 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
 bool server_prompt_cache::degrade_one() {
     auto best = states.end();
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->can_degrade()) {
+        if (!it->can_degrade() || is_keep(*it)) {
             continue;
         }
         const bool better =
@@ -2789,7 +3280,7 @@ bool server_prompt_cache::shed_checkpoints() {
     size_t best_n = 0;
 
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (it->loading || it->writing || it->resident || !it->spilled()) {
+        if (is_keep(*it) || it->loading || it->writing || it->resident || !it->spilled()) {
             continue;
         }
 
@@ -2859,7 +3350,7 @@ bool server_prompt_cache::shed_unwritten_ckpt() {
 
     for (auto it = states.begin(); it != states.end(); ++it) {
         // only an entry whose record has landed: before that its checkpoints are the state itself
-        if (!it->spilled() || it->writing || it->loading || it->dropped) {
+        if (is_keep(*it) || !it->spilled() || it->writing || it->loading || it->dropped) {
             continue;
         }
 
@@ -2906,7 +3397,8 @@ size_t server_prompt_cache::shed_recorded(size_t want) {
     for (auto & state : states) {
         // a partial entry's `main` is the state a span does not carry and its record names no sections: dropping
         // those buffers would leave an entry with nothing to read back
-        if (!state.resident || !state.spilled() || state.writing || state.loading || state.dropped || state.main_is_partial) {
+        if (is_keep(state) || !state.resident || !state.spilled() || state.writing || state.loading || state.dropped ||
+                state.main_is_partial) {
             continue;
         }
         picked.push_back(&state);
@@ -2956,7 +3448,8 @@ bool server_prompt_cache::evict_batch_one() {
     bool best_idle = false;
 
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble) {
+        if (is_keep(*it) || !it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble ||
+                entry_held_by_sequence(it->uid)) {
             continue;
         }
         const bool idle = batch_active_ms <= 0 || now - it->t_last_used > batch_active_ms * 1000;
@@ -3254,13 +3747,17 @@ bool server_prompt_cache::make_room(size_t need) {
             continue;
         }
 
-        // the cheapest thing still moving: an entry whose record is mid-write. Landing it costs only the wait,
-        // and it turns that entry into shed_recorded's candidate; refusing while the writer is one file away
-        // is what made the tier report itself full against bytes it was already saving
+        // the cheapest thing still moving: an entry whose record is mid-write. Landing it costs only the wait, and it
+        // turns that entry into shed_recorded's candidate. Only while no seat is prefilling or generating: this runs on
+        // the server thread, and the wait would stall every one of them for the length of the write
+        if (!waited && seats_busy && seats_busy()) {
+            waited = true;
+            n_room_wait_skipped++;
+        }
         if (!waited) {
             server_prompt_cache_state * inflight = nullptr;
             for (auto & st : states) {
-                if (st.resident && st.writing &&
+                if (st.resident && st.writing && !is_keep(st) &&
                         (inflight == nullptr || st.t_last_used < inflight->t_last_used)) {
                     inflight = &st;
                 }
@@ -3272,7 +3769,7 @@ bool server_prompt_cache::make_room(size_t need) {
             }
         }
 
-        auto it = lru_find_inactive_first(states, active_seconds);
+        auto it = lru_find_inactive_first(states, active_seconds, keep_entry);
 
         if (it != states.end()) {
             if (wait_cap > 0 && pending_release_bytes() >= wait_cap) {
@@ -3806,6 +4303,248 @@ static size_t l2_sum(const std::vector<uint64_t> & sizes) {
     return res;
 }
 
+// [spill-cost] the worth rule's constants, from Strata's SpillCost: a re-prefill has to cost more than this
+// multiple of the disk round trip to be worth writing, the rates blend this far toward each new sample, and a
+// prompt pass shorter than this is not a prefill rate (too much of it is fixed cost)
+static constexpr double SPILL_COST_MARGIN       = 1.25;
+static constexpr double SPILL_COST_ALPHA        = 0.3;
+static constexpr int    SPILL_COST_MIN_PREFILL  = 512;
+// a read or write shorter than this is not a rate: most of it is the call's own overhead
+static constexpr size_t SPILL_COST_MIN_BYTES    = 4096;
+// a refused entry is priced again only when a measured rate moves further than this
+static constexpr double SPILL_COST_RATE_MARGIN  = 1.25;
+static constexpr int64_t SPILL_BUDGET_WINDOW_US = 3600ll * 1000 * 1000;
+
+static void spill_cost_blend(double & avg, uint64_t & n, double sample) {
+    if (sample > 0.0 && sample < 1.0e300) {
+        avg = n == 0 ? sample : avg * (1.0 - SPILL_COST_ALPHA) + sample * SPILL_COST_ALPHA;
+        n++;
+    }
+}
+
+// [spill-cost] the rates the worth gate prices a round trip with, learned from our own runs: prompt tokens per
+// ms of prefill, and the bytes per ms a record write or a restore read took
+void server_prompt_cache::spill_cost_saw_prefill(int n_tokens, double ms) {
+    if (!spill_cost || n_tokens < SPILL_COST_MIN_PREFILL || ms <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    spill_cost_blend(spill_pref_tok_per_ms, spill_n_pref, (double) n_tokens / ms);
+}
+
+void server_prompt_cache::spill_cost_saw_write(size_t bytes, double ms) {
+    if (!spill_cost || bytes < SPILL_COST_MIN_BYTES || ms <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    spill_cost_blend(spill_write_bytes_per_ms, spill_n_write, (double) bytes / ms);
+}
+
+void server_prompt_cache::spill_cost_saw_read(size_t bytes, double ms) {
+    if (!spill_cost || bytes < SPILL_COST_MIN_BYTES || ms <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    spill_cost_blend(spill_read_bytes_per_ms, spill_n_read, (double) bytes / ms);
+}
+
+// true when re-prefilling the entry costs more than SPILL_COST_MARGIN times the disk round trip of its bytes
+bool server_prompt_cache::spill_cost_worth(int n_tokens, size_t bytes) {
+    double pref = 0.0;
+    double wr   = 0.0;
+    double rd   = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(spill_cost_mtx);
+        pref = spill_pref_tok_per_ms;
+        wr   = spill_write_bytes_per_ms;
+        rd   = spill_read_bytes_per_ms;
+    }
+    if (pref <= 0.0 || wr <= 0.0 || rd <= 0.0) {
+        return true;
+    }
+    const double reread_ms = (double) n_tokens / pref;
+    const double trip_ms   = (double) bytes / wr + (double) bytes / rd;
+    return reread_ms > SPILL_COST_MARGIN * trip_ms;
+}
+
+// [spill-cost] the identity of an entry: the head of its prompt names its conversation, the tail past that head
+// and the length name the entry. A returning turn keeps the head and grows the length, which is a new entry
+static uint64_t spill_entry_key_of(const server_tokens & tokens, int n, uint64_t * conv_out) {
+    n = std::max(0, std::min(n, (int) tokens.size()));
+    const int head = std::min(n, 512);
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < head; ++i) {
+        h = (h ^ (uint64_t) (uint32_t) tokens[i]) * 1099511628211ull;
+    }
+    if (conv_out != nullptr) {
+        *conv_out = h ^ ((uint64_t) head << 48);
+    }
+    for (int i = std::max(head, n - 64); i < n; ++i) {
+        h = (h ^ (uint64_t) (uint32_t) tokens[i]) * 1099511628211ull;
+    }
+    return h ^ ((uint64_t) n * 0x9e3779b97f4a7c15ull);
+}
+
+// the entry the gates last refused on this thread, for a caller that skips the same write on later passes
+static thread_local uint64_t spill_refused_key_tl = 0;
+
+uint64_t server_prompt_cache::spill_refused_key_take() {
+    const uint64_t key = spill_refused_key_tl;
+    spill_refused_key_tl = 0;
+    return key;
+}
+
+static bool spill_rate_moved(double was, double now) {
+    if (was <= 0.0 || now <= 0.0) {
+        return was != now;
+    }
+    const double hi = was > now ? was : now;
+    const double lo = was > now ? now : was;
+    return hi > lo * SPILL_COST_RATE_MARGIN;
+}
+
+// charge a granted write against the hour's budget. 0 = no budget. A write the remaining hour cannot hold is
+// refused, as FastAsFuck's budget refuses rather than overspends
+bool server_prompt_cache::spill_budget_take(size_t bytes) {
+    if (spill_budget_bytes_h == 0) {
+        return true;
+    }
+    const int64_t now = ggml_time_us();
+    while (!spill_budget_hist.empty() && now - spill_budget_hist.front().first >= SPILL_BUDGET_WINDOW_US) {
+        spill_budget_used -= std::min<uint64_t>(spill_budget_used, spill_budget_hist.front().second);
+        spill_budget_hist.pop_front();
+        spill_budget_epoch++;
+    }
+    if (spill_budget_used + bytes > spill_budget_bytes_h) {
+        return false;
+    }
+    spill_budget_hist.emplace_back(now, (uint64_t) bytes);
+    spill_budget_used += bytes;
+    return true;
+}
+
+// [spill-cost] the three gates in one place: retention priority, the price of a re-prefill against the measured
+// round trip, and the hour's write budget. A refusal is remembered per entry so the next pass asks nothing of the
+// gates, and is counted by gate and logged at most once a minute, since a boundary the gate just refused is asked
+// for again at the next one
+bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key, int n_tokens, size_t bytes,
+        uint8_t retention) {
+    if (!spill_cost || shutdown_flush) {
+        return true;   // [shutdown-flush] the gates choose between writes, not whether an exiting process keeps its state
+    }
+    uint64_t conv = 0;
+    const uint64_t key = spill_entry_key_of(tokens, n_key, &conv);
+    if (spill_key_refused(key, retention)) {
+        return false;
+    }
+    int gate = -1;
+    if ((int) retention < spill_min_retention) {
+        gate = L2_GATE_RETENTION;
+    } else if (n_tokens > 0 && bytes > 0 && !spill_cost_worth(n_tokens, bytes)) {
+        gate = L2_GATE_WORTH;
+    } else if (bytes > 0) {
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(spill_cost_mtx);
+            ok = spill_budget_take(bytes);
+        }
+        if (!ok) {
+            gate = L2_GATE_BUDGET;
+        }
+    }
+    if (gate < 0) {
+        std::lock_guard<std::mutex> lk(spill_cost_mtx);
+        spill_refusals.erase(key);
+        return true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(spill_cost_mtx);
+        if (spill_refusals.size() >= 8192) {
+            spill_refusals.clear();
+        }
+        spill_refusal_entry r;
+        r.conv_key     = conv;
+        r.gate         = gate;
+        r.t_us         = ggml_time_us();
+        r.budget_epoch = spill_budget_epoch;
+        r.pref         = spill_pref_tok_per_ms;
+        r.wr           = spill_write_bytes_per_ms;
+        r.rd           = spill_read_bytes_per_ms;
+        spill_refusals[key] = r;
+    }
+    spill_refused_key_tl = key;
+
+    spill_refused[gate]   += bytes;
+    spill_refused_n[gate] += 1;
+
+    const int64_t now_us = ggml_time_us();
+    if (spill_refused_log_us[gate] == 0 || now_us - spill_refused_log_us[gate] >= 60ll * 1000 * 1000) {
+        spill_refused_log_us[gate] = now_us;
+        static const char * const gates[] = { "retention below the offload threshold", "re-prefill cheaper than the round trip",
+                                              "hourly write budget spent" };
+        static_assert(sizeof(gates) / sizeof(gates[0]) == L2_GATE_COUNT, "a gate without a name");
+        SRV_INF(" - L2: [spill-cost] %d tokens (%.3f MiB) not written (%s): %llu refused, %.3f MiB kept off the disk\n",
+                n_tokens, bytes / (1024.0 * 1024.0), gates[gate],
+                (unsigned long long) spill_refused_n[gate].load(), spill_refused[gate].load() / (1024.0 * 1024.0));
+    }
+
+    return false;
+}
+
+bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int n_key, uint8_t retention) {
+    if (!spill_cost) {
+        return false;
+    }
+    return spill_key_refused(spill_entry_key_of(tokens, n_key, nullptr), retention);
+}
+
+bool server_prompt_cache::spill_key_refused(uint64_t key, uint8_t retention) {
+    if (!spill_cost) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    auto it = spill_refusals.find(key);
+    if (it == spill_refusals.end()) {
+        return false;
+    }
+    const spill_refusal_entry & r = it->second;
+    bool stale = false;
+    if (r.gate == L2_GATE_RETENTION) {
+        stale = (int) retention >= spill_min_retention;
+    } else if (r.gate == L2_GATE_WORTH) {
+        stale = spill_rate_moved(r.pref, spill_pref_tok_per_ms) ||
+                spill_rate_moved(r.wr, spill_write_bytes_per_ms) ||
+                spill_rate_moved(r.rd, spill_read_bytes_per_ms);
+    } else if (r.gate == L2_GATE_BUDGET) {
+        stale = r.budget_epoch != spill_budget_epoch || ggml_time_us() - r.t_us >= SPILL_BUDGET_WINDOW_US;
+    } else {
+        stale = true;
+    }
+    if (stale) {
+        spill_refusals.erase(it);
+        return false;
+    }
+    spill_refused_key_tl = key;
+    return true;
+}
+
+void server_prompt_cache::spill_refusal_forget(const server_tokens & tokens) {
+    if (!spill_cost) {
+        return;
+    }
+    uint64_t conv = 0;
+    spill_entry_key_of(tokens, (int) tokens.size(), &conv);
+    std::lock_guard<std::mutex> lk(spill_cost_mtx);
+    for (auto it = spill_refusals.begin(); it != spill_refusals.end();) {
+        if (it->second.conv_key == conv) {
+            it = spill_refusals.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram, int trigger) {
     if (disk_dir.empty()) {
         return 0;
@@ -3822,6 +4561,13 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     if (state.writing) {
         return 0; // a write is already in flight: the result arrives in poll_writes()
+    }
+
+    // [spill-cost] the idle clock asks every pass: a refusal this entry holds answers before the tier is searched
+    // for a record covering it. Other callers keep the order below, since they read disk_covered after a refusal
+    if (trigger == L2_WEAR_IDLE && !state.spilled() &&
+            spill_write_refused(state.prompt.tokens, state.prompt.n_tokens(), state.prompt.retention)) {
+        return 0;
     }
 
     // [wear] the disk already holds this conversation at least this deep: the copy in RAM repeats a state a record
@@ -3856,6 +4602,12 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     const size_t bytes = state.data.size();
     if (bytes == 0) {
+        return 0;
+    }
+
+    // [spill-cost] a refusal this entry already earned is not rebuilt or priced again: only the conversation
+    // returning, a move in the rates, or a new budget window asks again
+    if (spill_write_refused(state.prompt.tokens, state.prompt.n_tokens(), state.prompt.retention)) {
         return 0;
     }
 
@@ -3895,6 +4647,20 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
                                                   ckpt_gate > 0 ? stored_ckpt_depth(state.prompt) : 0,
                                                   nullptr, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
+    // [shutdown-flush] a record larger than the whole disk tier can never be kept: writing it would only have
+    // trim_disk drop it again, so say why it is not written instead of spending the shutdown on it
+    if (shutdown_flush && limit_disk > 0 && bytes + l2_sum(ckpt_bytes) > limit_disk) {
+        SRV_WRN(" - L2: [shutdown] %d tokens (%.3f MiB) does not fit the disk tier limit (%.3f MiB): not written\n",
+                (int) state.prompt.tokens.size(), (bytes + l2_sum(ckpt_bytes)) / (1024.0 * 1024.0),
+                limit_disk / (1024.0 * 1024.0));
+        return 0;
+    }
+    // [spill-cost] the write gates: an evicted, parked or idle entry that fails one stays in RAM (the caller drops
+    // it or keeps it, as it does for any refusal) and is re-prefilled or rewritten later
+    if (!spill_write_ok(state.prompt.tokens, state.prompt.n_tokens(), state.prompt.n_tokens(),
+            bytes + l2_sum(ckpt_bytes), state.prompt.retention)) {
+        return 0;
+    }
     const uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
@@ -3974,6 +4740,8 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     state.writing       = true;
     state.write_release = release_ram;
+    entry_hold(state);
+    job->holds_entry = true;
     const size_t staged = bytes + job->ckpt.size() + job->bytes_ckpt;
     l2_enqueue(std::move(job));
     return staged;
@@ -4108,6 +4876,10 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
         return 0;
     }
 
+    if (spill_write_refused(prompt.tokens, n_tokens, prompt.retention)) {
+        return 0;
+    }
+
     server_prompt prefix;
     if (!l2_prefix_at(prompt, n_tokens, prefix)) {
         return 0;
@@ -4141,6 +4913,19 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
                                                    ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                    ckpt_interval_names);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
+
+    // [shutdown-flush] the disk tier has no room for a record this size: say so, the flush reports it
+    if (shutdown_flush && limit_disk > 0 && bytes_all > limit_disk) {
+        SRV_WRN(" - L2: [shutdown] %d tokens (%.3f MiB) does not fit the disk tier limit (%.3f MiB): not written\n",
+                n_tokens, bytes_all / (1024.0 * 1024.0), limit_disk / (1024.0 * 1024.0));
+        return 0;
+    }
+
+    // [spill-cost] the write gates: a pass whose snapshot one refuses stages nothing and is asked again at the
+    // next boundary, which is what a returned 0 already means here
+    if (!spill_write_ok(prompt.tokens, n_tokens, n_tokens, bytes_all, prompt.retention)) {
+        return 0;
+    }
 
     // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
     // nothing else is staged - refusing it would switch write-through off for exactly the conversations it
@@ -4203,6 +4988,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     state.writing     = true;
     state.uid         = uid_next++;
     state.t_last_used = ggml_time_us();
+    state.sessions    = state.prompt.sessions;
 
     // the entry keeps the resume points the file carries as metadata and none of their bytes: it is born
     // non-resident, so no picker can ever evict it, and a tier of these counted copies nothing could free. A copy of
@@ -4212,6 +4998,8 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
 
     states.push_back(std::move(state));
 
+    entry_hold(states.back());   // the entry lives for as long as the write of its record does
+    job->holds_entry = true;
     job->uid      = states.back().uid;
     job->bytes    = bytes;
     job->n_tokens = n_tokens;
@@ -4255,6 +5043,22 @@ bool server_prompt_cache::open_packs(std::string & err) {
     }
 
     SRV_INF(" - L2: %s\n", packs->summary().c_str());
+
+    // [l2-reserve] the buffer the blocking installs read through, made now and never grown. A group that fits it is
+    // read whole into it; a larger group is read through it in pieces (install_group_pieces) and never held whole
+    {
+        size_t mib = 8;
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_RESERVE_MIB")) {
+            mib = (size_t) std::max(1, std::atoi(env));
+        }
+        reserve_slot = mib << 20;
+        // test hook: in bytes, so a test model's groups can be larger than the reserve
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_RESERVE_BYTES"); env != nullptr && *env != '\0') {
+            reserve_slot = (size_t) std::max(1LL, std::atoll(env));
+        }
+        reserve_pool = std::make_unique<cache_buf_pool>(1, reserve_slot);
+        SRV_INF(" - L2: reserve for the blocking installs: one buffer of %zu KiB\n", reserve_pool->max_idle_bytes() >> 10);
+    }
 
     return true;
 }
@@ -4360,8 +5164,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // that are gone, so the record covers fewer windows
     std::vector<cache_group_id> groups = groups_in;
 
-    if ((int) groups.size() > n_groups_all) {
-        groups.resize(n_groups_all);
+    if (l2_list_windows(groups) > n_groups_all) {
+        groups.resize(l2_list_ids_for(groups, n_groups_all));
     }
 
     // the rows this pass is about to name, held for as long as it is doing so. Everything below asks the store what
@@ -4427,14 +5231,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // state, copying every row the packs hold, only to persist the little a span cannot carry
     const bool needs_record = tail && (rec == nullptr || !rec->written) && n_pos == n_groups_all * group_tokens;
 
-    if ((int) groups.size() == n_groups_all && !(tail && n_pos > n_groups_all * group_tokens) && !needs_record) {
+    if (l2_list_windows(groups) == n_groups_all && !(tail && n_pos > n_groups_all * group_tokens) && !needs_record) {
         return 0;
     }
 
     // the windows still to write split in two: the backlog, whole at the seat's last pass and still unwritten (a
     // state that came back as a whole record has all of it there), and the ones this pass made whole. A cold
     // prefill has no backlog, and capping its windows left the rest for the release to write in one call
-    const int n_have   = (int) groups.size();
+    const int n_have   = l2_list_windows(groups);
     const int n_prev   = n_whole_prev < 0 ? n_groups_all : n_whole_prev;
     const int backlog  = std::max(0, std::min(n_prev, n_groups_all) - n_have);
     const int fresh    = std::max(0, n_groups_all - std::max(n_prev, n_have));
@@ -4474,8 +5278,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // on the server thread with the batch waiting. A capped pass walks fewer windows and leaves the rest as the next
     // pass's backlog; the record it writes is priced as before, since the checkpoint states dominate it.
     // A tip record over the cap stages its first windows as a chunk, rows only; the record comes with the last piece
-    if (wt_stage_cap > 0 && n_groups > (int) groups.size()) {
-        const llama_pos p0 = (llama_pos) groups.size() * group_tokens;
+    if (wt_stage_cap > 0 && n_groups > n_have) {
+        const llama_pos p0 = (llama_pos) n_have * group_tokens;
         size_t per_window = llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
         if (ctx_dft != nullptr && l2_record_version(packs_ckpt != nullptr, state_dtype) >= L2_SPILL_VERSION_DRAFT &&
                 llama_state_seq_span_supported(ctx_dft) && !llama_state_seq_partial_has_rows(ctx_dft)) {
@@ -4483,14 +5287,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         }
         if (per_window > 0) {
             const int fit = (int) std::max<size_t>(1, wt_stage_cap / per_window);
-            const int n_new = n_groups - (int) groups.size();
+            const int n_new = n_groups - n_have;
             if (fit < n_new) {
                 if (tail && !split_tail) {
                     SRV_INF(" - L2: a tip record of %d window(s) is over --cache-tier-wt-stage-mib (%.3f MiB) and this "
                             "caller cannot write it in pieces: not now\n", n_new, (double) wt_stage_cap / (1024.0 * 1024.0));
                     return 0;
                 }
-                n_groups = (int) groups.size() + fit;
+                n_groups = n_have + fit;
                 if (tail) {
                     tail  = false;
                     chunk = true;
@@ -4505,6 +5309,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // specific to be a window of their own, so they ride in the record. without them the tip would have to be
     // saved as a whole state, which copies back every row the groups already hold
     const int n_snap = tail || media ? n_tokens : n_groups * group_tokens;
+
+    if (spill_write_refused(prompt.tokens, n_snap, prompt.retention)) {
+        return 0;
+    }
 
     server_prompt prefix;
     std::vector<char> packed;
@@ -4567,11 +5375,18 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     size_t bytes_span = 0;
 
     // one walk of each context's cells for all of them, kept for the copy below
-    const int g_first = (int) groups.size();
+    const int g_first = n_have;
     const int n_wnew  = std::max(0, n_groups - g_first);
 
-    std::vector<size_t> sz_tgt(n_wnew, 0);
-    std::vector<size_t> sz_dft(n_wnew, 0);
+    // [rows] a window whose positions hold more rows than it has positions is written as runs of at most that many
+    // rows, the target's and the draft's cut alike so the two lists stay id for id. Text holds one row per position,
+    // so only media can. Only a record that can say so (v12, over the v9 layout) is cut
+    const uint32_t rows_cap = media && version >= L2_SPILL_VERSION_DRAFT ? l2_rows_cap(group_tokens) : 0;
+
+    std::vector<llama_state_span_rows> runs;
+
+    std::vector<size_t> sz_tgt;
+    std::vector<size_t> sz_dft;
 
     if (prof.on) {
         prof.pre = ggml_time_us() - prof.t0;
@@ -4581,21 +5396,43 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         wt_prof::lap lp(prof, prof.size);
         const llama_pos p_first = (llama_pos) g_first * group_tokens;
 
-        if (!llama_state_seq_get_spans(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_wnew, sz_tgt.data(), nullptr) ||
-                (draft_rows && !llama_state_seq_get_spans(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_wnew, sz_dft.data(), nullptr))) {
+        std::vector<uint32_t> rows(n_wnew, 0);
+
+        if (rows_cap > 0) {
+            std::vector<uint32_t> rows_dft(n_wnew, 0);
+
+            if (!llama_state_seq_get_span_n_rows(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_wnew, rows.data()) ||
+                    (draft_rows && !llama_state_seq_get_span_n_rows(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_wnew, rows_dft.data()))) {
+                return 0;
+            }
+
+            for (int w = 0; w < n_wnew; ++w) {
+                rows[w] = std::max(rows[w], rows_dft[w]);
+            }
+        }
+
+        l2_window_runs(group_tokens, g_first, rows, rows_cap, runs);
+
+        sz_tgt.assign(runs.size(), 0);
+        sz_dft.assign(runs.size(), 0);
+
+        if (!llama_state_seq_get_spans_rows(ctx_tgt, seq_id, runs.data(), (uint32_t) runs.size(), sz_tgt.data(), nullptr) ||
+                (draft_rows && !llama_state_seq_get_spans_rows(ctx_dft, seq_id, runs.data(), (uint32_t) runs.size(), sz_dft.data(), nullptr))) {
             return 0;
         }
 
-        for (int w = 0; w < n_wnew; ++w) {
-            bytes_span += sz_tgt[w] + sz_dft[w];
+        for (size_t u = 0; u < runs.size(); ++u) {
+            bytes_span += sz_tgt[u] + sz_dft[u];
         }
     }
+
+    const int n_runs = (int) runs.size();
 
     // price the boundary, once, from the bytes this snapshot is about to write. The rows of these windows are
     // written once and never again (the seat's cursor is the group list), while the record - the state a span
     // cannot carry, the draft state and the checkpoint states - is rewritten at every boundary
     if (wt_auto) {
-        const size_t n_new      = (size_t) (n_groups - (int) groups.size());
+        const size_t n_new      = (size_t) (n_groups - n_have);
         const size_t bytes_record = bytes_part + bytes_drft + l2_sum(ckpt_bytes);
 
         if (n_new > 0 && bytes_span > 0 && bytes_record > 0) {
@@ -4641,6 +5478,23 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const size_t bytes_all = chunk
         ? bytes_span
         : bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span + bytes_tail + bytes_drft_tail;
+
+    // [shutdown-flush] the disk tier has no room for a record this size: say so, the flush reports it
+    if (shutdown_flush && limit_disk > 0 && bytes_all > limit_disk) {
+        SRV_WRN(" - L2: [shutdown] %d tokens (%.3f MiB) does not fit the disk tier limit (%.3f MiB): not written\n",
+                n_tokens, bytes_all / (1024.0 * 1024.0), limit_disk / (1024.0 * 1024.0));
+        groups_out.clear();
+        draft_out.clear();
+        return 0;
+    }
+
+    // [spill-cost] the write gates: a chunk carries rows a later record would name, so it answers to the same
+    // three gates its record does - a conversation nothing is written for writes no rows either
+    if (!spill_write_ok(prompt.tokens, n_snap, n_tokens, bytes_all, prompt.retention)) {
+        groups_out.clear();
+        draft_out.clear();
+        return 0;
+    }
 
     if (wt_staged_bytes > 0 && wt_permit_bytes > 0 && wt_staged_bytes + bytes_all > wt_permit_bytes) {
         SRV_INF(" - L2: grouped write-through skipped for %d tokens (%.3f MiB), permit full (%.3f / %.3f MiB staged)\n",
@@ -4725,21 +5579,20 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         }
     };
 
-    // the windows are copied a slab at a time: one walk of the cells and one locked buffer per slab, which the
+    // the runs are copied a slab at a time: one walk of the cells and one locked buffer per slab, which the
     // staged groups share until the writer is done with them
     static constexpr size_t WT_SLAB_BYTES = 256ull * 1024 * 1024;
 
-    for (int w0 = 0; w0 < n_wnew;) {
-        int    w1   = w0;
+    for (int u0 = 0; u0 < n_runs;) {
+        int    u1   = u0;
         size_t slab_bytes = 0;
 
-        while (w1 < n_wnew && (w1 == w0 || slab_bytes + sz_tgt[w1] + sz_dft[w1] <= WT_SLAB_BYTES)) {
-            slab_bytes += sz_tgt[w1] + sz_dft[w1];
-            w1++;
+        while (u1 < n_runs && (u1 == u0 || slab_bytes + sz_tgt[u1] + sz_dft[u1] <= WT_SLAB_BYTES)) {
+            slab_bytes += sz_tgt[u1] + sz_dft[u1];
+            u1++;
         }
 
-        const int       n_win   = w1 - w0;
-        const llama_pos p_first = (llama_pos) (g_first + w0) * group_tokens;
+        const int n_run = u1 - u0;
 
         common_state_buf slab;
 
@@ -4753,30 +5606,30 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             return 0;
         }
 
-        // target windows first, then the draft's, back to back in the slab
-        std::vector<size_t>    off_tgt(n_win), off_dft(n_win);
-        std::vector<uint8_t *> dst_tgt(n_win), dst_dft(n_win);
+        // target runs first, then the draft's, back to back in the slab
+        std::vector<size_t>    off_tgt(n_run), off_dft(n_run);
+        std::vector<uint8_t *> dst_tgt(n_run), dst_dft(n_run);
         {
             uint8_t * base = slab.data();
             size_t    at   = 0;
-            for (int w = 0; w < n_win; ++w) {
-                off_tgt[w] = at;
-                dst_tgt[w] = base + at;
-                at += sz_tgt[w0 + w];
+            for (int u = 0; u < n_run; ++u) {
+                off_tgt[u] = at;
+                dst_tgt[u] = base + at;
+                at += sz_tgt[u0 + u];
             }
-            for (int w = 0; w < n_win; ++w) {
-                off_dft[w] = at;
-                dst_dft[w] = base + at;
-                at += sz_dft[w0 + w];
+            for (int u = 0; u < n_run; ++u) {
+                off_dft[u] = at;
+                dst_dft[u] = base + at;
+                at += sz_dft[u0 + u];
             }
         }
 
         bool ok;
         {
             wt_prof::lap lp(prof, prof.wdata);
-            ok = llama_state_seq_get_spans(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_win, sz_tgt.data() + w0, dst_tgt.data());
+            ok = llama_state_seq_get_spans_rows(ctx_tgt, seq_id, runs.data() + u0, (uint32_t) n_run, sz_tgt.data() + u0, dst_tgt.data());
             if (ok && draft_rows) {
-                ok = llama_state_seq_get_spans(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_win, sz_dft.data() + w0, dst_dft.data());
+                ok = llama_state_seq_get_spans_rows(ctx_dft, seq_id, runs.data() + u0, (uint32_t) n_run, sz_dft.data() + u0, dst_dft.data());
             }
         }
 
@@ -4784,26 +5637,26 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             // the rows moved under the read - a sequence that shrank mid-snapshot. the snapshot did not land,
             // which is what the caller was told to expect from any 0 return
             SRV_WRN(" - L2: row groups [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
-                    p_first, p_first + n_win * group_tokens, seq_id);
+                    runs[u0].p0, runs[u1 - 1].p1, seq_id);
             groups_out.clear();
             draft_out.clear();
             return 0;
         }
 
-        // the windows' hashes on a few threads: each is a read of its own range of the slab
-        std::vector<std::pair<uint64_t, uint64_t>> h_win(2 * (size_t) n_win, { 0, 0 });
+        // the runs' hashes on a few threads: each is a read of its own range of the slab
+        std::vector<std::pair<uint64_t, uint64_t>> h_run(2 * (size_t) n_run, { 0, 0 });
         {
             wt_prof::lap lp(prof, prof.hash);
             const common_state_buf & cs = slab;
             const auto hash_one = [&](size_t j) {
-                const int    w   = (int) (j % (size_t) n_win);
-                const bool   dft = j >= (size_t) n_win;
-                const size_t sz  = dft ? sz_dft[w0 + w] : sz_tgt[w0 + w];
+                const int    u   = (int) (j % (size_t) n_run);
+                const bool   dft = j >= (size_t) n_run;
+                const size_t sz  = dft ? sz_dft[u0 + u] : sz_tgt[u0 + u];
                 if (sz > 0) {
-                    cache_pack_store::hash128(cs.data() + (dft ? off_dft[w] : off_tgt[w]), sz, h_win[j].first, h_win[j].second);
+                    cache_pack_store::hash128(cs.data() + (dft ? off_dft[u] : off_tgt[u]), sz, h_run[j].first, h_run[j].second);
                 }
             };
-            const size_t n_jobs    = 2 * (size_t) n_win;
+            const size_t n_jobs    = 2 * (size_t) n_run;
             const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, slab_bytes / (16u << 20)));
             if (n_threads <= 1) {
                 for (size_t j = 0; j < n_jobs; ++j) {
@@ -4826,21 +5679,26 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             }
         }
 
-        // window for window, the target's then the draft's, as the two lists name them
-        for (int w = 0; w < n_win; ++w) {
-            const llama_pos p0 = p_first + (llama_pos) w * group_tokens;
+        // run for run, the target's then the draft's, as the two lists name them
+        for (int u = 0; u < n_run; ++u) {
+            const llama_pos p0 = runs[u0 + u].p0;
 
-            name_window(p0, slab, off_tgt[w], sz_tgt[w0 + w], h_win[w], groups_out);
+            name_window(p0, slab, off_tgt[u], sz_tgt[u0 + u], h_run[u], groups_out);
 
-            // the draft's rows for the same window, so a record's two lists stay window for window. A draft
-            // serializer that cannot produce a window leaves the list empty and the record carries the whole
-            // draft state instead
+            // the draft's rows for the same run, so a record's two lists stay id for id. A draft serializer that
+            // cannot produce a window leaves the list empty and the record carries the whole draft state instead
             if (draft_rows) {
-                name_window(p0, slab, off_dft[w], sz_dft[w0 + w], h_win[n_win + w], draft_out);
+                name_window(p0, slab, off_dft[u], sz_dft[u0 + u], h_run[n_run + u], draft_out);
             }
         }
 
-        w0 = w1;
+        u0 = u1;
+    }
+
+    // [rows] a list with a window in several ids is a layout only a v12 reader takes id by id
+    if (!chunk && l2_list_split(groups_out)) {
+        version      = std::max(version, L2_SPILL_VERSION_ROWS);
+        job->version = version;
     }
 
     if (chunk) {
@@ -4944,6 +5802,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     state.writing     = true;
     state.uid         = uid_next++;
     state.t_last_used = ggml_time_us();
+    state.sessions    = state.prompt.sessions;
 
     // the rows are in the packs and the checkpoint states in the file or the store it names, so the entry is an
     // index of them: metadata for the resume points it offers, no copy of their bytes (see write_through)
@@ -4953,6 +5812,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     states.push_back(std::move(state));
 
+    entry_hold(states.back());   // the entry lives for as long as the write of its record does
+    job->holds_entry = true;
     job->uid      = states.back().uid;
     job->bytes    = bytes_part + bytes_drft + bytes_tail + bytes_drft_tail; // the record itself; the rows it names go to the packs
     job->bytes_groups = bytes_span;          // staged against the permit, given back with the job
@@ -5077,6 +5938,7 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
         it->prompt.pinned_n_tokens     = prompt.pinned_n_tokens;
         it->prompt.turn_start_n_tokens = prompt.turn_start_n_tokens;
         it->prompt.deep_reuse          = prompt.deep_reuse;
+        it->prompt.delta               = prompt.delta;
         it->t_last_used                = ggml_time_us();
 
         SRV_INF(" - L2: adopted the write-through file of %d tokens (%.3f MiB), nothing to spill\n",
@@ -5089,6 +5951,36 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
 // what the records on disk already hold of this conversation, longest first: a release that finds one writes only
 // what is past it, and nothing at all when it reaches the prompt's tip. Only a record a restore can read counts -
 // one whose file is there, whose rows the store still holds, and which was written for this same conversation
+bool server_prompt_cache::record_holds(const server_prompt & prompt, bool count_writing) const {
+    const size_t n = prompt.tokens.size();
+
+    for (const auto & state : states) {
+        // [rewrite-loop] a write of these same tokens on its way counts too when the caller only asks whether to write
+        // them again: the re-seat save loop wrote one 170494-token record five times in 3 s while the first landed
+        if (count_writing && state.writing && !state.dropped && !state.broken && !state.from_peer &&
+                state.prompt.tokens.size() == n && n > 0 && are_lora_equal(state.prompt.lora, prompt.lora) &&
+                state.prompt.tokens.get_common_prefix(prompt.tokens) == n) {
+            return true;
+        }
+        // the same records covered_by() counts
+        if (state.dropped || state.resident || state.writing || state.broken || state.from_peer || state.salvaged ||
+                !state.spilled() || state.spill_bytes == 0 || state.prompt.tokens.size() != n || n == 0) {
+            continue;
+        }
+        if (!are_lora_equal(state.prompt.lora, prompt.lora) || state.prompt.tokens.get_common_prefix(prompt.tokens) != n) {
+            continue;
+        }
+        const bool all = std::all_of(prompt.checkpoints.begin(), prompt.checkpoints.end(), [&](const auto & c) {
+            return l2_ckpt_is_carried(state, c->n_tokens);
+        });
+        if (all) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_prompt & prompt,
         const server_prompt_cache_state * exclude) const {
     l2_cover best;
@@ -5131,7 +6023,7 @@ server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_promp
         if (group_tokens > 0 && state.draft_groups.size() == state.groups.size()) {
             // windows are positions: past a media chunk the shared prefix spans fewer of them than tokens
             const size_t lcp_pos  = prompt.tokens.has_media() ? (size_t) prompt.tokens.n_pos_of((size_t) lcp) : (size_t) lcp;
-            const size_t n_shared = std::min<size_t>(state.groups.size(), lcp_pos / (size_t) group_tokens);
+            const size_t n_shared = l2_list_ids_for(state.groups, (int) (lcp_pos / (size_t) group_tokens));
 
             best.groups.assign(state.groups.begin(), state.groups.begin() + n_shared);
             best.draft_groups.assign(state.draft_groups.begin(), state.draft_groups.begin() + n_shared);
@@ -5207,6 +6099,8 @@ void server_prompt_cache::mover_worker() {
         const int64_t t0 = ggml_time_us();
         try {
             job->ok = unspill_meta(job->meta, sink, /*yield_units*/ false, &job->corrupt);
+            job->arena_full = !job->ok && l2_arena_refused_tl;
+            job->peer_down  = !job->ok && l2_peer_down_tl;
         } catch (const std::exception & e) {
             job->ok  = false;
             job->err = e.what();
@@ -5316,8 +6210,11 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
     auto job = std::make_shared<l2_fetch_job>();
     job->meta  = l2_record_meta::of(st);
     job->key   = fetch_key(st);
-    if (peer_whole) {
+    const bool ladder = ladder_cut_next >= 0 && ladder_cut_next == want_depth;
+    ladder_cut_next   = -1;
+    if (peer_whole || ladder) {
         job->meta.want_depth = want_depth;
+        job->meta.ladder_cut = ladder;
     }
     job->bytes = need;
     watch_read(job);
@@ -5399,7 +6296,117 @@ void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) 
     mover_live.erase(std::remove(mover_live.begin(), mover_live.end(), job), mover_live.end());
 }
 
+// [row-prefetch] start reading a deferred restore's rows now. The arena is made once, at the first prefetch, from
+// the size of the record's groups, and never grows: a stream that finds it full waits for a buffer to come back
+bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
+    if (restore_prefetch_bytes == 0 || st.groups.empty() || st.resident) {
+        return false;
+    }
+
+    for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
+        if (it->uid == st.uid) {
+            if (it->groups == st.groups) {
+                return true;
+            }
+            it->s->cancel();
+            row_prefetches.erase(it);
+            break;
+        }
+    }
+
+    cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get();
+    if (store == nullptr) {
+        return false;
+    }
+
+    if (!prefetch_pool) {
+        size_t gmax = 0;
+        for (const auto & g : st.groups) {
+            cache_pack_store::located_group l;
+            if ((g.hash_hi != 0 || g.hash_lo != 0) && store->locate_one(g, l)) {
+                gmax = std::max(gmax, (size_t) cache_pack_store::align_up(l.size));
+                break;
+            }
+        }
+        if (gmax == 0) {
+            return false;
+        }
+        const size_t cap = cache_buf_pool::size_class(gmax + gmax / 8);
+        const size_t n   = std::max<size_t>(1, restore_prefetch_bytes / cap);
+        prefetch_pool = std::make_unique<cache_buf_pool>(n, cap);
+        SRV_INF(" - L2: [row-prefetch] arena of %zu buffers of %.3f MiB\n", n, cap / (1024.0 * 1024.0));
+    }
+
+    row_prefetch pf;
+    pf.uid    = st.uid;
+    pf.groups = st.groups;
+    pf.t_ms   = ggml_time_ms();
+    pf.s      = std::make_unique<cache_pack_store::stream>();
+
+    if (!pf.s->begin(*store, st.groups, st.groups.size(), prefetch_pool.get(), /*no_wait =*/ false,
+                     prefetch_pool->max_idle_bytes())) {
+        return false;
+    }
+
+    n_row_prefetch_started++;
+    SRV_INF(" - L2: [row-prefetch] reading the %zu row groups of the %d-token record into the arena\n",
+            st.groups.size(), (int) st.prompt.n_tokens());
+    SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH__\n");
+
+    row_prefetches.push_back(std::move(pf));
+    return true;
+}
+
+std::unique_ptr<cache_pack_store::stream> server_prompt_cache::take_row_prefetch(const server_prompt_cache_state & st) {
+    for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
+        if (it->uid != st.uid) {
+            continue;
+        }
+        std::unique_ptr<cache_pack_store::stream> s = std::move(it->s);
+        const bool same = it->groups == st.groups;
+        const int64_t age = ggml_time_ms() - it->t_ms;
+        row_prefetches.erase(it);
+        if (!same || s == nullptr || !s->started() || s->failed_now()) {
+            if (s) {
+                s->cancel();
+            }
+            return nullptr;
+        }
+        n_row_prefetch_used++;
+        // the groups still to read come from the shared read pool: the arena's buffers are held by restores that
+        // wait for cells, and an install waiting on them held its seat while they waited for it (lu2 12-28 22:53)
+        if (cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get()) {
+            s->use_pool(store->buf_pool());
+        }
+        SRV_INF(" - L2: [row-prefetch] the install starts on rows read ahead for %lld ms\n", (long long) age);
+        SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_USED__\n");
+        return s;
+    }
+    return nullptr;
+}
+
+// a prefetch whose entry is gone, or that nobody claimed within the restore wait, gives its arena back
+void server_prompt_cache::prune_row_prefetches() {
+    if (row_prefetches.empty()) {
+        return;
+    }
+    const int64_t now = ggml_time_ms();
+    for (auto it = row_prefetches.begin(); it != row_prefetches.end();) {
+        const bool alive = std::any_of(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
+            return st.uid == it->uid;
+        });
+        if (!alive || now - it->t_ms > 30 * 60 * 1000) {
+            it->s->cancel();
+            it = row_prefetches.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void server_prompt_cache::prune_fetches() {
+    prune_row_prefetches();
+
     // a staged read is dropped when nobody can install it any more: its entry is gone (reaped, rewritten, or a
     // relaunch picked another one), or it finished and was never claimed. A job whose record is still there and
     // whose task is deferred is kept - the TTL only bounds the ones that will never be read again.
@@ -5545,19 +6552,33 @@ static void l2_write_record_body(std::ostream & f, server_prompt_cache::l2_write
 void server_prompt_cache::l2_worker() {
     for (;;) {
         std::shared_ptr<l2_write_job> job;
+        bool side = false;
         {
             std::unique_lock<std::mutex> lk(l2_mtx);
-            l2_cv.wait(lk, [&] { return l2_stop || !l2_queue.empty(); });
-            if (l2_queue.empty()) {
-                lk.unlock();
-                punch_pending_now();
-                return; // stopping, nothing left
+            l2_cv.wait(lk, [&] { return l2_stop || !l2_queue.empty() || side_pending(); });
+            side = side_pending();
+            if (!side) {
+                if (l2_queue.empty()) {
+                    lk.unlock();
+                    punch_pending_now();
+                    return; // stopping, nothing left
+                }
+                job = std::move(l2_queue.front());
+                l2_queue.pop_front();
             }
-            job = std::move(l2_queue.front());
-            l2_queue.pop_front();
+        }
+
+        // [session-release] before the next job: a record of a released session is unlinked before a write queued
+        // after the release can land under the same name
+        if (side) {
+            side_drain();
+            continue;
         }
 
         l2_wear_batch = job->batch;
+        // [spill-cost] the job's own wall time and the bytes it put on the disk are the write rate the worth gate
+        // prices a round trip with. Taken here, on the writer thread, so a queue wait is not counted as a slow disk
+        const int64_t t_spill_cost_us = ggml_time_us();
 
         if (job->split_tgt && !l2_split(*job)) {
             job->status = -1;
@@ -5642,7 +6663,6 @@ void server_prompt_cache::l2_worker() {
                 job->status = -1;
             } else {
                 job->status = 1;
-
                 // [shard] the takeover's record is here: the old owner drops the one it came from
                 if (!job->release.owner.empty()) {
                     const std::string rname = std::filesystem::path(job->release.record).filename().string();
@@ -5673,6 +6693,13 @@ void server_prompt_cache::l2_worker() {
         // between jobs, with no batch in flight and before the result is visible to the server thread: a punch
         // the request thread had to leave runs here, where nothing waits for it. Done before the job is handed
         // back, so the server thread cannot see the finished pass and take the punch itself
+        // [spill-cost] what this job wrote and how long it took, for the worth gate's write rate
+        if (job->status == 1) {
+            const size_t bytes_done = job->bytes + job->ckpt.size() + job->bytes_groups_written + job->bytes_draft_written +
+                                      job->bytes_ckpt_written + job->bytes_drft_tail;
+            spill_cost_saw_write(bytes_done, (ggml_time_us() - t_spill_cost_us) / 1000.0);
+        }
+
         punch_pending_now();
 
         // the buffers go back with the result: the server thread decides what stays resident
@@ -5727,7 +6754,13 @@ std::string server_prompt_cache::wear_line() const {
             (unsigned long long) w.ram_dropped, w.ram_dropped_bytes / M, (unsigned long long) w.ram_evicted_written,
             (unsigned long long) w.periodic_writes,
             w.tokens_processed > 0 ? w.written() / M / (double) w.tokens_processed : 0.0,
-            (unsigned long long) w.tokens_processed) + wire_line();
+            (unsigned long long) w.tokens_processed) +
+         // [spill-cost] what the write gates kept off the disk, by gate, on the same line as everything they kept
+         string_format(" | refused: retention %llu (%.1f MiB), worth %llu (%.1f MiB), budget %llu (%.1f MiB)",
+             (unsigned long long) w.refused_n[L2_GATE_RETENTION], w.refused[L2_GATE_RETENTION] / M,
+             (unsigned long long) w.refused_n[L2_GATE_WORTH], w.refused[L2_GATE_WORTH] / M,
+             (unsigned long long) w.refused_n[L2_GATE_BUDGET], w.refused[L2_GATE_BUDGET] / M) +
+         string_format(" | rewrites skipped %llu", (unsigned long long) wear_rewrites_skipped.load()) + wire_line();
 }
 
 // [wire] [stripe] what fetches cost on the wire and which paths carried them; empty unless a fetch was compressed,
@@ -5869,7 +6902,10 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
     }();
     size_t staged = 0;
 
-    const auto stage = [&](const llama_state_blob * b, llama_pos p0, llama_pos p1, std::vector<cache_group_id> & list) {
+    const auto stage = [&](const llama_state_blob * b, const llama_state_span_rows & run, std::vector<cache_group_id> & list) {
+        const llama_pos p0 = run.p0;
+        const llama_pos p1 = run.p1;
+
         cache_group_id id;
         id.key.pos_lo   = p0;
         id.key.n_window = gt;
@@ -5878,7 +6914,7 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
         // already, and only the ones it lacks are copied out
         XXH3_state_t * st = XXH3_createState();
         XXH3_128bits_reset(st);
-        const size_t sz = llama_state_blob_visit_span(b, p0, p1, [](void * ud, const uint8_t * p, size_t n) {
+        const size_t sz = llama_state_blob_visit_span_rows(b, p0, p1, run.r0, run.r1, [](void * ud, const uint8_t * p, size_t n) {
             XXH3_128bits_update(static_cast<XXH3_state_t *>(ud), p, n);
         }, st);
         const XXH128_hash_t h = XXH3_128bits_digest(st);
@@ -5904,7 +6940,7 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
 
         std::vector<char> buf(sz);
 
-        if (llama_state_blob_get_data_span(b, reinterpret_cast<uint8_t *>(buf.data()), sz, p0, p1) != sz) {
+        if (llama_state_blob_get_data_span_rows(b, reinterpret_cast<uint8_t *>(buf.data()), sz, p0, p1, run.r0, run.r1) != sz) {
             return false;
         }
 
@@ -5932,14 +6968,36 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
 
     bool ok = true;
 
+    // [rows] cut as the seat's writer cuts: a window holding more rows than positions goes in runs, both lists alike
+    const uint32_t rows_cap = job.split_media && job.version >= L2_SPILL_VERSION_DRAFT ? l2_rows_cap(gt) : 0;
+
+    std::vector<llama_state_span_rows> runs;
+    std::vector<uint32_t>              rows(1);
+
     for (int g = 0; ok && g < n_groups; ++g) {
         const llama_pos p0 = (llama_pos) g * gt;
 
-        ok = stage(job.split_tgt.get(), p0, p0 + gt, job.groups);
-
-        if (ok && job.split_dft) {
-            ok = stage(job.split_dft.get(), p0, p0 + gt, job.draft_groups);
+        rows[0] = 0;
+        if (rows_cap > 0) {
+            rows[0] = llama_state_blob_n_rows(job.split_tgt.get(), p0, p0 + gt);
+            if (job.split_dft) {
+                rows[0] = std::max(rows[0], llama_state_blob_n_rows(job.split_dft.get(), p0, p0 + gt));
+            }
         }
+
+        l2_window_runs(gt, g, rows, rows_cap, runs);
+
+        for (size_t u = 0; ok && u < runs.size(); ++u) {
+            ok = stage(job.split_tgt.get(), runs[u], job.groups);
+
+            if (ok && job.split_dft) {
+                ok = stage(job.split_dft.get(), runs[u], job.draft_groups);
+            }
+        }
+    }
+
+    if (ok && l2_list_split(job.groups)) {
+        job.version = std::max(job.version, L2_SPILL_VERSION_ROWS);
     }
 
     const llama_pos p_tail0 = (llama_pos) n_groups * gt;
@@ -6020,6 +7078,7 @@ void server_prompt_cache::poll_writes() {
         std::lock_guard<std::mutex> lk(l2_mtx);
         done.swap(l2_done);
     }
+    n_writes_landed += done.size();
     // a write-through job's staged bytes die with the job, whatever its result: this is where the permit is
     // given back, on the server thread, so the charge and the release are in one place
     for (const auto & job : done) {
@@ -6061,8 +7120,9 @@ void server_prompt_cache::poll_writes() {
             }
         }
         if (it == states.end()) {
-            // the entry went while its write was in flight (loaded into a slot and superseded, dropped): the file
-            // has no index entry any more
+            // the entry went while its write was in flight: true of a chunk job, which names none, and of a write
+            // whose entry a caller let go of before the hold existed. The file has no index entry any more
+            GGML_ASSERT(!job->holds_entry && "a write job's entry cannot leave the list while the job holds it");
             orphans.push_back(job->path);
             dead_rows.insert(dead_rows.end(), job->wrote.begin(), job->wrote.end());
             dead_ckpt.insert(dead_ckpt.end(), job->wrote_ckpt.begin(), job->wrote_ckpt.end());
@@ -6070,6 +7130,14 @@ void server_prompt_cache::poll_writes() {
         }
         auto & state = *it;
         state.writing = false;
+        // the hold goes when the result is applied, so an erase() this pass met with a hold is swept by the
+        // sweep_dropped() at the end of this same poll
+        const auto let_go = [&job, &state]() {
+            if (job->holds_entry) {
+                entry_release(state);
+                job->holds_entry = false;
+            }
+        };
         if (job->status != 1) {
             if (!job->forward.empty() && job->seq >= 0) {
                 // [shard] the owner refused or could not be reached: the seat's list names the owner's groups,
@@ -6090,11 +7158,13 @@ void server_prompt_cache::poll_writes() {
                 // the entry holds nothing but the tokens that name the file, and the seat still owns the KV:
                 // the next boundary's snapshot covers these rows again
                 SRV_WRN(" - L2: %s for the write-through file %s, the seat keeps its state\n", job->err.c_str(), job->path.c_str());
+                let_go();
                 erase(it);
                 continue;
             }
             SRV_WRN(" - L2: %s for %s, the entry stays in RAM\n", job->err.c_str(), job->path.c_str());
             state.write_release = false; // the entry never gave its buffers up: the shared view was all there was
+            let_go();
             continue;
         }
         if (!job->forward.empty() && job->seq >= 0) {
@@ -6115,9 +7185,11 @@ void server_prompt_cache::poll_writes() {
             state.draft_groups      = job->draft_groups;
             l2_set_spilled_ckpts(state, job->ckpt_meta, job->ckpt_sizes, job->ckpt_named);
             state.write_release = false;
+            let_go();
             continue;
         }
         state.spill_path  = job->path;
+        log_sessions(state, '+', state.sessions);
         state.prompt.t_unsaved_ms = 0; // [ram-first] the disk holds this entry whole now
         state.tip_adoptable = state.tip_adoptable || job->tip_adoptable;
         state.spill_bytes = job->bytes + job->ckpt.size(); // the file's whole payload
@@ -6202,6 +7274,7 @@ void server_prompt_cache::poll_writes() {
             }
         }
         state.write_release = false;
+        let_go();
     }
 
     for (const auto & path : orphans) {
@@ -6301,6 +7374,14 @@ void server_prompt_cache::poll_writes() {
             save_preamble_list();
         }
     }
+
+    for (const auto & r : releasing) {
+        const auto res = release_session(r.first, r.second);
+        if (res.ram_entries + res.disk_records > 0) {
+            SRV_INF(" - L2: session %s: %d RAM entr%s and %d record(s) that landed after its release are dropped\n",
+                    r.first.c_str(), res.ram_entries, res.ram_entries == 1 ? "y" : "ies", res.disk_records);
+        }
+    }
 }
 
 std::string server_prompt_cache::preamble_list_path() const {
@@ -6336,6 +7417,11 @@ void server_prompt_cache::load_preamble_list() {
     }
 
     std::ifstream f(path);
+    // [dir-caps] disk_dir moved off a read-only directory: the list it had is read from there, once
+    const bool legacy = !f && !meta_legacy_dir.empty();
+    if (legacy) {
+        f.open(meta_legacy_dir + "/preamble-" + model_key + ".list");
+    }
     std::set<std::string> names;
     for (std::string line; std::getline(f, line);) {
         if (!line.empty()) {
@@ -6353,7 +7439,11 @@ void server_prompt_cache::load_preamble_list() {
     }
 
     if (n > 0) {
-        SRV_INF(" - L2: %d preamble entr%s from %s\n", n, n == 1 ? "y" : "ies", path.c_str());
+        SRV_INF(" - L2: %d preamble entr%s from %s\n", n, n == 1 ? "y" : "ies",
+                legacy ? meta_legacy_dir.c_str() : path.c_str());
+        if (legacy) {
+            save_preamble_list();
+        }
     }
 }
 
@@ -6398,6 +7488,11 @@ void server_prompt_cache::sweep_dropped() {
             ++it;
         }
     }
+}
+
+bool server_prompt_cache::writes_in_flight() const {
+    std::lock_guard<std::mutex> lk(l2_mtx);
+    return !l2_queue.empty() || l2_in_flight > 0 || !l2_done.empty();
 }
 
 void server_prompt_cache::wait_writes() {
@@ -6475,7 +7570,8 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
     // and the one its shutdown spill makes for the same tokens do occur, and the survivor would lose that path
     for (auto it = states.begin(); it != states.end();) {
         if (&*it == &state || it->resident || !it->spilled() || it->writing || it->from_peer || it->preamble ||
-            it->prompt.tokens.size() >= state.prompt.tokens.size()) {
+                entry_held_by_sequence(it->uid) ||
+                it->prompt.tokens.size() >= state.prompt.tokens.size()) {
             ++it;
             continue;
         }
@@ -6513,6 +7609,9 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
             hold_row_trail(state, l2_trail_within(it->draft_groups, cover));
         }
 
+        // [session-release] the successor holds these conversations now
+        entry_add_sessions(state, it->sessions);
+
         it = erase(it);
     }
 }
@@ -6534,17 +7633,9 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     bool corrupt = false;
 
     // this reference lives across poll_writes(), which applies writes and lets a newer record release what it
-    // supersedes. Marked for as long as the caller holds it: erase() and the LRU pickers leave it alone, or a
-    // restore would go on installing from a freed entry
-    state.loading = true;
-
-    struct not_loading {
-        server_prompt_cache_state * s;
-
-        ~not_loading() {
-            s->loading = false;
-        }
-    } guard{&state};
+    // supersedes. Held for as long as the caller holds it: erase() and the LRU pickers leave it alone, or a restore
+    // would go on installing from a freed entry. A sliced install's own hold is counted beside this one
+    entry_hold_guard guard(state);
 
     // a spill in flight has not taken the entry's bytes: the job holds a shared view of the same buffer, so the
     // conversation is still readable from RAM and the load need not wait for the file
@@ -6585,6 +7676,8 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     try {
         auto meta = l2_record_meta::of(state);
         meta.want_depth = want_depth;
+        meta.ladder_cut = ladder_cut_next >= 0 && ladder_cut_next == want_depth;
+        ladder_cut_next = -1;
         ok = unspill_meta(meta, sink, /*yield_units*/ true, &corrupt);
     } catch (const std::exception & err) {
         // the read runs on the server thread here: a header that lies reaches the allocator, and one bad file
@@ -6594,6 +7687,12 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     }
 
     state.read_ms = (ggml_time_us() - t_read) / 1000; // what the restore's phase line prices
+
+    // [spill-cost] a whole-state restore is a read-rate sample: every byte of the state came out of the file. A
+    // grouped record's file is only its partial (install_groups() samples that restore as a whole instead)
+    if (ok && state.groups.empty()) {
+        spill_cost_saw_read(bytes_to_restore(state), (double) state.read_ms);
+    }
 
     if (!ok) {
         // whatever the read managed to write before it failed goes: the entry is a stub again and the caller
@@ -6628,10 +7727,25 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
 
 // [arena] a restore that finds no room in the state arena is a transient miss: the record stays, the seat waits
 bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt) {
+    l2_arena_refused_tl = false;
+    l2_peer_down_tl     = false;
+
+    // test hook: a write in flight holds the arena, as staged pieces do on a busy box. Never set in production
+    static const bool arena_held_by_writes = std::getenv("LLAMA_SERVER_L2_READ_ARENA_HELD") != nullptr;
+    if (arena_held_by_writes && writes_in_flight()) {
+        SRV_WRN("%s", " - L2: no room in the state arena for this restore now: it waits (test hook)\n");
+        l2_arena_refused_tl = true;
+        if (corrupt != nullptr) {
+            *corrupt = false;
+        }
+        return false;
+    }
+
     try {
         return unspill_meta_inner(meta, sink, yield_units, corrupt);
     } catch (const common_state_buf_full & e) {
         SRV_WRN(" - L2: no room in the state arena for %.1f MiB of this restore now: it waits\n", e.need / (1024.0 * 1024.0));
+        l2_arena_refused_tl = true;
         if (corrupt != nullptr) {
             *corrupt = false;
         }
@@ -6670,9 +7784,15 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         // a file that is not there cannot read back on any later attempt: the entry is dead, and classing it
         // transient keeps it winning the match - an eviction and a full prefill per request until the reaper takes it
         std::error_code ec;
-        uint64_t        rsize = 0;
-        if (corrupt != nullptr && (cache_vfs_remote(meta.spill_path) ? !cache_vfs_stat(meta.spill_path, rsize)
-                                                                     : !std::filesystem::exists(meta.spill_path, ec))) {
+        uint64_t        rsize  = 0;
+        const bool      remote = cache_vfs_remote(meta.spill_path);
+        const bool      gone   = remote ? !cache_vfs_stat(meta.spill_path, rsize)
+                                        : !std::filesystem::exists(meta.spill_path, ec);
+        if (gone && remote && cache_vfs_down(meta.spill_path)) {
+            // [peer-wait] a peer that does not answer has not deleted anything: the entry waits for it
+            SRV_WRN(" - L2: the peer of %s does not answer: the entry is kept for when it does\n", meta.spill_path.c_str());
+            l2_peer_down_tl = true;
+        } else if (corrupt != nullptr && gone) {
             SRV_WRN(" - L2: %s is gone: the entry is dead, not slow\n", meta.spill_path.c_str());
             *corrupt = true;
         }
@@ -6831,16 +7951,10 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
     size_t ckpt_restored = 0;
 
     if (version >= 4 && !walked) {
-        std::vector<char> blob;
-        if (!block(L2_SECTION_CKPT, "checkpoint", blob)) {
-            SRV_WRN(" - L2: truncated checkpoint states in %s\n", meta.spill_path.c_str());
-            if (corrupt) {
-                *corrupt = true;
-            }
-            return false;
-        }
-
-        size_t off = 0;
+        // [l2-arena] the inline states land in their own arena buffers as the section is read: no buffer of the
+        // whole section. Each piece is a state in header order; one this restore does not keep is only hashed
+        std::vector<l2_piece>                                  pieces;
+        std::vector<std::shared_ptr<common_prompt_checkpoint>> got_inline;
 
         // a checkpoint the record's header names, with room for the state it says is coming
         const auto new_ckpt = [](const auto & m, uint64_t n) {
@@ -6879,7 +7993,8 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         // state at or below where it leaves, as a local restore would; those are the states fetched
         std::set<int64_t> remote_keep;
         bool              remote_lcp = false;
-        if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0 && peer_ckpt_lcp && meta.want_depth >= 0) {
+        if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0 && (peer_ckpt_lcp || meta.ladder_cut) &&
+            meta.want_depth >= 0) {
             std::vector<int64_t> depths;
             for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_named.size(); ++i) {
                 if ((meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
@@ -6912,7 +8027,7 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         bool    local_lcp  = false;
         int64_t local_keep = -1;
         int64_t local_min  = -1;
-        if (!cache_vfs_remote(meta.spill_path) && restore_ckpt_lcp && meta.want_depth >= 0) {
+        if (!cache_vfs_remote(meta.spill_path) && (restore_ckpt_lcp || meta.ladder_cut) && meta.want_depth >= 0) {
             local_lcp = true;
             for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_bytes.size(); ++i) {
                 const int64_t d = meta.spilled_checkpoints[i].n_tokens;
@@ -6941,7 +8056,7 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
                 const bool named_i = i < meta.spilled_ckpt_named.size()
                     && (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0);
                 if (!named_i) {
-                    off += n; // the inline blob is walked by offset
+                    pieces.push_back(l2_piece{ nullptr, (size_t) n }); // read past, hashed, not kept
                 }
                 continue;
             }
@@ -6972,23 +8087,16 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
                     [&](const auto & c) { return c->n_tokens == m.n_tokens; });
             if (have) {
                 if (!named) {
-                    off += n; // the inline blob is walked by offset, so skipping a state still moves past it
+                    pieces.push_back(l2_piece{ nullptr, (size_t) n }); // the section is walked in order
                 }
                 continue;
             }
 
             if (!named) {
-                if (off + n > blob.size()) {
-                    SRV_WRN(" - L2: truncated checkpoint state %zu of %s\n", i, meta.spill_path.c_str());
-                    return false;
-                }
-
+                // the arena buffer first: a full arena throws "not now" before any of the section is read
                 auto ck = new_ckpt(m, n);
-                std::memcpy(ck->data_tgt.data(), blob.data() + off, n);
-                off += n;
-
-                insert_ckpt(std::move(ck));
-                ckpt_restored++;
+                pieces.push_back(l2_piece{ ck->data_tgt.data(), (size_t) n });
+                got_inline.push_back(std::move(ck));
                 continue;
             }
 
@@ -6997,6 +8105,39 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
             want.push_back(meta.spilled_ckpt_named[i]);
             dsts.push_back(cache_group_dst{ ck->data_tgt.data(), (size_t) n, ck->data_tgt.capacity() });
             got.push_back(std::move(ck));
+        }
+
+        {
+            const l2_section_ref * sec = nullptr;
+
+            if (sectioned) {
+                sec = l2_find_section(sections, L2_SECTION_CKPT);
+
+                if (sec == nullptr) {
+                    SRV_WRN(" - L2: the manifest of %s names no checkpoint section\n", meta.spill_path.c_str());
+                    return false;
+                }
+
+                f.seekg((std::streamoff) sec->offset);
+            }
+
+            uint64_t n_section = 0;
+
+            if (!l2_read_section_pieces(f, meta.spill_path, "checkpoint", sec, pieces, unit_bytes, run, sectioned,
+                                        direct.active() ? &direct : nullptr, n_section)) {
+                SRV_WRN(" - L2: truncated checkpoint states in %s\n", meta.spill_path.c_str());
+                if (corrupt) {
+                    *corrupt = true;
+                }
+                return false;
+            }
+
+            bytes_read += n_section;
+
+            for (auto & ck : got_inline) {
+                insert_ckpt(std::move(ck));
+                ckpt_restored++;
+            }
         }
 
         if (!want.empty()) {
@@ -7091,6 +8232,10 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
     SRV_INF(" - L2: restored %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) from %s\n",
             meta.n_tokens, bytes_read / (1024.0 * 1024.0), t_ms,
             (bytes_read / 1e9) / (t_ms / 1000.0), meta.spill_path.c_str());
+    if (sched_observer * o = sched_observer_get(); o != nullptr && o->stats_on && t_ms > 0.0) {
+        o->stats.add(SS_RESTORE_GBPS, sched_stats::tier_bucket(meta.from_peer ? 2 : 1, meta.n_tokens),
+                     (bytes_read / 1e9) / (t_ms / 1000.0), ggml_time_ms());
+    }
 
     if (bytes_ckpt_store > 0) {
         SRV_INF(" - L2:   + of those, %.3f MiB were checkpoint states read from the checkpoint store and %.3f MiB "
@@ -7133,7 +8278,7 @@ void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cac
 }
 
 void server_prompt_cache::begin_group_read(const server_prompt_cache_state & state,
-        const std::vector<cache_group_id> & ids, cache_pack_store::stream & out) {
+        const std::vector<cache_group_id> & ids, cache_pack_store::stream & out, bool reserve) {
     if (ids.empty()) {
         return;
     }
@@ -7157,7 +8302,21 @@ void server_prompt_cache::begin_group_read(const server_prompt_cache_state & sta
         ring = (size_t) std::max(1, std::atoi(env));
     }
 
-    out.begin(*rows, ids, ring);
+    // [copies] a peer record's groups are read from the record's own box first: the box that wrote it holds them
+    std::string owner;
+    if (state.from_peer) {
+        const size_t slash = state.spill_path.rfind('/');
+        if (slash != std::string::npos) {
+            owner = state.spill_path.substr(0, slash);
+        }
+    }
+
+    if (reserve && reserve_pool != nullptr) {
+        out.begin(*rows, ids, ring, reserve_pool.get(), /*no_wait =*/ true, reserve_pool->max_idle_bytes(), owner);
+        return;
+    }
+
+    out.begin(*rows, ids, ring, nullptr, false, 0, owner);
 }
 
 // [restore-slice] a test hook, to make an install slow enough to see against a generating seat: a delay on every
@@ -7192,6 +8351,10 @@ enum l2_install_stage {
 // never saved to the cache and is never evicted
 struct server_prompt_cache::l2_install_job {
     uint64_t      key     = 0;   // 0 = not a live job: install_groups() runs one of these on the stack
+
+    // [session-release] the session of the launch that started it, for a commit on a later pass
+    std::string   session;
+    bool          session_set = false;
     llama_seq_id  seq_id  = -1;
     llama_context * ctx     = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -7207,6 +8370,10 @@ struct server_prompt_cache::l2_install_job {
     std::unique_ptr<cache_pack_store::stream>     rows_own;
     std::unique_ptr<cache_pack_store::stream>     rows_dft;
     bool                                          streamed = false;
+    bool                                          reserve  = false; // [l2-reserve] reads through the reserve ring
+    bool                                          piecewise = false; // [l2-reserve] a group past the reserve: read in pieces
+    bool                                          draft_pieces = false; // the draft's groups likewise
+    std::vector<int>                              row_devs, devs_dft; // the devices its groups came off
 
     l2_install_stage stage = L2_INSTALL_PARTIAL;
     size_t next             = 0;   // the next group of it->groups to install
@@ -7237,7 +8404,138 @@ struct server_prompt_cache::l2_install_job {
     size_t  claim_dft   = 0;
 
     std::shared_ptr<server_task_watch> watch;   // [queue-pos] the stream waiting on this install
+
+    // [restore-priced-exit] the price of the prefill this install replaces, from install_begin (0 = not priced),
+    // the groups the last pass had in, and what the install covered when it was cut at that price
+    int64_t priced_deadline_ms = 0;
+    size_t  last_next          = 0;
+    size_t  stall_passes       = 0;
+    int     partial_tokens     = 0;   // >0: cut at its price, this many positions are in the sequence and stand
+    bool    draft_prefix_ok    = false; // the draft's own rows for those positions went into the draft context
+
+    // [peer-wait] the peer stopped answering mid-read: the groups in stay, and the read starts again from `next`
+    // once it answers, until `peer_wait_until_ms`. The stream that restarts names its groups from `stream_base`
+    size_t      stream_base        = 0;
+    int64_t     peer_wait_until_ms = 0;
+    int64_t     peer_wait_since_ms = 0;
+    int64_t     peer_retry_ms      = 0;
+    bool        peer_asked         = false; // a read was started again and no group of it has landed yet
+
+    // [ladder] rung 4: the record names a group no store holds, so only the ids before its window are read and the
+    // restore keeps that prefix (a hybrid model: down to the deepest checkpoint below it). 0 = the whole record
+    size_t      n_limit            = 0;
+    std::string peer_why;
+
+    // [ladder] a group read was answered no for and the state the cut needs (a checkpoint below it) was not read
+    // with the record: the restore is asked again, cut before that group, instead of prefilling in full
+    bool        ladder_retry       = false;
 };
+
+// [peer-wait] a read that failed because the peer did not answer, not because it answered no: a restart, a link
+// that dropped. A status (gone, punched), a hash or a missing group is an answer and is not waited for
+static bool l2_peer_unreachable(const std::string & why) {
+    if (why.find("http") == std::string::npos || why.find(": status ") != std::string::npos ||
+        why.find("does not hash") != std::string::npos || why.find("no group for") != std::string::npos) {
+        return false;
+    }
+    for (const char * s : { " is down", "Could not establish connection", "Failed to read connection",
+                            "Failed to write connection", "Connection timed out", "Connection closed by server",
+                            "Read timeout" }) {
+        if (why.find(s) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// one device a group was read from, counted once for the phase line
+static void l2_add_dev(std::vector<int> & devs, int dir) {
+    if (dir >= 0 && std::find(devs.begin(), devs.end(), dir) == devs.end()) {
+        devs.push_back(dir);
+    }
+}
+
+// [l2-reserve] one group installed through the reserve buffer in pieces: its bytes are read from the pack a
+// buffer's worth at a time and pulled by the span reader as it consumes them, so a group larger than the reserve
+// installs instead of rolling the blocking install back. Bounded by the one reserve buffer, whatever the size of
+// the group; the hash is computed as the bytes come and a mismatch is a rollback like any other failed group
+bool server_prompt_cache::install_group_pieces(cache_pack_store * rows, const cache_group_id & id, llama_context * ctx,
+        llama_seq_id seq_id, std::string & why, int64_t & install_us, size_t & bytes, int & dir) {
+    if (rows == nullptr || reserve_pool == nullptr || ctx == nullptr) {
+        why = "no reserve buffer to install a group through";
+        return false;
+    }
+
+    cache_buf_pool &  pool = *reserve_pool;
+    cache_group_bytes buf;
+
+    if (!buf.reserve(pool.max_idle_bytes(), &pool)) {
+        why = "the reserve has no buffer to install a group through";
+        return false;
+    }
+
+    cache_pack_store::piece_reader rd;
+
+    if (!rd.open(*rows, id, why)) {
+        return false;
+    }
+
+    XXH3_state_t * st = XXH3_createState();
+
+    if (st == nullptr) {
+        why = "cannot make a hash state for a group";
+        return false;
+    }
+
+    XXH3_128bits_reset(st);
+
+    struct pull_ctx {
+        cache_pack_store::piece_reader * rd;
+        XXH3_state_t *                   st;
+        size_t                           cap;
+        std::string *                    err;
+    } pc { &rd, st, buf.capacity(), &why };
+
+    const int64_t t_inst = ggml_time_us();
+    const size_t  n_inst = llama_state_seq_set_data_span_pull(ctx, buf.data(), buf.capacity(),
+            [](void * ud, uint8_t * dst, size_t n) -> size_t {
+                auto * c = static_cast<pull_ctx *>(ud);
+
+                const size_t got = c->rd->read(dst, c->cap, n, *c->err);
+
+                if (got != n) {
+                    return 0;
+                }
+
+                XXH3_128bits_update(c->st, dst, n);
+
+                return n;
+            }, &pc, rd.size(), seq_id);
+
+    const XXH128_hash_t h = XXH3_128bits_digest(st);
+
+    XXH3_freeState(st);
+
+    install_us += ggml_time_us() - t_inst;
+    dir = rd.dir();
+
+    if (n_inst != rd.size()) {
+        if (why.empty()) {
+            why = "a group of rows did not install";
+        }
+        return false;
+    }
+
+    if (h.low64 != id.hash_lo || h.high64 != id.hash_hi) {
+        why = "group " + id.key.to_string()
+            + " does not hash to what the journal says - it is not this conversation's rows";
+        return false;
+    }
+
+    bytes += rd.size();
+
+    return true;
+}
 
 // one step of a grouped install: install until the deadline and return with the job open, or run to the end when
 // there is no deadline - which is what install_groups() always did, from this same machine. True once the job has
@@ -7264,8 +8562,13 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             SRV_INF(" - L2: the restore failed: dropped the seat's draft KV for sequence %d\n", (int) job.seq_id);
         }
 
-        SRV_WRN(" - L2: cannot restore %d tokens from %zu row groups: %s - the prompt will be processed in full\n",
-                (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
+        if (job.ladder_retry) {
+            SRV_WRN(" - L2: [ladder] cannot restore %d tokens from %zu row groups: %s - the restore is asked again, "
+                    "cut before that group\n", (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
+        } else {
+            SRV_WRN(" - L2: cannot restore %d tokens from %zu row groups: %s - the prompt will be processed in full\n",
+                    (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
+        }
 
         job.stage = L2_INSTALL_FAILED;
     };
@@ -7275,6 +8578,12 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
     // group of
     if (job.stage == L2_INSTALL_PARTIAL) {
         llama_memory_seq_rm(mem, job.seq_id, -1, -1);
+
+        // the seat's previous draft rows go with its target rows: every draft path below empties the sequence
+        // anyway, and kept through the row stage they are cells the job's draft claim is charged for again
+        if (job.ctx_dft != nullptr && llama_get_memory(job.ctx_dft) != mem) {
+            llama_memory_seq_rm(llama_get_memory(job.ctx_dft), job.seq_id, -1, -1);
+        }
 
         if (!job.it->data.main.empty()) {
             const size_t size = job.it->data.main.size();
@@ -7307,6 +8616,52 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             cache_group_view  buf;
             std::string       why;
 
+            // [peer-wait] the peer is away: ask again once a second, from the group the install stopped at
+            if (job.rows == nullptr) {
+                const int64_t now = ggml_time_ms();
+
+                if (now >= job.peer_wait_until_ms) {
+                    rollback(job.peer_why + " - the peer did not come back in " +
+                             std::to_string(now - job.peer_wait_since_ms) + " ms");
+                    return true;
+                }
+                if (now < job.peer_retry_ms || cache_vfs_down(job.it->spill_path)) {
+                    return false;
+                }
+                job.peer_retry_ms = now + 1000;
+
+                const std::vector<cache_group_id> rest(job.it->groups.begin() + (ptrdiff_t) job.next,
+                                                       job.it->groups.end());
+                const bool has_rows = std::any_of(rest.begin(), rest.end(), [](const cache_group_id & g) {
+                    return g.hash_hi != 0 || g.hash_lo != 0;
+                });
+
+                if (!has_rows) {
+                    job.stage = L2_INSTALL_TAIL;
+                    break;
+                }
+
+                auto s = std::make_unique<cache_pack_store::stream>();
+                begin_group_read(*job.it, rest, *s, job.reserve);
+
+                if (!s->started()) {
+                    return false;
+                }
+
+                job.rows_own    = std::move(s);
+                job.rows        = job.rows_own.get();
+                job.stream_base = job.next;
+                job.peer_asked  = true;
+
+                // the draft's read failed with the target's: nothing of it is installed before the target's rows, so
+                // it starts over whole
+                if (job.rows_dft != nullptr && !job.it->draft_groups.empty()) {
+                    auto d = std::make_unique<cache_pack_store::stream>();
+                    begin_group_read(*job.it, job.it->draft_groups, *d);
+                    job.rows_dft = std::move(d);
+                }
+            }
+
             // [shard] sliced, the loop does not wait for a group still on its way: the next pass installs it
             if (deadline_us != nullptr && !job.rows->wait_ready(200)) {
                 return false;
@@ -7315,13 +8670,91 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             if (!job.rows->next(i, buf, why)) {
                 if (!why.empty()) {
                     job.rows->cancel();
+
+                    // [peer-wait] a peer that restarts is back in about a minute, and the prefill this restore
+                    // replaces is minutes: wait for it, bounded by that price, instead of throwing the rows away
+                    if (deadline_us != nullptr && restore_peer_wait_ms > 0 && job.it->from_peer &&
+                        l2_peer_unreachable(why)) {
+                        const int64_t now = ggml_time_ms();
+
+                        const bool first = job.peer_wait_until_ms == 0;
+                        if (first) {
+                            job.peer_wait_since_ms = now;
+                            job.peer_wait_until_ms = now + restore_peer_wait_ms;
+                            if (job.priced_deadline_ms > 0) {
+                                job.peer_wait_until_ms = std::min(job.peer_wait_until_ms,
+                                                                  std::max(now, job.priced_deadline_ms));
+                            }
+                            n_peer_waits++;
+                        }
+                        if (now < job.peer_wait_until_ms) {
+                            job.peer_why      = why;
+                            job.peer_retry_ms = now + 1000;
+                            job.rows          = nullptr;
+                            job.rows_own.reset();
+
+                            if (first) {
+                                SRV_WRN(" - L2: the peer does not answer (%s): the restore of %d tokens keeps %zu of %zu "
+                                        "row groups and waits for it up to %lld ms\n", why.c_str(),
+                                        (int) job.it->prompt.n_tokens(), job.next, job.it->groups.size(),
+                                        (long long) (job.peer_wait_until_ms - now));
+                                SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_WAIT__\n");
+                            }
+                            job.peer_asked = false;
+                            return false;
+                        }
+                    }
+
+                    // [ladder] a group the peer answered no for (punched, gone) or that does not verify: the groups
+                    // before it are in, so the restore keeps that prefix (rung 4) instead of throwing it away
+                    // the stream already dropped every copy that failed from its store's index, so the next restore of
+                    // this record cuts before the group at once when no copy is left. Not a set of ids kept here: one
+                    // box's punched copy says nothing of another's (lu2 23:42:59 cut a second record at a group lu1
+                    // and lu3 held, because a local copy had failed its hash)
+                    const bool marked_bad = !l2_peer_unreachable(why) && job.next < job.it->groups.size() &&
+                        (why.find("status ") != std::string::npos || why.find("does not hash") != std::string::npos);
+                    if (job.next > 0 && !l2_peer_unreachable(why)) {
+                        SRV_WRN(" - L2: [ladder] a row group did not read (%s): rung 4 at the %zu groups before it\n",
+                                why.c_str(), job.next);
+                        if (install_salvage_commit(job)) {
+                            return true;
+                        }
+                    }
+                    // the record read brought only the state its tip needs: a hybrid cut below that has nothing to
+                    // resume from here, but the record may hold a checkpoint below the cut. Asked again, the restore
+                    // cuts before the bad group at once and its read fetches that checkpoint
+                    if (marked_bad && job.next > 0 && job.it->spilled() && job.it->groups[0].key.pos_lo == 0 &&
+                        !job.it->prompt.tokens.has_media()) {
+                        job.ladder_retry = true;
+                    }
+
                     rollback(why.c_str());
 
                     return true;
                 }
 
                 job.n_dev = job.rows->n_devices();
+
+                // [ladder] rung 4: the groups before the hole are in, the rest is prefilled
+                if (job.n_limit > 0) {
+                    job.rows->cancel();
+                    if (!install_salvage_commit(job)) {
+                        // the group went missing after the record was read for its tip: the checkpoint below the
+                        // cut is in the record, and a restore asked again reads it
+                        const llama_pos cut = job.it->groups[std::min(job.n_limit, job.it->groups.size() - 1)].key.pos_lo;
+                        job.ladder_retry = job.it->spilled() && std::any_of(job.it->spilled_checkpoints.begin(),
+                            job.it->spilled_checkpoints.end(),
+                            [&](const common_prompt_checkpoint & c) { return c.n_tokens > 0 && c.n_tokens <= cut; });
+                        rollback("the prefix before a missing row group has no state to resume from");
+                    }
+                    return true;
+                }
+
                 job.stage = L2_INSTALL_TAIL;
+                if (job.reserve) {
+                    // [l2-reserve] the target's ring gives its buffers back before the draft's ring needs them
+                    job.rows->cancel();
+                }
                 break;
             }
 
@@ -7338,12 +8771,55 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             }
 
             job.n_fetched++;
+            n_groups_installed.fetch_add(1, std::memory_order_relaxed);
             job.bytes += buf.size();
-            job.next   = i + 1;
+            job.next   = job.stream_base + i + 1;
+
+            if (job.peer_asked) {
+                job.peer_asked = false;
+                SRV_INF(" - L2: the peer answers again after %lld ms: the restore read on to row group %zu of %zu\n",
+                        (long long) (ggml_time_ms() - job.peer_wait_since_ms), job.next, job.it->groups.size());
+                SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_BACK__\n");
+            }
 
             if (const int64_t delay = l2_install_test_delay_us()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(delay));
             }
+        } else if (job.piecewise) {
+            // [l2-reserve] a group larger than the reserve cannot be held whole in the one buffer: each group is
+            // read through it in pieces and installed as the span reader consumes them
+            while (job.next < job.it->groups.size()) {
+                const cache_group_id & g = job.it->groups[job.next];
+
+                if (g.hash_hi != 0 || g.hash_lo != 0) {
+                    std::string why;
+                    int         dir = -1;
+
+                    if (!install_group_pieces(job.store, g, job.ctx, job.seq_id, why, job.install_us, job.bytes, dir)) {
+                        rollback(why.c_str());
+
+                        return true;
+                    }
+
+                    job.n_fetched++;
+                    n_groups_installed.fetch_add(1, std::memory_order_relaxed);
+                    l2_add_dev(job.row_devs, dir);
+
+                    if (const int64_t delay = l2_install_test_delay_us()) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                    }
+                }
+
+                job.next++;
+
+                if (out_of_budget()) {
+                    return false;
+                }
+            }
+
+            job.n_dev = job.row_devs.size();
+            job.stage = L2_INSTALL_TAIL;
+            break;
         } else {
             // every group of the record in one call, for a caller that started no stream: the store looks up where each
             // lives and reads each pack file on several threads at once, directly into these buffers
@@ -7377,6 +8853,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     }
 
                     job.n_fetched++;
+                    n_groups_installed.fetch_add(1, std::memory_order_relaxed);
                     job.bytes += buf.size();
 
                     job.bufs[job.next].release();
@@ -7465,6 +8942,19 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             // the draft's rows, sliced the same way as the target's: from a stream when the install has one (its read
             // began with the target's, so the ring is already full by the time a slice gets here), in one read when
             // it has none
+            // [l2-ring] an install that came without one starts it here, not a read of every draft group at once
+            if (job.draft_ok && job.next_dft == 0 && !job.bufs_dft_read && job.rows_dft == nullptr &&
+                    !job.draft_pieces && !job.it->draft_groups.empty()) {
+                auto s = std::make_unique<cache_pack_store::stream>();
+                begin_group_read(*job.it, job.it->draft_groups, *s, job.reserve);
+                if (s->started()) {
+                    job.rows_dft = std::move(s);
+                } else if (s->too_big()) {
+                    // [l2-reserve] the draft's group is larger than the reserve as well: read it through the
+                    // reserve buffer in pieces, as the target's groups are
+                    job.draft_pieces = true;
+                }
+            }
             while (job.draft_ok && job.next_dft < job.it->draft_groups.size()) {
                 if (job.rows_dft != nullptr && job.rows_dft->started()) {
                     size_t            i = 0;
@@ -7500,6 +8990,31 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     if (const int64_t delay = l2_install_test_delay_us()) {
                         std::this_thread::sleep_for(std::chrono::microseconds(delay));
                     }
+                } else if (job.draft_pieces) {
+                    // [l2-reserve] the draft's groups go through the reserve buffer in pieces too
+                    const cache_group_id & g = job.it->draft_groups[job.next_dft];
+
+                    if (g.hash_hi != 0 || g.hash_lo != 0) {
+                        std::string why;
+                        int         dir = -1;
+                        int64_t     dft_us = 0;
+
+                        if (!install_group_pieces(job.store, g, job.ctx_dft, job.seq_id, why, dft_us,
+                                job.bytes_draft, dir)) {
+                            draft_rollback(why.c_str());
+                            break;
+                        }
+
+                        job.n_draft_fetched++;
+                        l2_add_dev(job.devs_dft, dir);
+
+                        if (const int64_t delay = l2_install_test_delay_us()) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                        }
+                    }
+
+                    job.next_dft++;
+                    job.n_dev_draft = job.devs_dft.size();
                 } else {
                     if (!job.bufs_dft_read) {
                         std::string err_dft;
@@ -7606,6 +9121,299 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
     return job.stage == L2_INSTALL_DONE || job.stage == L2_INSTALL_FAILED;
 }
 
+// [restore-priced-exit] the record's prompt as far as the sequence holds it: the tokens the rows stand for, and
+// nothing above them - a checkpoint past the cut is a state of positions the seat does not have, and a pin or a
+// turn boundary there would keep or name one
+static void l2_prompt_trim_to(server_prompt & p, int covered) {
+    const llama_tokens & all      = p.tokens.get_tokens();
+    const bool           has_mtmd = p.tokens.has_mtmd;
+    llama_tokens         head(all.begin(), all.begin() + std::min<size_t>((size_t) covered, all.size()));
+
+    p.tokens = server_tokens(head, false);
+    p.tokens.has_mtmd = has_mtmd;
+
+    // the list is deepest first
+    while (!p.checkpoints.empty() && p.checkpoints.front()->n_tokens > covered) {
+        p.checkpoints.pop_front();
+    }
+
+    const auto drop_above = [covered](std::vector<int64_t> & v) {
+        v.erase(std::remove_if(v.begin(), v.end(), [covered](int64_t t) { return t > covered; }), v.end());
+    };
+
+    drop_above(p.pinned_n_tokens);
+    drop_above(p.turn_start_n_tokens);
+
+    if (p.preamble_pin >= covered) {
+        p.preamble_pin = -1;
+    }
+    if (p.n_system >= covered) {
+        p.n_system = -1;
+    }
+    if (p.last_user_pos >= covered) {
+        p.last_user_pos = -1;
+    }
+}
+
+// [restore-priced-exit] how far the row groups a job has put in go, in tokens. The record's groups are the windows
+// of its span in order, so a prefix of them covers the positions from zero up to the end of the last whole one.
+// Nothing covers a recurrent or hybrid model (its state lives at the record's tip, one place, and has no depth to
+// resume from) or a media prompt (positions are not tokens there), and a list that does not start at window zero
+// is not a prefix at all: those are rolled back, not cut
+int server_prompt_cache::install_covered_tokens(const l2_install_job & job) const {
+    const std::vector<cache_group_id> & ids = job.it->groups;
+
+    if (state_recurrent || ids.empty() || job.next == 0 || job.next > ids.size()) {
+        return 0;
+    }
+    if (job.it->prompt.tokens.has_media() || ids[0].key.n_window <= 0 || ids[0].key.pos_lo != 0) {
+        return 0;
+    }
+
+    const std::vector<cache_group_id> head(ids.begin(), ids.begin() + (ptrdiff_t) job.next);
+    int covered = l2_list_windows(head) * ids[job.next - 1].key.n_window;
+    const int n = (int) job.it->prompt.n_tokens();
+
+    if (covered > n) {
+        covered = n;   // the record's span ends inside its last window
+    }
+
+    return covered > 0 ? covered : 0;
+}
+
+// [restore-priced-exit] the restore has cost the prefill it was saving: stop reading groups and keep what landed.
+// The sequence holds the record's positions [0, covered) and nothing above them, because the cut only ever happens
+// in the ROWS stage, before the tail rows and the draft. The seat is handed a prompt of that length and prefills
+// the remainder - exact, because those rows are this conversation's own, not an approximation of them
+bool server_prompt_cache::install_partial_commit(l2_install_job & job) {
+    const int covered = install_covered_tokens(job);
+
+    if (covered <= 0) {
+        return false;
+    }
+
+    job.partial_tokens = covered;
+    job.stage          = L2_INSTALL_DONE;
+    job.it->read_by_restore = true;   // the rows it did read went into a sequence
+
+    // the draft's half of the same prefix goes in with it: a seat whose draft is shorter than its target drafts
+    // nothing the target accepts, and after the cut nothing decodes the prefix again to build it
+    job.draft_prefix_ok = install_draft_prefix(job, covered);
+
+    if (job.rows_own != nullptr) {
+        job.rows_own->cancel();   // nothing past the group it stopped at is wanted
+    }
+    if (job.rows_dft != nullptr) {
+        job.rows_dft->cancel();
+    }
+
+    install_report_partial(job);
+
+    return true;
+}
+
+// [ladder] how many leading ids of the record a read finds bytes for. A peer's view that lacks one is refreshed and
+// asked again: a record forwarded a moment ago names groups the view has not read back from the journals yet
+size_t server_prompt_cache::rows_held_prefix(server_prompt_cache_state & st, cache_pack_store * store) {
+    if (store == nullptr) {
+        return 0;
+    }
+
+    const auto first_missing = [&]() {
+        size_t k = 0;
+        while (k < st.groups.size() && store->readable(st.groups[k])) {
+            k++;
+        }
+        return k;
+    };
+
+    size_t k = first_missing();
+
+    if (k < st.groups.size() && st.from_peer) {
+        size_t n_groups = 0;
+        refresh_peer_stores(n_groups);
+        const size_t again = first_missing();
+        SRV_INF(" - L2: [ladder] the peer's view lacked row group %zu of %zu: refreshed (%zu groups read back), now %s\n",
+                k, st.groups.size(), n_groups, again == st.groups.size() ? "whole" : "still missing one");
+        k = again;
+    }
+
+    return k;
+}
+
+// [ladder] the depth the record's payload read is asked for: a hybrid model resumes a rung-4 cut from a checkpoint
+// at or below the missing group, so that is the state the read has to bring
+int server_prompt_cache::ladder_depth(server_prompt_cache_state & st, int want_depth) {
+    if (!state_recurrent || st.groups.empty()) {
+        return want_depth;
+    }
+    cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get();
+    const size_t       held  = rows_held_prefix(st, store);
+    if (held >= st.groups.size()) {
+        return want_depth;
+    }
+    const int cut   = st.groups[held].key.pos_lo;
+    ladder_cut_next = want_depth < 0 ? cut : std::min(want_depth, cut);
+    return ladder_cut_next;
+}
+
+// [ladder] rung 4: the record's groups before a missing one are installed. The sequence keeps their positions; a
+// hybrid model keeps them down to the deepest checkpoint below the cut, whose state replaces the record's tip state.
+// The seat prefills the rest, as after a priced cut
+bool server_prompt_cache::install_salvage_commit(l2_install_job & job) {
+    const std::vector<cache_group_id> & ids = job.it->groups;
+
+    if (job.next == 0 || job.next > ids.size() || ids[0].key.n_window <= 0 || ids[0].key.pos_lo != 0 ||
+        job.it->prompt.tokens.has_media()) {
+        return false;
+    }
+
+    const int wsize = ids[0].key.n_window;
+    const int n_tok = (int) job.it->prompt.n_tokens();
+    const int cut   = std::min(n_tok, (int) ids[std::min(job.next, ids.size() - 1)].key.pos_lo);
+    int       keep  = std::min(cut, l2_list_windows(std::vector<cache_group_id>(ids.begin(), ids.begin() + (ptrdiff_t) job.next)) * wsize);
+
+    llama_memory_t mem = llama_get_memory(job.ctx);
+
+    std::shared_ptr<const common_prompt_checkpoint> ck;
+
+    if (state_recurrent) {
+        // the list is deepest first
+        for (const auto & c : job.it->prompt.checkpoints) {
+            if (c && c->n_tokens > 0 && c->n_tokens <= keep && !c->data_tgt.empty()) {
+                ck = c;
+                break;
+            }
+        }
+        if (!ck || !ck->load_tgt(job.ctx, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            return false;
+        }
+        llama_memory_seq_rm(mem, job.seq_id, ck->pos_max + 1, -1);
+        keep = (int) ck->n_tokens;
+    }
+
+    if (keep <= 0) {
+        return false;
+    }
+    if (!ck) {
+        llama_memory_seq_rm(mem, job.seq_id, keep, -1);   // a partly installed window above the cut goes
+    }
+
+    // the draft's rows for the same windows, cut where the target is cut
+    job.draft_prefix_ok = install_draft_prefix(job, (keep + wsize - 1) / wsize * wsize);
+    if (job.draft_prefix_ok && job.ctx_dft != nullptr && llama_get_memory(job.ctx_dft) != mem) {
+        llama_memory_t mem_dft = llama_get_memory(job.ctx_dft);
+        if (ck && !ck->data_dft.empty() && !ck->load_dft(job.ctx_dft, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+            job.draft_prefix_ok = false;
+        } else {
+            llama_memory_seq_rm(mem_dft, job.seq_id, keep, -1);
+        }
+    }
+    if (job.rows_dft != nullptr) {
+        job.rows_dft->cancel();
+    }
+
+    // the seat's write cursor names only the windows the sequence holds whole
+    job.next           = l2_list_ids_for(ids, keep / wsize);
+    job.partial_tokens = keep;
+    job.stage          = L2_INSTALL_DONE;
+    job.it->read_by_restore = true;
+    n_ladder_salvaged++;
+
+    SRV_WRN(" - L2: [ladder] rung 4: the restore of %d tokens keeps %d%s and prefills the other %d\n", n_tok, keep,
+            ck ? " (the deepest checkpoint below the missing group)" : "", n_tok - keep);
+    SRV_DBG("%s", "__TEST_TAG_RESTORE_LADDER_RUNG4__\n");
+
+    return true;
+}
+
+bool server_prompt_cache::install_draft_prefix(l2_install_job & job, int covered) {
+    if (job.ctx_dft == nullptr || job.it->draft_groups.empty() || covered <= 0) {
+        return false;
+    }
+
+    llama_memory_t mem_dft = llama_get_memory(job.ctx_dft);
+
+    if (mem_dft == llama_get_memory(job.ctx)) {
+        return true;   // one memory between the two: the draft is as deep as its target by construction
+    }
+
+    // the draft's list is window for window with the target's, so the windows the target kept name a prefix of it
+    const int wsize  = job.it->groups[job.next - 1].key.n_window > 0 ? job.it->groups[job.next - 1].key.n_window : 1;
+    const int n_win  = covered / wsize;
+    const int n_ids  = (int) l2_list_ids_for(job.it->draft_groups, n_win);
+
+    if (n_ids <= 0) {
+        return false;
+    }
+
+    // the non-row half first and PARTIAL_ONLY, as the draft's stage in a whole install does: it empties the
+    // sequence before the spans fill it
+    llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+
+    if (!job.it->data.drft.empty()) {
+        const size_t size = job.it->data.drft.size();
+
+        if (llama_state_seq_set_data_ext(job.ctx_dft, reinterpret_cast<const uint8_t *>(job.it->data.drft.data()),
+                size, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
+            llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+            return false;
+        }
+    }
+
+    if (job.rows_dft == nullptr || !job.rows_dft->started()) {
+        llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+        return false;
+    }
+
+    int installed = 0;
+
+    while (installed < n_ids) {
+        size_t            i = 0;
+        cache_group_view  buf;
+        std::string       why;
+
+        // the stream was opened with the install, so its groups are read already; a group still on its way is
+        // waited for here because the cut is over and the rest of the prompt needs this one
+        if (!job.rows_dft->wait_ready(1000000)) {
+            break;
+        }
+        if (!job.rows_dft->next(i, buf, why) || (int) i != installed) {
+            break;
+        }
+        if (llama_state_seq_set_data_span(job.ctx_dft, buf.data(), buf.size(), job.seq_id) != buf.size()) {
+            break;
+        }
+
+        installed++;
+    }
+
+    if (installed < n_ids) {
+        // the mask matches the target's own rule: a draft that could not be built for the whole prefix is no
+        // draft at all, rather than one that is a window short
+        job.rows_dft->cancel();
+        llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+        SRV_WRN(" - L2: the draft's rows for the %d kept windows did not install (%d of %d) - the seat drafts "
+                "nothing until this sequence is prefilled again\n", n_win, installed, n_ids);
+        return false;
+    }
+
+    return true;
+}
+
+void server_prompt_cache::install_report_partial(l2_install_job & job) {
+    const double t_ms = (ggml_time_us() - job.t_begin_us) / 1000.0;
+    const int    n    = (int) job.it->prompt.n_tokens();
+
+    SRV_WRN(" - L2: the restore of %d tokens stopped at the price of the prefill it replaces: %zu of %zu row "
+            "groups landed (%.3f MiB of rows) in %.0f ms over %zu slices, so %d tokens stay in the sequence and the "
+            "other %d are prefilled\n",
+            n, job.next, job.it->groups.size(), job.bytes / (1024.0 * 1024.0), t_ms, job.slices,
+            job.partial_tokens, n - job.partial_tokens);
+    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_PARTIAL__\n");
+}
+
 // what a finished install says about itself. The entry's data.main is the partial, and was marked so when unspill()
 // read it: nothing may write it out as a whole state again
 void server_prompt_cache::install_report(l2_install_job & job) {
@@ -7631,7 +9439,7 @@ void server_prompt_cache::install_report(l2_install_job & job) {
     if (job.n_fetched > 0) {
         SRV_INF(" - L2:   + phases: rows read %.0f ms (disk %.0f, verify %.0f), installed %.0f ms, "
                 "record %.0f ms, total %.0f ms\n",
-                job.streamed ? job.rows->wall_us() / 1000.0 : t_ms,
+                job.streamed && job.rows != nullptr ? job.rows->wall_us() / 1000.0 : t_ms,
                 job.rows != nullptr ? job.rows->disk_us() / 1000.0 : 0.0,
                 job.rows != nullptr ? job.rows->verify_us() / 1000.0 : 0.0, job.install_us / 1000.0,
                 (double) job.it->read_ms, (double) job.it->read_ms + t_ms);
@@ -7669,7 +9477,7 @@ void server_prompt_cache::install_end(l2_install_job & job, bool rollback) {
         }
     }
 
-    job.it->loading = false;
+    entry_release(*job.it);
 }
 
 // the seat's group cursor continues where this record's list ends, and the token cursor is set to match it: the two
@@ -7700,23 +9508,43 @@ void server_prompt_cache::install_seat_cursor(std::list<server_prompt_cache_stat
 void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_state>::iterator it,
         server_prompt & prompt) {
     if (it->preamble && it->resident) {
-        // the next new conversation needs the same state: the seat takes a copy and the entry stays resident
-        prompt = it->prompt.clone();
+        // the next new conversation needs the same state: the seat takes a copy, written into the buffers of the
+        // prompt it held, and the entry stays resident
+        prompt.assign(it->prompt);
         it->t_last_used = ggml_time_us();
+        // [session-release] the reader shares it now; one the launch did not name is "*", which nothing releases
+        static const std::string any_session = "*";
+        entry_add_session(*it, session_next_set && !session_next.empty() ? session_next : any_session);
         return;
     }
 
     if (it->spilled()) {
-        // the state moved into the slot; the file keeps standing for the conversation until a longer
-        // snapshot of it is on disk. the entry stays as an index of that file: tokens for the prefix
-        // match, no RAM
-        server_prompt stub;
-        stub.tokens = it->prompt.tokens.clone();
-        stub.owner  = it->prompt.owner;
+        // the state moved into the slot; the file keeps standing for the conversation until a longer snapshot of
+        // it is on disk. The entry stays as an index of that file: tokens for the prefix match, no RAM. The seat
+        // takes the entry's prompt whole and the index is written into the buffers of the prompt the seat held
+        std::swap(prompt, it->prompt);
 
-        prompt = std::move(it->prompt);
+        // the index lives as long as the file: a buffer more than twice its tokens is given back for an exact one
+        server_prompt & stub = it->prompt;
+        if (stub.tokens.capacity() <= 2 * prompt.tokens.size()) {
+            stub.tokens.assign(prompt.tokens);
+        } else {
+            stub.tokens = prompt.tokens.clone();
+        }
+        stub.checkpoints.clear();
+        stub.lora.clear();
+        stub.pinned_n_tokens.clear();
+        stub.preamble_pin = -1;
+        stub.turn_start_n_tokens.clear();
+        stub.deep_reuse   = false;
+        stub.owner        = prompt.owner;
+        stub.batch        = false;
+        stub.t_unsaved_ms = 0;
+        stub.n_system     = -1;
+        stub.last_user_pos = -1;
+        stub.delta.reset();
+        stub.sessions.clear();
 
-        it->prompt      = std::move(stub);
         it->data        = {};
         it->resident    = false;
         it->t_last_used = ggml_time_us();
@@ -7750,6 +9578,50 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         return false;
     }
 
+    // [l2-reserve] this install blocks the loop until it is done, so it may not wait on buffers other installs hold:
+    // it reads through the reserve ring, made at startup outside the shared pool's cap, and never runs twice at once.
+    // A read the caller started on the shared pool is dropped for it (at most a ring of groups read again)
+    // TODO(l2-yield): make both blocking callers yield instead (server-context.cpp resume of a moved generation,
+    // server-slot-sched.cpp restore when install_begin() declines); record: hands-off
+    // fleet/windows/2026-12-24/results-darwin-leti-gate.md, section "Second owner: L2 restore read buffers"
+    GGML_ASSERT(!reserve_busy && "install_groups() re-entered: there is one reserve ring");
+    reserve_busy = true;
+    struct reserve_guard {
+        bool & busy;
+        ~reserve_guard() { busy = false; }
+    } reserve_hold{ reserve_busy };
+    reserve_uses.fetch_add(1, std::memory_order_relaxed);
+
+    // [ladder] a peer's view that is behind the record is read up first, as install_begin() does
+    if (it->from_peer) {
+        (void) rows_held_prefix(*it, rows);
+    }
+
+    std::unique_ptr<cache_pack_store::stream> pre_own;
+    bool piecewise = false;
+    if (!it->groups.empty()) {
+        if (pre != nullptr && pre->started()) {
+            pre->cancel();
+        }
+        pre = nullptr;
+        pre_own = std::make_unique<cache_pack_store::stream>();
+        begin_group_read(*it, it->groups, *pre_own, /*reserve =*/ true);
+        if (pre_own->too_big()) {
+            // [l2-reserve] a group written before rows were capped per group can be larger than the one reserve
+            // buffer: the blocking install reads it through that buffer in pieces instead of rolling the
+            // conversation back to a full prefill. One buffer, whatever the size of the group
+            SRV_INF(" - L2: a row group of %zu MiB is larger than the %zu MiB reserve: the blocking install reads "
+                    "it in pieces through the reserve\n",
+                    pre_own->max_group_bytes() >> 20, reserve_pool->max_idle_bytes() >> 20);
+            pre_own.reset();
+            piecewise = true;
+            n_reserve_oversize.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (pre_own != nullptr && pre_own->started()) {
+            pre = pre_own.get();
+        }
+    }
+
     // [restore-slice] with a slice budget the install is the staged machine, one slice per pass of the loop; this
     // call runs it to the end only in the corner where install_begin() declined. With no budget the install is
     // the release's own single call, unchanged from the body the release runs.
@@ -7763,6 +9635,9 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         job.store      = rows;
         job.rows       = pre;
         job.streamed   = pre != nullptr && pre->started();
+        job.reserve    = true;
+        job.piecewise  = piecewise;
+        job.draft_pieces = piecewise;
         job.t_begin_us = ggml_time_us();
 
         install_step(job, nullptr);
@@ -7875,6 +9750,36 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         }
 
         n_dev = pre->n_devices();
+    } else if (piecewise) {
+        // [l2-reserve] a group larger than the reserve: each group is read through the one reserve buffer in
+        // pieces and installed as the span reader consumes them
+        std::vector<int> devs;
+
+        for (size_t i = 0; i < state.groups.size(); ++i) {
+            const cache_group_id & g = state.groups[i];
+
+            if (g.hash_hi == 0 && g.hash_lo == 0) {
+                continue;
+            }
+
+            std::string why;
+            int         dir = -1;
+
+            if (!install_group_pieces(rows, g, ctx, seq_id, why, install_us, bytes, dir)) {
+                rollback(why.c_str());
+
+                return false;
+            }
+
+            n_fetched++;
+            l2_add_dev(devs, dir);
+
+            if (const int64_t delay = l2_install_test_delay_us()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay));
+            }
+        }
+
+        n_dev = devs.size();
     } else {
         // every group of the record in one call, for a caller that started no stream: the store looks up where each
         // lives and reads each pack file on several threads at once, directly into these buffers
@@ -7966,32 +9871,61 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
             } else {
                 bool ok = true;
 
-                std::vector<cache_group_bytes> bufs_dft;
-                std::string                    err_dft;
+                if (piecewise) {
+                    // [l2-reserve] the target's groups needed the reserve in pieces, so the draft's go the same way:
+                    // nothing is read whole, and the shared pool is not touched
+                    std::vector<int> devs;
 
-                n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
+                    for (size_t i = 0; ok && i < state.draft_groups.size(); ++i) {
+                        const cache_group_id & g = state.draft_groups[i];
 
-                if (!err_dft.empty()) {
-                    draft_rollback(err_dft.c_str());
-                    ok = false;
-                }
+                        if (g.hash_hi == 0 && g.hash_lo == 0) {
+                            continue;
+                        }
 
-                for (size_t i = 0; ok && i < bufs_dft.size(); ++i) {
-                    if (bufs_dft[i].empty()) {
-                        continue;
+                        std::string why;
+                        int         dir = -1;
+                        int64_t     dft_us = 0;
+
+                        if (!install_group_pieces(rows, g, ctx_dft, seq_id, why, dft_us, bytes_draft, dir)) {
+                            draft_rollback(why.c_str());
+                            ok = false;
+                            break;
+                        }
+
+                        n_draft_fetched++;
+                        l2_add_dev(devs, dir);
                     }
 
-                    if (llama_state_seq_set_data_span(ctx_dft, bufs_dft[i].data(), bufs_dft[i].size(), seq_id)
-                            != bufs_dft[i].size()) {
-                        draft_rollback("a group of draft rows did not install");
+                    n_dev_draft = devs.size();
+                } else {
+                    std::vector<cache_group_bytes> bufs_dft;
+                    std::string                    err_dft;
+
+                    n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
+
+                    if (!err_dft.empty()) {
+                        draft_rollback(err_dft.c_str());
                         ok = false;
-                        break;
                     }
 
-                    n_draft_fetched++;
-                    bytes_draft += bufs_dft[i].size();
+                    for (size_t i = 0; ok && i < bufs_dft.size(); ++i) {
+                        if (bufs_dft[i].empty()) {
+                            continue;
+                        }
 
-                    bufs_dft[i].release();
+                        if (llama_state_seq_set_data_span(ctx_dft, bufs_dft[i].data(), bufs_dft[i].size(), seq_id)
+                                != bufs_dft[i].size()) {
+                            draft_rollback("a group of draft rows did not install");
+                            ok = false;
+                            break;
+                        }
+
+                        n_draft_fetched++;
+                        bytes_draft += bufs_dft[i].size();
+
+                        bufs_dft[i].release();
+                    }
                 }
 
                 if (ok && bytes_drft_tail > 0 &&
@@ -8077,6 +10011,10 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
     // [l2-wear] the record's rows and its partial went into a sequence: it has been read
     state.read_by_restore = true;
 
+    // [spill-cost] a grouped restore is a read-rate sample: the record's own read plus this install, over the bytes
+    // the restore took in (its payload and its rows). The worth gate prices the write's round trip with it
+    spill_cost_saw_read(bytes_to_restore(state), (double) state.read_ms + t_ms);
+
     return true;
 }
 
@@ -8092,6 +10030,8 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     auto job = std::make_unique<l2_install_job>();
 
     job->key        = install_key_bit | ++install_seq;
+    job->session     = session_next;
+    job->session_set = session_next_set;
     job->it         = it;
     job->ctx        = ctx;
     job->ctx_dft    = ctx_dft;
@@ -8099,6 +10039,66 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     job->lcp_best   = lcp_best;
     job->t_begin_us = ggml_time_us();
     job->rows_own   = std::move(rows);
+
+    // [ladder] a group no store holds: the peer's view is refreshed first (it may only be behind the peer), and what
+    // is still missing cuts the restore to the whole windows before it - rung 4, never a full prefill
+    const size_t held = rows_held_prefix(*it, store);
+    if (held < it->groups.size()) {
+        const cache_group_id & miss = it->groups[held];
+        const int              wsz  = miss.key.n_window > 0 ? miss.key.n_window : 1;
+        const size_t           keep = l2_list_ids_for(it->groups, miss.key.pos_lo / wsz);
+
+        if (keep == 0 || it->prompt.tokens.has_media()) {
+            SRV_WRN(" - L2: [ladder] row group %s is missing and nothing before it can be kept - rung 5, the prompt "
+                    "is processed in full\n", miss.key.to_string().c_str());
+            return 0;
+        }
+        // a hybrid model resumes the cut only from a checkpoint at or below it: without one the rows before it are
+        // read for nothing and the prompt is prefilled anyway (lu2 23:36:44, 132 groups read, then a prefill)
+        if (state_recurrent) {
+            const bool any = std::any_of(it->prompt.checkpoints.begin(), it->prompt.checkpoints.end(),
+                [&](const std::shared_ptr<const common_prompt_checkpoint> & c) {
+                    return c && c->n_tokens > 0 && c->n_tokens <= miss.key.pos_lo && !c->data_tgt.empty();
+                }) || std::any_of(it->spilled_checkpoints.begin(), it->spilled_checkpoints.end(),
+                [&](const common_prompt_checkpoint & c) { return c.n_tokens > 0 && c.n_tokens <= miss.key.pos_lo; });
+            if (!any) {
+                SRV_WRN(" - L2: [ladder] row group %s is missing and the record holds no checkpoint at or below it - "
+                        "rung 5, the prompt is processed in full\n", miss.key.to_string().c_str());
+                return 0;
+            }
+        }
+
+        job->n_limit = keep;
+        if (job->rows_own != nullptr) {
+            job->rows_own->cancel();
+            job->rows_own.reset();
+        }
+        SRV_WRN(" - L2: [ladder] row group %s is missing: rung 4, the restore reads the %zu row groups before it "
+                "and prefills the rest\n", miss.key.to_string().c_str(), keep);
+    }
+
+    if ((job->rows_own == nullptr || !job->rows_own->started()) && job->n_limit == 0) {
+        if (auto pf = take_row_prefetch(*it)) {
+            job->rows_own = std::move(pf);
+        }
+    }
+
+    // [l2-ring] no read started by the caller: start one, so the install never reads the whole record into memory
+    if ((job->rows_own == nullptr || !job->rows_own->started()) && !it->groups.empty()) {
+        auto s = std::make_unique<cache_pack_store::stream>();
+        if (job->n_limit > 0) {
+            const std::vector<cache_group_id> head(it->groups.begin(), it->groups.begin() + (ptrdiff_t) job->n_limit);
+            begin_group_read(*it, head, *s);
+        } else {
+            begin_group_read(*it, it->groups, *s);
+        }
+        if (s->started()) {
+            job->rows_own = std::move(s);
+        }
+    }
+    if (job->n_limit > 0 && job->rows_own == nullptr) {
+        return 0;   // rung 4 needs the streamed shape: the whole-record reads would fail on the hole again
+    }
     job->rows       = job->rows_own.get();
     job->streamed   = job->rows != nullptr && job->rows->started();
     job->store      = store;
@@ -8110,13 +10110,20 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     // [restore-slice] what the install will claim on each side. A window named with a zero hash holds no rows
     // and takes no cells; everything else in the record's span does, the tail past the last whole window
     // included - which is why the claim starts from the token count and only subtracts the empty windows
+    // A window in several ids is empty only when every one of them is
     const auto claim_of = [](const server_prompt_cache_state & st,
                              const std::vector<cache_group_id> & groups) -> size_t {
         size_t empty = 0;
-        for (const auto & g : groups) {
-            if (g.hash_hi == 0 && g.hash_lo == 0) {
-                empty += (size_t) std::max(0, g.key.n_window);
+        for (size_t i = 0; i < groups.size();) {
+            size_t j        = i;
+            bool   has_rows = false;
+            for (; j < groups.size() && groups[j].key.pos_lo == groups[i].key.pos_lo; ++j) {
+                has_rows |= groups[j].hash_hi != 0 || groups[j].hash_lo != 0;
             }
+            if (!has_rows) {
+                empty += (size_t) std::max(0, groups[i].key.n_window);
+            }
+            i = j;
         }
         const size_t n = (size_t) std::max(0, (int) st.prompt.n_tokens());
         return n > empty ? n - empty : 0;
@@ -8127,22 +10134,48 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
         job->claim_dft = claim_of(*it, it->draft_groups);
     }
 
+    // [restore-priced-exit] the install is given the price of the prefill it replaces: an install that outlasts
+    // that has already cost more than prefilling the conversation again, so it is cut there with the groups that
+    // landed kept (see install_partial_commit). No measured prompt rate, no price, and the install runs whole
+    const double us_per_token = restore_priced_exit && restore_price_us_per_token ? restore_price_us_per_token() : 0.0;
+    if (us_per_token > 0.0) {
+        const int64_t est_ms = (int64_t) ((double) std::max(0, (int) it->prompt.n_tokens()) * us_per_token / 1000.0);
+        int64_t bound_ms = est_ms > 0 ? est_ms : 1;
+        if (restore_price_cap_ms > 0) {
+            bound_ms = std::min(bound_ms, restore_price_cap_ms);
+        }
+        job->priced_deadline_ms = ggml_time_ms() + bound_ms;
+    }
+
     // the draft's rows start being read now rather than at the slice that reaches them, so the last part of the
     // install is not one blocking read of a whole draft. Its failure costs speculation, never the conversation, and
     // the read costs nothing while the target's rows are still going in
     if (!it->draft_groups.empty()) {
         auto s = std::make_unique<cache_pack_store::stream>();
 
-        begin_group_read(*it, it->draft_groups, *s);
+        if (job->n_limit > 0) {
+            const int    wsz = it->groups[0].key.n_window > 0 ? it->groups[0].key.n_window : 1;
+            const size_t n_d = l2_list_ids_for(it->draft_groups,
+                    it->groups[job->n_limit].key.pos_lo / wsz);
+            const std::vector<cache_group_id> head(it->draft_groups.begin(),
+                                                   it->draft_groups.begin() + (ptrdiff_t) std::min(n_d, it->draft_groups.size()));
+            begin_group_read(*it, head, *s);
+        } else {
+            begin_group_read(*it, it->draft_groups, *s);
+        }
 
         job->rows_dft = std::move(s);
     }
 
     // for as long as the job lives the entry may not leave the list, be spilled or shed its draft half: `loading` is
     // the hold the cache already uses for exactly this, and an erase() that finds it marks the entry dropped
-    it->loading = true;
+    entry_hold(*it);
 
     const uint64_t key = job->key;
+
+    if (install_live.empty()) {
+        install_last_us = 0;   // [install-share] the first slice measures no pass: the loop was not installing
+    }
 
     install_live.push_back(std::move(job));
 
@@ -8186,8 +10219,10 @@ bool server_prompt_cache::install_ready(uint64_t key) const {
 // cells come back to the pool with that read and the spans take them from the grant. Done and failed jobs hold
 // nothing - their sequence is committed or rolled back - and every end path (claim, give up, seat lost, cancel,
 // teardown) erases the job from the list, which is the release
-size_t server_prompt_cache::install_reserved_cells() const {
+size_t server_prompt_cache::install_reserved_cells(size_t * tgt, size_t * dft) const {
     size_t reserved = 0;
+    size_t sum_t    = 0;
+    size_t sum_d    = 0;
 
     for (const auto & job : install_live) {
         if (job->stage == L2_INSTALL_DONE || job->stage == L2_INSTALL_FAILED) {
@@ -8211,6 +10246,15 @@ size_t server_prompt_cache::install_reserved_cells() const {
         // the pool answers free cells as the min of the two sides, so holding the larger remainder back is the
         // conservative answer for both: neither side's consumers can reach the cells its install still wants
         reserved += std::max(need_t, need_d);
+        sum_t    += need_t;
+        sum_d    += need_d;
+    }
+
+    if (tgt != nullptr) {
+        *tgt = sum_t;
+    }
+    if (dft != nullptr) {
+        *dft = sum_d;
     }
 
     return reserved;
@@ -8219,11 +10263,21 @@ size_t server_prompt_cache::install_reserved_cells() const {
 void server_prompt_cache::install_slices(int64_t budget_us,
         const std::function<bool(llama_seq_id)> & seat_ok,
         const std::function<void(llama_seq_id)> & forget) {
+    const int64_t t_now = ggml_time_us();
+    // [install-share] the loop's pass since the last slices: a pass that ran long (other seats prefilling) lets the
+    // installs take that share of it, so an install advances with wall time and not with the number of passes
+    const int64_t pass_us = install_last_us > 0 ? t_now - install_last_us : 0;
+    install_last_us = t_now;
+
     if (install_live.empty()) {
         return;
     }
 
-    const int64_t deadline = ggml_time_us() + std::max<int64_t>(budget_us, 0);
+    if (install_share_pct > 0 && pass_us > 0) {
+        budget_us = std::max<int64_t>(budget_us, std::min<int64_t>(pass_us, 10 * 1000 * 1000) * install_share_pct / 100);
+    }
+
+    const int64_t deadline = t_now + std::max<int64_t>(budget_us, 0);
 
     for (size_t i = 0; i < install_live.size();) {
         l2_install_job & job = *install_live[i];
@@ -8243,6 +10297,7 @@ void server_prompt_cache::install_slices(int64_t budget_us,
             install_end(job, /*rollback*/ false);
 
             install_live.erase(install_live.begin() + i);
+            install_done++;   // the task waiting for it relaunches from the top: a wake of its own
             continue;
         }
 
@@ -8290,6 +10345,29 @@ void server_prompt_cache::install_slices(int64_t budget_us,
 
         install_step(job, &deadline);
         job.slices++;
+
+        // [restore-priced-exit] the install has outlasted the prefill it replaces, or has stopped landing groups:
+        // cut it where its row groups stand. What landed stays in the sequence and the seat prefills only the rest;
+        // with nothing landed there is nothing to keep and the sequence goes back to empty as a failed install has
+        // always left it. The stall count is the backstop: a job whose price could not be computed - no prompt rate
+        // measured yet - still ends, just on passes rather than on the clock
+        if (restore_priced_exit && job.stage == L2_INSTALL_ROWS) {
+            if (job.next == job.last_next) {
+                job.stall_passes++;
+            } else {
+                job.stall_passes = 0;
+            }
+            job.last_next = job.next;
+
+            const bool priced_out = job.priced_deadline_ms != 0 && ggml_time_ms() >= job.priced_deadline_ms;
+            const bool stalled    = job.stall_passes >= install_stall_passes;
+
+            // only a shape that can be cut here: a prefix of the record's own row groups, nothing above it. A
+            // recurrent state or a media prompt keeps the install whole, as it always ran
+            if ((priced_out || stalled) && job.next > 0 && install_covered_tokens(job) > 0) {
+                install_partial_commit(job);
+            }
+        }
 
         if (job.watch) {
             // groups in, as tokens of the record: a progress figure, not a cell count
@@ -8350,9 +10428,23 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
         if (job.stage == L2_INSTALL_FAILED) {
             install_end(job, false);   // the machine rolled the sequence back when it failed
 
+            // [ladder] the entry goes back to the stub it was before the read, so the next read is asked for the
+            // depth of the cut and brings the checkpoint below it. The file is still there to read it from
+            const bool retry = job.ladder_retry && !job.it->writing && job.it->spilled();
+            if (retry) {
+                server_prompt_cache_state & st = *job.it;
+                st.data            = server_prompt_data();
+                st.drft_tail       = common_state_buf();
+                st.resident        = false;
+                st.main_is_partial = false;
+                st.prompt.checkpoints.remove_if([](const std::shared_ptr<const common_prompt_checkpoint> & c) {
+                    return c && !c->data_tgt.empty();
+                });
+            }
+
             install_live.erase(install_live.begin() + i);
 
-            return -1;
+            return retry ? -2 : -1;
         }
 
         // what committing does to the entry has to be read before committing does it
@@ -8360,19 +10452,75 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
         const bool   draft_hollow = job.it->data.drft.empty() && job.it->draft_groups.empty()
                                     && job.it->drft_tail.empty();
 
+        if (job.partial_tokens > 0) {
+            // [restore-priced-exit] the install was cut at the price of the prefill it was saving: the seat gets
+            // the record's own prompt as far as the sequence holds it and prefills the rest. The entry is NOT
+            // consumed - a record the seat restored part of still stands for the whole conversation, so the next
+            // turn may bring the rest back - and the draft is dropped, since the seat drafts nothing over a hole
+            server_prompt head = job.it->prompt.clone();
+
+            l2_prompt_trim_to(head, job.partial_tokens);
+            prompt.assign(head);
+
+            if (job.ctx_dft != nullptr && !job.draft_prefix_ok) {
+                llama_memory_seq_rm(llama_get_memory(job.ctx_dft), job.seq_id, -1, -1);
+            }
+            // [draft-state] a draft that could not be built for the kept prefix is dropped and this seat drafts
+            // nothing until the sequence is prefilled again - never a draft that is a window short of its target
+            loaded_no_draft = !job.draft_prefix_ok;
+
+            loaded_spill_path = job.it->spill_path;
+            loaded_groups.assign(job.it->groups.begin(), job.it->groups.begin() + (ptrdiff_t) job.next);
+            loaded_draft_groups.clear();
+            if (job.draft_prefix_ok) {
+                const int    wsize = job.it->groups[job.next - 1].key.n_window > 0
+                                         ? job.it->groups[job.next - 1].key.n_window : 1;
+                const size_t n_ids = l2_list_ids_for(job.it->draft_groups, job.partial_tokens / wsize);
+
+                loaded_draft_groups.assign(job.it->draft_groups.begin(), job.it->draft_groups.begin() + (ptrdiff_t) n_ids);
+            }
+            loaded_state = true;
+
+            // a peer's rows are the peer's: a seat's write cursor names its own windows only
+            loaded_from_peer = job.it->from_peer && forward_of(job.it->prompt).empty();
+            if (loaded_from_peer) {
+                loaded_groups.clear();
+            }
+
+            (job.it->resident && job.it->groups.empty() && !job.it->main_is_partial ? restores_ram : restores_disk)++;
+            restores_partial++;
+
+            entry_release(*job.it);
+
+            install_live.erase(install_live.begin() + i);
+
+            return 1;
+        }
+
         if (job.no_draft) {
             loaded_no_draft = true;
         }
 
         // the hold goes first: committing may erase the entry, and a flag inside it cannot be cleared afterwards
-        job.it->loading = false;
+        entry_release(*job.it);
 
-        commit_installed_entry(job.it, prompt);
+        {
+            const std::string prev_session     = session_next;
+            const bool        prev_session_set = session_next_set;
+            session_next     = job.session;
+            session_next_set = job.session_set;
+            commit_installed_entry(job.it, prompt);
+            session_next     = prev_session;
+            session_next_set = prev_session_set;
+        }
+
+        // the job is freed by the erase below
+        const int lcp_best = job.lcp_best;
 
         install_live.erase(install_live.begin() + i);
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-        if (ctx_dft != nullptr && (size_t) job.lcp_best == n_tokens && draft_hollow) {
+        if (ctx_dft != nullptr && (size_t) lcp_best == n_tokens && draft_hollow) {
             // a draft task whose whole prompt is in the cache and whose record carries no draft state at all: this
             // is the shape that ran at acceptance 0 for the life of the seat, and the tag is what the test asserts
             // on, so the check does not depend on the drafting thresholds
@@ -8386,10 +10534,25 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
     return -1;
 }
 
+bool server_prompt_cache::install_working() const {
+    for (const auto & job : install_live) {
+        if (job->stage != L2_INSTALL_DONE && job->stage != L2_INSTALL_FAILED) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t server_prompt_cache::poll_installs() {
     const size_t n = install_done;
 
     install_done = 0;
+
+    // test only: an install's landing posts no wake, the missed wake the idle rescan is there for
+    static const bool test_drop_wake = std::getenv("LLAMA_SERVER_TEST_DROP_INSTALL_WAKE") != nullptr;
+    if (test_drop_wake) {
+        return 0;
+    }
 
     return n;
 }
@@ -8412,7 +10575,7 @@ void server_prompt_cache::install_abort_all() {
             }
         }
 
-        job->it->loading = false;
+        entry_release(*job->it);
     }
 
     install_live.clear();
@@ -8469,6 +10632,158 @@ void server_prompt_cache::sweep_orphans() {
     }
 }
 
+// [dir-caps] a path is in a directory when the directory, without its trailing separators, is followed by one or
+// more separators and a name: the forms dir + "/" + name and a listing of "dir/" both match
+static bool l2_path_in_dir(const std::string & path, const std::string & dir) {
+    size_t n = dir.size();
+    while (n > 1 && dir[n - 1] == '/') {
+        n--;
+    }
+    if (path.size() <= n || path.compare(0, n, dir, 0, n) != 0 || path[n] != '/') {
+        return false;
+    }
+    size_t k = n;
+    while (k < path.size() && path[k] == '/') {
+        k++;
+    }
+    return k < path.size() && path.find('/', k) == std::string::npos;
+}
+
+size_t server_prompt_cache::dir_of(const std::string & path) const {
+    for (size_t d = 0; d < disk_dirs.size(); ++d) {
+        if (l2_path_in_dir(path, disk_dirs[d])) {
+            return d;
+        }
+    }
+    return disk_dirs.size();
+}
+
+void server_prompt_cache::dir_usage(std::vector<uint64_t> & out) {
+    const size_t n = disk_dirs.size();
+
+    out.assign(n, 0);
+
+    // one file, one charge, as in disk_size(): two entries naming one path count once
+    dir_seen_.clear();
+    for (const auto & state : states) {
+        if (state.spilled() && !state.from_peer) {
+            dir_seen_.emplace_back(&state.spill_path, state.spill_bytes);
+        }
+    }
+    std::sort(dir_seen_.begin(), dir_seen_.end(), [](const auto & a, const auto & b) { return *a.first < *b.first; });
+    for (size_t i = 0; i < dir_seen_.size(); ++i) {
+        if (i > 0 && *dir_seen_[i].first == *dir_seen_[i - 1].first) {
+            continue;
+        }
+        const size_t d = dir_of(*dir_seen_[i].first);
+        if (d < n) {
+            out[d] += dir_seen_[i].second;
+        }
+    }
+
+    if (packs) {
+        packs->add_bytes_by_dir(out);
+    }
+    if (packs_ckpt) {
+        packs_ckpt->add_bytes_by_dir(out);
+    }
+    for (size_t d = 0; d < n && d < foreign_dir_.size(); ++d) {
+        out[d] += foreign_dir_[d];
+    }
+}
+
+void server_prompt_cache::publish_dir_room() {
+    if (dir_caps.empty() || dir_caps.size() != disk_dirs.size()) {
+        return;
+    }
+
+    dir_usage(dir_used_);
+    dir_room_.resize(dir_caps.size());
+
+    size_t best = dir_caps.size();
+    for (size_t d = 0; d < dir_caps.size(); ++d) {
+        if (dir_caps[d] == 0) {
+            dir_room_[d] = cache_pack_store::ROOM_READ_ONLY;
+            continue;
+        }
+        dir_room_[d] = (int64_t) dir_caps[d] - (int64_t) dir_used_[d];
+        if (best == dir_caps.size() || dir_room_[d] > dir_room_[best]) {
+            best = d;
+        }
+    }
+
+    if (packs) {
+        packs->set_dir_room(dir_room_);
+    }
+    if (packs_ckpt) {
+        packs_ckpt->set_dir_room(dir_room_);
+    }
+    if (best < dir_caps.size()) {
+        ingest_dir.store(best);
+    }
+}
+
+bool server_prompt_cache::entry_on_dir(const server_prompt_cache_state & state, size_t d) const {
+    if (d < disk_dirs.size() && l2_path_in_dir(state.spill_path, disk_dirs[d])) {
+        return true;
+    }
+    if (packs && (packs->any_in_dir(state.groups, d) || packs->any_in_dir(state.draft_groups, d) ||
+                  packs->any_in_dir(state.wt_trail, d))) {
+        return true;
+    }
+    if (packs_ckpt && (packs_ckpt->any_in_dir(state.ckpt_groups, d) || packs_ckpt->any_in_dir(state.spilled_ckpt_named, d) ||
+                       packs_ckpt->any_in_dir(state.ckpt_trail, d))) {
+        return true;
+    }
+    return false;
+}
+
+void server_prompt_cache::trim_dirs() {
+    for (size_t d = 0; d < dir_caps.size(); ++d) {
+        if (dir_caps[d] == 0) {
+            continue; // read-only: no cap of its own, its entries go under the total budget and as they go stale
+        }
+
+        dir_usage(dir_used_);
+
+        if (dir_used_[d] <= dir_caps[d]) {
+            continue;
+        }
+
+        // dead rows first, as in trim_disk(): a punch gives bytes back without losing a conversation
+        if (reclaim_packs() > 0) {
+            dir_usage(dir_used_);
+        }
+        if (reclaim_deferred_) {
+            return;
+        }
+
+        while (dir_used_[d] > dir_caps[d]) {
+            auto it = lru_find(states, [this, d](const server_prompt_cache_state & st) {
+                return st.spilled() && !st.resident && !st.from_peer && !st.preamble &&
+                       !entry_held_by_sequence(st.uid) && entry_on_dir(st, d);
+            });
+
+            if (it == states.end()) {
+                break;
+            }
+
+            SRV_WRN(" - L2: device %zu (%s) is over its cap (%.3f / %.3f GiB), removing its oldest spilled entry\n",
+                    d + 1, disk_dirs[d].c_str(), dir_used_[d] / (1024.0 * 1024.0 * 1024.0),
+                    dir_caps[d] / (1024.0 * 1024.0 * 1024.0));
+
+            erase(it);
+            reclaim_packs();
+
+            if (reclaim_deferred_) {
+                return;
+            }
+
+            dir_usage(dir_used_);
+        }
+    }
+}
+
 // the directories this replica writes: the pool's, or the one --slot-save-path names when there is no pool
 std::vector<std::string> server_prompt_cache::own_dirs() const {
     if (disk_dirs.empty()) {
@@ -8504,6 +10819,35 @@ std::vector<std::string> server_prompt_cache::peer_dirs() const {
 // refused the bytes is skipped: a record written to it would fail, and the conversation it describes would be
 // lost for the sake of a directory that cannot take it
 std::string server_prompt_cache::record_dir() {
+    if (!dir_caps.empty() && dir_caps.size() == disk_dirs.size()) {
+        // [dir-caps] the device with the most room under its cap; round-robin only among equals, from the cursor
+        publish_dir_room();
+
+        const size_t n    = disk_dirs.size();
+        size_t       best = n;
+
+        for (size_t k = 0; k < n; ++k) {
+            const size_t d = (record_cursor_ + k) % n;
+
+            if (dir_room_[d] == cache_pack_store::ROOM_READ_ONLY || (packs != nullptr && !packs->dir_takes_writes(d))) {
+                continue;
+            }
+            if (best == n || dir_room_[d] > dir_room_[best]) {
+                best = d;
+            }
+        }
+
+        if (best == n) {
+            // every writable device refused the bytes: the first writable one, and its write says so
+            for (best = 0; best < n && dir_caps[best] == 0; ++best) {
+            }
+        }
+
+        record_cursor_ = best + 1;
+
+        return disk_dirs[best];
+    }
+
     const auto dirs = own_dirs();
 
     for (size_t tries = 0; tries < dirs.size(); ++tries) {
@@ -8649,6 +10993,12 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
 // enforce the disk cap by dropping the least-recently-used spilled entries, file and all.
 // shared by update(), spill_all() and index_disk()
 void server_prompt_cache::trim_disk() {
+    // [dir-caps] whatever this pass removed, the stores place the next groups by the room that is left
+    struct publish_at_exit {
+        server_prompt_cache * c;
+        ~publish_at_exit() { c->publish_dir_room(); }
+    } publish_guard { this };
+
     if (!disk_dir.empty() && ggml_time_us() - t_foreign_scan > 60ll * 1000000) {
         scan_foreign(/*reap*/ true);
     }
@@ -8659,7 +11009,8 @@ void server_prompt_cache::trim_disk() {
         const int64_t now       = ggml_time_us();
         const int64_t threshold = reap_seconds * 1000000;
         for (auto it = states.begin(); it != states.end(); ) {
-            if (it->spilled() && !it->resident && !it->from_peer && !it->preamble && now - it->t_last_used > threshold) {
+            if (it->spilled() && !it->resident && !it->from_peer && !it->preamble &&
+                    !entry_held_by_sequence(it->uid) && now - it->t_last_used > threshold) {
                 SRV_INF(" - L2: reaping spilled entry idle for %.0f s (%d tokens)\n",
                         (now - it->t_last_used) / 1e6, it->prompt.n_tokens());
                 it = erase(it);
@@ -8717,9 +11068,10 @@ void server_prompt_cache::trim_disk() {
     // still over the budget: now a conversation goes, oldest spilled first. Its groups become reclaimable only
     // when its entry is gone, so the punch after each eviction is what the budget actually gets back
     while (disk_size() > limit_disk) {
-        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it
-        auto it = lru_find(states, [](const server_prompt_cache_state & st) {
-            return st.spilled() && !st.resident && !st.from_peer && !st.preamble;
+        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it.
+        // [shutdown-flush] so is an entry a sequence holds by uid: it is that sequence's only copy
+        auto it = lru_find(states, [this](const server_prompt_cache_state & st) {
+            return st.spilled() && !st.resident && !st.from_peer && !st.preamble && !entry_held_by_sequence(st.uid);
         });
 
         if (it == states.end()) {
@@ -8746,6 +11098,10 @@ void server_prompt_cache::trim_disk() {
             break;
         }
     }
+
+    if (!dir_caps.empty() && !reclaim_deferred_) {
+        trim_dirs();
+    }
 }
 
 void server_prompt_cache::spill_all() {
@@ -8754,15 +11110,25 @@ void server_prompt_cache::spill_all() {
     }
 
     std::vector<uint64_t> uids;
+    size_t n_over_time = 0;
     for (auto & state : states) {
         // [l2-wear] the flush a shutdown pays for, apart from an eviction's: it is the write that keeps a
         // conversation across a restart, and the one an operator should be able to see the price of
         if (ram_first && state.prompt.batch && !batch_shutdown_write) {
             continue; // [ram-first] a batch conversation is not worth the shutdown's write time
         }
+        if (shutdown_flush && state.resident && !state.writing && shutdown_out_of_time()) {
+            n_over_time++;
+            continue;
+        }
         if (state.resident && !state.writing && spill(state, /*release_ram*/ true, L2_WEAR_SHUTDOWN)) {
             uids.push_back(state.uid);
         }
+    }
+
+    if (n_over_time > 0) {
+        SRV_WRN(" - L2: [shutdown] time budget reached: %zu resident entr%s not spilled\n",
+                n_over_time, n_over_time == 1 ? "y" : "ies");
     }
 
     // shutdown and idle sleep: the files must be on disk before the process or the model goes
@@ -9019,6 +11385,15 @@ void server_prompt_cache::index_disk() {
             SRV_WRN(" - L2: cannot share the key lock of %s: %s\n", model_key.c_str(), strerror(errno));
         }
     }
+    // [dir-caps] a server that still keeps its lock in the read-only directory looks for ours there: held, never
+    // created, since nothing new is written into that directory
+    if (key_lock_fd_legacy < 0 && !meta_legacy_dir.empty()) {
+        key_lock_fd_legacy = ::open(l2_join(meta_legacy_dir, "lock-" + model_key).c_str(), O_RDWR | O_CLOEXEC);
+        if (key_lock_fd_legacy >= 0 && ::flock(key_lock_fd_legacy, LOCK_SH | LOCK_NB) != 0) {
+            SRV_WRN(" - L2: cannot share the key lock of %s in %s: %s\n", model_key.c_str(), meta_legacy_dir.c_str(),
+                    strerror(errno));
+        }
+    }
 #endif
 
     struct scan_at_exit {
@@ -9074,14 +11449,39 @@ void server_prompt_cache::index_disk() {
 
     for (const auto & scan_dir : scan_dirs) {
     const bool scan_peer = std::find(own.begin(), own.end(), scan_dir) == own.end();
+    const int64_t L2_TMP_SALVAGE_AGE_S = 10;
 
     std::vector<cache_vfs_entry> listed;
     {
         std::string lerr;
         cache_vfs_list(scan_dir, listed, lerr);
     }
+    // a salvaged record joins the listing, so a pass that used one is run again over the fresh directory
+    const size_t found0 = found.size();
+    for (int pass = 0; pass < 2; ++pass) {
+    bool relist = false;
     for (const auto & entry : listed) {
         const std::string name = entry.name;
+
+        // [salvage] the .tmp of a record whose writer was killed: it holds the header of a record that never got its
+        // name, and the row groups it names are in the packs. A .tmp with no writer behind it is one nobody has
+        // touched for a while - a live write updates its mtime in every block it puts down
+        if (!scan_peer && name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
+            const std::string record = name.substr(0, name.size() - 4);
+            const std::string tmp_path = l2_join(scan_dir, name);
+
+            // the listing's mtime is a filesystem clock, not a unix one: the age this rule is about is asked here
+            struct stat ts {};
+            const int64_t age = ::stat(tmp_path.c_str(), &ts) == 0 ? (int64_t) time(nullptr) - (int64_t) ts.st_mtime : -1;
+
+            if (age >= L2_TMP_SALVAGE_AGE_S && !l2_record_prefix(record, prefix).empty() &&
+                    l2_salvage_tmp(tmp_path, scan_dir, model_key, has_mtmd, state_recurrent,
+                                   packs.get(), packs_ckpt.get())) {
+                relist = true;
+                break;
+            }
+            continue;
+        }
 
         // the model key is part of the name, so entries of another key are never opened - and never removed: a
         // key of another model or of another geometry is somebody else's cache, and it is said out loud instead,
@@ -9113,6 +11513,13 @@ void server_prompt_cache::index_disk() {
         }
         c.from_peer = scan_peer;
         found.push_back(std::move(c));
+    }
+    if (!relist) {
+        break;
+    }
+    found.resize(found0);
+    std::string lerr;
+    cache_vfs_list(scan_dir, listed, lerr);
     }
     }
 
@@ -9346,6 +11753,7 @@ void server_prompt_cache::index_disk() {
         server_prompt_cache_state state;
         state.prompt.tokens     = std::move(c.idx->tokens);
         state.prompt.deep_reuse = c.idx->deep_reuse;
+        state.prompt.delta      = c.idx->delta;
 
         // keep the metadata of the checkpoints this file can restore from, in header order with the byte counts
         // unspill() slices by, in the one shape a live write and a scan both describe
@@ -9410,6 +11818,7 @@ void server_prompt_cache::index_disk() {
     }
 
     load_preamble_list();
+    load_sessions_log();
 }
 
 // adopt a peer's record into the index, as the scan at startup would have: the header names the tokens and the groups, and the entry holds those and the peer's path. Nothing is read past the header, and nothing is written
@@ -9455,6 +11864,7 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 
     state.prompt.tokens     = std::move(idx.tokens);
     state.prompt.deep_reuse = idx.deep_reuse;
+    state.prompt.delta      = idx.delta;
 
     l2_set_spilled_ckpts(state, idx.checkpoints, idx.ckpt_state_bytes, idx.ckpt_named);
 
@@ -9613,6 +12023,15 @@ bool server_prompt_cache::refresh_peers(bool force) {
         }
     }
 
+    // [serve-pending] a record indexed above was written after the packs were snapshotted: a box flushing on its way
+    // down writes the rows and the checkpoint states first and the record last, and the read of the record waits for
+    // exactly that gap. One more look at the journals, so what the record names can be read back now
+    if (n_new > 0) {
+        size_t n_late = 0;
+        refresh_peer_stores(n_late);
+        n_groups += n_late;
+    }
+
     if (n_new > 0 || packs_changed || n_gone > 0) {
         SRV_INF(" - L2: peer refresh: %zu new record%s indexed (%.3f MiB), %zu unreadable, %zu vanished, %zu group%s read back from the packs, in %.1f ms\n",
                 n_new, n_new == 1 ? "" : "s", n_bytes / (1024.0 * 1024.0), n_unreadable, n_gone,
@@ -9729,7 +12148,26 @@ server_prompt_cache::~server_prompt_cache() {
     if (key_lock_fd >= 0) {
         close(key_lock_fd);
     }
+    if (key_lock_fd_legacy >= 0) {
+        close(key_lock_fd_legacy);
+    }
 #endif
+}
+
+// [session-release] a save skipped because an entry already holds the prompt leaves the conversation in that entry
+void server_prompt_cache::absorb_sessions(const server_prompt & prompt) {
+    if (prompt.sessions.empty()) {
+        return;
+    }
+    for (auto & state : states) {
+        if (state.dropped || !state.resident || state.writing) {
+            continue;
+        }
+        if (state.prompt.tokens.get_common_prefix(prompt.tokens) == (int) prompt.tokens.size() &&
+                are_lora_equal(state.prompt.lora, prompt.lora)) {
+            entry_add_sessions(state, prompt.sessions);
+        }
+    }
 }
 
 bool server_prompt_cache::contains(const server_prompt & prompt) const {
@@ -9750,6 +12188,29 @@ bool server_prompt_cache::contains(const server_prompt & prompt) const {
     return false;
 }
 
+bool server_prompt_cache::uid_on_disk(uint64_t uid) const {
+    if (uid == 0) {
+        return false;
+    }
+    for (const auto & state : states) {
+        if (state.uid != uid) {
+            continue;
+        }
+        if (state.writing) {
+            return true;   // its write lands in the wait_writes() the spill below does
+        }
+        if (state.dropped || state.broken) {
+            return false;
+        }
+        if (state.spilled()) {
+            std::error_code ec;
+            return std::filesystem::exists(state.spill_path, ec) && !ec;
+        }
+        return state.resident;   // resident and not yet spilled: spill_all() writes it
+    }
+    return false;
+}
+
 // the bytes a fresh buffer of `n` maps: the state-buf pool rounds a new slab to 64 MiB for a big state and to
 // 2 MiB otherwise, so this is what an entry about to be allocated will add to the tier's mapped size
 static size_t l2_slab_bytes(size_t n) {
@@ -9766,6 +12227,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // conversation that holds the same tokens serves them only through a checkpoint it may lose
     if (!preamble && contains(prompt)) {
         SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+        absorb_sessions(prompt);
         return nullptr;
     }
 
@@ -9793,8 +12255,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
+    std::vector<std::string> sessions = prompt.sessions;
     if (!preamble) {
-        supersede_contained(prompt);
+        supersede_contained(prompt, &sessions);
     }
 
     if (limit_size > 0) {
@@ -9804,6 +12267,18 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         const size_t state_mapped_new = l2_slab_bytes(state_size_tgt) + l2_slab_bytes(state_size_dft) + checkpoints_mapped;
 
         make_room(state_mapped_new);
+
+        // [keep] the save this one precedes has a restore waiting for an entry of this tier: evicting that entry to
+        // make room for the save is the save undoing the restore (#34873). When it is what stood in the way, the
+        // save is skipped - the conversation keeps its cells - rather than the restore's entry taken
+        if (keep_entry != nullptr && size_mapped() + state_mapped_new > limit_size + pending_release_cap() &&
+                keep_mapped_bytes > 0 &&
+                size_mapped() + state_mapped_new - keep_mapped_bytes <= limit_size + pending_release_cap()) {
+            SRV_INF(" - prompt cache: keeping the %d-token entry a restore is about to read: the save of %d tokens is skipped\n",
+                    keep_tokens, (int) prompt.tokens.size());
+            keep_refused_save = true;
+            return nullptr;
+        }
 
         // the writer is behind and the tier is full of entries waiting for it: one more would only grow the
         // backlog. The caller keeps its conversation out of the cache (its cells stay in the pool) unless it
@@ -9872,7 +12347,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     });
 
     states.back().prompt.batch        = prompt.batch;
+    states.back().prompt.retention    = prompt.retention;
     states.back().prompt.t_unsaved_ms = prompt.t_unsaved_ms > 0 ? prompt.t_unsaved_ms : ggml_time_ms();
+    states.back().prompt.delta        = prompt.delta;
+    states.back().sessions            = std::move(sessions);
 
     if (preamble) {
         states.back().preamble = true;
@@ -9903,18 +12381,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-bool server_prompt_cache::has_preamble(const server_tokens & tokens) {
+bool server_prompt_cache::has_preamble(const server_tokens & tokens, const std::vector<std::string> * sessions) {
     for (auto & st : states) {
         if (st.preamble && !st.dropped && !st.broken && st.prompt.tokens.size() == tokens.size()
                 && st.prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
             st.t_last_used = ggml_time_us();
+            entry_add_sessions(st, sessions != nullptr && !sessions->empty() ? *sessions
+                                                                            : std::vector<std::string> { "*" });
             return true;
         }
     }
     return false;
 }
 
-void server_prompt_cache::supersede_contained(const server_prompt & prompt) {
+void server_prompt_cache::supersede_contained(const server_prompt & prompt, std::vector<std::string> * sessions_out) {
     for (auto it = states.begin(); it != states.end();) {
         // a preamble entry is the head every conversation of a client shares: a longer one never replaces it
         if (it->preamble) {
@@ -9922,9 +12402,24 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt) {
             continue;
         }
 
+        // the entry a restore is about to read stays whatever this save contains (#34873)
+        if (is_keep(*it)) {
+            ++it;
+            continue;
+        }
+
+        // [shutdown-flush] an entry a sequence holds by uid is that sequence's only copy: not superseded
+        if (entry_held_by_sequence(it->uid)) {
+            ++it;
+            continue;
+        }
+
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            if (sessions_out != nullptr) {
+                server_sessions_union(*sessions_out, it->sessions);
+            }
             if (it->writing && !it->spilled()) {
                 // the write is still running and there is no file yet: this entry is the only thing that will ever
                 // name the one on its way, and the row groups its writer thread appends are named by nothing else.
@@ -9968,10 +12463,12 @@ server_prompt_cache_state * server_prompt_cache::adopt(const server_prompt & pro
     // the entry alloc() would refuse, from bytes that are already mapped: the caller keeps its own reference, so
     // nothing here depends on the write that follows landing
     if (contains(prompt)) {
+        absorb_sessions(prompt);
         return nullptr;
     }
 
-    supersede_contained(prompt);
+    std::vector<std::string> sessions = prompt.sessions;
+    supersede_contained(prompt, &sessions);
 
     states.push_back({
         /*.prompt =*/ {
@@ -9998,6 +12495,8 @@ server_prompt_cache_state * server_prompt_cache::adopt(const server_prompt & pro
         /*.spilled_checkpoints =*/ {},
         /*.spilled_ckpt_bytes  =*/ {},
     });
+
+    states.back().sessions = std::move(sessions);
 
     return &states.back();
 }
@@ -10118,8 +12617,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         // [restore-slice] a record a seat is installing right now is not a candidate for a second seat. Its hold ends
         // when that install commits, and committing a resident record moves its prompt into the seat and frees the
         // entry - an install started here would go on reading one that no longer exists. In the one-call shape the
-        // two installs could never overlap, so this is the same outcome it had: the second request prefills
-        if (it->loading) {
+        // two installs could never overlap, so this is the same outcome it had: the second request prefills. A
+        // record whose write is still in flight is a candidate: its own hold is not an install's, and the restore
+        // waits in unspill() for the write to land
+        if (it->held_by_install_or_read()) {
             continue;
         }
 
@@ -10237,6 +12738,51 @@ const server_prompt_cache_state * server_prompt_cache::find(const server_prompt 
     return it == states.end() ? nullptr : &*it;
 }
 
+// [anti-churn] the waiting-prefix touch: the ranking find_better applies to an empty seat (a request that has
+// not landed yet), without its trace lines - this is asked for every queued request
+bool server_prompt_cache::touch_for(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) {
+    if (tokens_new.empty() || states.empty()) {
+        return false;
+    }
+
+    float f_keep_best     = -1.0f;
+    float f_sim_best      = 0.0f;
+    int   restorable_best = -1;
+    auto  best            = states.end();
+
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->dropped || it->broken || it->loading || lora_should_clear_cache(it->prompt.lora, lora_new)) {
+            continue;
+        }
+        const int   lcp        = it->prompt.tokens.get_common_prefix(tokens_new);
+        const float f_keep_cur = float(lcp) / it->prompt.tokens.size();
+        const float f_sim_cur  = float(lcp) / tokens_new.size();
+        const int   restorable = l2_restorable_depth(*it, lcp, state_recurrent);
+        if (!l2_keep_candidate(it->prompt.tokens.size(), lcp, restorable, state_recurrent) ||
+                restorable < restore_min_tokens) {
+            continue;
+        }
+        if (state_recurrent) {
+            if (restorable > restorable_best) {
+                restorable_best = restorable;
+                best            = it;
+            }
+            continue;
+        }
+        if (f_keep_best <= f_keep_cur && f_sim_best < f_sim_cur) {
+            f_keep_best = f_keep_cur;
+            f_sim_best  = f_sim_cur;
+            best        = it;
+        }
+    }
+
+    if (best == states.end()) {
+        return false;
+    }
+    best->t_last_used = ggml_time_us();
+    return true;
+}
+
 // a model whose sequence state is one position rather than per-token rows: recurrent or hybrid. the same
 // predicate the server uses to set n_swa_reuse to 0 (server-context.cpp), and the reason an entry of one can
 // resume only at the tip its state was written at
@@ -10273,15 +12819,43 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // under it. A view of that file must not cost the whole prompt - drop it, re-list past the rate limit, and
     // let the record that superseded it, or the next best entry, answer. Own records keep the
     // discard-and-prefill behaviour
+    load_arena_refused = false;
+    load_peer_down     = false;
+    bool ladder_retried = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
         bool peer_dead = false;
+
+        load_ladder_retry = false;
 
         // only a retry is capped by the cells free right now: the entry the caller priced decides the first
         // attempt exactly as it did before
         const bool untouched = load_once(prompt, tokens_new, lora_new, ctx_tgt, ctx_dft, id_slot, not_ready, fetch_key, &peer_dead,
                                          attempt == 0 ? 0 : cells_avail, n_seqs);
 
+        // [ladder] the install stopped at a group its peer answered no for, with no state to resume below it: the
+        // seat's sequence is empty, and the restore is asked again from the top, cut before that group
+        if (load_ladder_retry && !ladder_retried) {
+            ladder_retried    = true;
+            load_ladder_retry = false;
+            prompt.clear();
+            if (fetch_key != nullptr) {
+                *fetch_key = 0;
+            }
+            if (not_ready != nullptr) {
+                *not_ready = false;
+            }
+            n_ladder_retries++;
+            SRV_DBG("%s", "__TEST_TAG_RESTORE_LADDER_RETRY__\n");
+            attempt--;
+            continue;
+        }
+
         if (!peer_dead) {
+            // after a retry that restored nothing the seat's sequence is still the empty one the failed install
+            // left, so the caller has to drop the seat's prompt with it
+            if (ladder_retried && !loaded_state && !(not_ready != nullptr && *not_ready)) {
+                return false;
+            }
             return untouched;
         }
 
@@ -10309,6 +12883,10 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             // still filling: the seat is the install's, and the task waits on it another pass
             *not_ready = true;
             return true;
+        }
+        if (res == -2) {
+            load_ladder_retry = true;
+            return false;
         }
 
         // -1 = rolled back: the sequence holds nothing of this prompt, so the seat's prompt has to go with it
@@ -10359,9 +12937,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (staged == nullptr) {
                 // [shard] where this request leaves the record, as the in-loop read below computes it
                 const int rec_tokens = (int) it_best->prompt.tokens.size();
-                const int want_depth = lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
+                const int want_depth = ladder_depth(*it_best, lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
                     ? std::min(lcp_best, (int) tokens_new.size() - 1)
-                    : -1;
+                    : -1);
                 staged = submit_fetch(*it_best, want_depth);
                 if (staged != nullptr) {
                     SRV_INF(" - L2: reading %s off the loop (%zu tokens)\n",
@@ -10395,6 +12973,12 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                         *peer_dead = !std::filesystem::exists(it_best->spill_path, ec_gone);
                     }
                     erase(it_best);
+                } else if (staged->arena_full) {
+                    load_arena_refused = true;   // the caller waits for room, bounded by the restore wait
+                    SRV_WRN("%s", " - L2: no room in the state arena to read the record now - keeping it, the turn waits\n");
+                } else if (staged->peer_down && restore_peer_wait_ms > 0) {
+                    load_peer_down = true;   // [peer-wait] the caller waits for the peer, bounded by the restore wait
+                    SRV_WRN("%s", " - L2: the record's peer does not answer - keeping it, the turn waits for the peer\n");
                 } else {
                     // a transient failure (allocation, io, a cancel, a stop) keeps the record: this turn prefills
                     // and the next one tries the read again, instead of a bad afternoon deleting a conversation
@@ -10436,13 +13020,23 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         if (!it_best->resident && !staged) {
             // the rows come off the packs while the payload comes off the record: two reads of different files into
             // different buffers, and the install still happens in the record's order once both are in
-            begin_rows_read(*it_best, *rows_read);
+            // [row-prefetch] the rows read ahead while the task waited, or, with an arena, a read ahead into it now:
+            // the install then finds a pass's worth of groups in memory instead of the ring's 64 MiB
+            auto pf = take_row_prefetch(*it_best);
+            if (!pf && restore_prefetch_bytes > 0 && prefetch_rows(*it_best)) {
+                pf = take_row_prefetch(*it_best);
+            }
+            if (pf) {
+                rows_read = std::move(pf);
+            } else {
+                begin_rows_read(*it_best, *rows_read);
+            }
 
             // [shard] where this request leaves the record: a network read fetches the state the resume needs
             const int rec_tokens = (int) it_best->prompt.tokens.size();
-            const int want_depth = lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
+            const int want_depth = ladder_depth(*it_best, lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
                 ? std::min(lcp_best, (int) tokens_new.size() - 1)
-                : -1;
+                : -1);
 
             const auto read = unspill(*it_best, want_depth);
 
@@ -10458,7 +13052,15 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (read == L2_READ_TRANSIENT) {
                 // the read failed for a reason that may pass and the entry is a stub again: nothing is installed -
                 // a partial payload here would be "restored" into the slot as if it were the conversation
-                SRV_WRN("%s", " - L2: could not read the record back this time - keeping it, this turn prefills\n");
+                if (l2_arena_refused_tl) {
+                    load_arena_refused = true;   // the caller waits for room, bounded by the restore wait
+                    SRV_WRN("%s", " - L2: no room in the state arena to read the record now - keeping it, the turn waits\n");
+                } else if (l2_peer_down_tl && restore_peer_wait_ms > 0) {
+                    load_peer_down = true;   // [peer-wait] the caller waits for the peer, bounded by the restore wait
+                    SRV_WRN("%s", " - L2: the record's peer does not answer - keeping it, the turn waits for the peer\n");
+                } else {
+                    SRV_WRN("%s", " - L2: could not read the record back this time - keeping it, this turn prefills\n");
+                }
                 return true;
             }
         }
@@ -10503,11 +13105,18 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                         }
                         return true;
                     }
+                    if (res == -2) {
+                        load_ladder_retry = true;
+                        return false;
+                    }
 
                     return res > 0;
                 }
             }
 
+            // TODO(l2-yield): blocking install, reads through the reserve ring; make it yield like install_begin().
+            // Record: hands-off fleet/windows/2026-12-24/results-darwin-leti-gate.md, section "Second owner: L2 restore
+            // read buffers"
             if (!install_groups(it_best, ctx_tgt, ctx_dft, id_slot, rows_read.get())) {
                 // false, not true: the sequence was emptied before the first group was fetched, so the seat is
                 // not "untouched" any more and its prompt has to go with the state - which is what a false
@@ -10595,6 +13204,16 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         }
 
         (hit_ram && !staged ? restores_ram : restores_disk)++;
+        // [sched] a RAM-tier restore, installed between t_start and here; disk reads are counted where they are read
+        if (sched_observer * o = sched_observer_get(); o != nullptr && o->stats_on && !staged && hit_ram) {
+            const double ms = (ggml_time_us() - t_start) / 1000.0;
+            const size_t b  = bytes_to_restore(*it_best);
+            if (ms > 0.0 && b > 0) {
+                o->stats.add(SS_RESTORE_GBPS,
+                             sched_stats::tier_bucket(0, (int64_t) it_best->prompt.tokens.size()),
+                             (b / 1e9) / (ms / 1000.0), ggml_time_ms());
+            }
+        }
 
         install_commit_entry(it_best, prompt);
 
@@ -10604,6 +13223,11 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (staged->t_read_ms > 0.0) {
                 SRV_INF(" - L2:   read off the loop in %.0f ms (%.2f GB/s), installed here\n",
                         staged->t_read_ms, (staged->main.size() / 1e9) / (staged->t_read_ms / 1000.0));
+                if (sched_observer * o = sched_observer_get(); o != nullptr && o->stats_on) {
+                    o->stats.add(SS_RESTORE_GBPS,
+                                 sched_stats::tier_bucket(it_best->from_peer ? 2 : 1, (int64_t) it_best->prompt.tokens.size()),
+                                 (staged->main.size() / 1e9) / (staged->t_read_ms / 1000.0), ggml_time_ms());
+                }
             }
             drop_fetch(staged);
         }
@@ -11481,13 +14105,20 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
         return 409;
     }
 
-    const std::string path = own_dirs()[0] + "/" + name;
+    // [dir-caps] the device the loop last found with the most room; without caps the first, as always
+    const auto own_list = own_dirs();
+    const size_t at_dir = dir_caps.empty() ? 0 : std::min(ingest_dir.load(), own_list.size() - 1);
+    const std::string path = own_list[at_dir] + "/" + name;
 
     // a record is named by its tokens: one already here holds this conversation at this length, and writing it
     // again is wear for nothing
     {
         std::error_code ec;
-        if (std::filesystem::exists(path, ec)) {
+        bool here = std::filesystem::exists(path, ec);
+        for (size_t d = 0; !here && !dir_caps.empty() && d < own_list.size(); ++d) {
+            here = std::filesystem::exists(own_list[d] + "/" + name, ec);
+        }
+        if (here) {
             unpin_all();
             reply = "ok exists rows " + std::to_string(written_rows) + " ckpt " + std::to_string(written_ckpt);
             return 200;
@@ -11562,6 +14193,7 @@ void server_prompt_cache::poll_ingest() {
 
             state.prompt.tokens     = std::move(idx.tokens);
             state.prompt.deep_reuse = idx.deep_reuse;
+            state.prompt.delta      = idx.delta;
             state.prompt.checkpoints.clear();
 
             l2_set_spilled_ckpts(state, idx.checkpoints, idx.ckpt_state_bytes, idx.ckpt_named);
@@ -11700,6 +14332,307 @@ void server_prompt_cache::poll_release() {
             break;
         }
     }
+}
+
+// [session-release] the writer's side work: what the server thread must not wait on. Called between jobs only
+void server_prompt_cache::side_drain() {
+    std::vector<std::string> unlinks;
+    std::vector<std::string> lines;
+    bool punch = false;
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        unlinks.swap(side_unlink);
+        lines.swap(side_log);
+        punch      = side_punch;
+        side_punch = false;
+    }
+
+    for (const auto & path : unlinks) {
+        if (!unlink_own(path, "released with its session")) {
+            std::error_code ec;
+            if (std::filesystem::exists(path, ec)) {
+                SRV_WRN(" - L2: the record of a released session could not be removed: %s\n", path.c_str());
+            }
+        }
+    }
+
+    if (!lines.empty()) {
+        const std::string path = sessions_log_path();
+        std::ofstream f(path, std::ios::app | std::ios::binary);
+        for (const auto & line : lines) {
+            f.write(line.data(), (std::streamsize) line.size());
+        }
+        f.flush();
+        if (!f) {
+            SRV_WRN(" - L2: could not append to %s: the sessions of %zu change(s) are not on disk\n", path.c_str(),
+                    lines.size());
+        }
+    }
+
+    if (punch) {
+        for (auto * store : { packs.get(), packs_ckpt.get() }) {
+            if (store == nullptr) {
+                continue;
+            }
+            std::string err;
+            const size_t got = store->reclaim(err);
+            if (!err.empty()) {
+                SRV_WRN(" - L2: reclaiming after a session release: %s\n", err.c_str());
+            }
+            if (got > 0) {
+                SRV_INF(" - L2: punched %.3f MiB a released session's records named (%s)\n", got / (1024.0 * 1024.0),
+                        store->summary().c_str());
+            }
+        }
+    }
+}
+
+void server_prompt_cache::side_kick() {
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        if (!side_pending()) {
+            return;
+        }
+        if (!l2_thread.joinable()) {
+            l2_thread = std::thread([this] { l2_worker(); });
+        }
+    }
+    l2_cv.notify_all();
+}
+
+std::string server_prompt_cache::sessions_log_path() const {
+    return disk_dir.empty() ? std::string() : disk_dir + "/sessions-" + model_key + ".log";
+}
+
+// an id goes into the log as one field: a name the format cannot carry is no session at all
+static bool l2_session_loggable(const std::string & id) {
+    if (id.empty() || id.size() > 256) {
+        return false;
+    }
+    for (unsigned char c : id) {
+        if (c <= 0x20 || c == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void server_prompt_cache::log_sessions(const server_prompt_cache_state & state, char op, const std::vector<std::string> & ids) {
+    if (disk_dir.empty() || !state.spilled() || state.from_peer) {
+        return;
+    }
+
+    const std::string name = std::filesystem::path(state.spill_path).filename().string();
+    std::vector<std::string> lines;
+
+    if (op == '0') {
+        lines.push_back(std::string("0\t") + name + "\n");
+    } else {
+        for (const auto & id : ids) {
+            if (l2_session_loggable(id)) {
+                lines.push_back(std::string(1, op) + "\t" + name + "\t" + id + "\n");
+            }
+        }
+    }
+
+    if (lines.empty()) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        side_log.insert(side_log.end(), lines.begin(), lines.end());
+    }
+    side_kick();
+}
+
+void server_prompt_cache::entry_add_session(server_prompt_cache_state & state, const std::string & id) {
+    if (id.empty() || std::find(state.sessions.begin(), state.sessions.end(), id) != state.sessions.end()) {
+        return;
+    }
+    state.sessions.push_back(id);
+    log_sessions(state, '+', { id });
+}
+
+void server_prompt_cache::entry_add_sessions(server_prompt_cache_state & state, const std::vector<std::string> & add) {
+    std::vector<std::string> added;
+    for (const auto & id : add) {
+        if (!id.empty() && std::find(state.sessions.begin(), state.sessions.end(), id) == state.sessions.end()) {
+            state.sessions.push_back(id);
+            added.push_back(id);
+        }
+    }
+    if (!added.empty()) {
+        log_sessions(state, '+', added);
+    }
+}
+
+// replayed in order, then written back as one "+" line per session of a record that is still here: a crash between
+// a record and its line leaves the record untagged, which keeps it
+void server_prompt_cache::load_sessions_log() {
+    const std::string path = sessions_log_path();
+    if (path.empty()) {
+        return;
+    }
+
+    std::map<std::string, std::vector<std::string>> by_name;
+    {
+        std::ifstream f(path);
+        // [dir-caps] disk_dir moved off a read-only directory: the log it had is read from there and compacted here
+        if (!f && !meta_legacy_dir.empty()) {
+            f.open(meta_legacy_dir + "/sessions-" + model_key + ".log");
+        }
+        for (std::string line; std::getline(f, line);) {
+            if (line.size() < 3 || line[1] != '\t') {
+                continue;
+            }
+            const char        op   = line[0];
+            const size_t      tab  = line.find('\t', 2);
+            const std::string name = line.substr(2, tab == std::string::npos ? std::string::npos : tab - 2);
+            const std::string id   = tab == std::string::npos ? std::string() : line.substr(tab + 1);
+            auto & ids = by_name[name];
+            if (op == '0') {
+                ids.clear();
+            } else if (op == '+' && !id.empty()) {
+                server_sessions_union(ids, { id });
+            } else if (op == '-') {
+                ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+            }
+        }
+    }
+
+    std::string body;
+    int n = 0;
+    for (auto & st : states) {
+        if (st.from_peer || !st.spilled()) {
+            continue;
+        }
+        const std::string name = std::filesystem::path(st.spill_path).filename().string();
+        auto it = by_name.find(name);
+        if (it == by_name.end() || it->second.empty()) {
+            continue;
+        }
+        server_sessions_union(st.sessions, it->second);
+        for (const auto & id : st.sessions) {
+            body += "+\t" + name + "\t" + id + "\n";
+        }
+        n++;
+    }
+
+    if (by_name.empty() && body.empty()) {
+        return;
+    }
+
+    std::string err;
+    if (!l2_write_durable(path, /*direct*/ false, err, [&](std::ostream & f) {
+            return (bool) f.write(body.data(), (std::streamsize) body.size());
+        })) {
+        SRV_WRN(" - L2: could not compact %s: %s\n", path.c_str(), err.c_str());
+    }
+
+    SRV_INF(" - L2: %d record(s) name their sessions, from %s\n", n, path.c_str());
+}
+
+bool server_prompt_cache::session_busy(const std::string & id) const {
+    for (const auto & st : states) {
+        if (!st.from_peer && (st.writing || st.loading) &&
+                std::find(st.sessions.begin(), st.sessions.end(), id) != st.sessions.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+server_prompt_cache::session_release_result server_prompt_cache::release_session(const std::string & id, bool keep_preamble) {
+    session_release_result res;
+
+    if (id.empty() || id == "*") {
+        return res;
+    }
+
+    auto reclaimable = [&]() {
+        return (packs ? packs->bytes_reclaimable() : 0) + (packs_ckpt ? packs_ckpt->bytes_reclaimable() : 0);
+    };
+
+    const size_t reclaimable_before = reclaimable();
+    bool unref = false;
+
+    for (auto it = states.begin(); it != states.end();) {
+        auto & st = *it;
+        auto   f  = std::find(st.sessions.begin(), st.sessions.end(), id);
+
+        if (st.from_peer || st.dropped || f == st.sessions.end() || (st.preamble && keep_preamble)) {
+            ++it;
+            continue;
+        }
+
+        if (st.writing || st.loading) {
+            // a write lands or a read ends first; the caller comes back for it
+            res.busy = true;
+            ++it;
+            continue;
+        }
+
+        st.sessions.erase(f);
+
+        if (!st.sessions.empty()) {
+            // another session holds this conversation too: it stays, without this one
+            if (st.preamble) {
+                SRV_INF(" - L2: session %s released; the preamble entry of %d tokens stays for %zu other reader(s)%s\n",
+                        id.c_str(), st.prompt.n_tokens(), st.sessions.size(),
+                        std::find(st.sessions.begin(), st.sessions.end(), "*") != st.sessions.end() ? ", one unnamed" : "");
+            }
+            log_sessions(st, '-', { id });
+            ++it;
+            continue;
+        }
+
+        // a record is named by its tokens: another entry naming the file, or writing the same tokens to it now,
+        // keeps it
+        bool shared = false;
+        if (st.spilled()) {
+            for (const auto & other : states) {
+                if (&other == &st) {
+                    continue;
+                }
+                if (other.spill_path == st.spill_path ||
+                        (other.writing && !other.spilled() && other.prompt.tokens.size() == st.prompt.tokens.size() &&
+                         other.prompt.tokens.get_common_prefix(st.prompt.tokens) == st.prompt.tokens.size())) {
+                    shared = true;
+                    break;
+                }
+            }
+        }
+
+        if (st.resident) {
+            res.ram_entries++;
+        }
+        res.bytes += st.size();
+        if (st.spilled() && !shared) {
+            res.disk_records++;
+            res.bytes += st.spill_bytes;
+            log_sessions(st, '0', {});
+        }
+        unref = unref || !st.groups.empty() || !st.draft_groups.empty() || !st.ckpt_groups.empty() ||
+                !st.ckpt_trail.empty() || !st.wt_trail.empty();
+
+        SRV_INF(" - L2: session %s released: %d tokens%s%s\n", id.c_str(), st.prompt.n_tokens(),
+                st.resident ? ", RAM" : "", st.spilled() && !shared ? ", record" : "");
+
+        it = erase(it, /*defer_unlink*/ true);
+    }
+
+    if (unref) {
+        const size_t reclaimable_after = reclaimable();
+        res.bytes += reclaimable_after > reclaimable_before ? reclaimable_after - reclaimable_before : 0;
+        {
+            std::lock_guard<std::mutex> lk(l2_mtx);
+            side_punch = true;
+        }
+        side_kick();
+    }
+
+    return res;
 }
 
 int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {

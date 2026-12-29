@@ -1,0 +1,15 @@
+[Unit]
+Description=llama-cache-serve listener: held across restarts so a peer's connects queue instead of being refused
+Documentation=file:///home/dead/darwin-fork/deploy/tools/server/CACHE-SERVE.md
+
+[Socket]
+# the addresses the service's --listen names, one ListenStream each: the serve adopts the listener that matches
+ListenStream=10.99.13.1:18099
+ListenStream=10.99.12.1:18099
+# the Thunderbolt address may come up after the user manager: bind it anyway
+FreeBind=true
+Backlog=512
+Service=llama-cache-serve.service
+
+[Install]
+WantedBy=sockets.target

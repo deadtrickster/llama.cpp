@@ -66,6 +66,8 @@ what it sent.
 - Headers, on every `200` answer of a server running `--delta-turns`, full or delta, sent before
   the stream starts: `x-llama-delta-hit: seat|ram|disk|peer|full` and `x-llama-delta-host-ms`.
   They do not carry the new state; use the body.
+- `delta_hit` - the same value again, on the stream's usage chunk (`stream_options.include_usage`) and beside
+  `delta_state` in a non-streamed body, for a client that reads the hit at the end.
 
 - `GET /v1/delta/{response_id}` returns `{"response_id", "tier", "age_s", "n_tokens", "depth"}`
   without touching the state, so a client can price the next turn before sending it. Unknown ids
@@ -81,7 +83,15 @@ what it sent.
 
 `reason` is for logs; the client acts on `code` only:
 
-- `unknown_id` - the server never had this id, evicted its record, or restarted.
+- `unknown_id` - no tier holds a state that carries this id. A record rides the KV state of its response: on the
+  seat, in the RAM tier's entries, and in the header of every disk record written from that state, so it survives a
+  restart and a move to a peer replica wherever the state does, and goes when the state goes. The error says why in
+  `cause`: `evicted` (this process finished the response and its state left every tier), `cancelled` (this process
+  made the id and the response never finished), `restarted` (an earlier process of
+  this backend made it and no record of it survived), `other_backend` (another host or port made it and no peer
+  record carries it), `never_seen`. `full_hits_prefix` says whether the
+  full body that follows will start from the previous turn's bytes on this server (the ingest path holds them for
+  this `X-Session-Id`).
 - `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected: the
   deepest state any tier holds for the new prompt covers less than 90% of the previous prompt
   (`LLAMA_DELTA_MIN_REUSE`), or does not reach past the first user turn. Another conversation's
@@ -100,6 +110,28 @@ what it sent.
 - `disabled` - the server runs with `--no-delta-turns`.
 
 No silent cold prefill: the server never rebuilds a delta request into a full one by itself.
+
+A streaming request that has to wait at the admission gate (`--http-admit`, `Accept: text/event-stream`) gets its
+`200` headers and `: queued` comments before its handler runs. `unknown_id`, `hash_mismatch`, `media`,
+`template_unsafe` and `disabled` are decided on the body before that stream opens, so they are always a real `409`.
+The refusals that need a render or a cache probe (`params_changed`, `prefix_changed`, `render_error`,
+`verify_mismatch`, `gone`) come after admission; for such a stream they arrive as the stream's one event,
+`data: {"error":{"code":"resend_full","type":"delta_miss","reason":"...","message":"...","status":409}}`, and the
+stream ends. The client treats an `error` event with `code: resend_full` exactly as a `409`.
+
+## Queue position and progress (streaming)
+
+A streaming request that waits for a seat gets `X-Llama-Queue-Position` / `X-Llama-Queue-Depth` headers at once and
+SSE comments while it waits:
+
+- `: queued N/M` - its place and the queue's depth. While it is being restored it is out of the queue and says
+  `: queued 0/M` with every restore line, so the position never goes silent.
+- `: restoring <tier> D/T tokens` and `: progress restore D/T tokens eta_ms E` - restore progress; the ETA comes
+  from this restore's own rate, or from the rate measured over earlier restores until it has one (`-1`: nothing
+  measured yet).
+- `: seated` - it has a seat; prefill and generation follow.
+- Prefill progress, with `"return_progress": true`: `prompt_progress` carries `eta_ms` from the prefill's own rate
+  (`-1` until it has computed a token).
 
 ## Retry rule
 
@@ -130,10 +162,15 @@ it at compaction with a short tail.
   usable only when its prompt is in the cache. The lineage stays at its last complete extension; send the next
   extension on that id.
 - One id may be continued more than once (after a swap the live chain and the shadow both go on from it, even
-  concurrently). Records are immutable: each continuation gets its own new id, the continued id stays usable,
-  and each branch reuses the shared prefix from whichever tier holds it and prefills only its own tail.
+  concurrently). Records are immutable: each continuation gets its own new id, and the continued id stays usable
+  while a state carrying its continuation is held (a state carries its own record and the one it continued). Each
+  branch reuses the shared prefix from whichever tier holds it and prefills only its own tail. A disk record
+  carries only the latest id: an older id answers `409`, and the full body still hits the prefix.
+- A record of a conversation with media stays with the seat and the RAM tier: disk records do not carry it, so it
+  does not survive a restart.
 - Several lineages under one `X-Session-Id` coexist: ids are independent. The old lineage needs no pin and no
-  delete; it ages out through the normal cache eviction and record LRU, and a delta on it then answers `409`.
+  delete; it ages out through the normal cache eviction, and a delta on it then answers `409`.
+  `DELETE /v1/sessions/{id}` drops every lineage of the session at once, with its KV state.
 - At compaction, send the short tail as a delta on the shadow's id with the request's normal `max_tokens` and
   generation prompt. The prompt is token for token the one a full body of the compacted conversation renders.
 

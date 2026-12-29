@@ -944,6 +944,11 @@ struct mtmd_image_f32 {
         buf = new_buf;
     }
 
+    // the data of another entry of the same size, moved
+    void take_buf(mtmd_image_f32 & other) {
+        buf = std::move(other.buf);
+    }
+
     void resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size);
 
     void from_u8(const mtmd_image_u8 & img) {

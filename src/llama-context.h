@@ -230,7 +230,11 @@ struct llama_context {
     size_t state_seq_get_size_span(llama_seq_id seq_id,                               llama_pos p0, llama_pos p1);
     size_t state_seq_get_data_span(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_pos p0, llama_pos p1);
     bool   state_seq_get_spans(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, size_t * sizes, uint8_t * const * dsts);
+    bool   state_seq_get_span_n_rows(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts);
+    bool   state_seq_get_spans_rows(llama_seq_id seq_id, const llama_state_span_rows * spans, uint32_t n, size_t * sizes, uint8_t * const * dsts);
     size_t state_seq_set_data_span(llama_seq_id seq_id, const uint8_t * src, size_t size);
+    // the same over any reader, so a span can come in through a buffer the caller owns, a piece at a time
+    size_t state_seq_set_data_span_io(llama_seq_id seq_id, llama_io_read_i & io);
 
     bool state_load_file(
             const char * filepath,

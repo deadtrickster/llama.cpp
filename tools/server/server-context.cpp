@@ -12,11 +12,14 @@
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-req-metrics.h"
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-backfill.h"
 #include "server-rt-trace.h"
 #include "server-loop-guard.h"
+#include "server-sched-observe.h"
 #include "cache-vfs.h"
 #include "gguf.h"
 #include "server-stream.h"
@@ -46,10 +49,12 @@
 #include <cinttypes>
 #include <chrono>
 #include <deque>
+#include <unordered_set>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <malloc.h>
 #include <unistd.h>
+#include <strings.h>
 #endif
 #include <exception>
 #include <memory>
@@ -57,6 +62,7 @@
 #include <random>
 #include <regex>
 #include <utility>
+#include <tuple>
 #include <fstream>
 
 // fix problem with std::min and std::max
@@ -69,6 +75,17 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+// [io-wait] LLAMA_SERVER_IO_WAIT_SKIP: a launch that waits on bytes moving (a read on the mover, or a write it owes
+// landing) is a queue state, not the head of the line. Only a memory refusal holds the reservation a head holds.
+// Off unless the deploy asks for it
+static bool io_wait_skip() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_SERVER_IO_WAIT_SKIP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
 
 // [hint] the harness's private hint, out of the completion body (docs/HARNESS-HINTS.md). Every field is
 // optional and anything this server does not recognise is ignored, so a request without one, or with a
@@ -171,6 +188,34 @@ static void read_priority(const std::map<std::string, std::string> & headers, co
     if (lower(v) == "batch" || lower(v) == "background") {
         task.priority = 1;
     }
+}
+
+// [queue-since] X-Queue-Since: the original enqueue time (unix ms) of a request the client is resending, so it keeps
+// its place in the queue instead of joining the back. Read for a completion task only. The arrival it claims is
+// min(now, sent): a value in the future or past the cap (LLAMA_SERVER_QUEUE_SINCE_MAX_MS, default 2 h) is ignored
+static void read_queue_since(const std::map<std::string, std::string> & headers, server_task & task) {
+    int64_t sent = 0;
+    for (const auto & h : headers) {
+        if (strcasecmp(h.first.c_str(), "x-queue-since") == 0) {
+            sent = std::atoll(h.second.c_str());
+            break;
+        }
+    }
+    if (sent <= 0) {
+        return;
+    }
+    static const int64_t max_ms = [] {
+        const char * e = std::getenv("LLAMA_SERVER_QUEUE_SINCE_MAX_MS");
+        return e != nullptr ? std::atoll(e) : (int64_t) 2 * 3600 * 1000;
+    }();
+    const int64_t wall = (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t back = wall - sent;
+    if (max_ms <= 0 || back < 0 || back > max_ms) {
+        return;
+    }
+    // the queue's clock is monotonic: shift the claim onto it
+    task.t_deferred_ms = std::max<int64_t>(0, ggml_time_ms() - back);
 }
 
 
@@ -510,6 +555,9 @@ static llama_state_seq_flags state_flags(const common_params & params, llama_sta
 static std::atomic<int> g_actx_processing{0};
 static std::atomic<int> g_actx_deferred{0};
 static std::atomic<int> g_actx_installing{0};
+// [stall] work in flight that owes progress: seats computing (not waiting for audio) and generations off their seat
+static std::atomic<int> g_actx_running{0};
+static std::atomic<int> g_actx_suspended{0};
 
 // [stall] progress age for /health and /metrics: the last decode or slot launch. Waiting work with no progress
 // for the bound means the server cannot serve, whatever the process looks like
@@ -530,7 +578,8 @@ static int64_t health_stall_ms() {
 struct server_stall {
     bool    stalled   = false;
     int64_t age_ms    = 0;
-    int     n_waiting = 0;   // deferred tasks plus requests waiting at the HTTP admission gate
+    int     n_waiting = 0;   // deferred tasks, requests waiting at the HTTP admission gate, suspended generations
+    int     n_running = 0;   // seats computing
 };
 
 static server_stall server_stall_now() {
@@ -541,9 +590,20 @@ static server_stall server_stall_now() {
     int n_in = 0, n_wait = 0;
     size_t b_in = 0, b_wait = 0;
     server_http_admit_stats(n_in, b_in, n_wait, b_wait);
-    st.n_waiting = g_actx_deferred.load() + n_wait;
+    st.n_waiting = g_actx_deferred.load() + n_wait + g_actx_suspended.load();
+    st.n_running = g_actx_running.load();
 
-    st.stalled = health_stall_ms() > 0 && t > 0 && st.n_waiting > 0 && st.age_ms >= health_stall_ms();
+    // slow is healthy; owing work and making none is not, whether the work waits or sits on a seat
+    st.stalled = health_stall_ms() > 0 && t > 0 && st.n_waiting + st.n_running > 0 && st.age_ms >= health_stall_ms();
+    // [stall] work waiting while no seat computes is not slow, it is stuck: the shorter bound applies (lu3 21:34, 47 s
+    // with 0 seats busy and 9-11 waiting stayed under the 60 s bound)
+    static const int64_t idle_stall_ms = [] {
+        const char * e = std::getenv("LLAMA_SERVER_HEALTH_IDLE_STALL_MS");
+        return e != nullptr ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 10000;
+    }();
+    if (!st.stalled && idle_stall_ms > 0 && t > 0 && st.n_running == 0 && st.n_waiting > 0 && st.age_ms >= idle_stall_ms) {
+        st.stalled = true;
+    }
     return st;
 }
 
@@ -560,7 +620,60 @@ static std::string server_stall_metrics(server_queue & queue_tasks) {
     int n_in = 0, n_wait = 0;
     size_t b_in = 0, b_wait = 0;
     server_http_admit_stats(n_in, b_in, n_wait, b_wait);
+    {
+        char buf[768];
+        snprintf(buf, sizeof(buf),
+                 "# HELP llamacpp:http_admitted Requests past the HTTP admission gate whose work is not posted yet\n"
+                 "# TYPE llamacpp:http_admitted gauge\n"
+                 "llamacpp:http_admitted %d\n"
+                 "# HELP llamacpp:http_admitted_bytes Their raw body bytes, counted against --http-admit-mib\n"
+                 "# TYPE llamacpp:http_admitted_bytes gauge\n"
+                 "llamacpp:http_admitted_bytes %zu\n"
+                 "# HELP llamacpp:http_gate_waiting Requests waiting at the HTTP admission gate\n"
+                 "# TYPE llamacpp:http_gate_waiting gauge\n"
+                 "llamacpp:http_gate_waiting %d\n"
+                 "# HELP llamacpp:http_gate_waiting_bytes Their raw body bytes\n"
+                 "# TYPE llamacpp:http_gate_waiting_bytes gauge\n"
+                 "llamacpp:http_gate_waiting_bytes %zu\n",
+                 n_in, b_in, n_wait, b_wait);
+        out += buf;
+    }
+    if (const sched_observer * o = sched_observer_get(); o != nullptr) {
+        out += o->metrics(ggml_time_ms());
+    }
     queue_tasks.wait_metrics(out, n_wait);
+    uint64_t n_copies = 0, b_copies = 0;
+    server_media_copy_stats(n_copies, b_copies);
+    if (server_media_enabled()) {
+        const server_media_stats ms = server_media_get_stats();
+        const struct { const char * name; const char * help; const char * type; unsigned long long v; } rows[] = {
+            { "media_store_cap_bytes",      "Byte cap of the media store",                                 "gauge",   ms.cap },
+            { "media_store_bytes",          "Decoded media and files held in the store",                   "gauge",   ms.bytes },
+            { "media_store_reserved_bytes", "Bytes reserved for decodes in flight",                        "gauge",   ms.reserved },
+            { "media_store_peak_bytes",     "The most held plus reserved at once",                         "gauge",   ms.peak },
+            { "media_store_entries",        "Store entries in use or reserved",                            "gauge",   ms.n_used },
+            { "media_store_hits_total",     "Chunks found in the store instead of decoded",                "counter", ms.hits },
+            { "media_store_decodes_total",  "Media files decoded into the store",                          "counter", ms.decodes },
+            { "media_store_waits_total",    "Requests that waited for room",                               "counter", ms.waits },
+            { "media_store_wait_ms_total",  "Time requests waited for room",                               "counter", ms.wait_ms },
+            { "media_store_not_now_total",  "Prefill steps that found no room and waited",                 "counter", ms.not_now },
+            { "media_store_lazy_total",     "Prompts sent on without their data, decoded at prefill",      "counter", ms.lazy },
+            { "media_store_dropped_total",  "Chunk data let go by a prompt once in the KV",                "counter", ms.dropped },
+        };
+        for (const auto & r : rows) {
+            out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\nllamacpp:%s %llu\n",
+                                 r.name, r.help, r.name, r.type, r.name, r.v);
+        }
+    }
+    out += string_format(
+        "# HELP llamacpp:media_chunk_copies_total Media chunks deep-copied by prompts\n"
+        "# TYPE llamacpp:media_chunk_copies_total counter\n"
+        "llamacpp:media_chunk_copies_total %llu\n"
+        "# HELP llamacpp:media_chunk_copy_bytes_total Image/audio bytes those copies carried\n"
+        "# TYPE llamacpp:media_chunk_copy_bytes_total counter\n"
+        "llamacpp:media_chunk_copy_bytes_total %llu\n",
+        (unsigned long long) n_copies, (unsigned long long) b_copies);
+    server_req_metrics_render(out);
     return out;
 }
 static thread_local int g_actx_task   = -1;
@@ -750,6 +863,12 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
             return true;
         }
+
+        // [keep] the tier refused the room because the entry a restore is about to read stands in the way: the save
+        // is skipped, neither written from the seat nor kept in its cells (#34873)
+        if (prompt_cache.keep_refused_save) {
+            return false;
+        }
     }
 
     if (ram_first && prompt.batch && prompt_cache.batch_drop) {
@@ -758,6 +877,27 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
     return write_from_seat();
 }
+
+// [anti-churn] LLAMA_SERVER_ANTI_CHURN=1: one victim per scheduling pass and the pass ends after a successful
+// preemption; a moved sequence resumes only after a release or cells freed since it moved, and only into room its
+// whole need fits in; --slot-resume-after is retired; a damper is raised after each suspend; and the cached
+// prefixes of queued requests are touched in reverse queue order so the head's entry outlives later arrivals
+static bool anti_churn_enabled() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_SERVER_ANTI_CHURN");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+// [pool-drop] what the pool looked like when a move was refused. A retry before any of it changes is refused again
+struct pool_wait_mark {
+    bool     set        = false;
+    uint64_t n_release  = 0;   // seats released (a generation finished, a seat handed back)
+    size_t   cells_free = 0;
+    size_t   arena_free = 0;
+    size_t   need       = 0;   // the copy the arena refused
+};
 
 struct server_slot;
 
@@ -820,6 +960,28 @@ struct server_sequence {
     // [shard] the length of a tip record a takeover or a fallback wrote here: a release at that length adopts it
     int wt_tip_at = 0;
 
+    // [spill-cost] the gates' last refusal of each of this sequence's repeated writes and the inputs it was priced
+    // from. While none of them moves and the refusal holds, a pass skips the write without sizing a window
+    struct walk_refusal {
+        uint64_t  key       = 0;   // 0 = none
+        int       kind      = 0;   // 0 the idle walk, 1 a drain's walk, 2 a drain's record, 3 a fallback record
+        int       n_prompt  = 0;
+        llama_pos pos_max   = -1;
+        int       written   = 0;
+        size_t    n_groups  = 0;
+        size_t    n_draft   = 0;
+        int       recorded  = 0;
+        uint8_t   retention = 0;
+        uint64_t  drops     = 0;
+        llama_token tail[2] = { LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL };   // a reused sequence's new prompt differs here
+
+        bool same(const walk_refusal & o) const {
+            return kind == o.kind && n_prompt == o.n_prompt && pos_max == o.pos_max && written == o.written &&
+                   n_groups == o.n_groups && n_draft == o.n_draft && recorded == o.recorded &&
+                   retention == o.retention && drops == o.drops && tail[0] == o.tail[0] && tail[1] == o.tail[1];
+        }
+    } walk_refused[4];
+
     // mid-flight generation: non-null while a yielded task waits for a seat
     std::unique_ptr<const server_task> task;
 
@@ -841,6 +1003,17 @@ struct server_sequence {
     // launch is retried once its record has landed. `release_free`: a drain that made no progress gave up
     bool release_owed = false;
     bool release_free = false;
+
+    // [move] a move to disk staged while a seat was busy: the record of `move_n` tokens being written (its uid, once
+    // the record itself is staged), and the windows already staged before it. The cells stay until the record lands
+    uint64_t                    move_uid   = 0;
+    int                         move_n     = 0;
+    bool                        move_woken = false;   // its landing has asked the deferred tasks once
+    std::vector<cache_group_id> move_groups;
+    std::vector<cache_group_id> move_draft;
+
+    // [host-ram] a write-down staged while a seat was busy: the uid of its record, the bytes stay until it lands
+    uint64_t write_down_uid = 0;
 
     // OFFLOADED only: the whole KV state, target and draft. A shared buffer, so a flush can hand these bytes to the
     // prompt cache instead of copying them at the one moment a process holds the most of them
@@ -907,12 +1080,27 @@ struct server_sequence {
     // pass is a spin, and the backoff doubles per failed attempt. 0 = no wait running
     int64_t t_next_resume_ms = 0;
 
+    // [pool-drop] its cells were dropped for a re-prefill: the resume installs nothing. A generation decodes
+    // `recompute` again and continues; a prefill starts over. `n_cells_owed` is what it holds once back
+    bool         dropped      = false;
+    // [stall] when a launch last found this resident sequence's save refused ("not now"): another conversation does
+    // not take it over for a while, it takes a free id instead of waiting on a write it does not need
+    int64_t      t_save_refused_ms = 0;
+    llama_tokens recompute;
+    size_t       n_cells_owed = 0;
+
+    // [pool-drop] a move out of the pool was refused at this point; it is not tried again before something changed
+    pool_wait_mark move_mark;
+
     bool seated()     const { return slot != nullptr; }
     bool mid_flight() const { return task != nullptr; }
     bool offloaded()  const { return seq_id < 0; }
 
     // forget the task (cancelled or aborted): what is left is a finished conversation
     void drop_mid_flight() {
+        if (task) {
+            server_req_task_released(*task);
+        }
         task.reset();
         smpl.reset();
         generated = {};
@@ -925,6 +1113,9 @@ struct server_sequence {
         stats = {};
         n_accepted_per_pos.clear();
         n_draft_pos_attempt.clear();
+        dropped = false;
+        recompute.clear();
+        n_cells_owed = 0;
     }
 };
 
@@ -1283,14 +1474,14 @@ struct server_slot {
                 const bool media   = prompt.tokens.has_media();
 
                 wt_n_tokens = grouped
-                    ? (int) wt_groups.size() * prompt_cache.group_tokens
+                    ? l2_list_windows(wt_groups) * prompt_cache.group_tokens
                     : prompt.n_tokens();
 
                 // the windows the state arrived with were whole before the seat's first pass: they are the backlog
                 wt_n_whole = grouped ? wt_pos_of(prompt.tokens, prompt.n_tokens()) / prompt_cache.group_tokens : 0;
 
                 // the record this came from is the newest one there is. A media record is cut at its tip only
-                wt_n_recorded = grouped && !media ? (int) wt_groups.size() * prompt_cache.group_tokens : prompt.n_tokens();
+                wt_n_recorded = grouped && !media ? l2_list_windows(wt_groups) * prompt_cache.group_tokens : prompt.n_tokens();
             }
 
             // a load that installed nothing leaves the KV where it was, so the written point may only survive as
@@ -1317,12 +1508,9 @@ struct server_slot {
         // the group list is cut by position, the token cursors by token
         const int    p0_pos   = wt_pos_of(prompt.tokens, std::min(p0, (int) prompt.tokens.size()));
         const size_t n_groups = group_tokens > 0 ? (size_t) (p0_pos / group_tokens) : 0;
-        if (wt_groups.size() > n_groups) {
-            wt_groups.resize(n_groups);
-        }
-        if (wt_draft_groups.size() > n_groups) {
-            wt_draft_groups.resize(n_groups);
-        }
+        // a window may be several ids (media): the lists are cut at the first id of window n_groups
+        wt_groups.resize(l2_list_ids_for(wt_groups, (int) n_groups));
+        wt_draft_groups.resize(l2_list_ids_for(wt_draft_groups, (int) n_groups));
         wt_n_tokens = std::min(wt_n_tokens, group_tokens > 0 ? (int) n_groups * group_tokens : p0);
         wt_n_whole  = std::min(wt_n_whole, (int) n_groups);
         if (wt_n_recorded > p0) {
@@ -1461,6 +1649,7 @@ struct server_slot {
 
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
+    mutable int64_t t_pp_print_last = 0; // print_timings_pp(): its own 3 s cadence
     int32_t n_gen_last = 0;
 
     // [preempt] n_gen at which the --slot-quantum trigger next considers
@@ -1472,6 +1661,11 @@ struct server_slot {
     // [pool-admit] n_gen this seat must reach before the pool may take it again. Set when a generation is resumed
     // from an offload, so the copy it just cost is paid for by the turn before it is taken twice. 0 = not floored.
     int64_t n_gen_floor = 0;
+
+    // [backfill] this task launched ahead of the head waiting for cells (its task id), and why it was allowed
+    int              backfill_head = -1;
+    int              backfill_lane = 1;
+    backfill_verdict backfill_kind = BACKFILL_NO;
 
     // [prefill-fair] the ms at which this prompt last had a chunk in a capped pass. 0 = never, so a prompt that
     // just arrived is served before one that has been passing the pass around. Reset with the seat.
@@ -1518,6 +1712,9 @@ struct server_slot {
 
         bal = {};
 
+        backfill_head = -1;
+        backfill_kind = BACKFILL_NO;
+
         spec_is_replay = false;
         prefill_resumed = false;
         pool_waiting   = false;
@@ -1551,6 +1748,10 @@ struct server_slot {
 
         task_prev = std::move(task);
         task.reset();
+        // [media-store] kept for debugging only: it holds no media in the store
+        if (task_prev) {
+            task_prev->tokens.release_media();
+        }
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
@@ -1889,8 +2090,9 @@ struct server_slot {
     // keeps the id, nothing is copied (T2.4). An idle seat moves its prompt into the record; a generating
     // seat moves the mid-flight state too, so a later seat_acquire() produces the identical continuation -
     // which is why the field list mirrors reset() exactly. Never during prefill: the prompt is only half in
-    // the KV, so that returns false and changes nothing.
-    bool seat_release() {
+    // the KV, so that returns false and changes nothing. `notify` false: the caller wakes the queue itself, once it
+    // knows the seat stays free.
+    bool seat_release(bool notify = true) {
         GGML_ASSERT(seq && seq->slot == this);
 
         // [park] a prefill can leave too: what is in the KV is the prompt's first prompt.n_tokens() tokens
@@ -1981,7 +2183,8 @@ struct server_slot {
         seq    = nullptr;
         seq_id = -1;
 
-        if (mid_flight) {
+        // without `notify` the caller is moving the sequence out of the pool and logs what became of it
+        if (mid_flight && notify) {
             if (s.in_prefill) {
                 SLT_INF(*this, "parked at %d of %d prompt tokens (sequence %d stays resident, zero copy)\n",
                         s.prompt.n_tokens(), s.task->n_tokens(), s.seq_id);
@@ -1989,14 +2192,21 @@ struct server_slot {
                 SLT_INF(*this, "suspended after %d generated tokens (sequence %d stays resident, zero copy)\n",
                         s.n_decoded_at_suspend, s.seq_id);
             }
+        }
 
+        if (mid_flight) {
             // hand the seat back WITHOUT release(): task has already moved out, and callback_on_reset() must
             // NOT run - it publishes a FINISHED generation's stats. seat_acquire() restores `stats`; the final
             // release() counts them once.
             state = SLOT_STATE_IDLE;
             t_last_used = ggml_time_us();
+            if (s.task) {
+                server_req_task_suspended(*s.task);
+            }
             reset();
-            callback_on_release(id);
+            if (notify) {
+                callback_on_release(id);
+            }
         }
 
         return true;
@@ -2004,8 +2214,9 @@ struct server_slot {
 
     // [seq] Drive `s` from this seat, the inverse of seat_release(). The seat must be idle and unbound, `s`
     // unseated and holding an id. A finished record is just re-seated (its next task goes through the normal
-    // launch); a mid-flight one resumes generating where it stopped. No KV moves.
-    void seat_acquire(server_sequence & s) {
+    // launch); a mid-flight one resumes generating where it stopped. No KV moves. `undo`: the release this
+    // reverses never left the tick, so nothing is logged and the seat keeps its seating time.
+    void seat_acquire(server_sequence & s, bool undo = false) {
         GGML_ASSERT(!seq && !is_processing());
         GGML_ASSERT(!s.seated() && !s.offloaded());
 
@@ -2021,7 +2232,7 @@ struct server_slot {
 
         // what the sequence brought to the seat, before any reuse touches it: a conversation restored with four
         // states and seated with one lost them on the way here, and nothing else says so at INFO
-        if (!prompt.checkpoints.empty()) {
+        if (!prompt.checkpoints.empty() && !undo) {
             std::string depths;
             for (const auto & c : prompt.checkpoints) {
                 depths += string_format("%s[n=%" PRId64 " task %d]", depths.empty() ? "" : " ", c->n_tokens, c->id_task);
@@ -2092,7 +2303,29 @@ struct server_slot {
         sampler_bind(*task);
 
         has_next_token = true;
-        t_seated_us    = ggml_time_us();
+        if (!undo) {
+            t_seated_us = ggml_time_us();
+        }
+
+        // [pool-drop] its cells were dropped: a generation decodes what it had again, then continues
+        if (s.dropped) {
+            s.dropped      = false;
+            s.n_cells_owed = 0;
+            if (!s.in_prefill) {
+                preempt_tokens      = std::move(s.recompute);
+                preempt_state       = SLOT_STATE_GENERATING;
+                preempt_checkpoints = std::move(prompt.checkpoints);
+                prompt.checkpoints.clear();
+                s.recompute.clear();
+                state = SLOT_STATE_PREEMPTED;
+                server_req_task_processing(*task);
+
+                SLT_INF(*this, "resumed at %d generated tokens after %" PRId64 " ms dropped: recomputing %zu tokens "
+                        "(sequence %d)\n", s.n_decoded_at_suspend, ggml_time_ms() - s.t_suspended_ms,
+                        preempt_tokens.size(), seq_id);
+                return;
+            }
+        }
 
         if (s.in_prefill) {
             // [park] back to the prompt loop: it finds `prompt` as a prefix of the task's tokens and continues
@@ -2100,14 +2333,22 @@ struct server_slot {
             state = SLOT_STATE_STARTED;
             s.in_prefill = false;
             prefill_resumed = true;
+            server_req_task_processing(*task);
 
+            if (undo) {
+                return;
+            }
             SLT_INF(*this, "resumed prefill at %d of %d prompt tokens after %" PRId64 " ms parked (sequence %d)\n",
                     prompt.n_tokens(), task->n_tokens(), ggml_time_ms() - s.t_suspended_ms, seq_id);
             return;
         }
 
         state = SLOT_STATE_GENERATING;
+        server_req_task_processing(*task);
 
+        if (undo) {
+            return;
+        }
         SLT_INF(*this, "resumed at %d generated tokens after %" PRId64 " ms suspended (sequence %d)\n",
                 s.n_decoded_at_suspend, ggml_time_ms() - s.t_suspended_ms, seq_id);
     }
@@ -2122,6 +2363,7 @@ struct server_slot {
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
+            server_req_task_released(*task);
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it - nor of a request that asked for no caching:
@@ -2212,6 +2454,14 @@ struct server_slot {
         if (t_prompt_total < 3000.0) {
             return;
         }
+
+        // once per 3 s: the call runs every loop pass, and a prefill waiting for cells sits through a pass per
+        // install slice (lu3: 145 identical lines in 1.2 s)
+        const int64_t t_now = ggml_time_us();
+        if (t_now - t_pp_print_last < 3*1000*1000) {
+            return;
+        }
+        t_pp_print_last = t_now;
 
         const double n_prompt_second = stats.n_prompt_tps();
         const double f_progress = task->n_tokens() > 0 ? (double) prompt.n_tokens() / task->n_tokens() : 0.0;
@@ -2395,6 +2645,11 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
+    // [media-store] the batch keeps the chunks it encoded alive: the prompt lets go of a chunk's data once it is in
+    // the KV, and a pending decode still reads the chunk through the batch
+    std::vector<server_media_chunk> keep;
+    keep.push_back(chunk.full ? chunk.full : chunk.meta);
+
     mtmd::batch_ptr mbatch(mtmd_batch_init(mctx));
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
@@ -2404,13 +2659,14 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     size_t idx_cur = idx;
     while (res == 0) {
         auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx_cur);
-        if (next_chunk == nullptr) {
+        if (next_chunk == nullptr || !next_chunk->has_data()) {
             break;
         }
         res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
         if (res == 0) {
             n_added++;
             idx_cur = next_idx;
+            keep.push_back(next_chunk->full);
         }
         SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
         // if res != 0, batch is full or chunk is not compatible -> this loop breaks
@@ -2426,7 +2682,8 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
         return -1;
     }
 
-    cache = { std::move(mbatch), idx, idx_cur };
+    cache = { std::shared_ptr<mtmd_batch>(mbatch.release(), [keep = std::move(keep)](mtmd_batch * b) { mtmd_batch_free(b); }),
+              idx, idx_cur };
     return 0;
 }
 
@@ -2474,6 +2731,82 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
 //
 // server_context_impl (private implementation)
 //
+
+// [spill-cost] admission on second touch: the conversations this process has already served, so a disk write is
+// reserved for a state a later turn actually comes back for. A conversation is identified by its first prompt: the
+// hash of its first WINDOW tokens, and of up to SLACK tokens fewer, so a later turn that extends it meets its own
+// key whatever its length and whatever the template spells differently at the seam. FastAsFuck measured its
+// one-shots after the fact (entries never read back); this observes the same fact: a prompt seen twice is a
+// conversation, one seen once may be a one-shot and stays in RAM
+struct spill_conv_seen {
+    static constexpr size_t WINDOW   = 512;      // tokens of a prompt that name its conversation
+    static constexpr size_t SLACK    = 8;        // a turn's template suffix can re-tokenize the last few tokens
+    static constexpr size_t MIN_KEY  = 16;       // never key a prompt on fewer tokens than this
+    static constexpr size_t MAX_KEYS = 1u << 18; // bounded: the oldest keys go first
+
+    std::unordered_set<uint64_t> keys;    // mix(prefix length, prefix hash)
+    std::set<size_t>             lengths; // prefix lengths present, so a lookup checks only those
+    std::deque<uint64_t>         order;   // oldest first, for the eviction above
+
+    static uint64_t key_of(uint64_t hash, size_t len) { return hash ^ ((uint64_t) len << 48); }
+
+    void add_keys(const uint64_t * hashes, size_t n) {
+        const size_t lo = n <= MIN_KEY ? n : std::max<size_t>(MIN_KEY, n - SLACK);
+        for (size_t l = lo; l <= n; ++l) {
+            const uint64_t key = key_of(hashes[l], l);
+            if (keys.insert(key).second) {
+                lengths.insert(l);
+                order.push_back(key);
+            }
+        }
+        while (order.size() > MAX_KEYS) {
+            // a key that ages out only means that conversation's next turn is served as a first touch again:
+            // it re-enters the window and the turn after it is written
+            keys.erase(order.front());
+            order.pop_front();
+        }
+    }
+
+    // add every key this prompt names without asking: a prompt the tiers already hold (restart index, restore,
+    // delta turn, cache match) is a conversation, not a first touch
+    void note(const server_tokens & tokens) {
+        const size_t n = std::min<size_t>(tokens.size(), WINDOW);
+        if (n == 0) {
+            return;
+        }
+        uint64_t hashes[WINDOW + 1];
+        hashes[0] = 1469598103934665603ull;
+        for (size_t i = 0; i < n; ++i) {
+            hashes[i + 1] = (hashes[i] ^ (uint64_t) (uint32_t) tokens[i]) * 1099511628211ull;
+        }
+        add_keys(hashes, n);
+    }
+
+    // true when this prompt continues (or repeats) one already seen; records it either way
+    bool seen_or_add(const server_tokens & tokens) {
+        const size_t n = std::min<size_t>(tokens.size(), WINDOW);
+        if (n == 0) {
+            return false;
+        }
+
+        // FNV-1a over the token ids, the prefix length mixed into the top bits. Every prefix hash of the window is
+        // computed once, and only the lengths the table already holds are asked about
+        uint64_t hashes[WINDOW + 1];
+        hashes[0] = 1469598103934665603ull;
+        bool seen = false;
+        for (size_t i = 0; i < n; ++i) {
+            hashes[i + 1] = (hashes[i] ^ (uint64_t) (uint32_t) tokens[i]) * 1099511628211ull;
+            if (lengths.count(i + 1) != 0 && keys.count(key_of(hashes[i + 1], i + 1)) != 0) {
+                seen = true;
+            }
+        }
+
+        if (!seen) {
+            add_keys(hashes, n);
+        }
+        return seen;
+    }
+};
 
 struct server_context_impl {
     friend struct server_context;
@@ -2720,6 +3053,7 @@ private:
     // that used to walk `slots` and miss what was not in one: flush, sleep, shutdown, cancel, abort,
     // metrics, eviction. A std::list because seats point into it.
     std::list<server_sequence> seqs;
+    uint64_t n_move_media_declined = 0; // media sequences the disk move declined: they stayed resident, never copied
 
     // seq_rm/seq_cp on both contexts for records that have no seat
     common_memory seq_mem;
@@ -2739,6 +3073,54 @@ private:
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
+
+    // [anti-churn] one victim per scheduling pass: the pass id is bumped at the end of every update_slots(), so a
+    // pass covers the launches before it and the batch it then builds; a preemption in it ends the pass. The
+    // damper is raised by a suspend and decays over anti_churn_decay_ms() of wall time, and the waiting-prefix touch
+    // runs on the events that can evict a queued request's entry (a defer, a save), not on every pass
+    int64_t anti_churn_pass        = 1;
+    int64_t anti_churn_victim_pass = -1;
+    int64_t anti_churn_raised_ms   = 0;   // when the damper was last raised, 0 once it has decayed
+
+    // [wait-event] passes of the loop so far, the priced-exit stall detector's clock, and what one pass spent on
+    // relaunching waiting restores (a test reads it; a wait must cost nothing on a pass with no event)
+    uint64_t loop_pass = 0;
+    size_t   pass_wait_relaunched = 0;
+    int64_t  pass_wait_relaunch_us = 0;
+    // [wait-event] a release drain finished or gave up: the launches waiting on their write ask again
+    uint64_t n_release_wake = 0;
+    // [io-wait] prompt cache lookups LLAMA_SERVER_IO_WAIT_SKIP made in one loop iteration, and their time
+    size_t   pass_io_lookups   = 0;
+    int64_t  pass_io_lookup_us = 0;
+    uint64_t n_io_probes       = 0;   // of them, the lookups of the read started when a task is seen
+
+    // [pool-drop] the "not now" answers of a full pool, for the [mem] line
+    uint64_t n_pool_move_refused = 0;   // a move out of the pool (disk, then copy) was refused
+    uint64_t n_pool_move_waited  = 0;   // a move not tried again: nothing changed since its refusal
+    uint64_t n_pool_kept         = 0;   // a victim that could not leave kept its seat
+    uint64_t n_pool_drop_prefill = 0;   // dropped for a re-prefill
+    uint64_t n_pool_drop_relaunched = 0;   // [ladder] dropped prefills launched again through the cache
+    uint64_t n_pool_drop_gen     = 0;   // dropped for a recompute
+    uint64_t n_pool_no_id        = 0;   // a launch found no sequence id
+    uint64_t no_id_release_seen  = 0;
+    bool     batch_live          = false;   // `batch` is being built this pass, not the last one decoded
+    uint64_t n_hol_waits         = 0;   // [backfill] later arrivals held: they would have delayed the head
+    uint64_t hol_release_seen    = 0;
+
+    // [backfill] measured rates the reservation is predicted from, and the per-class backfill record
+    backfill_rate  bf_gen_tps;       // tokens per second of one generating sequence
+    backfill_rate  bf_prompt_tps;    // prompt tokens per second of a batch
+    backfill_rate  bf_move_bps;      // bytes per second of a move to disk
+    backfill_rate  bf_move_bpc;      // bytes a move writes per cell
+    backfill_class bf_classes[3];
+    uint64_t       n_bf_parked       = 0;   // backfills the head moved out at its reservation
+    size_t         restore_need_seen = 0;   // the last restore's total need, for the task that waits for it
+    int            restore_asker_id  = -1;  // the task launching a restore now
+    server_task_arrival restore_asker_arrival; // [queue-since] its arrival key, for "a later arrival"
+
+    backfill_class & bf_class_of(int lane) {
+        return bf_classes[std::clamp(lane, 0, 2)];
+    }
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -2808,6 +3190,14 @@ private:
     int     rt_tr_holder   = -1;
     int64_t rt_tr_ub_depth = 0;
 
+    // [sched] S0 observation: EXPLAIN ring, statistics, shadow plan (see sched_init)
+    sched_observer sched_obs;
+    int64_t        sched_chunk_key  = -1;
+    int            sched_admit_seen = -1;   // the task whose admission was just recorded, see defer_task
+
+    // [spill-cost] the conversations whose prompts have been served, for the second-touch admission of disk writes
+    spill_conv_seen spill_conv;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -2825,8 +3215,14 @@ private:
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
+    uint64_t n_restore_arena_waits = 0;   // [arena] restores that waited for room in the state arena
+    uint64_t n_restore_wait_unchanged = 0; // [wait-event] relaunches of a waiting restore skipped: its event did not move
     // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
     uint64_t n_release_waits = 0, n_release_abandoned = 0;
+    // [release] forced evictions told "not now" for a busy seat, and the times a landed record asked the deferred again
+    uint64_t n_release_not_now = 0, n_release_woken = 0;
+    // [move] moves and write-downs staged for a busy seat, and how many of them completed on their landing
+    uint64_t n_move_staged_waits = 0, n_move_staged = 0, n_write_down_staged = 0, n_write_down_landed = 0;
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int64_t t_last_abandon_ms     = 0; // [pool-suspend] the pass that frees copies nobody resumed
@@ -2901,6 +3297,38 @@ private:
             return exiting && prompt_cache->ram_first && p.batch && !prompt_cache->batch_shutdown_write;
         };
 
+        // [shutdown-flush] an exit flush writes what it can in the time it has: the write gates are off (a shutdown
+        // write is the last chance, not a choice between writes) and past the budget no new write starts, so the
+        // stop stays well under the supervisor's timeout. The biggest suspended states go first
+        struct shutdown_scope {
+            server_prompt_cache & c;
+            bool    prev_flush;
+            int64_t prev_deadline;
+            int64_t secs_done = 0;
+            shutdown_scope(server_prompt_cache & c, bool exiting)
+                    : c(c), prev_flush(c.shutdown_flush), prev_deadline(c.shutdown_deadline_us) {
+                c.shutdown_flush = exiting;
+                if (exiting) {
+                    c.shutdown_keep = true;   // stays: the exit path (destroy) must keep a held record too
+                    static const int64_t secs = [] {
+                        const char * v = std::getenv("LLAMA_SERVER_SHUTDOWN_FLUSH_SECONDS");
+                        if (v != nullptr && *v != '\0') {
+                            return (int64_t) std::atoll(v);
+                        }
+                        return (int64_t) 120;
+                    }();
+                    secs_done = secs;
+                    c.shutdown_deadline_us = secs > 0 ? ggml_time_us() + secs * 1000000ll : 0;
+                } else {
+                    c.shutdown_deadline_us = 0;
+                }
+            }
+            ~shutdown_scope() {
+                c.shutdown_flush       = prev_flush;
+                c.shutdown_deadline_us = prev_deadline;
+            }
+        } shutdown_guard(*prompt_cache, exiting);
+
         // [seq] one walk over the registry, whatever state each sequence is in. An offloaded generation's
         // state is already a byte blob in exactly the shape the cache stores and needs no context; the rest
         // is read out of the contexts, so it is skipped when the context is gone (a shutdown while sleeping:
@@ -2911,6 +3339,8 @@ private:
         int n_cached     = 0;
         int n_offl       = 0;
         int n_offl_saved = 0;
+        int n_offl_disk  = 0;
+        int n_skipped    = 0;
 
         // [suspended-flush] a suspended generation goes down first, and the biggest of them first of all: it is the
         // largest state a shutdown can lose and the only class with no seat to be written out of, so the writer's
@@ -2941,14 +3371,40 @@ private:
                 continue;
             }
 
+            if (s->data_tgt.empty()) {
+                // [shutdown-flush] no host copy: its state is the record the tier took when the generation moved to
+                // disk or the host budget wrote it down. Confirm that record is still on the tier, or say what is
+                // gone instead of blaming a disk tier that is on
+                if (s->cache_uid != 0 && prompt_cache->uid_on_disk(s->cache_uid)) {
+                    n_offl_disk++;
+                    SRV_INF("flush: suspended task %d (%d tokens) is on disk as record %llu\n",
+                            s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens(), (unsigned long long) s->cache_uid);
+                    continue;
+                }
+                if (prompt_cache->disk_dir.empty()) {
+                    SRV_WRN("flush: suspended task %d holds %d tokens and cannot be written down (no disk tier)\n",
+                            s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens());
+                } else {
+                    SRV_WRN("flush: suspended task %d holds %d tokens with no host copy and its record %llu is gone from %s\n",
+                            s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens(),
+                            (unsigned long long) s->cache_uid, prompt_cache->disk_dir.c_str());
+                }
+                continue;
+            }
+
+            if (prompt_cache->shutdown_out_of_time()) {
+                n_skipped++;
+                continue;
+            }
+
             // a resident entry is what makes a wake from sleeping a copy out of RAM instead of a read of the record
-            auto * cur = s->data_tgt.empty() ? nullptr : prompt_cache->alloc(s->prompt, s->data_tgt.size(), s->data_dft.size());
-            if (cur == nullptr && !s->data_tgt.empty()) {
+            auto * cur = prompt_cache->alloc(s->prompt, s->data_tgt.size(), s->data_dft.size());
+            if (cur == nullptr) {
                 // refused: over the tier's limit, or full of entries already waiting for the disk. The sequence's
                 // buffers become the entry itself - shared, not copied, and not weighed, because these bytes are
-                // mapped already - and spill_all() writes the record from them
+                // mapped already - and the spill below writes the record from them
                 cur = prompt_cache->adopt(s->prompt, s->data_tgt, s->data_dft);
-            } else if (cur != nullptr) {
+            } else {
                 std::memcpy(cur->data.main.data(), s->data_tgt.data(), s->data_tgt.size());
                 if (!s->data_dft.empty()) {
                     std::memcpy(cur->data.drft.data(), s->data_dft.data(), s->data_dft.size());
@@ -2957,9 +3413,19 @@ private:
 
             if (cur != nullptr) {
                 n_offl_saved++;
+                if (exiting) {
+                    // biggest first into the writer's queue, so a budget that runs out has saved what costs most.
+                    // The record is now the sequence's own: binding its uid keeps the trim that follows spill_all()
+                    // from dropping the one copy of a state the process is exiting with
+                    const size_t staged = prompt_cache->spill(*cur, /*release_ram*/ true, L2_WEAR_SHUTDOWN);
+                    if (staged > 0 && cur->uid != 0) {
+                        s->cache_uid = cur->uid;
+                    }
+                }
             } else {
-                SRV_WRN("flush: suspended task %d holds %d tokens and cannot be written down (no disk tier?)\n",
-                        s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens());
+                SRV_WRN("flush: suspended task %d holds %d tokens and could not be put in the cache (%.3f MiB)\n",
+                        s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens(),
+                        (s->data_tgt.size() + s->data_dft.size()) / 1048576.0);
             }
         }
 
@@ -2980,6 +3446,15 @@ private:
             }
 
             n_live++;
+            // one write in flight at this point, so the permit is free for the next and the last chance does not
+            // come back "permit full" on a conversation it could still have written
+            if (exiting) {
+                prompt_cache->wait_writes();
+            }
+            if (prompt_cache->shutdown_out_of_time()) {
+                n_skipped++;
+                continue;
+            }
             // the sequence's own write-through cursor: a conversation whose rows the request already wrote to
             // disk is adopted here instead of copied out of the pool a second time, which is what makes the
             // flush cheap - idle sleep and shutdown are the two moments the file has to be complete
@@ -2993,22 +3468,28 @@ private:
                 // limit that never applied
                 n_cached++;
                 SRV_DBG("flush: sequence %d holds %d tokens, already in the cache\n", s.seq_id, nt);
+            } else if (prompt_cache->disk_dir.empty()) {
+                SRV_WRN("flush: sequence %d holds %d tokens and there is no disk tier to write it to\n", s.seq_id, nt);
             } else {
-                SRV_WRN("flush: sequence %d holds %d tokens but prompt_save() refused it (state over the cache size limit?)\n", s.seq_id, nt);
+                SRV_WRN("flush: sequence %d holds %d tokens but prompt_save() refused it (see the - L2: line above)\n", s.seq_id, nt);
             }
         }
 
         if (ctx_tgt == nullptr) {
             SRV_INF("flush: context is gone (%s), only offloaded state could be saved\n", sleeping ? "sleeping" : "not loaded");
         }
-        SRV_INF("flush: %d sequence(s) with tokens, %d saved, %d already cached, %d offloaded (%d saved), cache now %zu entries / %.1f MiB\n",
-                n_live, n_saved, n_cached, n_offl, n_offl_saved, prompt_cache->states.size(),
+        if (n_skipped > 0) {
+            SRV_WRN("flush: shutdown time budget (%.0f s) reached: %d sequence(s) not written\n",
+                    (double) shutdown_guard.secs_done, n_skipped);
+        }
+        SRV_INF("flush: %d sequence(s) with tokens, %d saved, %d already cached, %d offloaded (%d saved, %d on disk), cache now %zu entries / %.1f MiB\n",
+                n_live, n_saved, n_cached, n_offl, n_offl_saved, n_offl_disk, prompt_cache->states.size(),
                 prompt_cache->size() / 1048576.0);
         if (n_saved > 0 || n_offl_saved > 0) {
             prompt_cache->update();
         }
 
-        flush_grouped_slots();
+        flush_grouped_slots(exiting);
         prompt_cache->spill_all();
 
         // and the tier's own accounting for it: the line is printed on a cadence, so without this one the last
@@ -3020,12 +3501,18 @@ private:
     // groups write-through would have written, so a conversation whose turn ended and then lost its seat restores
     // through the row-group path. A seat that can no longer produce its rows (no store, media, a sliding window)
     // gives nothing, and the spill below writes that entry whole in the same pass
-    void flush_grouped_slots() {
+    void flush_grouped_slots(bool serial = false) {
         if (!prompt_cache || !prompt_cache->record_grouped) {
             return;
         }
 
         for (auto & slot : slots) {
+            if (serial && prompt_cache->shutdown_out_of_time()) {
+                break;
+            }
+            if (serial) {
+                prompt_cache->wait_writes();
+            }
             prompt_write_through_slot(slot, /*force*/ true);
         }
 
@@ -3191,7 +3678,7 @@ private:
             for (const auto & k : keys) {
                 if ((name.rfind("l2p-" + k + "-", 0) == 0 && ends(".spill")) ||
                     ((name.rfind("pkp-" + k + "-", 0) == 0 || name.rfind("pkc-" + k + "-", 0) == 0) &&
-                     (ends(".pack") || ends(".log")))) {
+                     (ends(".pack") || ends(".log") || ends(".holes")))) {
                     return true;
                 }
             }
@@ -3593,6 +4080,19 @@ private:
                 params_base.ctx_shift = false;
                 SRV_WRN("%s\n", "ctx_shift is not supported by multimodal, it will be disabled");
             }
+
+            // [media-store] sized once from constants: the chunk count and the largest chunk this projector makes
+            if (!is_resume && params_base.media_store_chunks > 0) {
+                const size_t   max_chunk = server_media_probe_max_chunk(mctx);
+                const uint32_t n_chunks  = (uint32_t) params_base.media_store_chunks;
+                // at least 4 MiB a chunk: a small projector still decodes a screenshot-sized file
+                const size_t   cap = params_base.media_store_mib > 0 ? (size_t) params_base.media_store_mib << 20
+                                   : (size_t) n_chunks * std::max<size_t>(max_chunk, 4u << 20);
+                // entries for the chunks, the files they are decoded from and a margin
+                server_media_init(4 * n_chunks + 64, cap);
+                SRV_INF("[media-store] %.1f MiB for decoded media (%u chunks, the largest %.1f MiB), %u entries\n",
+                        cap / (1024.0 * 1024.0), n_chunks, max_chunk / (1024.0 * 1024.0), 4 * n_chunks + 64);
+            }
         }
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
@@ -3901,6 +4401,17 @@ private:
             }
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
+            prompt_cache->seats_busy = [this]() { return seats_busy(); };
+            // [shutdown-flush] a suspended generation whose state is a record of this tier holds that entry: the
+            // tier's budget trim, reap and supersession leave it alone while the sequence still needs it
+            prompt_cache->uid_held = [this](uint64_t uid) {
+                for (const auto & s : seqs) {
+                    if (s.cache_uid == uid) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             // the pool: the directories this replica writes, --slot-save-path first. The parser gives slot_save_path
             // a trailing separator and a --cache-tier-dir may name the same directory without one, so they are compared
             // as directories and not as strings: as strings the first directory was in the pool twice - two devices
@@ -3910,15 +4421,73 @@ private:
             };
 
             std::vector<std::string> pool_dirs;
+            // [dir-caps] parallel to pool_dirs: -1 = no cap of its own, 0 = read-only, N = MiB. A directory named
+            // twice takes the cap one of its mentions gives, so a launcher's plain DIR and a later DIR@ro agree
+            std::vector<int64_t> pool_caps;
 
-            for (const auto & d : params_base.cache_dirs) {
-                if (std::none_of(pool_dirs.begin(), pool_dirs.end(), [&](const std::string & x) { return same_path(x, d); })) {
+            for (size_t i = 0; i < params_base.cache_dirs.size(); ++i) {
+                const auto & d   = params_base.cache_dirs[i];
+                const int64_t cap = i < params_base.cache_dir_caps.size() ? params_base.cache_dir_caps[i] : -1;
+                const auto   it  = std::find_if(pool_dirs.begin(), pool_dirs.end(), [&](const std::string & x) { return same_path(x, d); });
+                if (it == pool_dirs.end()) {
                     pool_dirs.push_back(d);
+                    pool_caps.push_back(cap);
+                    continue;
                 }
+                int64_t & had = pool_caps[it - pool_dirs.begin()];
+                if (cap >= 0 && had >= 0 && cap != had) {
+                    SRV_ERR("--cache-tier-dir %s is given two different caps (%lld and %lld MiB)\n", d.c_str(),
+                            (long long) had, (long long) cap);
+                    return false;
+                }
+                had = cap >= 0 ? cap : had;
             }
 
             if (std::none_of(pool_dirs.begin(), pool_dirs.end(), [&](const std::string & x) { return same_path(x, params_base.slot_save_path); })) {
                 pool_dirs.insert(pool_dirs.begin(), params_base.slot_save_path);
+                pool_caps.insert(pool_caps.begin(), -1);
+            }
+
+            if (std::any_of(pool_caps.begin(), pool_caps.end(), [](int64_t c) { return c >= 0; })) {
+                uint64_t total = 0;
+                size_t   first_writable = pool_dirs.size();
+                for (size_t d = 0; d < pool_dirs.size(); ++d) {
+                    if (pool_caps[d] < 0) {
+                        SRV_ERR("--cache-tier-dir: %s has no cap while another pool directory has one; name it as "
+                                "%s@MIB or %s@ro\n", pool_dirs[d].c_str(), pool_dirs[d].c_str(), pool_dirs[d].c_str());
+                        return false;
+                    }
+                    if (pool_caps[d] > 0 && first_writable == pool_dirs.size()) {
+                        first_writable = d;
+                    }
+                    total += (uint64_t) pool_caps[d] << 20;
+                    prompt_cache->dir_caps.push_back((uint64_t) pool_caps[d] << 20);
+                }
+                if (first_writable == pool_dirs.size()) {
+                    SRV_ERR("%s", "--cache-tier-dir: every pool directory is read-only, the disk tier has nowhere to write\n");
+                    return false;
+                }
+                if (params_base.cache_disk_mib > 0 && ((uint64_t) params_base.cache_disk_mib << 20) != total) {
+                    SRV_WRN(" - L2: --cache-tier-disk-mib %d is ignored: the budget is the sum of the per-directory caps, "
+                            "%.0f MiB\n", params_base.cache_disk_mib, total / (1024.0 * 1024.0));
+                }
+                prompt_cache->limit_disk = total;
+                prompt_cache->ingest_dir = first_writable;
+                for (size_t d = 0; d < pool_dirs.size(); ++d) {
+                    SRV_INF(" - L2: device %zu %s: %s\n", d + 1, pool_dirs[d].c_str(),
+                            pool_caps[d] == 0 ? "read-only (no new records or packs)"
+                                              : string_format("cap %lld MiB", (long long) pool_caps[d]).c_str());
+                }
+                // the sessions log, the preamble list and the key lock live in disk_dir: on a read-only directory
+                // they move to the first writable one, and what the old one held is read from there once
+                const auto ssp = std::find_if(pool_dirs.begin(), pool_dirs.end(),
+                        [&](const std::string & x) { return same_path(x, params_base.slot_save_path); });
+                if (ssp != pool_dirs.end() && pool_caps[ssp - pool_dirs.begin()] == 0) {
+                    prompt_cache->meta_legacy_dir = prompt_cache->disk_dir;
+                    prompt_cache->disk_dir        = pool_dirs[first_writable];
+                    SRV_INF(" - L2: --slot-save-path %s is read-only: the tier's own files go to %s\n",
+                            params_base.slot_save_path.c_str(), prompt_cache->disk_dir.c_str());
+                }
             }
 
             prompt_cache->disk_dirs = std::move(pool_dirs);
@@ -3968,6 +4537,25 @@ private:
             // the row-group store sits beside the spill files and needs the same disk tier; a store that will
             // not open is a warning and a whole-state cache, not a failed start
             prompt_cache->group_tokens = params_base.cache_group_tokens;
+            // [spill-cost] LLAMA_SERVER_SPILL_COST=1: the disk write gates (retention priority, re-prefill priced
+            // against the measured round trip, and an hourly write budget in LLAMA_SERVER_SPILL_BUDGET_MIB_H)
+            {
+                const char * e = std::getenv("LLAMA_SERVER_SPILL_COST");
+                prompt_cache->spill_cost = e != nullptr && *e != '\0' && std::string(e) != "0";
+                if (prompt_cache->spill_cost) {
+                    if (const char * b = std::getenv("LLAMA_SERVER_SPILL_BUDGET_MIB_H")) {
+                        const double mib = std::atof(b);
+                        if (mib > 0.0) {
+                            prompt_cache->spill_budget_bytes_h = (uint64_t) (mib * 1024.0 * 1024.0);
+                        }
+                    }
+                    SRV_INF(" - L2: [spill-cost] disk writes gated: retention >= %d, re-prefill > 1.25x the measured round "
+                            "trip, budget %s\n", prompt_cache->spill_min_retention,
+                            prompt_cache->spill_budget_bytes_h > 0
+                                ? string_format("%.3f MiB/h", prompt_cache->spill_budget_bytes_h / (1024.0 * 1024.0)).c_str()
+                                : "none");
+                }
+            }
             prompt_cache->disk_peers   = params_base.cache_disk_peer;
             // [shard] another box's directories, one per directory it serves; a box that does not answer yet is
             // taken to serve one, which is every box without a pool
@@ -3997,6 +4585,11 @@ private:
             if (!params_base.cache_serve.empty()) {
                 prompt_cache->serve_url = "http://" + params_base.cache_serve[0];
             }
+            // [serve] the address a peer reaches this box's records on is the one it is told: llama-cache-serve may
+            // hold it while this server keeps the reads and writes on loopback
+            if (!params_base.cache_serve_advertise.empty()) {
+                prompt_cache->serve_url = params_base.cache_serve_advertise;
+            }
             if (params_base.cache_wire_zstd) {
                 if (cache_vfs_set_compress(true)) {
                     SRV_INF("%s", " - L2: wire compression on: byte-shuffle + zstd-1 on fetches, asked and served\n");
@@ -4005,6 +4598,7 @@ private:
                 }
             }
             cache_vfs_set_streams(params_base.cache_peer_streams);
+            cache_pack_store::stream::set_workers(params_base.cache_read_workers);
             for (const auto & spec : params_base.cache_peer_alt) {
                 std::vector<std::string> urls;
                 std::string cur;
@@ -4169,6 +4763,17 @@ private:
             // [restore-slice] the budget one pass of the loop spends installing a restore. With it the install runs
             // between decode steps instead of holding the loop; 0 is the one blocking call it has always been
             prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
+            prompt_cache->restore_peer_wait_ms = params_base.restore_peer_wait_ms;
+            prompt_cache->restore_prefetch_bytes = (size_t) params_base.restore_prefetch_mib << 20;
+            prompt_cache->install_share_pct = params_base.restore_install_share;
+            // [restore-priced-exit] a sliced install is given the price of the prefill it replaces too: cut at that
+            // price, the groups that landed stay in the sequence and the seat prefills only the rest
+            prompt_cache->restore_priced_exit = restore_priced_exit();
+            prompt_cache->restore_price_cap_ms = params_base.pool_restore_wait_ms;
+            prompt_cache->restore_price_us_per_token = [this]() {
+                return metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
+                    ? metrics.prompt.time / (double) std::max<uint64_t>(1, metrics.prompt.count) : 0.0;
+            };
             if (prompt_cache->install_slice_us > 0) {
                 SRV_INF(" - L2: %s", "a restore is installed in slices between the decode steps, so the seats that "
                         "are generating keep generating while one seat is being filled\n");
@@ -4195,6 +4800,16 @@ private:
             // bulk stays on disk until an entry actually wins a prefix match.
             prompt_cache->index_disk();
 
+            // [spill-cost] admission on second touch outlives a restart: every record the disk index holds is a
+            // conversation this tier has already served, so a turn that comes back for one is not a first touch
+            if (prompt_cache->spill_cost) {
+                for (const auto & st : prompt_cache->states) {
+                    if (!st.dropped && !st.broken && !st.preamble) {
+                        spill_conv.note(st.prompt.tokens);
+                    }
+                }
+            }
+
             // every record on disk has now said which groups it names, so from here a group with no record naming
             // it really is free and trim_disk() may punch one. Until this line the store treats every group as
             // referenced, because at startup every one of them looks free - punching then deletes conversations
@@ -4210,6 +4825,11 @@ private:
             // to run trim_disk() - which on an idle server is never
             if (prompt_cache->bytes_reclaimable() > 0) {
                 prompt_cache->reclaim_packs();
+            }
+
+            // [dir-caps] each device under its own cap from the start, and the stores told how much room each has
+            if (!prompt_cache->dir_caps.empty()) {
+                prompt_cache->trim_disk();
             }
 
             // [shard] the records this box writes, served read-only to the other boxes
@@ -4257,6 +4877,7 @@ private:
         queue_tasks.deferred_aging_ms = params_base.slot_defer_aging_ms;
         // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
         queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
+        queue_tasks.wait_ready  = [this](const server_task & t) { return wait_changed(t); };
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
@@ -4287,6 +4908,7 @@ private:
             }
         }
         rt_trace_init();
+        sched_init();
         // darwin runs --prefill-fair, and srf's aged key replaces the rotation it chooses with, so fair adds
         // nothing while srf is set: say which rule is in force instead of letting the flags argue silently
         if (params_base.prefill_order_policy == 1 && params_base.prefill_fair) {
@@ -4440,6 +5062,14 @@ private:
     // [seq] the registry: sequences outlive seats (T2.3), and the ceiling of ids moves with them (seq-max)
     //
 
+    // a seat is prefilling or generating: the server thread must not wait for a write, the wait would stall it
+    bool seats_busy() const {
+        return std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
+            return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_DONE_PROMPT ||
+                   s.state == SLOT_STATE_GENERATING;
+        });
+    }
+
     bool seq_running(const server_sequence & s) const {
         return s.slot != nullptr && s.slot->is_processing();
     }
@@ -4550,6 +5180,9 @@ private:
 
     // drop a record: unseat it, remove its cells (unless the context is already gone), forget it
     void seq_erase(server_sequence & s, bool rm_cells = true) {
+        if (s.task) {
+            server_req_task_released(*s.task);
+        }
         if (s.slot != nullptr) {
             auto & slot = *s.slot;
             GGML_ASSERT(!slot.is_processing());
@@ -4575,6 +5208,205 @@ private:
         }
 
         GGML_ABORT("sequence is not in the registry");
+    }
+
+    // [session-release] DELETE /v1/sessions/<id>. A session with a turn in flight is marked and released once the
+    // turns seen at the call have ended; nothing is cut. A turn that starts later is not waited for, and is skipped
+    struct session_release_pending {
+        std::string      id;
+        bool             keep_preamble = false;
+        std::vector<int> tasks;
+        int64_t          t_ms = 0;
+    };
+    std::vector<session_release_pending> session_releases;
+
+    static bool session_has(const std::vector<std::string> & ids, const std::string & id) {
+        return std::find(ids.begin(), ids.end(), id) != ids.end();
+    }
+
+    // a sequence of the session that is not a finished conversation: running, yielded, being filled, being written
+    bool session_seq_busy(const server_sequence & s) const {
+        return s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s) || s.release_owed || s.pieces_owed;
+    }
+
+    // a turn of the session in flight; `tasks` gets their ids
+    bool session_busy(const std::string & id, std::vector<int> * tasks) const {
+        bool busy = false;
+        auto add = [&](int tid) {
+            busy = true;
+            if (tasks != nullptr && tid >= 0 && std::find(tasks->begin(), tasks->end(), tid) == tasks->end()) {
+                tasks->push_back(tid);
+            }
+        };
+        for (const auto & slot : slots) {
+            if (slot.task && slot.task->session_id == id && slot.is_processing()) {
+                add(slot.task->id);
+            }
+        }
+        for (const auto & s : seqs) {
+            const bool mine = session_has(seq_prompt(s).sessions, id) || (s.task && s.task->session_id == id);
+            if (!mine || !session_seq_busy(s)) {
+                continue;
+            }
+            add(s.task ? s.task->id : (s.slot != nullptr && s.slot->task ? s.slot->task->id : -1));
+        }
+        return busy;
+    }
+
+    bool session_task_active(int tid) const {
+        for (const auto & slot : slots) {
+            if (slot.task && slot.task->id == tid && slot.is_processing()) {
+                return true;
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.task && s.task->id == tid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // the release itself, of whatever is idle now. Cells go with their sequence; cache entries through the tier,
+    // whose files the writer thread removes
+    void session_release_now(const std::string & id, bool keep_preamble, server_task_result_session_release & res) {
+        const size_t held_before = pool_cells_held();
+
+        for (auto it = seqs.begin(); it != seqs.end();) {
+            server_sequence & s = *it++;
+            auto & ids = s.slot != nullptr ? s.slot->prompt.sessions : s.prompt.sessions;
+            if (!session_has(ids, id) || session_seq_busy(s)) {
+                continue;
+            }
+            if (ids.size() > 1) {
+                ids.erase(std::find(ids.begin(), ids.end(), id));
+                continue;
+            }
+            SRV_INF("session-release: %s - seq %d leaves the pool (%d tokens)\n", id.c_str(), s.seq_id,
+                    seq_prompt(s).n_tokens());
+            seq_erase(s);
+            res.seats++;
+        }
+
+        const size_t held_after = pool_cells_held();
+        res.cells += held_before > held_after ? held_before - held_after : 0;
+
+        if (prompt_cache) {
+            const auto pr = prompt_cache->release_session(id, keep_preamble);
+            res.ram_entries  += pr.ram_entries;
+            res.disk_records += pr.disk_records;
+            res.bytes_freed  += pr.bytes;
+        }
+    }
+
+    void session_release(const std::string & id, bool keep_preamble, server_task_result_session_release & res) {
+        if (id.empty() || id == "*") {
+            return;
+        }
+
+        std::vector<int> tasks;
+        if (session_busy(id, &tasks)) {
+            res.deferred = true;
+            for (auto & p : session_releases) {
+                if (p.id == id) {
+                    server_sessions_union_ids(p.tasks, tasks);
+                    p.keep_preamble = p.keep_preamble && keep_preamble;
+                    return;
+                }
+            }
+            session_releases.push_back({ id, keep_preamble, std::move(tasks), ggml_time_ms() });
+            SRV_INF("session-release: %s - a turn is in flight, released when it ends\n", id.c_str());
+            return;
+        }
+
+        session_release_now(id, keep_preamble, res);
+
+        SRV_INF("session-release: %s - %d seat(s), %zu cells, %d RAM entr%s, %d record(s), %zu bytes\n", id.c_str(),
+                res.seats, res.cells, res.ram_entries, res.ram_entries == 1 ? "y" : "ies", res.disk_records,
+                res.bytes_freed);
+
+        // an entry of it was being written or read: it goes once that is over
+        if (prompt_cache && prompt_cache->session_busy(id)) {
+            bool queued = false;
+            for (const auto & p : session_releases) {
+                queued = queued || p.id == id;
+            }
+            if (!queued) {
+                session_releases.push_back({ id, keep_preamble, {}, ggml_time_ms() });
+            }
+            session_releasing(id, keep_preamble, true);
+            SRV_INF("session-release: %s - an entry is being written, it goes when the write lands\n", id.c_str());
+        }
+    }
+
+    static void server_sessions_union_ids(std::vector<int> & dst, const std::vector<int> & src) {
+        for (int t : src) {
+            if (std::find(dst.begin(), dst.end(), t) == dst.end()) {
+                dst.push_back(t);
+            }
+        }
+    }
+
+    // the tier drops what lands for the session while the flag is on
+    void session_releasing(const std::string & id, bool keep_preamble, bool on) {
+        if (!prompt_cache) {
+            return;
+        }
+        auto & r = prompt_cache->releasing;
+        auto it = std::find_if(r.begin(), r.end(), [&](const auto & p) { return p.first == id; });
+        if (on && it == r.end()) {
+            r.emplace_back(id, keep_preamble);
+        } else if (!on && it != r.end()) {
+            r.erase(it);
+        }
+    }
+
+    // run after the writes are applied and at the end of every loop pass: a release that waited for its turns goes
+    // once they are done and nothing of the session is being written. An hour is the bound on that wait
+    void session_release_poll() {
+        if (session_releases.empty()) {
+            return;
+        }
+        const int64_t now = ggml_time_ms();
+        for (auto it = session_releases.begin(); it != session_releases.end();) {
+            bool waiting = false;
+            for (int tid : it->tasks) {
+                waiting = waiting || session_task_active(tid);
+            }
+            if (!waiting) {
+                for (const auto & s : seqs) {
+                    if (session_has(seq_prompt(s).sessions, it->id) && (seq_installing(s) || s.release_owed || s.pieces_owed)) {
+                        waiting = true;
+                        break;
+                    }
+                }
+            }
+            if (!waiting && prompt_cache && prompt_cache->session_busy(it->id)) {
+                // the turns are over and only writes remain: the seats go now, the writes as they land
+                if (!it->tasks.empty()) {
+                    server_task_result_session_release res;
+                    session_release_now(it->id, it->keep_preamble, res);
+                    it->tasks.clear();
+                    SRV_INF("session-release: %s - turns ended: %d seat(s), %zu cells, %d RAM entr%s, %d record(s), "
+                            "%zu bytes, writes in flight go when they land\n", it->id.c_str(), res.seats, res.cells,
+                            res.ram_entries, res.ram_entries == 1 ? "y" : "ies", res.disk_records, res.bytes_freed);
+                }
+                session_releasing(it->id, it->keep_preamble, true);
+                waiting = true;
+            }
+            if (waiting && now - it->t_ms < 3600ll * 1000) {
+                ++it;
+                continue;
+            }
+            session_releasing(it->id, it->keep_preamble, false);
+            server_task_result_session_release res;
+            session_release_now(it->id, it->keep_preamble, res);
+            SRV_INF("session-release: %s - deferred release done: %d seat(s), %zu cells, %d RAM entr%s, %d record(s), "
+                    "%zu bytes%s\n", it->id.c_str(), res.seats, res.cells, res.ram_entries,
+                    res.ram_entries == 1 ? "y" : "ies", res.disk_records, res.bytes_freed,
+                    waiting ? " (gave up waiting after an hour)" : "");
+            it = session_releases.erase(it);
+        }
     }
 
     // [evict] what an eviction is FOR decides who goes. A resident sequence has two costs and only one scales
@@ -4716,12 +5548,24 @@ private:
             }
 
             if (prompt_cache) {
+                // [anti-churn] #12: this eviction is about to save an entry and evict the LRU one; the queued
+                // head's entry is touched last so it stays the freshest for that eviction
+                anti_churn_touch_waiting();
                 // the seat's written point travels with the save: rows already on disk are adopted, not copied
                 // out of the pool a second time
-                // a forced eviction loses the conversation unless the save lands, so it waits for its pieces
-                const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
+                // a forced eviction loses the conversation unless the save lands, so it waits for its pieces - on an
+                // idle server. With a seat busy the pieces go on the passes that follow and the caller waits for them
+                const bool wait_pieces = force && !seats_busy();
+                // [wear] a landed record already holds these tokens and every state the sequence has: an eviction
+                // would only write the same record again
+                const bool held = prompt_cache->groups_enabled(ctx_tgt) && prompt_cache->record_holds(prompt);
+                if (held && !prompt_cache->adopt_disk_copy(prompt, seq_wt_written(s))) {
+                    SRV_INF("%s %d: a record holds all %zu tokens and their states, the eviction writes nothing\n",
+                            where, which, nt);
+                }
+                const bool saved = held || prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
                                                       seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force,
-                                                      prompt_cache->ckpt_tokens, 0, /*wait_pieces*/ force);
+                                                      prompt_cache->ckpt_tokens, 0, wait_pieces);
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -4731,6 +5575,16 @@ private:
                     SRV_WRN("%s %d: state exceeds the prompt cache limit - keeping its context instead of purging it\n", where, which);
                     // written in pieces on the passes that follow, so a later eviction finds it on disk
                     s.pieces_owed = s.pieces_owed || seq_drain_possible(s);
+                    return false;
+                } else if (!wait_pieces && !s.release_free && seq_drain_possible(s)) {
+                    // not now: the drain writes it in pieces, and its landing asks the deferred tasks again
+                    if (!s.release_owed) {
+                        s.release_owed        = true;
+                        s.t_release_moved_ms = ggml_time_ms();
+                        n_release_not_now++;
+                        SRV_INF("%s %d: %zu tokens are not on disk yet and a seat is busy: written in pieces, the "
+                                "eviction waits for them\n", where, which, nt);
+                    }
                     return false;
                 } else {
                     SRV_WRN("purging %s %d with %zu tokens (the prompt cache refused it, conversation lost, %s)\n", where, which, nt, why);
@@ -5059,14 +5913,17 @@ private:
                     s.prompt.owner.c_str());
             s.prompt.owner.clear();
         }
+        // a conversation with media takes this rung too: its record is cut at the tip, the windows count positions
+        // and an image window is written as groups of at most a window of rows
         const server_prompt & prompt = s.prompt;
         const int n = (int) prompt.tokens.size();
-        if (n <= 0 || prompt.tokens.has_media()) {
+        if (n <= 0) {
             return false;
         }
 
         llama_context * dft = s.spec_off ? nullptr : ctx_dft;
 
+        const int64_t t_move0_us = ggml_time_us();
         prompt_cache->poll_writes();
 
         // continue from the longest list the disk holds for this prompt: a seat restored from another record has an
@@ -5075,7 +5932,7 @@ private:
         std::vector<cache_group_id> draft_in  = s.wt_draft_groups;
         {
             auto cover = prompt_cache->covered_by(prompt);
-            if (cover.groups.size() > groups_in.size()) {
+            if (l2_list_windows(cover.groups) > l2_list_windows(groups_in)) {
                 groups_in = std::move(cover.groups);
                 draft_in  = std::move(cover.draft_groups);
             }
@@ -5114,11 +5971,15 @@ private:
             prompt_cache->poll_writes();
         }
         if (staged == 0 || !rec.written || prompt_cache->states.empty()) {
+            SRV_INF("[move] sequence %d (task %d, %d tokens): its record was not written now (%s)\n", s.seq_id,
+                    s.task->id, n, staged == 0 ? "nothing staged" : "no record");
             return false;
         }
 
         server_prompt_cache_state & st = prompt_cache->states.back();
         if ((int) st.prompt.n_tokens() != n || st.uid == 0) {
+            SRV_INF("[move] sequence %d (task %d, %d tokens): the newest entry is not its record\n", s.seq_id,
+                    s.task->id, n);
             return false;
         }
         const uint64_t uid = st.uid;
@@ -5133,6 +5994,7 @@ private:
             }
         }
         if (!landed) {
+            SRV_INF("[move] sequence %d (task %d, %d tokens): its record did not land\n", s.seq_id, s.task->id, n);
             return false;
         }
 
@@ -5149,6 +6011,12 @@ private:
 
         s.cache_uid = uid;
 
+        if (t_move0_us > 0 && n_cells_tgt > 0) {
+            const double dt_s = (ggml_time_us() - t_move0_us) / 1e6;
+            bf_move_bps.add(staged / std::max(dt_s, 1e-3));
+            bf_move_bpc.add((double) staged / n_cells_tgt);
+        }
+
         SRV_INF("[move] sequence %d mid-flight (task %d, %d tokens, %zu cells) went to disk as record %llu "
                 "(%.1f MiB staged), no host copy\n", s.seq_id, s.task->id, n, n_cells_tgt, (unsigned long long) uid,
                 staged / 1048576.0);
@@ -5157,16 +6025,43 @@ private:
         return true;
     }
 
-    // a mid-flight generation off its seat and its id for longer than --slot-resume-after
+    // a mid-flight generation off its seat and its id for longer than --slot-resume-after: the gate that holds
+    // new work behind it holds only while it can actually resume. Its cells and its id both come from the free
+    // pool and the idle resident conversations the restore ladder evicts, and it may not be in a retry backoff
+    // (its own attempt just failed). A moved generation the pool cannot bring back must not stop new work -
+    // lu1 12:09 stalled four minutes holding every completion behind an aged park whose id could not be had
+    // while the pool held 419-458k of 528k cells in idle residents: it retries on its own, and new work runs
     bool seq_offloaded_aged() const {
+        if (anti_churn_enabled()) {
+            return false;   // [anti-churn] retired: the pool changing is what resumes a move
+        }
         if (params_base.slot_resume_after_ms < 0) {
             return false;
         }
         const int64_t now = ggml_time_ms();
         for (const auto & s : seqs) {
-            if (s.mid_flight() && s.offloaded() && now - s.t_suspended_ms >= params_base.slot_resume_after_ms) {
-                return true;
+            if (!(s.mid_flight() && s.offloaded() && now - s.t_suspended_ms >= params_base.slot_resume_after_ms)) {
+                continue;
             }
+            if (s.t_next_resume_ms > now) {
+                continue;   // backed off from a failed attempt: new work is not held for it until it tries again
+            }
+            const size_t need = seq_resume_cells(s) + pool_resume_margin();
+            size_t       reach = pool_cells_free();
+            size_t       n_evictable = 0;
+            for (const auto & o : seqs) {
+                if (o.seq_id >= 0 && !o.offloaded() && !o.mid_flight() && !seq_running(o)) {
+                    reach += seq_prompt(o).tokens.size();
+                    n_evictable++;
+                }
+            }
+            if (need > reach) {
+                continue;   // its cells are not there to be had, even after the idle residents go
+            }
+            if (seq_ids_free() == 0 && n_evictable == 0 && seq_ceiling() >= seq_ceiling_cap()) {
+                continue;   // and neither is an id
+            }
+            return true;
         }
         return false;
     }
@@ -5174,10 +6069,162 @@ private:
     // the disk move when it is possible, the host copy otherwise
     // false: neither was possible now, and the sequence is still resident under its id
     bool seq_move_out(server_sequence & s) {
-        if (seq_move_to_disk(s)) {
+        // [pool-drop] a prefill with nothing in the KV has nothing to write or copy: its id goes, and it prefills
+        // when the pool has room for it
+        if (s.in_prefill && s.prompt.tokens.empty()) {
+            return seq_drop(s, "a prefill with nothing in the KV");
+        }
+        // a busy seat must not wait for the write: the move is staged and completes on a later call once it landed,
+        // and until then the sequence keeps its cells and its id. A move already staged finishes the same way
+        if (seats_busy() || seq_move_staged_pending(s)) {
+            const int moved = seq_move_to_disk_staged(s);
+            if (moved != 0) {
+                return moved > 0;
+            }
+        } else if (seq_move_to_disk(s)) {
             return true;
         }
+        // a whole-sequence host copy is never the path for a conversation with media: it stays resident under its
+        // id and the caller waits, as for a full arena
+        if (seq_prompt(s).tokens.has_media()) {
+            n_move_media_declined++;
+            SRV_WRN("[move] sequence %d (task %d) has media and did not go to disk now: it stays resident\n",
+                    s.seq_id, s.task != nullptr ? s.task->id : -1);
+            return false;
+        }
         return seq_offload(s);
+    }
+
+    static bool seq_move_staged_pending(const server_sequence & s) {
+        return s.move_uid != 0 || !s.move_groups.empty();
+    }
+
+    // [move] a staged move's record is on its way: its landing frees cells, so a full pool waits for it
+    bool seq_moves_in_flight() const {
+        return std::any_of(seqs.begin(), seqs.end(), [](const server_sequence & s) {
+            return s.mid_flight() && !s.seated() && !s.offloaded() && seq_move_staged_pending(s);
+        });
+    }
+
+    // [move] seq_move_to_disk without a wait: 1 moved, -1 staged or in flight (not now), 0 not possible here
+    int seq_move_to_disk_staged(server_sequence & s) {
+        GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
+
+        static const bool off = [] {
+            const char * v = std::getenv("LLAMA_SERVER_MOVE_TO_DISK");
+            return v != nullptr && std::atoi(v) == 0;
+        }();
+        if (off || prompt_cache == nullptr || ctx_tgt == nullptr || prompt_cache->disk_dir.empty() ||
+                !prompt_cache->groups_enabled(ctx_tgt) || !prompt_cache->forward_of(s.prompt).empty()) {
+            return 0;
+        }
+
+        const server_prompt & prompt = s.prompt;
+        const int n = (int) prompt.tokens.size();
+        if (n <= 0) {
+            return 0;
+        }
+
+        prompt_cache->poll_writes();
+
+        // a move staged for another length is stale: the sequence ran since
+        if (s.move_n != n) {
+            s.move_uid = 0;
+            s.move_n   = n;
+            s.move_groups.clear();
+            s.move_draft.clear();
+        }
+
+        if (s.move_uid != 0) {
+            const server_prompt_cache_state * st = nullptr;
+            for (const auto & e : prompt_cache->states) {
+                if (e.uid == s.move_uid) {
+                    st = &e;
+                    break;
+                }
+            }
+            if (st != nullptr && st->writing) {
+                return -1;   // its landing wakes the loop
+            }
+            if (st == nullptr || !st->spilled() || st->resident || (int) st->prompt.n_tokens() != n) {
+                SRV_INF("[move] sequence %d (task %d, %d tokens): its staged record did not land, staging again\n",
+                        s.seq_id, s.task->id, n);
+                s.move_uid = 0;
+                s.move_groups.clear();
+                s.move_draft.clear();
+            } else {
+                const uint64_t uid = s.move_uid;
+                const int64_t free_before = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
+                const int64_t free_dft_before = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+
+                seq_mem.seq_rm(s.seq_id, -1, -1);
+
+                const int64_t free_after = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
+                const int64_t free_dft_after = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+                s.n_cells_dft = free_dft_before >= 0 && free_dft_after > free_dft_before
+                        ? (size_t) (free_dft_after - free_dft_before) : 0;
+                s.cache_uid = uid;
+
+                SRV_INF("[move] sequence %d mid-flight (task %d, %d tokens, %lld cells) went to disk as record %llu once "
+                        "it landed, no host copy and no wait\n", s.seq_id, s.task->id, n,
+                        (long long) (free_after - free_before), (unsigned long long) uid);
+
+                s.move_uid = 0;
+                s.move_n   = 0;
+                s.move_groups.clear();
+                s.move_draft.clear();
+                s.seq_id = -1;
+                if (anti_churn_enabled()) {
+                    s.move_mark = pool_mark_now(SIZE_MAX);   // [anti-churn] its record landed: the move is complete
+                }
+                n_move_staged++;
+                return 1;
+            }
+        }
+
+        // a piece already staged lands before the next one is cut from where it ended
+        if (!s.move_groups.empty() && prompt_cache->writes_in_flight()) {
+            return -1;
+        }
+
+        std::vector<cache_group_id> groups_in = s.move_groups.empty() ? s.wt_groups       : s.move_groups;
+        std::vector<cache_group_id> draft_in  = s.move_groups.empty() ? s.wt_draft_groups : s.move_draft;
+        if (s.move_groups.empty()) {
+            auto cover = prompt_cache->covered_by(prompt);
+            if (cover.groups.size() > groups_in.size()) {
+                groups_in = std::move(cover.groups);
+                draft_in  = std::move(cover.draft_groups);
+            }
+        }
+
+        llama_context * dft = s.spec_off ? nullptr : ctx_dft;
+        std::vector<cache_group_id> groups_out;
+        std::vector<cache_group_id> draft_out;
+        server_prompt_cache::wt_record rec;
+
+        const size_t staged = prompt_cache->write_through_groups(prompt, n, groups_in, ctx_tgt, dft, s.seq_id, groups_out,
+                /*tail*/ true, 0, -1, draft_in, &draft_out, &rec, /*trigger*/ L2_WEAR_EVICT, prompt_cache->ckpt_tokens,
+                s.wt_ckpt_depth, /*chosen_ckpt*/ nullptr, /*split_tail*/ true);
+        if (staged == 0) {
+            // the permit or the arena is full of writes in flight: their landing is the retry
+            return prompt_cache->writes_in_flight() ? -1 : 0;
+        }
+        if (!rec.written) {
+            s.move_groups = std::move(groups_out);
+            s.move_draft  = std::move(draft_out);
+            return -1;
+        }
+
+        const server_prompt_cache_state & st = prompt_cache->states.back();
+        if ((int) st.prompt.n_tokens() != n || st.uid == 0) {
+            return 0;
+        }
+        s.move_uid   = st.uid;
+        s.move_woken = false;
+        n_move_staged_waits++;
+        SRV_INF("[move] sequence %d (task %d, %d tokens): a seat is busy, its record is staged and the move completes "
+                "when it lands\n", s.seq_id, s.task->id, n);
+        return -1;
     }
 
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
@@ -5197,8 +6244,7 @@ private:
         } catch (const common_state_buf_full &) {
             s.data_tgt = common_state_buf();
             s.data_dft = common_state_buf();
-            SRV_WRN("[arena] no room to copy sequence %d (%.1f MiB) now: it stays resident\n", s.seq_id,
-                    (sz_tgt + sz_dft) / 1048576.0);
+            SRV_WRN("[arena] no room to copy sequence %d (%.1f MiB) now\n", s.seq_id, (sz_tgt + sz_dft) / 1048576.0);
             return false;
         }
         llama_state_seq_get_data_ext(ctx_tgt, s.data_tgt.data(), sz_tgt, s.seq_id, state_flags(params_base));
@@ -5239,6 +6285,9 @@ private:
                 s.seq_id, s.task->id, seq_prompt(s).tokens.size(), sz_tgt / 1048576.0, s.data_dft.size() / 1048576.0, s.n_cells_dft);
 
         s.seq_id = -1;
+        if (anti_churn_enabled()) {
+            s.move_mark = pool_mark_now(SIZE_MAX);   // [anti-churn] the copy freed its cells: the move is complete
+        }
 
         pool_suspend_settle();
         return true;
@@ -5250,6 +6299,9 @@ private:
     size_t seq_write_down(server_sequence & s) {
         if (prompt_cache == nullptr || prompt_cache->disk_dir.empty() || s.data_tgt.empty()) {
             return 0;
+        }
+        if (s.write_down_uid != 0) {
+            return seq_write_down_finish(s);   // 0 while its record is in flight
         }
 
         // the entry shares these bytes instead of copying them: the write reads them once, and the sequence keeps its
@@ -5282,6 +6334,15 @@ private:
             return 0;
         }
 
+        // a busy seat must not wait for the write: the bytes stay with the sequence until the record lands
+        if (seats_busy()) {
+            s.write_down_uid = uid;
+            n_write_down_staged++;
+            SRV_INF("[host-ram] task %d's %.1f MiB suspended state is being written down: a seat is busy, the bytes go "
+                    "when the record lands\n", s.task->id, held / 1048576.0);
+            return 0;
+        }
+
         prompt_cache->wait_write(*cur);   // cur is dead after the release, and nothing below reads it
 
         bool landed = false;
@@ -5302,6 +6363,39 @@ private:
         s.data_tgt.shrink_to_fit();
         s.data_dft.clear();
         s.data_dft.shrink_to_fit();
+
+        SRV_WRN("[host-ram] wrote task %d's %.1f MiB suspended state down to a record of its own and gave the bytes back\n",
+                s.task->id, held / 1048576.0);
+
+        return held;
+    }
+
+    // [host-ram] a write-down staged for a busy seat: the bytes it held once its record landed, 0 while in flight or
+    // when it did not land (the sequence keeps its bytes)
+    size_t seq_write_down_finish(server_sequence & s) {
+        const uint64_t uid = s.write_down_uid;
+        const server_prompt_cache_state * st = nullptr;
+        for (const auto & e : prompt_cache->states) {
+            if (e.uid == uid) {
+                st = &e;
+                break;
+            }
+        }
+        if (st != nullptr && st->writing) {
+            return 0;
+        }
+        s.write_down_uid = 0;
+        if (st == nullptr || !st->spilled() || st->resident || !s.mid_flight() || !s.offloaded() || s.data_tgt.empty()) {
+            return 0;
+        }
+
+        const size_t held = s.data_tgt.size() + s.data_dft.size();
+        s.cache_uid = uid;
+        s.data_tgt.clear();
+        s.data_tgt.shrink_to_fit();
+        s.data_dft.clear();
+        s.data_dft.shrink_to_fit();
+        n_write_down_landed++;
 
         SRV_WRN("[host-ram] wrote task %d's %.1f MiB suspended state down to a record of its own and gave the bytes back\n",
                 s.task->id, held / 1048576.0);
@@ -5344,6 +6438,9 @@ private:
             // "invalid seq_id-agnostic kv cell", then 1090 failed restores of the same 68777192 bytes), so the
             // resume takes the row-group install a cached prompt's restore takes and the conversation comes back
             if (st.main_is_partial || !st.groups.empty()) {
+                // TODO(l2-yield): this resume blocks the loop for the whole install, so install_groups() reads through
+                // the reserve ring; make it yield like the sliced restore. Record: hands-off
+                // fleet/windows/2026-12-24/results-darwin-leti-gate.md, "Second owner: L2 restore read buffers"
                 if (!prompt_cache->install_groups(it, ctx_tgt, ctx_dft, id, nullptr)) {
                     SRV_WRN("[host-ram] task %d's record would not install from its %zu row groups under sequence %d\n",
                             s.task->id, st.groups.size(), id);
@@ -5352,6 +6449,7 @@ private:
 
                 bytes_in  = st.spill_bytes;
                 groups_in = st.groups.size();
+                seq_cache_let_go(st);
                 return SEQ_CACHE_GROUPED;
             }
 
@@ -5371,10 +6469,21 @@ private:
             }
 
             bytes_in = s.data_tgt.size() + s.data_dft.size();
+            seq_cache_let_go(st);
             return s.data_tgt.empty() ? SEQ_CACHE_LOST : SEQ_CACHE_WHOLE;
         }
 
         return SEQ_CACHE_LOST;   // the record the write-down named is no longer in the tier
+    }
+
+    // [pool-drop] the read a resume made of its own record stays on disk; its RAM is the state arena's, which the next
+    // move out of a full pool stages in, so it goes now instead of whenever the tier's ladder gets to it
+    static void seq_cache_let_go(server_prompt_cache_state & st) {
+        if (!st.spilled() || st.writing || st.loading) {
+            return;
+        }
+        st.data     = {};
+        st.resident = false;
     }
 
     // [host-ram] the state a generation was written down to is gone - its record was released under a newer one,
@@ -5570,6 +6679,12 @@ private:
     // stays offloaded with its bytes intact and the id is left free. (T1.4)
     bool seq_restore(server_sequence & s, llama_seq_id id) {
         GGML_ASSERT(s.offloaded() && s.mid_flight());
+
+        // [pool-drop] nothing was kept to install: the seat recomputes it (seat_acquire)
+        if (s.dropped) {
+            s.seq_id = id;
+            return true;
+        }
 
         // a budget pass wrote this state down and gave its bytes back: it comes back out of the entry it named,
         // which is the record's own read and never a second sampling of anything. A read that failed while the
@@ -5908,36 +7023,45 @@ private:
     // The server's count and the KV cache's placement disagreed in every pool failure of 2026-09-17/18;
     // this is the first step of tools/server/POOL-SCHEDULER.md: one truth for cells.
     size_t pool_cells_free() const {
-        int64_t free = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
-        if (ctx_dft != nullptr && llama_n_ctx(ctx_dft) == llama_n_ctx(ctx_tgt)) {
-            const int64_t f_dft = llama_memory_n_cells_free(llama_get_memory(ctx_dft));
-            if (f_dft >= 0) {
-                free = free < 0 ? f_dft : std::min(free, f_dft);
-            }
-        }
-
-        size_t cells;
-        if (free >= 0) {
-            cells = (size_t) free;
-        } else {
-            const size_t held = pool_cells_held();
-            const size_t n    = pool_size();
-            cells = held >= n ? 0 : n - held;
-        }
-
         // [restore-slice] what an install in flight still means to fill is not free either. The launch grants a
         // restore its room as accounting, and a sliced install fills it across passes: between two spans the
         // cells are physically there, and a seat that decodes takes them, so a later group's find_slot fails
         // (production darwin @1: `failed to find 256 available cells`, 1 in 90 restores). Subtracting the
         // install's remaining claim here - the one place "free cells" is answered - sends every other seat
         // through the pool's pressure ladder instead. Only the sliced flag: a one-call install holds its cells
-        // inside the pass that fills them, so with the flag off this number stays what it always was
+        // inside the pass that fills them, so with the flag off this number stays what it always was.
+        // Each side pays its own remainder: the target fills first and the draft last, so one side's claim taken
+        // from the other side's free cells counted the installed rows twice
+        size_t res_any = 0;
+        size_t res_t   = 0;
+        size_t res_d   = 0;
         if (prompt_cache != nullptr && params_base.restore_install_slice_ms > 0) {
-            const size_t reserved = prompt_cache->install_reserved_cells();
-            cells = cells > reserved ? cells - reserved : 0;
+            res_any = prompt_cache->install_reserved_cells(&res_t, &res_d);
+        }
+        const auto after = [](int64_t free, size_t reserved) -> int64_t {
+            return free > (int64_t) reserved ? free - (int64_t) reserved : 0;
+        };
+
+        int64_t free = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
+        if (free >= 0) {
+            free = after(free, res_t);
+        }
+        if (ctx_dft != nullptr && llama_n_ctx(ctx_dft) == llama_n_ctx(ctx_tgt)) {
+            int64_t f_dft = llama_memory_n_cells_free(llama_get_memory(ctx_dft));
+            if (f_dft >= 0) {
+                f_dft = after(f_dft, res_d);
+                free  = free < 0 ? f_dft : std::min(free, f_dft);
+            }
         }
 
-        return cells;
+        if (free >= 0) {
+            return (size_t) free;
+        }
+
+        const size_t held = pool_cells_held();
+        const size_t n    = pool_size();
+        const size_t cells = held >= n ? 0 : n - held;
+        return cells > res_any ? cells - res_any : 0;
     }
 
     uint32_t pool_min_ctx() const {
@@ -6162,7 +7286,8 @@ private:
     }
 
     // cells are short by n_more: grow the pool if the device (after idle ids are given back) can pay for it and
-    // the reserve stays. `urgent` may spend the reserve (RULE 1). false: not grown, nothing changed
+    // the reserve stays. `urgent` may spend the reserve (RULE 1). true: room was made, by a grow or by a finished
+    // conversation's cells freed in place of a crumb. false: nothing changed
     bool pool_grow(size_t n_more, bool urgent, const char * why) {
         if (!pool_elastic() || n_more == 0) {
             return false;
@@ -6234,7 +7359,8 @@ private:
                         SRV_INF("[pool] stays at %u cells: freed a finished conversation's cells instead of growing "
                                 "%u -> %u by a crumb (%s)\n", n_cur, n_cur, n_new, why);
                         SRV_DBG("%s", "__TEST_TAG_POOL_CRUMB_FREED__\n");
-                        return false;
+                        // the freed cells are the room: a false here sent the asker to wait with nothing running
+                        return true;
                     }
                     if (pool_resize(n_new, why)) {
                         SRV_INF("[pool] grew for %zu more cells: %s\n", n_more, str.c_str());
@@ -6469,12 +7595,16 @@ private:
         }
 
         if (allow_offload) {
-            auto cands = seq_mid_flight(/*resident_only*/ true);
-            if (!cands.empty()) {
+            // [pool-drop] a yielded generation's id, when it can leave the pool. One that cannot keeps it, and the
+            // newcomer waits for a release
+            for (auto * s : seq_mid_flight(/*resident_only*/ true)) {
+                if (s->installing || !seq_may_move(*s)) {
+                    continue;
+                }
                 // [pool-suspend] the third place a pool reason makes a copy: handing this sequence's id over
-                pool_suspend_admit(*cands.front(), "a sequence id for another conversation");
-                id = cands.front()->seq_id;
-                if (seq_move_out(*cands.front())) {
+                pool_suspend_admit(*s, "a sequence id for another conversation");
+                id = s->seq_id;
+                if (seq_try_move_out(*s)) {
                     return id;
                 }
             }
@@ -6531,6 +7661,10 @@ private:
             if (cand.is_processing()) {
                 continue;
             }
+            // a seat whose sequence a restore is filling belongs to that restore's task
+            if (cand.installing_restore || (cand.seq != nullptr && cand.seq->installing)) {
+                continue;
+            }
             if (res == nullptr ||
                 (!cand.bound() && res->bound()) ||
                 (cand.bound() == res->bound() && cand.t_last_used < res->t_last_used)) {
@@ -6567,14 +7701,20 @@ private:
         slot.callback_on_release = [this](int id_slot) {
             n_slot_release++;
             queue_tasks.pop_deferred_task(id_slot, [this](const server_task & t) { return admission_rank(t); });
-            // [restore-wait] a finished seat's cells are evictable now: a restore waiting for cells asks again
-            queue_tasks.pop_restore_waits();
+            // [wait-event] a finished seat's cells are evictable now: a restore waiting for them asks again
+            if (queue_tasks.has_wait_event(WAIT_EV_RELEASE)) {
+                queue_tasks.pop_restore_waits(WAIT_EV_RELEASE);
+            }
         };
 
         slot.callback_on_reset = [this](const server_slot & slot) {
             // flush the generated token stats before reset()
             if (slot.stats.n_gen > 0) {
                 metrics_on_prediction(slot);
+            }
+            // [backfill] a backfill that finished on its own did not overrun
+            if (slot.backfill_head >= 0) {
+                bf_class_of(slot.backfill_lane).finished_in_time();
             }
             if (rt_trace) {
                 rt_trace_req(slot, "end");
@@ -6623,6 +7763,11 @@ private:
             if (slot.is_processing()) {
                 break;
             }
+            // an install fills this seat's sequence and its task claims the seat next: the task may already be
+            // out of the deferred list and in line, so an empty deferred list does not make the seat idle
+            if (slot.installing_restore || (slot.seq != nullptr && slot.seq->installing)) {
+                break;
+            }
             if (slot.bound() && !slot.seat_release()) {
                 break; // an idle seat always releases; if it ever does not, keep it rather than lose its sequence
             }
@@ -6640,6 +7785,9 @@ private:
     // frees its id and its cells. A prefill cannot be taken (half its prompt is in the KV; seat_release refuses)
     // nor a parent or child (shared cells). nullptr when nothing running can be taken this pass.
     server_slot * pool_preempt_running(bool offload, const server_sequence & waiting, const char * why) {
+        if (anti_churn_pass_closed()) {
+            return nullptr;   // [anti-churn] the pass already moved a victim
+        }
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.task) {
@@ -6658,18 +7806,47 @@ private:
 
         server_sequence * v = victim->seq;
         const int64_t t_now = ggml_time_us();
+        sched_explain_victim("deadline_preempt", SA_VICTIM_RUNNER, victim, 0, nullptr, nullptr, /*drop_rung*/ false);
+        sched_move_probe sched_probe(*this, *victim, /*parking*/ false, "deadline_preempt", offload);
+
+        // [pool-drop] with `offload` the point is its id and cells: a victim that cannot leave the pool is not taken
+        if (offload && !seq_may_move(*v)) {
+            return nullptr;
+        }
 
         SLT_WRN(*victim, "preempted after %d generated tokens and %" PRId64 " ms on the seat: task %d %s (suspended %" PRId64 " ms)\n",
                 (int) victim->stats.n_gen, (t_now - victim->t_seated_us) / 1000,
                 waiting.task ? waiting.task->id : -1, why, ggml_time_ms() - waiting.t_suspended_ms);
 
-        if (!victim->seat_release()) {
+        const int64_t t_seated = victim->t_seated_us;
+        const int     n_gen    = (int) victim->stats.n_gen;
+        const int     id_seq   = victim->seq_id;
+        if (!victim->seat_release(/*notify*/ !offload)) {
             // a generating seat with a task always releases; if it ever does not, nothing was touched
             return nullptr;
         }
 
         if (offload) {
-            seq_move_out(*v);
+            if (!seq_try_move_out(*v) && seq_move_staged_pending(*v)) {
+                // [move] it leaves the pool when its staged record lands
+                victim->callback_on_release(victim->id);
+                return nullptr;
+            }
+            if (!v->offloaded()) {
+                // [pool-drop] it keeps its seat and its cells: the waiting one waits for a release
+                victim->seat_acquire(*v, /*undo*/ true);
+                victim->t_seated_us = t_seated;
+                n_pool_kept++;
+                SLT_WRN(*victim, "%s", "cannot leave the pool now: it keeps its seat\n");
+                return nullptr;
+            }
+            SLT_INF(*victim, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
+            victim->callback_on_release(victim->id);
+        }
+
+        if (anti_churn_enabled()) {
+            v->move_mark = pool_mark_now(SIZE_MAX);
+            anti_churn_note_victim("a deadline preemption");
         }
 
         SRV_DBG("%s", "__TEST_TAG_DEADLINE_PREEMPT__\n");
@@ -6736,21 +7913,299 @@ private:
         return false;
     }
 
-    // rung 1b: a yielded generation that holds cells while waiting for a seat gives them up
-    bool pool_offload_waiting() {
+    // [pool-drop] the pool as a refused move saw it
+    pool_wait_mark pool_mark_now(size_t need) const {
+        pool_wait_mark m;
+        m.set        = true;
+        m.n_release  = n_slot_release;
+        m.cells_free = pool_cells_free();
+        m.arena_free = pool_arena_free();
+        m.need       = need;
+        return m;
+    }
+
+    static size_t pool_arena_free() {
+        size_t size = 0, used = 0, n_fallback = 0;
+        common_state_buf_arena_stats(size, used, n_fallback);
+        return size == 0 ? SIZE_MAX : size - std::min(size, used);
+    }
+
+    // [pool-drop] something a refused move waits for: a seat released, cells freed, or arena room for its copy
+    bool pool_changed_since(const pool_wait_mark & m) const {
+        if (!m.set) {
+            return true;
+        }
+        const size_t arena_free = pool_arena_free();
+        return n_slot_release != m.n_release || pool_cells_free() > m.cells_free ||
+               (arena_free > m.arena_free && arena_free >= m.need);
+    }
+
+    // [anti-churn] one victim per scheduling pass: the preemption ends the pass, the freed cells are the payer's
+    // next pass, and the damper is raised (SGLang's new_token_ratio, raised after a retraction)
+    // The decay is wall time, not passes: a pass is a 100 ms decode step or a 1 ms empty one, so a pass count
+    // made the damper's life depend on what the loop happened to be doing. 60 s is 600 passes of a 64k decode
+    static int64_t anti_churn_decay_ms() {
+        static const int64_t ms = [] {
+            const char * v = std::getenv("LLAMA_SERVER_ANTI_CHURN_DECAY_MS");
+            const int64_t n = v != nullptr ? std::strtoll(v, nullptr, 10) : 0;
+            return n > 0 ? n : (int64_t) 60000;
+        }();
+        return ms;
+    }
+
+    double anti_churn_damper() const {
+        if (anti_churn_raised_ms == 0) {
+            return 0.0;
+        }
+        const double d = 1.0 - (double) (ggml_time_ms() - anti_churn_raised_ms) / (double) anti_churn_decay_ms();
+        return d > 0.0 ? d : 0.0;
+    }
+
+    void anti_churn_note_victim(const char * what) {
+        anti_churn_victim_pass = anti_churn_pass;
+        anti_churn_raised_ms   = std::max<int64_t>(1, ggml_time_ms());
+        SRV_INF("[anti-churn] pass %" PRId64 ": %s moved a sequence out of the pool; the pass ends, later askers wait "
+                "(damper %.2f)\n", anti_churn_pass, what, anti_churn_damper());
+    }
+
+    bool anti_churn_pass_closed() const {
+        return anti_churn_enabled() && anti_churn_victim_pass == anti_churn_pass;
+    }
+
+    // [anti-churn] what new work pays while the damper is raised: a batch of growth for every processing seat
+    // (what is left of it, never more than one batch), scaled by the damper. `except` is the asker itself; a
+    // generation's own next step never pays it (pool_admit). A seat already refused grows nothing: charging it
+    // let two prefills hold each other back, the batch went empty and the stuck-pool check failed one of them
+    size_t anti_churn_damper_cells(const server_slot * except = nullptr) const {
+        const double damper = anti_churn_damper();
+        if (damper <= 0.0) {
+            return 0;
+        }
+        const int64_t batch = (int64_t) llama_n_batch(ctx_tgt);
+        size_t        growth = 0;
+        for (const auto & slot : slots) {
+            if (&slot == except || !slot.is_processing() || !slot.task || slot.pool_waiting) {
+                continue;
+            }
+            if (slot.state == SLOT_STATE_GENERATING) {
+                growth += (size_t) std::min<int64_t>(slot_cells_to_finish(slot), batch);
+            } else if (sched_in_prefill(slot)) {
+                const int64_t left = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - slot.prompt.n_tokens());
+                growth += (size_t) std::min<int64_t>(left, batch);
+            }
+        }
+        return (size_t) (damper * (double) growth);
+    }
+
+    // [anti-churn] the whole of what a moved sequence needs when it comes back: its state and the prompt its task
+    // still has ahead of it, plus the resume margin - not just the part that was in the KV when it moved
+    size_t seq_whole_need(const server_sequence & s) const {
+        size_t n = seq_resume_cells(s);
+        if (s.task != nullptr) {
+            n = std::max(n, (size_t) s.task->n_tokens());
+        }
+        return n + pool_resume_margin();
+    }
+
+    // [anti-churn] the pass is over and the next one begins
+    void anti_churn_end_pass() {
+        if (!anti_churn_enabled()) {
+            return;
+        }
+        if (anti_churn_raised_ms != 0 && anti_churn_damper() <= 0.0) {
+            anti_churn_raised_ms = 0;
+            SRV_INF("%s", "[anti-churn] the damper has decayed to 0\n");
+        }
+        anti_churn_pass++;
+    }
+
+    // [anti-churn] #12: the cached prefix of a queued request is touched, newest arrival first so the head of the
+    // line is touched last and is the last LRU victim while it waits (SGLang planner._touch_waiting_prefixes).
+    // Asked on the events that can put a fresher entry ahead of it (a defer, a save about to insert), never on a
+    // pass of its own: a pass with nothing arriving must not walk the queue
+    void anti_churn_touch_waiting() {
+        if (!anti_churn_enabled() || prompt_cache == nullptr) {
+            return;
+        }
+        int n = 0;
+        queue_tasks.visit_deferred_newest_first([&](const server_task & t) {
+            if (n >= 128) {
+                return false;
+            }
+            if ((t.type == SERVER_TASK_TYPE_COMPLETION || t.type == SERVER_TASK_TYPE_INFILL) && !t.tokens.empty()) {
+                prompt_cache->touch_for(t.tokens, get_task_lora(t));
+                n++;
+            }
+            return true;
+        });
+    }
+
+    // [pool-drop] may a move of `s` be tried now? Not again before something changed since its last refusal
+    bool seq_may_move(server_sequence & s) {
+        // [move] a staged move asks again freely: it only completes or answers "not yet", and its landing is the event
+        if (pool_changed_since(s.move_mark) || seq_move_staged_pending(s)) {
+            return true;
+        }
+        n_pool_move_waited++;
+        return false;
+    }
+
+    // [pool-drop] the move out of the pool, recorded when refused
+    bool seq_try_move_out(server_sequence & s) {
+        if (seq_move_out(s)) {
+            // [anti-churn] a moved sequence resumes only after a release or cells freed since it moved
+            s.move_mark = anti_churn_enabled() ? pool_mark_now(SIZE_MAX) : pool_wait_mark{};
+            return true;
+        }
+        // [move] staged: not a refusal, its landing completes it
+        if (seq_move_staged_pending(s)) {
+            return false;
+        }
+        s.move_mark = pool_mark_now(seq_suspend_cost(s));
+        n_pool_move_refused++;
+        return false;
+    }
+
+    // [pool-drop] cells a generation needs to finish: its token budget, else the rest of its context
+    static int64_t slot_cells_to_finish(const server_slot & slot) {
+        const int64_t left_ctx = std::max<int64_t>(0, (int64_t) slot.n_ctx - slot.prompt.n_tokens());
+        const int64_t left_gen = slot.n_remaining();
+        return left_gen >= 0 ? std::min(left_gen, left_ctx) : left_ctx;
+    }
+
+    // [pool-drop] the sequence that always gets its cells, so the pool drains: the running generation that needs the
+    // fewest to finish; with none running, the prefill closest to done; with neither, the recompute closest to done
+    const server_slot * pool_protected() const {
+        const server_slot * best = nullptr;
+        int64_t best_need = INT64_MAX;
+        const auto consider = [&](const server_slot & slot, int64_t need) {
+            if (need < best_need || (need == best_need && best != nullptr && slot.t_seated_us < best->t_seated_us)) {
+                best      = &slot;
+                best_need = need;
+            }
+        };
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_GENERATING && slot.task && slot.bound()) {
+                consider(slot, slot_cells_to_finish(slot));
+            }
+        }
+        if (best != nullptr) {
+            return best;
+        }
+        for (const auto & slot : slots) {
+            if ((slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED ||
+                 slot.state == SLOT_STATE_DONE_PROMPT) && slot.task && slot.bound()) {
+                consider(slot, (int64_t) slot.task->n_tokens() - slot.prompt.n_tokens());
+            }
+        }
+        if (best != nullptr) {
+            return best;
+        }
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PREEMPTED && slot.task && slot.bound()) {
+                consider(slot, (int64_t) slot.preempt_tokens.size() - slot.prompt.n_tokens());
+            }
+        }
+        return best;
+    }
+
+    // [pool-drop] can `s` (off its seat, resident) give its cells up for a later re-prefill? A prefill starts over
+    // through the prompt loop; a generation replays text tokens only, so one with media cannot
+    bool seq_droppable(const server_sequence & s) const {
+        if (!params_base.kv_unified || s.offloaded() || s.installing || !s.mid_flight()) {
+            return false;
+        }
+        // its record is about to land: dropping it now loses the move
+        if (seq_move_staged_pending(s)) {
+            return false;
+        }
+        if (s.prompt.tokens.empty()) {
+            return s.in_prefill;   // nothing to free but its id; it starts its prefill over
+        }
+        return s.in_prefill || !s.prompt.tokens.has_media();
+    }
+
+    // [pool-drop] the last way out of a full pool: the sequence's cells go and its id with it, nothing is copied.
+    // A prefill begins again from its first token; a generation decodes the tokens it had again, then continues
+    // from the token it sampled. It comes back only when the pool has room for all of it
+    bool seq_drop(server_sequence & s, const char * why) {
+        GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
+        if (!seq_droppable(s)) {
+            return false;
+        }
+
+        const llama_seq_id id     = s.seq_id;
+        const size_t       n_held = s.prompt.tokens.size();
+
+        seq_mem.seq_rm(id, -1, -1);
+
+        if (s.in_prefill) {
+            s.prompt.clear();
+            s.prompt.pinned_n_tokens.clear();
+            s.prompt.turn_start_n_tokens.clear();
+            s.prompt.deep_reuse = false;
+            s.wt_n_tokens       = 0;
+            s.wt_n_whole        = 0;
+            s.wt_n_recorded     = 0;
+            s.wt_ckpt_depth     = 0;
+            s.wt_pending_tokens = 0;
+            s.wt_pending_due_ms = 0;
+            s.wt_groups.clear();
+            s.wt_draft_groups.clear();
+            s.n_cells_owed = (size_t) s.task->n_tokens();
+            n_pool_drop_prefill++;
+        } else {
+            s.recompute = s.prompt.tokens.get_text_tokens();
+            s.prompt.tokens.clear();
+            s.n_cells_owed = s.recompute.size();
+            // the draft's rows are not rebuilt by the target's batch: this turn goes on without drafting
+            s.spec_off = true;
+            n_pool_drop_gen++;
+        }
+
+        s.dropped           = true;
+        s.seq_id            = -1;
+        s.cache_uid         = 0;
+        s.move_mark         = anti_churn_enabled() ? pool_mark_now(SIZE_MAX) : pool_wait_mark{};
+        s.n_resume_failures = 0;
+        s.t_next_resume_ms  = 0;
+
+        SRV_WRN("[pool] sequence %d dropped for a later re-prefill (task %d, %s, %zu cells freed): nothing could take "
+                "it out of the pool - %s\n", id, s.task->id, s.in_prefill ? "a prefill" : "a generation", n_held, why);
+        SRV_DBG("%s", "__TEST_TAG_POOL_DROP__\n");
+        return true;
+    }
+
+    // rung 1b: a yielded generation that holds cells while waiting for a seat gives them up. With `may_drop` (the
+    // asker is the protected sequence) one that cannot move is dropped for a re-prefill
+    bool pool_offload_waiting(bool may_drop = false) {
         if (!params_base.kv_unified) {
             return false;
         }
 
-        auto cands = seq_mid_flight(/*resident_only*/ true);
-        if (cands.empty()) {
-            return false;
+        const auto cands = seq_mid_flight(/*resident_only*/ true);
+        for (auto * s : cands) {
+            if (s->installing || !seq_may_move(*s)) {
+                continue;
+            }
+            // [pool-suspend] this rung copies a yielded generation out for another job's cells, so it is one of the
+            // places --pool-suspend-host-max-mib applies
+            pool_suspend_admit(*s, "a yielded generation giving its cells up");
+            if (seq_try_move_out(*s)) {
+                return true;
+            }
         }
-        // [pool-suspend] this rung copies a yielded generation out for another job's cells, so it is one of the
-        // places --pool-suspend-host-max-mib applies
-        pool_suspend_admit(*cands.front(), "a yielded generation giving its cells up");
-
-        return seq_move_out(*cands.front());
+        if (may_drop) {
+            for (auto * s : cands) {
+                if (s->seated() || s->offloaded()) {
+                    continue;   // a move above may have changed it
+                }
+                if (seq_drop(*s, "a yielded generation giving its cells up")) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // the cells the sequences with an id occupy: one per token under --kv-unified, where the pool is one span
@@ -6792,7 +8247,19 @@ private:
             return true;
         }
 
-        return pool_cells_held() + s.prompt.tokens.size() + pool_resume_margin() <= (size_t) llama_n_ctx(ctx_tgt);
+        // the free count, not only the held one: cells an install in flight was granted are held by no prompt
+        // until it commits, and a resume seated in them leaves the install's next span with no cells
+        const size_t need = seq_resume_cells(s) + pool_resume_margin();
+        return pool_cells_held() + need <= (size_t) llama_n_ctx(ctx_tgt) && need <= pool_cells_free();
+    }
+
+    // the cells a sequence holds once it is back. [pool-drop] A dropped one comes back for all of it at once, or it
+    // would be dropped again - but never for more than an empty pool holds, so one always can
+    size_t seq_resume_cells(const server_sequence & s) const {
+        const size_t n_ctx  = (size_t) llama_n_ctx(ctx_tgt);
+        const size_t margin = pool_resume_margin();
+        const size_t owed   = std::min(s.n_cells_owed, n_ctx > margin ? n_ctx - margin : 0);
+        return std::max(s.prompt.tokens.size(), owed);
     }
 
     // the processing slots with tokens pending in the batch from `off` on, with how many each
@@ -6902,7 +8369,7 @@ private:
             for (;;) {
                 if (!pool_has_room_for(s)) {
                     // [pool] the cells it needs, from the device first
-                    const size_t need = s.prompt.tokens.size() + pool_resume_margin();
+                    const size_t need = seq_resume_cells(s) + pool_resume_margin();
                     const size_t have = pool_cells_free();
                     if (need > have) {
                         pool_grow(need - have, /*urgent*/ false, "resuming a suspended generation");
@@ -6920,7 +8387,7 @@ private:
                             reach += seq_prompt(o).tokens.size();
                         }
                     }
-                    if (s.prompt.tokens.size() + 1 + slots.size() > reach) {
+                    if (seq_resume_cells(s) + 1 + slots.size() > reach) {
                         break;
                     }
                 }
@@ -6930,7 +8397,8 @@ private:
             }
         }
 
-        may_wait = false;
+        // an install in flight gives its reservation back when it commits or aborts
+        may_wait = prompt_cache != nullptr && prompt_cache->install_in_flight();
         for (const auto & slot : slots) {
             may_wait |= slot.is_processing();
         }
@@ -6939,6 +8407,20 @@ private:
         }
 
         return false;
+    }
+
+    // [restore-priced-exit] the cells a prefill for `keep` can have without parking or moving anybody: the free
+    // ones, its own seat's, and those of idle residents (no task, not mid-flight, not being installed)
+    size_t pool_cells_for_prefill(const server_slot & keep) const {
+        size_t n = pool_cells_free() + (keep.bound() ? (size_t) keep.prompt.n_tokens() : 0);
+        for (const auto & s : seqs) {
+            if (s.seq_id < 0 || s.offloaded() || s.slot == &keep || s.mid_flight() || seq_running(s) ||
+                    seq_installing(s)) {
+                continue;
+            }
+            n += seq_prompt(s).tokens.size();
+        }
+        return n;
     }
 
     // [pool-restore] the prompt-cache restore side of the ladder, defect (b) of the 2026-09-07 incident: a cached
@@ -7041,6 +8523,9 @@ private:
         if (!params_base.kv_unified) {
             return false;
         }
+        if (anti_churn_pass_closed()) {
+            return false;   // [anti-churn] the pass already moved a victim
+        }
 
         // [pool-admit] under the default policy a restore does not take a running generation: it is refused here
         // and this conversation prefills instead, waiting behind the runners - the newcomer pays, not the runner
@@ -7059,6 +8544,10 @@ private:
                 continue;
             }
             if (!pool_may_take_runner(slot, nullptr)) {
+                continue;
+            }
+            // [pool-drop] a runner whose move was refused is not taken again before something changed
+            if (slot.seq == nullptr || !pool_changed_since(slot.seq->move_mark)) {
                 continue;
             }
             cands.push_back(&slot);
@@ -7084,18 +8573,38 @@ private:
 
         server_slot &     slot = *victim;
         server_sequence * s    = slot.seq;
+        sched_explain_victim("suspend_for_room", SA_VICTIM_RUNNER, victim, n_more, &keep, &keep, /*drop_rung*/ false);
+        sched_move_probe sched_probe(*this, slot, /*parking*/ false, "suspend_for_room");
 
         SLT_WRN(slot, "KV pool full: suspending this running generation with a copy (%d tokens in the KV, %zu more cells needed) - %s\n",
                 slot.prompt.n_tokens(), n_more, why);
 
-        if (!slot.seat_release()) {
+        const int64_t t_seated = slot.t_seated_us;
+        const int     n_gen    = (int) slot.stats.n_gen;
+        const int     id_seq   = slot.seq_id;
+        if (!slot.seat_release(/*notify*/ false)) {
             // a generating seat with a task always releases; if it ever does not, nothing was touched
             return false;
         }
 
-        // [arena] no room to move it now: the seat is given up zero-copy, the sequence stays resident, no room made
-        if (!seq_move_out(*s)) {
+        // [pool-drop] no room to move it now: it keeps its seat and its cells, and the restore waits. [move] A staged
+        // move leaves the pool when its record lands: it stays off its seat
+        if (!seq_try_move_out(*s) && seq_move_staged_pending(*s)) {
+            slot.callback_on_release(slot.id);
             return false;
+        }
+        if (!s->offloaded()) {
+            slot.seat_acquire(*s, /*undo*/ true);
+            slot.t_seated_us = t_seated;
+            n_pool_kept++;
+            SLT_WRN(slot, "%s", "cannot leave the pool now: it keeps its seat\n");
+            return false;
+        }
+        SLT_INF(slot, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
+        slot.callback_on_release(slot.id);
+        if (anti_churn_enabled()) {
+            s->move_mark = pool_mark_now(SIZE_MAX);
+            anti_churn_note_victim("a suspend for room");
         }
 
         SRV_DBG("%s", "__TEST_TAG_POOL_SUSPEND_FOR_ROOM__\n");
@@ -7103,11 +8612,28 @@ private:
         return true;
     }
 
+    // tokens `slot` has in the batch built so far, not decoded yet. Between two passes the batch is the last one,
+    // decoded: a launch's restore ladder that counted it cut a parked prefill's decoded tokens off its prompt
+    int32_t batch_pending_of(const server_slot & slot) const {
+        if (!batch_live) {
+            return 0;
+        }
+        int32_t n = 0;
+        for (int32_t i = 0; i < batch.size(); i++) {
+            n += batch.tokens[i].seq_id == slot.seq_id;
+        }
+        return n;
+    }
+
     // [park] a prefill that may be parked: its prompt is in the KV (a fresh launch holds none, and parking it
-    // would free nothing) and its state is one the prompt loop sits in. Never the asker under --pool-admit
-    // wait: its own cells are what it is asking for
+    // would free nothing) and its state is one the prompt loop sits in. The asker only where pool_asker_may_go()
+    // says so: its own cells are what it is asking for
     bool pool_parkable(const server_slot & slot, const server_slot * keep, const server_slot * asker) const {
         if (&slot == keep || !slot.is_processing() || !slot.task || !slot.bound() || slot.prompt.n_tokens() <= 0) {
+            return false;
+        }
+        // [pool-drop] its first chunk still pending in the batch holds no cell: parking it frees nothing
+        if (slot.prompt.n_tokens() <= batch_pending_of(slot)) {
             return false;
         }
         if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT &&
@@ -7117,10 +8643,25 @@ private:
         if (slot.task->is_parent() || slot.task->is_child()) {
             return false;
         }
-        if (params_base.pool_admit_policy == 0 && &slot == asker) {
+        if (&slot == asker && !pool_asker_may_go(asker)) {
             return false;
         }
         return true;
+    }
+
+    // [pool-admit] may the asker be moved for room? Never under `wait`: it waits for the runners. Under `quantum`
+    // the largest goes, the asker included, but only while another slot runs: alone, its move frees cells nobody
+    // uses and it resumes into the same wall, moved again on every resume
+    bool pool_asker_may_go(const server_slot * asker) const {
+        if (asker == nullptr || params_base.pool_admit_policy == 0) {
+            return false;
+        }
+        for (const auto & s : slots) {
+            if (&s != asker && s.is_processing()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // [scheduler] make `n_more` cells free for `keep` before a batch is built: grow, then move the cheapest
@@ -7135,7 +8676,12 @@ private:
         if (pool_grow(n_more, /*urgent*/ true, why)) {
             return true;
         }
-        if (pool_offload_waiting()) {
+
+        // [pool-drop] the protected sequence always gets its cells: when nothing can move out of the pool, another
+        // sequence's cells are dropped for a re-prefill. Anyone else waits for a move or a release
+        const bool may_drop = asker != nullptr && asker == pool_protected();
+
+        if (pool_offload_waiting(may_drop)) {
             return true;
         }
         for (int pass = 0; pass < 2; ++pass) {
@@ -7144,13 +8690,49 @@ private:
             }
         }
 
-        // [pool-admit] the rungs that move a computing slot. `quantum` keeps the order it always had: any running
-        // generation, the asker included, largest first, then a parked prefill. `wait` takes no runner for another
-        // job's room at all - it parks a prefill, and only then moves the asker itself, which cannot help but is
-        // the alternative to an empty batch.
-        const bool wait_policy = params_base.pool_admit_policy == 0;
+        // [anti-churn] one victim per pass: the pass that moved a victim out gave the freed cells to the asker
+        // that paid for them and ends; growing and evicting finished work are not preemptions and stay allowed
+        if (anti_churn_pass_closed()) {
+            return false;
+        }
 
-        const auto pick_running = [&](bool self) -> server_slot * {
+        // [move] a yielded generation's record is being written so its cells can go: the asker waits for that landing
+        // instead of a runner being moved for cells that are on their way
+        if (seq_moves_in_flight()) {
+            return false;
+        }
+
+        // [backfill] a backfill runs on borrowed cells: work that was there before it gets them back first
+        if (asker == nullptr || asker->backfill_head < 0) {
+            server_slot * bf = nullptr;
+            for (auto & s : slots) {
+                if (&s == asker || &s == keep || s.backfill_head < 0 || s.backfill_kind == BACKFILL_SPARE || !s.task ||
+                        !s.bound() || !(s.state == SLOT_STATE_GENERATING || pool_parkable(s, keep, asker))) {
+                    continue;
+                }
+                if (bf == nullptr || s.prompt.n_tokens() > bf->prompt.n_tokens()) {
+                    bf = &s;
+                }
+            }
+            if (bf != nullptr) {
+                SLT_WRN(*bf, "[backfill] task %d overran: %s takes its cells back\n", bf->task->id, why);
+                sched_explain_victim("backfill_overrun", SA_VICTIM_BACKFILL, bf, n_more, keep, asker, /*drop_rung*/ false);
+                if (pool_move_victim(*bf, bf->state != SLOT_STATE_GENERATING, n_more, why, /*may_drop*/ true)) {
+                    return true;
+                }
+            }
+        }
+
+        // [pool-admit] the rungs that move a computing slot. `quantum`: any running generation, largest first, then
+        // a parked prefill; the asker among them only beside another runner (pool_asker_may_go). `wait` takes no
+        // runner for another job's room and never the asker - it parks a prefill, and only then moves a
+        // generation the pool already stalled, which is not running either.
+        const bool wait_policy  = params_base.pool_admit_policy == 0;
+        const bool asker_may_go = pool_asker_may_go(asker);
+
+        // `stalled`: only a generation refused cells itself. `others`: any generation but the asker, whatever the
+        // policy says - the protected asker's drop rung. `movable`: only a victim whose move may succeed now
+        const auto pick_running = [&](bool stalled, bool others, bool movable) -> server_slot * {
             if (no_suspend) {
                 return nullptr;
             }
@@ -7162,7 +8744,15 @@ private:
                 if (slot.task->is_parent() || slot.task->is_child()) {
                     continue;
                 }
-                if (self ? (&slot != asker) : (&slot == keep || !pool_may_take_runner(slot, asker))) {
+                if (others) {
+                    if (&slot == asker || &slot == keep || slot.prompt.tokens.has_media()) {
+                        continue;
+                    }
+                } else if (&slot == keep || (&slot == asker && !asker_may_go) ||
+                           (stalled ? !slot.pool_waiting : !pool_may_take_runner(slot, asker))) {
+                    continue;
+                }
+                if (movable && !pool_changed_since(slot.seq->move_mark)) {
                     continue;
                 }
                 if (!pick || slot.prompt.n_tokens() > pick->prompt.n_tokens()) {
@@ -7172,49 +8762,161 @@ private:
             return pick;
         };
 
-        server_slot * victim  = wait_policy ? nullptr : pick_running(/*self*/ false);
-        bool          parking = false;
-        if (!victim && !no_park) {
+        // [ladder] the prefill whose re-entry costs least: the smallest one that frees what is asked, and never one
+        // that has just paid for a restore while another will do. Before, the largest was taken: lu3 21:24 parked a
+        // 162087-token prefill that had restored for 25 s, for 2 cells
+        const auto pick_prefill = [&](bool movable) -> server_slot * {
+            if (no_park) {
+                return nullptr;
+            }
+            const int64_t now_us = ggml_time_us();
+            const auto fresh_restore = [&](const server_slot & slot) {
+                return slot.tr_restored > 0 && now_us - slot.t_seated_us < 60ll * 1000 * 1000;
+            };
+            const auto rank = [&](const server_slot & slot) {
+                // lower is better: enough cells first, then not a fresh restore, then the fewest tokens
+                const bool enough = (size_t) slot.prompt.n_tokens() >= n_more;
+                return std::make_tuple(enough ? 0 : 1, fresh_restore(slot) ? 1 : 0,
+                                       enough ? slot.prompt.n_tokens() : -slot.prompt.n_tokens());
+            };
+            server_slot * pick = nullptr;
             for (auto & slot : slots) {
-                if (!pool_parkable(slot, keep, asker)) {
+                if (!pool_parkable(slot, keep, asker) || (!movable && &slot == asker)) {
                     continue;
                 }
-                if (!victim || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
-                    victim = &slot;
+                if (movable && !pool_changed_since(slot.seq->move_mark)) {
+                    continue;
+                }
+                if (!pick || rank(slot) < rank(*pick)) {
+                    pick = &slot;
                 }
             }
+            return pick;
+        };
+
+        // the moves, in the order the policy has always taken them; a victim that cannot leave keeps its seat. The
+        // protected asker drops a victim other than itself whose move was refused
+        server_slot * victim  = wait_policy ? nullptr : pick_running(/*stalled*/ false, /*others*/ false, /*movable*/ true);
+        bool          parking = false;
+        if (!victim) {
+            victim  = pick_prefill(/*movable*/ true);
             parking = victim != nullptr;
         }
         if (!victim) {
-            victim = pick_running(/*self*/ true);
+            victim = pick_running(/*stalled*/ true, /*others*/ false, /*movable*/ true);
         }
-        if (!victim) {
+        if (victim) {
+            sched_explain_victim("make_room", parking ? SA_VICTIM_PREFILL : victim == asker ? SA_VICTIM_SELF : SA_VICTIM_RUNNER,
+                                 victim, n_more, keep, asker, /*drop_rung*/ false);
+        }
+        if (victim && pool_move_victim(*victim, parking, n_more, why, may_drop && victim != asker)) {
+            return true;
+        }
+        // [move] the victim's record is staged (or the asker itself left): the landing is the room, nothing else moves
+        if (!may_drop || seq_moves_in_flight() || (asker != nullptr && !asker->is_processing())) {
             return false;
         }
 
-        return pool_move_victim(*victim, parking, n_more, why);
+        // [pool-drop] nothing could move: the protected asker takes cells from a prefill, else another generation,
+        // else a recompute in progress. They come back for a re-prefill once the pool has room for them
+        victim  = pick_prefill(/*movable*/ false);
+        parking = victim != nullptr;
+        if (!victim) {
+            victim = pick_running(/*stalled*/ false, /*others*/ true, /*movable*/ false);
+        }
+        if (victim) {
+            sched_explain_victim("make_room_drop", SA_VICTIM_DROP, victim, n_more, keep, asker, /*drop_rung*/ true);
+        }
+        if (victim) {
+            return pool_move_victim(*victim, parking, n_more, why, /*may_drop*/ true);
+        }
+        return pool_drop_recompute(asker, why);
+    }
+
+    // [pool-drop] a seat recomputing a dropped generation gives the cells it has recomputed so far back, and starts
+    // over once the pool has room for all of it. Only for the protected asker, with nothing else left to take
+    bool pool_drop_recompute(const server_slot * asker, const char * why) {
+        server_slot * victim = nullptr;
+        for (auto & slot : slots) {
+            if (&slot == asker || slot.state != SLOT_STATE_PREEMPTED || !slot.bound() || slot.prompt.n_tokens() <= 0) {
+                continue;
+            }
+            if (!victim || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                victim = &slot;
+            }
+        }
+        if (victim == nullptr) {
+            return false;
+        }
+
+        const int n_held = victim->prompt.n_tokens();
+        batch_drop_pending(*victim, 0);
+        batch_anchor_moved(*victim);
+        seq_mem.seq_rm(victim->seq_id, -1, -1);
+        victim->prompt.tokens.clear();
+        n_pool_drop_gen++;
+
+        SLT_WRN(*victim, "[pool] recompute dropped at %d of %zu tokens (%d cells freed): it starts over when the pool "
+                "has room - %s\n", n_held, victim->preempt_tokens.size(), n_held, why);
+        return true;
+    }
+
+    // the batch's compatibility anchor (lora, embeddings) must stay a seated slot with tokens in the batch
+    void batch_anchor_moved(const server_slot & slot) {
+        if (batch.slot_batched != &slot) {
+            return;
+        }
+        batch.slot_batched = nullptr;
+        for (auto & other : slots) {
+            if (&other == &slot || !other.is_processing() || !other.task) {
+                continue;
+            }
+            for (const auto & t : batch.tokens) {
+                if (t.seq_id == other.seq_id) {
+                    batch.slot_batched = &other;
+                    break;
+                }
+            }
+            if (batch.slot_batched) {
+                break;
+            }
+        }
     }
 
     // [park] the one tail that moves a computing slot's cells out with a copy, shared by both ladders so a
-    // restore frees exactly what the same request's prefill would
-    bool pool_move_victim(server_slot & slot, bool parking, size_t n_more, const char * why) {
+    // restore frees exactly what the same request's prefill would. [pool-drop] A victim that cannot leave the pool
+    // keeps its seat, unless `may_drop` lets its cells go for a re-prefill: a seat never ends up given back while
+    // its sequence still holds every cell
+    bool pool_move_victim(server_slot & slot, bool parking, size_t n_more, const char * why, bool may_drop = false) {
+        server_sequence * s = slot.seq;
+        if (s == nullptr) {
+            return false;
+        }
+        if (anti_churn_pass_closed()) {
+            return false;   // [anti-churn] the pass already moved a victim
+        }
+        const bool may_move = seq_may_move(*s);
+        sched_move_probe sched_probe(*this, slot, parking, parking ? "park" : "suspend");
+        if (!may_move && !(may_drop && (parking || !slot.prompt.tokens.has_media()))) {
+            return false;
+        }
+
         // [pool-suspend] the copy this would make is what the host ceiling pays for: it writes an older one down
         // first, or takes this one over the ceiling, and never refuses - so nothing below is skipped
-        if (slot.seq != nullptr) {
-            pool_suspend_admit(*slot.seq, why);
+        if (may_move) {
+            pool_suspend_admit(*s, why);
         }
 
         // its tokens in the batch built so far were never decoded: cut the prompt back to the KV
-        int32_t n_pending = 0;
-        for (int32_t i = 0; i < batch.size(); i++) {
-            n_pending += batch.tokens[i].seq_id == slot.seq_id;
-        }
+        const int32_t n_pending = batch_pending_of(slot);
         if (!slot_drop_pending(slot, n_pending)) {
             return false;
         }
         slot.spec_draft.clear();
         slot.spec_i_batch.clear();
-        batch_drop_pending(slot, 0);
+        if (batch_live) {
+            batch_drop_pending(slot, 0);
+        }
 
         if (parking) {
             SLT_WRN(slot, "KV pool full: parking the largest prefill with a copy (%d of %d prompt tokens in the KV, %d pending, %zu more cells needed) - %s\n",
@@ -7224,30 +8926,66 @@ private:
                     slot.prompt.n_tokens(), n_pending, n_more, why);
         }
 
-        // the batch's compatibility anchor (lora, embeddings) must stay a seated slot with tokens in the batch
-        if (batch.slot_batched == &slot) {
-            batch.slot_batched = nullptr;
-            for (auto & other : slots) {
-                if (&other == &slot || !other.is_processing() || !other.task) {
-                    continue;
-                }
-                for (const auto & t : batch.tokens) {
-                    if (t.seq_id == other.seq_id) {
-                        batch.slot_batched = &other;
-                        break;
-                    }
-                }
-                if (batch.slot_batched) {
-                    break;
-                }
-            }
-        }
+        batch_anchor_moved(slot);
 
-        server_sequence * s = slot.seq;
-        const bool released = slot.seat_release();
+        const int64_t t_seated = slot.t_seated_us;
+        const bool    bf_out   = slot.backfill_head >= 0 && slot.backfill_kind != BACKFILL_SPARE;
+        const int     bf_head  = slot.backfill_head;
+        const int     bf_lane  = slot.backfill_lane;
+        const auto    bf_kind  = slot.backfill_kind;
+        const int     n_kv     = slot.prompt.n_tokens();
+        const int     n_prompt = slot.task->n_tokens();
+        const int     n_gen    = (int) slot.stats.n_gen;
+        const int     id_seq   = slot.seq_id;
+        const bool released = slot.seat_release(/*notify*/ false);
         GGML_ASSERT(released);
-        if (!seq_move_out(*s)) {
-            return false;   // [arena] parked zero-copy and still resident: no room was made
+
+        bool out = may_move && seq_try_move_out(*s);
+        if (!out && seq_move_staged_pending(*s)) {
+            // [move] its record is staged: it leaves the pool when the record lands, so it does not take its seat
+            // back, and the loop waits for that landing instead of failing a seat
+            SLT_INF(slot, "%s: sequence %d leaves the pool when its staged record lands\n",
+                    parking ? "parked" : "suspended", id_seq);
+            if (bf_out) {
+                bf_class_of(bf_lane).overran();
+                n_bf_parked++;
+                SRV_DBG("%s", "__TEST_TAG_BACKFILL_PARKED__\n");
+            }
+            slot.callback_on_release(slot.id);
+            return false;
+        }
+        if (!out && may_drop) {
+            out = seq_drop(*s, why);
+        }
+        if (!out) {
+            // [pool-drop] nothing took it out of the pool: it runs on, and the asker waits for a release
+            slot.seat_acquire(*s, /*undo*/ true);
+            slot.t_seated_us   = t_seated;
+            slot.backfill_head = bf_head;
+            slot.backfill_lane = bf_lane;
+            slot.backfill_kind = bf_kind;
+            n_pool_kept++;
+            SLT_WRN(slot, "cannot leave the pool now: it keeps its seat (%s) and %s waits\n",
+                    parking ? "a prefill" : "a generation", why);
+            return false;
+        }
+        if (parking) {
+            SLT_INF(slot, "parked at %d of %d prompt tokens (sequence %d left the pool)\n", n_kv, n_prompt, id_seq);
+        } else {
+            SLT_INF(slot, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
+        }
+        // [backfill] a backfill that had to leave overran: its class's windows shrink
+        if (bf_out) {
+            bf_class_of(bf_lane).overran();
+            n_bf_parked++;
+            SRV_INF("[backfill] an overrun backfill left the pool (overrun share of its class %.2f)\n",
+                    bf_class_of(bf_lane).share());
+            SRV_DBG("%s", "__TEST_TAG_BACKFILL_PARKED__\n");
+        }
+        slot.callback_on_release(slot.id);
+        if (anti_churn_enabled()) {
+            s->move_mark = pool_mark_now(SIZE_MAX);
+            anti_churn_note_victim(parking ? "a park" : "a suspend");
         }
 
         SRV_DBG("%s", parking ? "__TEST_TAG_POOL_PARK_PREFILL__\n" : "__TEST_TAG_POOL_SUSPEND__\n");
@@ -7263,17 +9001,70 @@ private:
         }
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (!pool_parkable(slot, keep, asker)) {
+            // [pool-drop] a prefill whose move was refused is not parked again before something changed. [backfill] A
+            // backfill is not parked here: its cells come back through pool_take_backfills, or are its own for good
+            if (!pool_parkable(slot, keep, asker) || !pool_changed_since(slot.seq->move_mark) || slot.backfill_head >= 0) {
                 continue;
             }
             if (victim == nullptr || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
                 victim = &slot;
             }
         }
+        sched_explain_victim("park_for_restore", SA_VICTIM_PREFILL, victim, n_more, keep, asker, /*drop_rung*/ false);
         if (victim == nullptr) {
             return false;
         }
         return pool_move_victim(*victim, /*parking*/ true, n_more, why);
+    }
+
+    // [media-store] set while a seated prompt waits for room in the media store: a reference that drops wakes the loop
+    std::atomic<bool> media_waiting{false};
+
+    // [media-store] the data of the chunk at idx of the slot's prompt: 1 ready, 0 not now (the slot waits for
+    // references to drop), -1 failed (the slot was released with an error)
+    int media_ensure(server_slot & slot, size_t idx) {
+        const server_tokens & tokens = slot.task->tokens;
+        if (tokens.find_chunk(idx).has_data()) {
+            return 1;
+        }
+        server_media_status st = SERVER_MEDIA_OK;
+        std::string err;
+        const auto run = [&]() {
+            try {
+                st = tokens.ensure_data(mctx, idx);
+            } catch (const std::exception & e) {
+                err = e.what();
+            }
+        };
+        // a decode on the worker thread, so the queue still answers metrics, as an encode does
+        if (queue_tasks.in_yield()) {
+            run();
+        } else {
+            queue_tasks.yield_to_queue(run);
+        }
+        if (!err.empty()) {
+            SLT_ERR(slot, "[media-store] %s\n", err.c_str());
+            send_error(slot, "failed to process mtmd chunk: " + err, ERROR_TYPE_SERVER);
+            slot.release();
+            return -1;
+        }
+        if (st == SERVER_MEDIA_NOT_NOW) {
+            media_waiting = true;
+            // the prompts that wait for a seat give their data back: a seated prompt goes first, and they decode
+            // theirs again once seated
+            size_t n = 0;
+            queue_tasks.visit_deferred([&](const server_task & t) {
+                n += t.tokens.drop_data_below(SIZE_MAX);
+            });
+            for (auto & sq : seqs) {
+                if (sq.slot == nullptr && sq.task) {
+                    n += sq.task->tokens.drop_data_below(SIZE_MAX);
+                }
+            }
+            SLT_DBG(slot, "[media-store] no room for the data of chunk %zu now, %zu waiting prompt(s) let go of theirs\n", idx, n);
+            return 0;
+        }
+        return 1;
     }
 
     // [scheduler] may `slot` put `n_need` more tokens in the batch this tick? Every token in the batch needs a
@@ -7287,15 +9078,36 @@ private:
         if (yield_nested) {
             return (size_t) batch.size() + (size_t) n_need <= pool_cells_free();
         }
-        for (;;) {
-            const size_t need = (size_t) batch.size() + (size_t) n_need;
-            const size_t free = pool_cells_free();
-            if (need <= free) {
+        // [anti-churn] a decoding seat's next step is never held by the anti-churn rules: it takes its sampled
+        // token and draft from cells already free, moves nobody, and pays no damper
+        const bool decode_step = slot.state == SLOT_STATE_GENERATING;
+        // [anti-churn] the pass that moved a victim out admits no more new work: the cells it freed are the payer's
+        if (anti_churn_pass_closed()) {
+            if (decode_step && (size_t) batch.size() + (size_t) n_need <= pool_cells_free()) {
                 slot.pool_waiting = false;
                 return true;
             }
-            // the victim is chosen by cost alone (POOL-SCHEDULER.md: the largest C_j), the asking slot included:
-            // a deep generation asking for its next cell beside a shallow one is the one to move out
+            return false;
+        }
+        for (;;) {
+            const size_t need   = (size_t) batch.size() + (size_t) n_need;
+            const size_t free   = pool_cells_free();
+            const size_t damper = decode_step ? 0 : anti_churn_damper_cells(&slot);
+            if (need <= free) {
+                if (need + damper <= free) {
+                    slot.pool_waiting = false;
+                    return true;
+                }
+                // [anti-churn] the cells are there but the damper's headroom is not: wait a pass, move nothing
+                if (!slot.pool_waiting) {
+                    SLT_INF(slot, "[anti-churn] %s waits for the damper (%.2f): %d cells needed, %zu free, "
+                            "%zu charged to the other seats\n", why, anti_churn_damper(), n_need, free, damper);
+                }
+                slot.pool_waiting = true;
+                return false;
+            }
+            // the victim is chosen by cost (POOL-SCHEDULER.md: the largest C_j), the asking slot included only
+            // under `quantum` beside another runner (pool_asker_may_go): moved alone, it resumes into the same wall
             if (!pool_make_room(need - free, nullptr, why, &slot)) {
                 // once per wait, not per tick: a slot refused every tick beside a running decode is normal,
                 // and the line per tick was measured at 49 GB of log in one test (2026-09-18)
@@ -7318,6 +9130,138 @@ private:
     // suspended with a copy (rung 3). The seat's own cells count as room: a re-seated conversation's state
     // replaces what the slot holds. `need_more` says how many cells are still missing, 0 when it fits.
     // false: it does not fit and the ladder cannot make it fit; nothing was evicted or copied for it then
+    // [backfill] the rates a reservation is predicted from, one decode at a time
+    void bf_note_decode(uint64_t n_prompt, uint64_t n_gen, int64_t dt_us) {
+        if (dt_us <= 0) {
+            return;
+        }
+        const double dt_s = dt_us / 1e6;
+        int n_seq = 0;
+        for (const auto & s : slots) {
+            n_seq += s.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
+        if (n_gen > 0 && n_seq > 0) {
+            bf_gen_tps.add((double) n_gen / n_seq / dt_s);
+        }
+        if (n_prompt > 0) {
+            bf_prompt_tps.add((double) n_prompt / dt_s);
+        }
+    }
+
+    // [backfill] a backfill the restore launching now may take its cells from: launched after it, not for spare
+    // cells, and in a state the move handles
+    bool bf_borrower(const server_slot & s) const {
+        return restore_asker_id >= 0 && s.backfill_head >= 0 && s.backfill_kind != BACKFILL_SPARE && s.task &&
+               restore_asker_arrival < s.task->arrival_key() && s.bound() &&
+               (s.state == SLOT_STATE_GENERATING || s.state == SLOT_STATE_PROCESSING_PROMPT ||
+                s.state == SLOT_STATE_DONE_PROMPT || s.state == SLOT_STATE_STARTED);
+    }
+
+    // [backfill] the head's reservation came due and later arrivals hold the cells: the largest one is moved out
+    // (to disk, or dropped for a re-prefill), and its class is charged an overrun. Only when what they hold covers
+    // the shortfall, since moving them for a head that still cannot launch only hurts them
+    bool pool_take_backfills(size_t n_more, const char * why) {
+        size_t borrowed = 0;
+        server_slot * victim = nullptr;
+        for (auto & s : slots) {
+            if (!bf_borrower(s)) {
+                continue;
+            }
+            borrowed += s.prompt.n_tokens();
+            if (victim == nullptr || s.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                victim = &s;
+            }
+        }
+        if (victim == nullptr || borrowed < n_more) {
+            return false;
+        }
+
+        const bool parking = victim->state != SLOT_STATE_GENERATING;
+        SLT_WRN(*victim, "[backfill] task %d overran the reservation of task %d: it leaves the pool\n",
+                victim->task->id, restore_asker_id);
+        sched_explain_victim("take_backfills", SA_VICTIM_BACKFILL, victim, n_more, nullptr, nullptr, /*drop_rung*/ false);
+        return pool_move_victim(*victim, parking, n_more, why, /*may_drop*/ true);
+    }
+
+    // [backfill] may `task`, arriving behind the head waiting for cells, launch now? EASY: it fits in cells the head
+    // never needs, it is predicted done before the head's reservation, or moving it out then is cheap
+    // [sched] what backfill_check() decided from, for its EXPLAIN record
+    struct backfill_view {
+        backfill_forecast  f;
+        backfill_candidate c;
+        double             overrun = 0.0;
+        bool               aged    = false;
+    };
+
+    backfill_verdict backfill_check(const server_task & task, const server_queue::cell_head_info & head,
+                                    backfill_view * view = nullptr) {
+        size_t borrowed = 0;
+        std::vector<backfill_holder> holders;
+        for (const auto & s : slots) {
+            if (!s.is_processing() || !s.task || !s.bound()) {
+                continue;
+            }
+            if (s.backfill_head >= 0 && s.backfill_kind != BACKFILL_SPARE) {
+                borrowed += s.prompt.n_tokens();   // moved out at the reservation if they are still there
+                continue;
+            }
+            const double gen = bf_gen_tps.set ? bf_gen_tps.value : 0.0;
+            const double pp  = bf_prompt_tps.set ? bf_prompt_tps.value : 0.0;
+            double finish = BACKFILL_NEVER;
+            const int32_t left = s.n_remaining();
+            if (left >= 0 && gen > 0.0) {
+                finish = left / gen;
+                if (s.state != SLOT_STATE_GENERATING && s.state != SLOT_STATE_PREEMPTED) {
+                    const int32_t prompt_left = std::max(0, s.task->n_tokens() - s.prompt.n_tokens());
+                    finish = pp > 0.0 ? finish + prompt_left / pp : BACKFILL_NEVER;
+                }
+            }
+            holders.push_back({ finish, (size_t) s.prompt.n_tokens() });
+        }
+        // finished conversations are the restore's first rung: their cells are the head's already
+        size_t evictable = 0;
+        for (const auto * e : seq_evictable(SEQ_NEED_CELLS)) {
+            evictable += seq_prompt(*e).tokens.size();
+        }
+        const backfill_forecast f = backfill_forecast_of(pool_cells_free() + borrowed + evictable, head.need, holders);
+
+        int32_t budget = task.params.n_predict > 0 ? task.params.n_predict : params_base.n_predict;
+        if (budget <= 0) {
+            budget = (int32_t) n_ctx_slot();
+        }
+        backfill_candidate c;
+        c.cells    = (size_t) task.n_tokens() + (size_t) budget + 1;
+        c.finish_s = bf_gen_tps.set && bf_prompt_tps.set
+            ? task.n_tokens() / bf_prompt_tps.value + budget / bf_gen_tps.value : BACKFILL_NEVER;
+        c.move_s   = bf_move_bps.set && bf_move_bpc.set ? c.cells * bf_move_bpc.value / bf_move_bps.value : BACKFILL_NEVER;
+        // test only: an optimistic predictor, so a backfill overruns and the head has to move it out
+        static const double optimism = [] {
+            const char * v = std::getenv("LLAMA_SERVER_TEST_BACKFILL_OPTIMISM");
+            return v != nullptr ? std::max(1.0, std::atof(v)) : 1.0;
+        }();
+        c.finish_s /= optimism;
+
+        static const int64_t aging_ms = [] {
+            const char * v = std::getenv("LLAMA_SERVER_BACKFILL_AGING_MS");
+            return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 120000;
+        }();
+        static const double move_budget_s = [] {
+            const char * v = std::getenv("LLAMA_SERVER_BACKFILL_MOVE_MS");
+            return (v != nullptr ? std::max(0.0, std::atof(v)) : 1000.0) / 1000.0;
+        }();
+        const bool aged = head.started_ms > 0 && ggml_time_ms() - head.started_ms >= aging_ms;
+
+        const backfill_verdict v = backfill_decide(c, f, bf_class_of(task.lane).share(), move_budget_s, aged);
+        if (view != nullptr) {
+            *view = { f, c, bf_class_of(task.lane).share(), aged };
+        }
+        SRV_DBG("[backfill] task %d behind task %d: %s (cells %zu, finish %.2f s, move %.2f s; reservation %.2f s, "
+                "spare %zu)\n", task.id, head.id, backfill_verdict_str(v), c.cells, c.finish_s, c.move_s,
+                f.reserve_s, f.spare);
+        SRV_DBG("%s", v == BACKFILL_NO ? "__TEST_TAG_BACKFILL_NO__\n" : "__TEST_TAG_BACKFILL_YES__\n");
+        return v;
+    }
+
     bool pool_room_for(server_slot & slot, const std::function<size_t()> & need_more, size_t n_tokens, const char * why) {
         size_t n_more = need_more();
         if (n_more == 0) {
@@ -7359,6 +9303,14 @@ private:
             }
         }
 
+        // [backfill] the cells later arrivals borrowed ahead of this restore come back first, when they are enough
+        while (n_more > 0 && pool_take_backfills(n_more, why)) {
+            n_more = need_more();
+            if (n_more == 0) {
+                return true;
+            }
+        }
+
         // rung 1b: a generation that yielded its seat and waits resident gives its cells up with a copy, as it
         // does for the batch ladder (pool_make_room). Under --parallel-max 1 nothing is seated when a turn
         // comes back, so without this rung the ladder fell straight to "it will be prefilled" (2026-10-07)
@@ -7397,7 +9349,108 @@ private:
     static constexpr int64_t pool_restore_wait_max_ms = 15000;
 
     // [restore-wait] free cells when the loop last looked, so a growth retries the launches waiting for cells
-    size_t restore_wait_free_seen = 0;
+    size_t   restore_wait_free_seen   = 0;
+    size_t   restore_wait_arena_seen  = SIZE_MAX;   // [arena] state arena bytes in use when the loop last looked
+    uint64_t restore_wait_landed_seen = UINT64_MAX; // [arena] writes landed when the loop last looked
+    uint64_t restore_wait_peer_seen   = 0;   // [hol] cache_vfs_peer_epoch() when the loop last looked
+
+    // [wait-event] the idle rescan: with nothing in flight and work deferred, the waiters are asked again on a bounded
+    // timer, so a wake that was never posted costs at most this long instead of the server
+    static constexpr int64_t wait_rescan_ms = 1000;
+    uint64_t wait_rescan_gen     = 0;
+    int64_t  wait_rescan_last_ms = 0;
+    uint64_t n_wait_rescans      = 0;
+
+    bool wait_rescan_due() {
+        if (queue_tasks.n_deferred() == 0) {
+            return false;
+        }
+        const int64_t now = ggml_time_ms();
+        if (now - wait_rescan_last_ms < wait_rescan_ms || now - g_progress_ms.load(std::memory_order_relaxed) < wait_rescan_ms) {
+            return false;
+        }
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                return false;
+            }
+        }
+        // a suspended generation, an install or a move still owes progress and has a wake of its own
+        for (const auto & sq : seqs) {
+            if (sq.mid_flight() && !sq.seated()) {
+                return false;
+            }
+        }
+        if ((prompt_cache && prompt_cache->install_working()) || seq_moves_in_flight()) {
+            return false;
+        }
+        return true;
+    }
+
+    // [wait-event] the deferred tasks whose read or install has ended, popped by name
+    size_t pop_fetch_ready() {
+        if (!prompt_cache) {
+            return 0;
+        }
+        return queue_tasks.pop_deferred_if([this](const server_task & t) {
+            return t.fetch_key != 0 && prompt_cache->fetch_ready(t.fetch_key);
+        });
+    }
+
+    // [wait-event] state arena bytes in use now, the room an arena wait asks about
+    static size_t wait_arena_used() {
+        size_t size = 0, used = 0, n_fallback = 0;
+        common_state_buf_arena_stats(size, used, n_fallback);
+        return used;
+    }
+
+    // [wait-event] did the thing this deferred launch waits for change since it was deferred? A task is looked
+    // at again only on the event it waits for (a seat released, cells freed, a write landed, its read landed, a
+    // peer change, a release drain over) or when its own bound passed
+    bool wait_changed(const server_task & task) {
+        if (task.restore_wait_deadline_ms != 0 && ggml_time_ms() >= task.restore_wait_deadline_ms) {
+            return true;
+        }
+        // [restore-priced-exit] the stall bound is a deadline on the loop's pass count
+        if (task.restore_wait_stall_fired ||
+                (task.restore_wait_stall_due != 0 && loop_pass >= task.restore_wait_stall_due)) {
+            return true;
+        }
+        if (task.fetch_key != 0) {
+            // the read (or the sliced install) this launch waits for: only its landing asks again
+            return prompt_cache == nullptr || prompt_cache->fetch_ready(task.fetch_key);
+        }
+        // the read or install it waited for is gone (given up, dropped): no event will ever name it again
+        if (task.wait_events & WAIT_EV_FETCH) {
+            return true;
+        }
+        // an idle rescan asks every waiter again, whatever it waits on
+        if (task.wait_seen_rescan != wait_rescan_gen) {
+            return true;
+        }
+        if (task.wait_events == 0) {
+            return false;
+        }
+        if ((task.wait_events & WAIT_EV_RELEASE) && n_slot_release != task.wait_seen_release) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_CELLS) &&
+                (params_base.kv_unified ? pool_cells_free() : (size_t) 0) > task.wait_seen_free) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_WRITE) && prompt_cache && prompt_cache->n_writes_landed != task.wait_seen_landed) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_ARENA) && wait_arena_used() < task.wait_seen_arena) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_PEER) && cache_vfs_peer_epoch() != task.wait_seen_peer) {
+            return true;
+        }
+        if ((task.wait_events & WAIT_EV_RELEASE_DONE) && n_release_wake != task.wait_seen_release_done) {
+            return true;
+        }
+        return false;
+    }
 
     // [restore-wait] what an admitted restore keeps free past its record and tail: a decode margin, at most an
     // eighth of the pool, so a small pool is not asked for more than it has
@@ -7405,12 +9458,47 @@ private:
         return std::min<size_t>(2048, std::max<size_t>(16, pool_size() / 8)) + 1 + slots.size();
     }
 
+    // [restore-priced-exit] LLAMA_SERVER_RESTORE_PRICED_EXIT=1: a waiting restore is given the price of the
+    // prefill it replaces rather than the flat --pool-restore-wait-ms cap. Waiting longer than that prefill costs
+    // more than giving the wait up and computing the tokens, and it is what turns a stuck restore's TTFT tail
+    // from the cap into about one prefill
+    static bool restore_priced_exit() {
+        static const bool on = []() {
+            const char * v = std::getenv("LLAMA_SERVER_RESTORE_PRICED_EXIT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+
+        return on;
+    }
+
+    // [ladder] prompt tokens measured before the prefill rate prices a restore wait: below that the rate is a fresh
+    // box's shallow prefill and the bound it gives is far below a real prefill
+    static uint64_t restore_rate_min_tokens() {
+        static const uint64_t n = []() -> uint64_t {
+            const char * v = std::getenv("LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS");
+            return v != nullptr ? (uint64_t) std::max(0LL, std::atoll(v)) : 32768;
+        }();
+        return n;
+    }
+
+    // [restore-priced-exit] passes of the loop a priced cell wait may go without its shortfall closing
+    static uint64_t restore_stall_passes() {
+        static const uint64_t n = []() -> uint64_t {
+            const char * v = std::getenv("LLAMA_SERVER_TEST_RESTORE_STALL_PASSES");   // test only
+            return v != nullptr && std::atoll(v) > 0 ? (uint64_t) std::atoll(v) : 4000;
+        }();
+
+        return n;
+    }
+
     // [pool-restore] a cached conversation coming back into `slot` for a prompt `tokens_new`: room for the entry
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
     // attempted as before
     bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
-                               int64_t * wait_started_ms) {
+                               int64_t * wait_started_ms, size_t * stall_passes = nullptr,
+                               size_t * stall_need = nullptr, uint64_t * stall_pass0 = nullptr,
+                               bool * priced_out = nullptr) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -7463,9 +9551,17 @@ private:
             // [restore-wait] admitted only with room for the whole request: the record, the new tail and a decode margin,
             // so a seat that took the restore does not sit on it waiting for the next cells
             const size_t tail = tokens_new.size() > cur->prompt.tokens.size() ? tokens_new.size() - cur->prompt.tokens.size() : 0;
-            const size_t need = cur->prompt.tokens.size() + tail + restore_margin();
+            // [anti-churn] while the damper is raised a restore also leaves the running seats their batch of growth
+            const size_t need = cur->prompt.tokens.size() + tail + restore_margin() + anti_churn_damper_cells(&slot);
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
+            restore_need_seen = need;
             return need > have ? need - have : 0;
+        };
+
+        // [restore-priced-exit] the prefill a priced exit switches to can run now: its cells are free, or held by
+        // this seat or by idle residents, without parking or moving any generation
+        const auto prefill_runs_now = [&]() -> bool {
+            return tokens_new.size() <= pool_cells_for_prefill(slot);
         };
 
         // [restore-wait] a static pool smaller than what the admission asks for never admits it: waiting is a hang
@@ -7519,6 +9615,30 @@ private:
                 }
             } else if (cap_ms > 0 && wait_deadline_ms != nullptr) {
                 const int64_t now_ms = ggml_time_ms();
+                // [restore-priced-exit] the wait is priced, not merely capped: the wait exists for the prefill it
+                // replaces, so waiting longer than that prefill costs more than giving the wait up and computing
+                // the tokens. One flat cap (30 min) let a stuck restore sit on its seat for a prefill it could
+                // have run twenty times over
+                const bool    priced       = restore_priced_exit();
+                const size_t  short_now    = priced ? need_more() : 0;
+                const int64_t stall_limit  = (int64_t) restore_stall_passes();
+                bool          stalled      = false;
+                if (priced && stall_passes != nullptr && stall_pass0 != nullptr) {
+                    // a wait that closes nothing ages on the loop's own clock, so a wait that is not relaunched
+                    // on every pass is still measured in passes of the loop without the shortfall closing
+                    const uint64_t pass_now = loop_pass;
+                    if (*stall_pass0 == 0 || short_now < *stall_need) {
+                        *stall_pass0 = pass_now;
+                        *stall_passes = 0;
+                    } else {
+                        *stall_passes = (size_t) (pass_now - *stall_pass0);
+                    }
+                    *stall_need = short_now;
+                    // [ladder] a wait the pool cannot close is not a reason to prefill when the prefill has no room
+                    // either: every rung needs the same cells (lu2 22:00:50, all cells claimed by installs in flight,
+                    // the stall exit fired after 4.3 s of fast idle passes)
+                    stalled     = (int64_t) *stall_passes >= stall_limit && prefill_runs_now();
+                }
                 if (*wait_deadline_ms == 0) {
                     // [pool-restore-wait] the budget belongs to the CONVERSATION, not the task: a resend is a
                     // new task, and a per-task budget would arm a fresh wait every time, so the prefill the
@@ -7529,12 +9649,27 @@ private:
                                 n_tokens, read_now() / (1024.0 * 1024.0), read_src());
                         SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_NO_WAIT__\n");
                     } else {
-                        const double tps = metrics.prompt.time > 0
+                        // [ladder] a rate measured on a few hundred tokens of a fresh box is shallow-context speed, many
+                        // times the rate at depth: the bound it gave was seconds for a 185k-token prefill (lu2 22:00)
+                        const double tps = metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
                             ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                             : 0.0;
                         const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
-                        (void) est_ms;
-                        const int64_t bound_ms = cap_ms;
+                        int64_t       bound_ms = cap_ms;
+                        if (priced && tps > 0.0) {
+                            bound_ms = std::max<int64_t>(1, std::min<int64_t>(est_ms, cap_ms));
+                        }
+                        if (stalled && bound_ms > 1) {
+                            SRV_WRN("[pool] restore wait stalled: %zu cells short for %zu passes with the pool at %u "
+                                    "cells (%zu held, %zu free); prefilling %zu tokens now\n",
+                                    short_now, *stall_passes, pool_size(), pool_cells_held(), pool_cells_free(),
+                                    n_tokens);
+                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_STALLED__\n");
+                            bound_ms = 1;
+                            if (stall_passes != nullptr) {
+                                *stall_passes = 0;
+                            }
+                        }
                         if (bound_ms > 0) {
                             if (live != nullptr) {
                                 live->restore_wait_spent = true;
@@ -7543,7 +9678,24 @@ private:
                             if (wait_started_ms != nullptr) {
                                 *wait_started_ms = now_ms;
                             }
-                            if (tps > 0.0) {
+                            // a wait armed already stalled is not held past its bound: the backstop is unchanged
+                            if (priced_out != nullptr) {
+                                *priced_out = stalled;
+                            }
+                            // a fresh wait counts its stall from now
+                            if (stall_pass0 != nullptr) {
+                                *stall_pass0 = std::max<uint64_t>(loop_pass, 1);
+                                *stall_need = 0;
+                                if (stall_passes != nullptr) {
+                                    *stall_passes = 0;
+                                }
+                            }
+                            if (priced && tps > 0.0 && bound_ms < cap_ms) {
+                                SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms - the priced bound, the prefill it replaces at %.1f t/s (~%.1f s) - instead of %lld ms\n",
+                                        n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
+                                        (long long) bound_ms, tps, n_tokens / tps, (long long) cap_ms);
+                                SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_PRICED__\n");
+                            } else if (tps > 0.0) {
                                 SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms instead of prefilling at %.1f t/s (~%.1f s)\n",
                                         n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
                                         (long long) bound_ms, tps, n_tokens / tps);
@@ -7556,9 +9708,36 @@ private:
                             return false;
                         }
                     }
-                } else if (now_ms < *wait_deadline_ms) {
+                } else if (stalled) {
+                    // the wait is not closing: the bound it was given is not the thing to wait for any more
+                    n_restore_timeouts++;
+                    SRV_WRN("[pool] restore wait timed out after %lld ms: prefilling %zu tokens now\n",
+                            (long long) (wait_started_ms != nullptr && *wait_started_ms != 0
+                                         ? now_ms - *wait_started_ms : 0), n_tokens);
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__\n");
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_STALL_EXIT__\n");
+                    *wait_deadline_ms = 0;
+                    if (wait_started_ms != nullptr) {
+                        *wait_started_ms = 0;
+                    }
+                } else if (now_ms < *wait_deadline_ms && !(priced && priced_out != nullptr && *priced_out &&
+                                                          prefill_runs_now())) {
                     SRV_DBG("[pool] restore still waiting for pool cells, %lld ms left\n",
                             (long long) (*wait_deadline_ms - now_ms));
+                    return false;
+                } else if (priced && priced_out != nullptr && !*priced_out && wait_started_ms != nullptr &&
+                           *wait_started_ms != 0 && *wait_deadline_ms < *wait_started_ms + cap_ms &&
+                           !prefill_runs_now()) {
+                    // [restore-priced-exit] the price passed, but the prefill it would switch to needs the same
+                    // cells and cannot have them without parking or moving a generation: it would only be parked
+                    // and restored again. The wait goes on to the cap; freed cells ask again
+                    *priced_out       = true;
+                    *wait_deadline_ms = *wait_started_ms + cap_ms;
+                    SRV_WRN("[pool] restore wait passed its price after %lld ms, but a prefill of %zu tokens has no "
+                            "room either (%zu cells for it): the wait goes on, up to %lld ms more\n",
+                            (long long) (now_ms - *wait_started_ms), tokens_new.size(), pool_cells_for_prefill(slot),
+                            (long long) (*wait_deadline_ms - now_ms));
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_PRICED_HELD__\n");
                     return false;
                 } else {
                     // the bound passed: the wait is over and the prefill starts now
@@ -7622,6 +9801,46 @@ private:
         };
 
         return pool_room_for(slot, need_more, n_tokens, why);
+    }
+
+    // [draft-price] the draft context follows the pool only in lockstep, so a slot file that grew it alone leaves
+    // it short of a record's draft half. Grow it for that half before any byte is read
+    void draft_room_for_restore(server_slot & slot, const server_tokens & tokens_new) {
+        if (ctx_dft == nullptr || !params_base.kv_unified || !prompt_cache) {
+            return;
+        }
+
+        const server_prompt_cache_state * cand = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+        if (cand == nullptr || cand->degrade_level >= 1) {
+            return;
+        }
+
+        llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+
+        const int64_t free_dft = llama_memory_n_cells_free(mem_dft);
+        if (free_dft < 0) {
+            return;
+        }
+
+        // the install empties this seat's draft sequence before it writes
+        const int64_t own_dft = slot.bound() ? std::max<int64_t>(0, llama_memory_seq_n_cells(mem_dft, slot.seq_id)) : 0;
+        const size_t  have    = (size_t) free_dft + (size_t) own_dft;
+        const size_t  need    = cand->prompt.tokens.size() + 1 + slots.size();
+        if (need <= have) {
+            return;
+        }
+
+        const int32_t  n_dft = llama_n_ctx(ctx_dft);
+        // at least the pool's size, so the draft is back in lockstep and later grows carry it along
+        const uint32_t n_new = pool_pad(std::max<size_t>((size_t) n_dft + (need - have), pool_size()));
+
+        if (llama_set_n_ctx(ctx_dft, n_new)) {
+            SRV_INF("[pool] draft context %d -> %u cells for a cached conversation coming back (%zu tokens, %zu draft cells free)\n",
+                    n_dft, n_new, cand->prompt.tokens.size(), have);
+        } else {
+            SLT_WRN(slot, "the draft context is %d cells with %zu free and the record needs %zu: its draft half will not fit\n",
+                    n_dft, have, need);
+        }
     }
 
     server_slot * get_slot_by_cmpl_id(const std::string & cmpl_id) {
@@ -7742,6 +9961,10 @@ private:
                 continue;
             }
 
+            // [anti-churn] #12: the launch this save displaces is about to insert an entry; the queued head's
+            // entry is touched last so it stays the freshest for that eviction
+            anti_churn_touch_waiting();
+
             // evicting it now would walk what is left in one call on the server thread, at the launch of the
             // next request; its cells are worth less than that until the pool needs them
             if (!for_cells && seq_walk_pending(*s)) {
@@ -7783,6 +10006,7 @@ private:
         bool  update_cache = false;   // the seat is about to lose context worth keeping
         float f_keep_sel   = -1.0f;   // carried out only so the decision can be logged
         float f_sim_sel    = -1.0f;
+        bool  reseated     = false;   // [rewrite-loop] a resident sequence was put back on this seat, zero copy
     };
 
     // [admission] what serving this deferred task costs, from where its conversation's state lives. The queue
@@ -7906,6 +10130,13 @@ private:
 
                 // fraction of the Longest Common Prefix length with respect to the input prompt length
                 const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+
+                // [stall] its save was refused a moment ago and this conversation would discard part of it: taking it
+                // means waiting on that write, while a free id costs only the shared prefix (lu3 21:34: 47 s of
+                // newcomers re-seating one 163240-token resident, 0 seats busy, 365k cells free)
+                if (s.t_save_refused_ms > 0 && ggml_time_ms() - s.t_save_refused_ms < 30000 && lcp_len < tokens.size()) {
+                    continue;
+                }
                 const float f_sim_cur = float(lcp_len) / task.tokens.size();
 
                 SRV_TRC(" - sequence %d: checking sim = %.3f (%zu/%zu) > %.3f\n", s.seq_id, f_sim_cur, lcp_len, task.tokens.size(), params_base.slot_prompt_similarity);
@@ -8062,9 +10293,17 @@ private:
                 }
                 ret->seat_acquire(*match);
                 SLT_INF(*ret, "re-seated resident sequence %d (%d tokens, zero copy)\n", ret->seq_id, ret->prompt.n_tokens());
+                if (io != nullptr) {
+                    io->reseated = true;
+                }
             }
         } else if (!bound_here && seq_new_for(*ret, "new conversation") == nullptr) {
-            SLT_ERR(*ret, "%s", "no sequence id could be acquired for the task\n");
+            // [pool-drop] a normal wait while the pool is full: counted in [mem], logged once per release
+            if (n_pool_no_id++ == 0 || n_slot_release != no_id_release_seen) {
+                no_id_release_seen = n_slot_release;
+                SLT_WRN(*ret, "no sequence id could be acquired for the task: it waits for a release (%llu so far)\n",
+                        (unsigned long long) n_pool_no_id);
+            }
             return nullptr;
         }
 
@@ -8239,6 +10478,25 @@ private:
             bool * seat_held = nullptr, bool resuming = false) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
+        // [io-wait] the flag states what THIS attempt waits on, so it is decided again every time the launch is asked
+        task.io_wait = false;
+        // [wait-event] the attempt decides afresh what it waits for; a refusal below arms the wait
+        task.wait_events = 0;
+        task.restore_wait_stall_due   = 0;
+        task.restore_wait_stall_fired = false;
+
+        // [io-wait] the record this launch would restore is on a tier below RAM: its bytes have to be read before the
+        // cells it asks for can be of any use, whatever the pool does meanwhile
+        const auto record_not_in_ram = [&]() {
+            if (!prompt_cache) {
+                return false;
+            }
+            const int64_t t0 = ggml_time_us();
+            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
+            pass_io_lookups++;
+            pass_io_lookup_us += ggml_time_us() - t0;
+            return cur != nullptr && cur->spilled() && !cur->resident;
+        };
         if (!resuming) {
             slot.tr_restored = 0;
             slot.tr_peer     = false;
@@ -8256,7 +10514,18 @@ private:
         // consulting is unconditionally safe: load() seeds its comparison with
         // the slot's OWN f_keep/f_sim and only replaces the prompt if some
         // entry strictly beats it on both.
-        const bool do_save = cache_usable && io.update_cache;
+        bool do_save = cache_usable && io.update_cache;
+
+        // [rewrite-loop] a resident sequence put back on its seat is what it was when it left it, and a record of it
+        // at this depth, its checkpoints carried, is on disk: the save would write the same bytes again. A restore
+        // waiting for cells re-seated and saved its neighbour on every pass, 489 writes of one record on lu3
+        if (do_save && io.reseated && slot.prompt.n_tokens() > 0 && prompt_cache->record_holds(slot.prompt, /*count_writing*/ true)) {
+            prompt_cache->wear_rewrites_skipped++;
+            SLT_DBG(slot, "%d tokens of the re-seated sequence are on disk as they are: the save writes nothing\n",
+                    slot.prompt.n_tokens());
+            SRV_DBG("%s", "__TEST_TAG_REWRITE_SKIPPED__\n");
+            do_save = false;
+        }
         // a request that asked for no caching prefills from the top: a restore would be read and then dropped
         const bool do_load = cache_usable && task.params.cache_prompt;
 
@@ -8266,6 +10535,7 @@ private:
         // answers for a read on the mover thread. prompt_load's post-processing then runs on the result exactly as
         // it would on a restore that completed in one go, so the seat ends in one state either way
         if (resuming) {
+            server_req_task_restoring(task);
             bool not_ready = false;
 
             if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), /*cells_avail*/ 0,
@@ -8312,16 +10582,31 @@ private:
         }
 
         if (do_save || do_load) {
+            server_req_task_restoring(task);
             SRV_TRC("%s", "updating prompt cache\n");
 
             const int64_t t_start = ggml_time_us();
 
             if (do_save) {
+                // [anti-churn] #12: this save is about to insert an entry and evict one; the queued head's entry
+                // is touched last so it stays the freshest for that eviction
+                anti_churn_touch_waiting();
+                // [keep] the entry the restore below is about to read is not a victim of this save's room making
+                // (#34873). Address only - the entry may be gone by the end of the save
+                const auto lora_save = get_task_lora(task);
+                const server_prompt_cache_state * keep = do_load ? prompt_cache->best_for(task.tokens, lora_save) : nullptr;
+                server_prompt_cache::keep_guard keep_guard(*prompt_cache, keep);
+
                 // the cells go to this task only once the conversation that holds them is kept somewhere. A save the
                 // tier cannot take now (arena, permit, a record over the stage cap) is "not now": the task waits for
                 // its seat while the sequence is written in pieces, and nothing is dropped
-                if (!slot.prompt_save(*prompt_cache, /*must_save*/ true) && !prompt_cache->contains(slot.prompt) &&
-                        slot.seq != nullptr && !slot.seq->release_free && seq_drain_possible(*slot.seq)) {
+                const bool saved = slot.prompt_save(*prompt_cache, /*must_save*/ true);
+                if (!saved && slot.seq != nullptr && !prompt_cache->contains(slot.prompt)) {
+                    slot.seq->t_save_refused_ms = ggml_time_ms();
+                }
+                if (!saved && !prompt_cache->contains(slot.prompt) &&
+                        !prompt_cache->keep_refused_save && slot.seq != nullptr && !slot.seq->release_free &&
+                        seq_drain_possible(*slot.seq)) {
                     server_sequence & owed = *slot.seq;
                     if (!owed.release_owed) {
                         owed.release_owed        = true;
@@ -8330,6 +10615,14 @@ private:
                         SLT_INF(slot, "sequence %d holds %d tokens that are not on disk yet: the task waits while they "
                                 "are written\n", owed.seq_id, slot.prompt.n_tokens());
                     }
+                    // [io-wait] what holds this launch is the seat's own sequence landing on disk, not cells. A cell wait
+                    // left standing as the head holds the line through it, and every later arrival is then held behind
+                    // a write it does not need (lu1 06:01: 20 min of the queue behind one restore)
+                    if (io_wait_skip()) {
+                        io_wait_note(task);
+                    }
+                    // [wait-event] its own write landing (or the drain of its release finishing) is the event
+                    task.wait_events = WAIT_EV_WRITE | WAIT_EV_RELEASE_DONE;
                     return false;
                 }
             }
@@ -8342,14 +10635,26 @@ private:
             // the cells are decided before any byte is read: a restore that cannot have them costs the
             // comparison in the log and nothing else, and its entry stays on disk for the next turn instead
             // of being read and then refused by the KV cache
+            const sched_restore_view sched_rv = do_load ? sched_restore_view_of(slot, task) : sched_restore_view{};
+            const uint64_t sched_restores0 = prompt_cache->restores_ram.load() + prompt_cache->restores_disk.load();
             bool load_now = do_load;
             size_t cells_avail = 0;
             if (load_now) {
                 int64_t restore_wait_ms         = task.restore_wait_deadline_ms;
                 int64_t restore_wait_started_ms = task.restore_wait_started_ms;
-                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms);
+                restore_need_seen = 0;
+                restore_asker_id  = task.id;
+                restore_asker_arrival = task.arrival_key();
+                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
+                        &task.restore_wait_stall_passes, &task.restore_wait_stall_need, &task.restore_wait_stall_pass0,
+                        &task.restore_wait_priced_out);
+                restore_asker_id  = -1;
                 task.restore_wait_deadline_ms = restore_wait_ms;
                 task.restore_wait_started_ms  = restore_wait_started_ms;
+                task.restore_wait_need        = restore_need_seen;
+                if (load_now) {
+                    draft_room_for_restore(slot, task.tokens);
+                }
                 if (load_now && params_base.kv_unified) {
                     // [pool] what a retry may install into: the cells free right now plus this seat's own bound cells,
                     // which the install frees before it writes. The room check priced the entry find() picks; the record
@@ -8357,6 +10662,21 @@ private:
                     cells_avail = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
                 }
                 if (!load_now && restore_wait_ms != 0) {
+                    sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_CELLS, restore_wait_ms - ggml_time_ms());
+                    // [io-wait] the bytes are not in RAM, so what this launch waits for is a read and not cells. It
+                    // leaves the head and holds no reservation: the reservation predicts when cells come free, and a
+                    // launch could not use them before its read lands anyway. The read is already on the mover
+                    if (io_wait_skip() && record_not_in_ram()) {
+                        io_wait_note(task);
+                    }
+                    // [wait-event] what a refused restore for cells waits for: a seat released, cells freed, the
+                    // peer epoch moving, and its own bound (read in wait_changed), never another launch's cleanup
+                    task.wait_events = WAIT_EV_RELEASE | WAIT_EV_CELLS | WAIT_EV_PEER;
+                    // [restore-priced-exit] the stall bound is armed as a pass deadline: the wait is asked again
+                    // when it falls due, even if no event moves
+                    if (restore_priced_exit() && task.restore_wait_stall_pass0 != 0) {
+                        task.restore_wait_stall_due = task.restore_wait_stall_pass0 + restore_stall_passes();
+                    }
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
                     // the bound passes, and restores or prefills then depending on whether the room came
@@ -8384,9 +10704,77 @@ private:
                 }
             }
 
+            // [arena] the record found no room in the state arena: the task waits for a landing or a release to give
+            // room back, bounded by the restore wait from the first refusal. Only past the bound does it prefill
+            // [peer-wait] the record's peer did not answer: the same wait, for the peer instead of for room, capped
+            // by --restore-peer-wait-ms. The loop asks again when a down window ends (the [hol] epoch)
+            const bool peer_down = prompt_cache->load_peer_down;
+            if (load_now && !not_ready && (prompt_cache->load_arena_refused || peer_down) &&
+                    params_base.pool_restore_wait_ms > 0) {
+                const int64_t now = ggml_time_ms();
+                // [restore-priced-exit] the same price the cell wait is given: this wait too exists for the prefill
+                // it replaces, and a record whose room comes back later than that prefill is not worth the turn's
+                // TTFT. The flat cap stays the ceiling above the price
+                int64_t cap_ms = params_base.pool_restore_wait_ms;
+                if (peer_down) {
+                    cap_ms = std::min<int64_t>(cap_ms, params_base.restore_peer_wait_ms);
+                    if (task.arena_wait_started_ms == 0) {
+                        SLT_WRN(slot, "%s", "[restore-wait] the record's peer does not answer: the task waits for it\n");
+                        SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_DOWN_WAIT__\n");
+                    }
+                }
+                if (restore_priced_exit() && task.arena_wait_started_ms != 0) {
+                    // priced once, when the wait was armed: a relaunch on a write or arena event looks nothing up
+                    cap_ms = task.arena_wait_cap_ms;
+                } else if (restore_priced_exit()) {
+                    const double tps = metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
+                        ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
+                        : 0.0;
+                    const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
+                    const size_t n_rec = cur != nullptr ? cur->prompt.tokens.size() : 0;
+                    if (tps > 0.0 && n_rec > 0) {
+                        cap_ms = std::max<int64_t>(1, std::min<int64_t>(cap_ms,
+                                (int64_t) (n_rec / tps * 1000.0)));
+                        if (task.arena_wait_started_ms == 0) {
+                            SLT_WRN(slot, "[restore-wait] no room in the state arena for the record of %zu tokens: the "
+                                    "task waits for it up to %lld ms - the price of the prefill it replaces at %.1f "
+                                    "t/s - instead of %d ms\n", n_rec, (long long) cap_ms, tps,
+                                    params_base.pool_restore_wait_ms);
+                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_ARENA_PRICED__\n");
+                        }
+                    }
+                }
+                if (task.arena_wait_started_ms == 0) {
+                    task.arena_wait_started_ms = now;
+                    task.arena_wait_cap_ms     = cap_ms;
+                    n_restore_arena_waits++;
+                    SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
+                            "to %lld ms\n", (long long) cap_ms);
+                }
+                const int64_t deadline = task.arena_wait_started_ms + cap_ms;
+                if (now < deadline) {
+                    task.restore_wait_deadline_ms = deadline;
+                    task.restore_wait_started_ms  = task.arena_wait_started_ms;
+                    // [wait-event] an arena wait asks again when a write lands or the arena's use drops
+                    task.wait_events = WAIT_EV_WRITE | WAIT_EV_ARENA;
+                    sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_ARENA, deadline - now);
+                    prompt_cache->update();
+                    return false;
+                }
+                n_restore_timeouts++;
+                task.restore_wait_deadline_ms = 0;
+                SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms: prefilling now\n",
+                        (long long) (now - task.arena_wait_started_ms));
+            }
+
             prompt_cache->update();
 
             SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+            if (do_load) {
+                const bool restored = prompt_cache->restores_ram.load() + prompt_cache->restores_disk.load() != sched_restores0;
+                sched_explain_restore(slot, task, sched_rv, not_ready ? SA_RESTORE_FETCHING : restored ? SA_RESTORE_NOW
+                                      : SA_RESTORE_PREFILL, -1);
+            }
 
             // [mover] the record is being read off the loop: hand the seat back, take it out of the batch path,
             // and let the fetch's completion put the task back in line
@@ -8409,6 +10797,13 @@ private:
                     if (seat_held != nullptr) {
                         *seat_held = true;
                     }
+                }
+
+                // [io-wait] what holds this launch is the read on the mover (or the install taking the record in),
+                // not cells: left standing as the head, its reservation holds the later arrivals for cells it could
+                // not use before its bytes are here
+                if (io_wait_skip()) {
+                    io_wait_note(task);
                 }
 
                 return false;
@@ -8479,6 +10874,7 @@ private:
 
         // the KV holds everything up to the pending tokens. spill that, do not destroy it.
         if (prompt_cache && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+            anti_churn_touch_waiting();
             const int n_kv = slot.prompt.n_tokens() - n_pending;
             try {
                 slot.prompt.tokens.keep_first(n_kv);
@@ -8487,10 +10883,12 @@ private:
                     return ckpt->n_tokens > n_kv;
                 });
 
-                if (slot.prompt_save(*prompt_cache, /*must_save*/ false, /*wait_pieces*/ true)) {
+                if (slot.prompt_save(*prompt_cache, /*must_save*/ false, /*wait_pieces*/ !seats_busy())) {
                     prompt_cache->update();
                     SLT_WRN(slot, "spilled %d tokens to the prompt cache\n", n_kv);
                     SLT_DBG(slot, "%s", "__TEST_TAG_POOL_EXHAUSTED_SPILL__\n");
+                } else if (slot.seq != nullptr && seq_drain_possible(*slot.seq)) {
+                    slot.seq->pieces_owed = true;   // a seat is busy: the drain writes it in pieces
                 }
             } catch (const std::exception & e) {
                 // keep_first() refuses to cut inside a media chunk
@@ -8556,6 +10954,12 @@ private:
             }
         }
         slot.lora = task_loras;
+
+        // [session-release] the seat's conversation is this request's session from here on
+        slot.prompt.sessions.clear();
+        if (!task.session_id.empty()) {
+            slot.prompt.sessions.push_back(task.session_id);
+        }
 
         // if using alora, make sure it's only a single one requested and active
         size_t alora_invocation_start = task.tokens.size();
@@ -8701,9 +11105,44 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
+        // [delta] a delta turn names the response it continues, and that is the id the client resends against if
+        // this turn is cut: a seat that restored an older record (or none) still carries it, so the state written
+        // while the turn runs, at a save or the shutdown flush, names the last completed response
+        if (slot.task->delta_link) {
+            const server_delta_record_ptr prev = slot.task->delta_link->prev();
+            if (prev) {
+                const server_delta_record_ptr cur = slot.prompt.delta ? slot.prompt.delta->get() : nullptr;
+                if (!cur || cur->id != prev->id) {
+                    auto link = std::make_shared<server_delta_link>();
+                    link->set_record(prev);
+                    link->set_final();
+                    slot.prompt.delta = link;
+                }
+            }
+        }
+
         // [ram-first] the conversation takes the class of its newest request, and this turn adds state the disk
         // does not hold
         slot.prompt.batch = slot.task->priority == 1;
+        // [spill-cost] admission on second touch: a conversation's first prompt is under the offload threshold,
+        // so its state stays RAM-only; once that prompt (or a prefix of it) has been served once, the conversation
+        // is a conversation and its state may reach the disk. A prompt the tiers already hold - restored from disk
+        // or RAM, a delta turn (previous_response_id), or a match for an existing cache entry - is not a first
+        // touch, and a returning conversation forgets any refusal the gates left on its entries
+        bool seen_before = false;
+        if (prompt_cache != nullptr && prompt_cache->spill_cost) {
+            prompt_cache->spill_refusal_forget(slot.task->tokens);
+            seen_before = slot.tr_restored > 0 ||
+                          (slot.task->delta_link != nullptr && slot.task->delta_link->has_parent());
+        }
+        const bool seen = spill_conv.seen_or_add(slot.task->tokens);
+        if (!seen_before && !seen && prompt_cache != nullptr && prompt_cache->spill_cost) {
+            seen_before = prompt_cache->best_for(slot.task->tokens, slot.prompt.lora) != nullptr;
+        }
+        if (seen_before) {
+            spill_conv.note(slot.task->tokens);
+        }
+        slot.prompt.retention = (seen || seen_before) ? server_prompt::RETENTION_DEFAULT : 0;
         if (slot.prompt.t_unsaved_ms == 0) {
             slot.prompt.t_unsaved_ms = ggml_time_ms();
         }
@@ -8740,6 +11179,7 @@ private:
         slot.t_seated_us = ggml_time_us();
 
         // [queue-pos] the wait ends here: the timings carry it, the histogram counts it, the stream says so
+        slot.stats.t_gate_us = slot.task->t_gate_us;
         if (slot.task->t_arrive_us > 0) {
             slot.stats.t_queued_us = slot.t_seated_us - slot.task->t_arrive_us;
             if (!slot.task->is_child()) {
@@ -8749,6 +11189,7 @@ private:
         if (slot.task->watch) {
             slot.task->watch->phase.store(SERVER_TASK_PHASE_SEATED, std::memory_order_release);
         }
+        server_req_task_processing(*slot.task);
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
@@ -8964,6 +11405,10 @@ private:
     }
 
     void send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
+        server_req_task_released(task);
+        for (const auto & child : task.child_tasks) {
+            server_req_task_released(child);
+        }
         send_error(task.id, error, type);
     }
 
@@ -9046,7 +11491,79 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // [delta] the record of a response id in every tier, deepest state first; tokens rebuilt from the entry that carries
+    // a record read from disk. A peer that wrote since the last listing is listed again (rate-limited)
+    server_delta_record_ptr delta_find(const std::string & id) {
+        server_delta_record_ptr best;
+        size_t best_n = 0;
+        const auto consider = [&](const server_prompt & p) {
+            if (!p.delta || (best && p.tokens.size() <= best_n)) {
+                return;
+            }
+            for (const server_delta_record_ptr & r : { p.delta->get(), p.delta->parent() }) {
+                if (!r || r->id != id) {
+                    continue;
+                }
+                if (auto rr = server_delta_resolve(r, p.tokens)) {
+                    best   = std::move(rr);
+                    best_n = p.tokens.size();
+                    return;
+                }
+            }
+        };
+        for (const auto & slot : slots) {
+            consider(slot.prompt);
+        }
+        for (const auto & s : seqs) {
+            consider(s.prompt);
+        }
+        if (prompt_cache) {
+            // [session-release] an entry of a released session still being written goes when the write lands: its
+            // record is already released
+            const auto released = [&](const server_prompt_cache_state & st) {
+                for (const auto & r : prompt_cache->releasing) {
+                    if (std::find(st.sessions.begin(), st.sessions.end(), r.first) != st.sessions.end()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1 && (best || !prompt_cache->refresh_peers())) {
+                    break;
+                }
+                for (const auto & st : prompt_cache->states) {
+                    if (!released(st)) {
+                        consider(st.prompt);
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
     void send_final_response(server_slot & slot) {
+        // [delta] the response finished: the seat's state is now this response's, and so is its record
+        if (slot.task->delta_link) {
+            auto & link = slot.task->delta_link;
+            // a delta turn named its parent when it was looked up; a full request continued what the seat held only if
+            // the seat's tokens still start with that record's
+            if (!link->has_parent() && slot.prompt.delta) {
+                const server_tokens & cur = slot.prompt.tokens;
+                auto par = server_delta_resolve(slot.prompt.delta->get(), cur);
+                bool same = par && par->tokens->size() <= cur.size();
+                for (size_t i = 0; same && i < par->tokens->size(); i++) {
+                    same = (*par->tokens)[i] == cur[i];
+                }
+                if (same) {
+                    link->set_parent(std::move(par));
+                }
+            }
+            link->set_final();
+            slot.prompt.delta = link;
+            server_delta_note_final(slot.task->params.oaicompat_cmpl_id);
+        }
+
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -9386,7 +11903,7 @@ private:
         SRV_TRC("launching slots for parent task id_task = %d with %zu child tasks\n", id_parent, parent_task.child_tasks.size());
 
         // to be called in case of failure to release all launched slots
-        auto release_slots = [this, id_parent]() {
+        auto release_slots = [this, id_parent, &parent_task]() {
             for (auto & slot : slots) {
                 if (slot.is_processing() && (
                         slot.task->id == id_parent ||
@@ -9395,6 +11912,10 @@ private:
                     slot.release();
                 }
             }
+            for (server_task & child : parent_task.child_tasks) {
+                server_req_task_released(child);
+            }
+            server_req_task_released(parent_task);
         };
 
         // launch all child tasks first
@@ -9446,18 +11967,30 @@ private:
         head.tokens.keep_first(n_tokens);
         head.lora = slot.prompt.lora;
 
-        if (prompt_cache->has_preamble(head.tokens)) {
+        // [session-release] every conversation that starts with this head reads it; one with no session is "*"
+        const auto readers_of = [](const std::vector<std::string> & ids) {
+            return ids.empty() ? std::vector<std::string> { "*" } : ids;
+        };
+
+        if (prompt_cache->has_preamble(head.tokens, &slot.prompt.sessions)) {
             return;
         }
 
         // only a head some other conversation also starts with: a system message of one conversation's own is
         // that conversation's checkpoint, and an entry per conversation would push the shared ones out
         bool shared = false;
+        head.sessions = readers_of(slot.prompt.sessions);
         for (const auto & other : slots) {
-            shared = shared || (&other != &slot && (int64_t) other.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens);
+            if (&other != &slot && (int64_t) other.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens) {
+                shared = true;
+                server_sessions_union(head.sessions, readers_of(other.prompt.sessions));
+            }
         }
         for (const auto & st : prompt_cache->states) {
-            shared = shared || (!st.dropped && (int64_t) st.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens);
+            if (!st.dropped && (int64_t) st.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens) {
+                shared = true;
+                server_sessions_union(head.sessions, readers_of(st.sessions));
+            }
         }
         if (!shared) {
             return;
@@ -9956,23 +12489,90 @@ private:
     // [admission] defer the task. The price of serving it is asked when the seat frees up (see
     // admission_rank), not here: a rank is only true at the moment it decides something. The prompt cache's
     // own writes are settled first, so the index a rank is read off is the current one
-    void defer_task(server_task && task) {
-        if (prompt_cache) {
+    void defer_task(server_task && task, bool prefetch = true) {
+        // [sched] a defer no gate recorded is the --slot-resume-after gate's: all new work waits behind an aged move
+        if (sched_obs.on()) {
+            if (sched_admit_seen != task.id && (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                    seq_offloaded_aged()) {
+                sched_explain_admit(task, SA_DEFER_AGED, nullptr);
+            }
+            sched_admit_seen = -1;
+        }
+        // [wait-event] a launch deferred on a wait records the events it waits for and the counters at DEFER
+        // time, after any seat release, eviction, write landing or read the launch left behind: a relaunch is
+        // asked again only when one of them moves or its own bound passes
+        if (prompt_cache && prefetch) {
             prompt_cache->poll_writes();
 
             // [mover] start this task's read now, not when a seat is next handed over: a deferred task whose
             // record is on disk reads while it waits, and two of them read in parallel instead of one per seat
             // release. load() finds the fetch already there when the task is finally launched
-            if (task.type == SERVER_TASK_TYPE_COMPLETION && !task.tokens.empty() && task.fetch_key == 0) {
-                const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
-                if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
-                    prompt_cache->watch_next = task.watch;
-                    task.fetch_key = prompt_cache->submit_fetch_key(*st);
-                    prompt_cache->watch_next.reset();
-                }
+            io_prefetch(task);
+        }
+        if (task.fetch_key != 0) {
+            task.wait_events |= WAIT_EV_FETCH;
+        } else {
+            // a read or install that ended without a launch names nothing a landing will ever pop
+            task.wait_events &= (uint8_t) ~WAIT_EV_FETCH;
+        }
+        task.wait_armed = task.wait_events != 0 || task.fetch_key != 0;
+        if (task.wait_armed) {
+            task.wait_seen_rescan = wait_rescan_gen;
+            if (task.wait_events & WAIT_EV_RELEASE) {
+                task.wait_seen_release = n_slot_release;
+            }
+            if (task.wait_events & WAIT_EV_CELLS) {
+                task.wait_seen_free = params_base.kv_unified ? pool_cells_free() : 0;
+            }
+            if (task.wait_events & WAIT_EV_WRITE) {
+                task.wait_seen_landed = prompt_cache ? prompt_cache->n_writes_landed : 0;
+            }
+            if (task.wait_events & WAIT_EV_ARENA) {
+                task.wait_seen_arena = wait_arena_used();
+            }
+            if (task.wait_events & WAIT_EV_PEER) {
+                task.wait_seen_peer = cache_vfs_peer_epoch();
+            }
+            if (task.wait_events & WAIT_EV_RELEASE_DONE) {
+                task.wait_seen_release_done = n_release_wake;
             }
         }
+        // [anti-churn] #12: a queued request's entry is touched when the queue gains a waiter, not on a pass of its
+        // own; a quiet re-defer of an unchanged waiter touches nothing
+        if (prefetch) {
+            anti_churn_touch_waiting();
+        }
         queue_tasks.defer(std::move(task));
+    }
+
+    // [io-wait] LLAMA_SERVER_IO_WAIT_SKIP: this launch waits on bytes moving (a read on the mover, or a write landing),
+    // not on pool cells. The bound stays armed as the wait's retry schedule, but the launch holds no reservation:
+    // cell_head() reads io_wait as "not the head", so the arrivals behind it are no longer held for cells it could
+    // not use until its bytes are here
+    void io_wait_note(server_task & task) {
+        task.io_wait = true;
+        if (task.restore_wait_deadline_ms != 0) {
+            SRV_DBG("%s", "__TEST_TAG_IO_WAIT_SKIP__\n");
+        }
+    }
+
+    // [io-wait] the read a launch would need for its record, started before a seat is handed to it: it holds no
+    // seat and no cells while the bytes are on the mover. One read per record - submit_fetch_key reuses a live one
+    // Returns whether it looked the record up
+    bool io_prefetch(server_task & task) {
+        if (!prompt_cache || task.type != SERVER_TASK_TYPE_COMPLETION || task.tokens.empty() || task.fetch_key != 0) {
+            return false;
+        }
+        const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
+        if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
+            prompt_cache->watch_next = task.watch;
+            task.fetch_key = prompt_cache->submit_fetch_key(*st);
+            prompt_cache->watch_next.reset();
+        } else if (st != nullptr && st->spilled() && !st->resident) {
+            // [row-prefetch] a grouped record: its rows are read into the prefetch arena while the task waits
+            prompt_cache->prefetch_rows(*st);
+        }
+        return true;
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -10033,6 +12633,76 @@ private:
                         break;
                     }
 
+                    // [wait-event] a launch deferred on a wait is asked again only when the thing it waits for
+                    // changed: a seat released, cells freed, a write landed, its read landed, a peer moving, or
+                    // its own deadline. Popped by an event that was not its own it goes straight back without a
+                    // seat hunt, a save attempt, a cache lookup or a save
+                    const bool was_waiting = !resuming && task.wait_armed;
+                    if (was_waiting && !wait_changed(task)) {
+                        n_restore_wait_unchanged++;
+                        SRV_DBG("%s", "__TEST_TAG_RESTORE_WAIT_UNCHANGED__\n");
+                        sched_explain_admit(task, SA_DEFER_CELLS, nullptr);
+                        defer_task(std::move(task), /*prefetch*/ false);
+                        break;
+                    }
+                    struct wait_relaunch_cost {
+                        server_context_impl * self;
+                        int64_t t0;
+                        wait_relaunch_cost(server_context_impl * s, int64_t t) : self(s), t0(t) {}
+                        ~wait_relaunch_cost() {
+                            if (t0 != 0) {
+                                self->pass_wait_relaunched++;
+                                self->pass_wait_relaunch_us += ggml_time_us() - t0;
+                            }
+                        }
+                    } wait_relaunch_probe(this, was_waiting ? ggml_time_us() : 0);
+
+                    // [io-wait] the read a record on disk needs starts when the task is seen, not when it is handed a
+                    // seat (SGLang prefetches at queue entry). First sight only: every defer_task() repeats the lookup,
+                    // so a relaunch needs none
+                    if (io_wait_skip() && task.defer_seq < 0 &&
+                            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                            task.params.cache_prompt) {
+                        const int64_t t0 = ggml_time_us();
+                        if (io_prefetch(task)) {
+                            n_io_probes++;
+                            pass_io_lookups++;
+                            pass_io_lookup_us += ggml_time_us() - t0;
+                        }
+                    }
+
+                    // [backfill] a launch waiting for pool cells holds a reservation. A later arrival of no better class
+                    // runs now only if it does not delay it (backfill_check); else it waits, and asks again on events
+                    backfill_verdict bf_verdict = BACKFILL_NO;
+                    int              bf_head    = -1;
+                    if (!resuming && params_base.kv_unified &&
+                            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)) {
+                        const auto head = queue_tasks.cell_head();
+                        if (head.set && head.arrival < task.arrival_key() && std::max(0, task.lane) >= head.lane) {
+                            backfill_view bf_view;
+                            bf_verdict = backfill_check(task, head, sched_obs.on() ? &bf_view : nullptr);
+                            sched_explain_cells(task, head, bf_verdict, bf_view);
+                            if (bf_verdict == BACKFILL_NO) {
+                                sched_explain_admit(task, SA_DEFER_CELLS, nullptr);
+                                if (n_hol_waits++ == 0 || n_slot_release != hol_release_seen) {
+                                    hol_release_seen = n_slot_release;
+                                    SRV_INF("[backfill] task %d waits: it would delay task %d, waiting for pool cells "
+                                            "(%llu held so far)\n", task.id, head.id, (unsigned long long) n_hol_waits);
+                                }
+                                // its own wait for cells ran out behind the head: it prefills when its turn comes,
+                                // and an expired bound left armed would pop it on every pass
+                                if (task.restore_wait_deadline_ms != 0 && ggml_time_ms() >= task.restore_wait_deadline_ms) {
+                                    task.restore_wait_deadline_ms = 0;
+                                }
+                                defer_task(std::move(task));
+                                break;
+                            }
+                            bf_head = head.id;
+                        }
+                    }
+                    const bool was_cell_waiter = task.restore_wait_deadline_ms != 0;
+                    const bool was_io_wait     = task.io_wait;
+
                     server_slot * slot = install_slot != nullptr ? install_slot : get_available_slot(task, &cache_io);
 
                     //
@@ -10042,6 +12712,10 @@ private:
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
+                        sched_explain_admit(task, SA_DEFER_NO_SEAT, nullptr);
+                        if (was_waiting) {
+                            task.wait_events = WAIT_EV_RELEASE;
+                        }
                         defer_task(std::move(task));
                         break;
                     }
@@ -10049,6 +12723,10 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
+                        sched_explain_admit(task, SA_DEFER_SEAT_BUSY, slot);
+                        if (was_waiting) {
+                            task.wait_events = WAIT_EV_RELEASE;
+                        }
                         defer_task(std::move(task));
                         break;
                     }
@@ -10060,6 +12738,10 @@ private:
                         child_slots = get_free_slots(n_child_tasks, slot->id);
                         if (child_slots.size() < n_child_tasks) {
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
+                            sched_explain_admit(task, SA_DEFER_CHILDREN, slot);
+                            if (was_waiting) {
+                                task.wait_events = WAIT_EV_RELEASE;
+                            }
                             defer_task(std::move(task));
                             break;
                         }
@@ -10079,11 +12761,15 @@ private:
                     bool     seat_held = false;
 
                     if (prompt_cache) {
-                        prompt_cache->watch_next = task.watch;
+                        prompt_cache->watch_next       = task.watch;
+                        prompt_cache->session_next     = task.session_id;
+                        prompt_cache->session_next_set = true;
                     }
                     const bool launched = launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held, resuming);
                     if (prompt_cache) {
                         prompt_cache->watch_next.reset();
+                        prompt_cache->session_next.clear();
+                        prompt_cache->session_next_set = false;
                     }
                     if (!launched) {
                         // [mover] the record is being read on the mover thread. The seat goes back and the task
@@ -10095,8 +12781,17 @@ private:
                         if (!seat_held && slot->bound()) {
                             slot->seat_release();
                         }
+                        sched_explain_admit(task, SA_DEFER_FETCH, slot);
                         task.fetch_key = fetch_key;
+                        // [io-wait] a head that left the line for an I/O wait leaves nothing behind it: the arrivals
+                        // that were held for the head it no longer is ask again now. Asked once, on the transition:
+                        // pop_all_deferred puts this task back in the pass too, and a wait that woke itself on every
+                        // attempt spun two million defers in four seconds
+                        const bool left_the_head = was_cell_waiter && task.io_wait && !was_io_wait;
                         defer_task(std::move(task));
+                        if (left_the_head) {
+                            queue_tasks.pop_all_deferred();
+                        }
                         break;
                     }
 
@@ -10105,6 +12800,8 @@ private:
                     if (slot->seq != nullptr) {
                         slot->seq->hint_next_turn_at = task.next_turn_at;
                     }
+
+                    sched_explain_admit(task, SA_LAUNCH, slot);
 
                     const auto donor = find_donor(*slot, task);
 
@@ -10116,6 +12813,19 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
+                    }
+
+                    // [backfill] mark a backfill so the head can take its cells back at its reservation
+                    if (bf_head >= 0 && slot->task) {
+                        slot->backfill_head = bf_head;
+                        slot->backfill_lane = std::max(0, slot->task->lane);
+                        slot->backfill_kind = bf_verdict;
+                        bf_class_of(slot->backfill_lane).n_backfilled++;
+                    }
+
+                    // [hol] the head of the line launched: the launches waiting behind it ask again
+                    if (was_cell_waiter) {
+                        queue_tasks.pop_all_deferred();
                     }
 
                     if (donor.id_slot != -1) {
@@ -10245,7 +12955,7 @@ private:
                     auto res = std::make_unique<server_task_result_metrics>();
                     res->id                  = task.id;
                     res->n_processing_slots  = n_processing_slots;
-                    res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+                    res->n_tasks_deferred    = (int) server_req_metrics_count(SERVER_REQ_DEFERRED);
                     // [l2-wear] the cache's counters are atomics it owns, so they are copied in where the figures
                     // are read rather than kept up to date in every loop iteration
                     metrics.l2_wear          = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
@@ -10265,6 +12975,13 @@ private:
                     }
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_SESSION_RELEASE:
+                {
+                    auto res = std::make_unique<server_task_result_session_release>();
+                    res->id = task.id;
+                    session_release(task.session_id, task.session_keep_preamble, *res);
+                    queue_results.send(std::move(res));
+                } break;
             case SERVER_TASK_TYPE_CACHE_PROBE:
                 {
                     // [probe] a lookup and nothing else: no cell, no copy, no write (docs/HARNESS-HINTS.md).
@@ -10273,7 +12990,11 @@ private:
                     try {
                         auto res = std::make_unique<server_task_result_cache_probe>();
                         res->id   = task.id;
-                        res->data = cache_probe(task.tokens, task.cache_probe_media);
+                        if (!task.delta_lookup_id.empty()) {
+                            res->delta = delta_find(task.delta_lookup_id);
+                        } else {
+                            res->data = cache_probe(task.tokens, task.cache_probe_media);
+                        }
                         queue_results.send(std::move(res));
                     } catch (const std::exception & e) {
                         auto err = std::make_unique<server_task_result_error>();
@@ -10752,6 +13473,9 @@ private:
             // groups write-through would have written; with the whole shape the edge that drops it writes it
             return;
         }
+        // [anti-churn] #12: a snapshot about to be staged is a chance for an entry to be inserted or superseded;
+        // the queued head's entry is touched last so it stays the freshest for that eviction
+        anti_churn_touch_waiting();
 
         // the prefix the state covers: positions run 0..n-1 through a prefill, and the prompt is the shorter
         // of the two when the seat's KV holds rows past what it has been asked to write
@@ -10790,9 +13514,9 @@ private:
         // the two cursors describe one written point, so they have to agree: rows past the last boundary are not
         // a window and are not in the list, so the test is the floor, not equality. A list that drifted off the
         // cursor names another conversation's rows at these positions: drop it, at the cost of a re-extraction
-        if (grouped && slot.wt_groups.size() != (size_t) slot.wt_n_tokens / (size_t) prompt_cache->group_tokens) {
-            SLT_TRC(slot, "write-through cursor %d tokens does not match %zu group(s), forgetting the group list\n",
-                    slot.wt_n_tokens, slot.wt_groups.size());
+        if (grouped && l2_list_windows(slot.wt_groups) != slot.wt_n_tokens / prompt_cache->group_tokens) {
+            SLT_TRC(slot, "write-through cursor %d tokens does not match %d window(s), forgetting the group list\n",
+                    slot.wt_n_tokens, l2_list_windows(slot.wt_groups));
             slot.wt_groups.clear();
             slot.wt_draft_groups.clear();
         }
@@ -10920,7 +13644,7 @@ private:
 
         // a chunk covers fewer windows than the call asked for, so what was written is where the list ended up
         slot.wt_n_tokens = grouped
-            ? (int) slot.wt_groups.size() * prompt_cache->group_tokens
+            ? l2_list_windows(slot.wt_groups) * prompt_cache->group_tokens
             : n_snap;
         if (grouped) {
             // what this pass saw whole is the next pass's backlog; a pass that staged nothing keeps the old line,
@@ -11083,7 +13807,7 @@ private:
         auto & dgroups = s->slot != nullptr ? s->slot->wt_draft_groups : s->wt_draft_groups;
         int  & depth   = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
 
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear();
             dgroups.clear();
         }
@@ -11110,7 +13834,7 @@ private:
         }
         groups  = std::move(out);
         dgroups = std::move(out_draft);
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         recorded = rec.written ? rec.n_recorded : recorded;
         if (s->slot != nullptr) {
             s->slot->wt_n_whole = n_pos / gt;
@@ -11205,15 +13929,25 @@ private:
                 continue;
             }
 
-            bool rec = false;
-            prompt_cache->next_tip_adoptable = true;
-            const size_t staged = seq_write_tip(*s, L2_WEAR_TIP, &rec);
-            prompt_cache->next_tip_adoptable = false;
-            int &        recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+            int & recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+
+            bool   rec    = false;
+            size_t staged = 0;
+            // [spill-cost] a record the gates refused last pass, priced from the same inputs, is refused again
+            const bool held = walk_refusal_holds(*s, 3);
+            if (!held) {
+                server_prompt_cache::spill_refused_key_take();
+                prompt_cache->next_tip_adoptable = true;
+                staged = seq_write_tip(*s, L2_WEAR_TIP, &rec);
+                prompt_cache->next_tip_adoptable = false;
+            }
 
             if (staged == 0) {
                 // the writer refused it this pass (a full permit): asked again, never left only in RAM unsaid
                 recorded = 0;
+                if (!held) {
+                    walk_refusal_note(*s, 3, staged);
+                }
                 if (++fwd_fallback_tries[*it] == 200) {
                     SRV_WRN(" - L2: the fallback record of %d tokens is still refused after 200 passes\n",
                             prompt.n_tokens());
@@ -11222,6 +13956,7 @@ private:
                 continue;
             }
 
+            walk_refusal_note(*s, 3, staged);
             if (!rec) {
                 ++it;   // a rows-only piece of a record over the stage cap: the next pass continues it
                 continue;
@@ -11405,7 +14140,7 @@ private:
             return 0;
         }
 
-        return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - (int) groups.size());
+        return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - l2_list_windows(groups));
     }
 
     // [release] whether a sequence's record can be written here at all: with no disk tier, or for a conversation this
@@ -11451,6 +14186,10 @@ private:
     // one piece of a sequence's unwritten state: its windows a stage at a time, then its record. True when something
     // was staged
     bool seq_drain_step(server_sequence & s) {
+        if (walk_refusal_holds(s, seq_windows_left(s) > 0 ? 1 : 2)) {
+            return false;
+        }
+
         int stage_windows = 1 << 20;
         if (prompt_cache->wt_stage_cap > 0) {
             const size_t per = llama_state_seq_get_size_span(ctx_tgt, s.seq_id, 0, (llama_pos) prompt_cache->group_tokens);
@@ -11473,7 +14212,7 @@ private:
 
         const int gt = prompt_cache->group_tokens;
         const int n  = seq_kv_tokens(s);
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear();
             dgroups.clear();
         }
@@ -11484,9 +14223,11 @@ private:
         rec.n_recorded = recorded;
         int chosen = 0;
 
+        server_prompt_cache::spill_refused_key_take();
         const size_t staged = prompt_cache->write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, s.seq_id, out,
                 /*tail*/ true, 0, wt_pos_of(prompt.tokens, n) / gt, dgroups, &out_draft, &rec, L2_WEAR_EVICT,
                 prompt_cache->ckpt_tokens, depth, &chosen);
+        walk_refusal_note(s, 2, staged);
         if (staged == 0) {
             return false;
         }
@@ -11495,7 +14236,7 @@ private:
         }
         groups  = std::move(out);
         dgroups = std::move(out_draft);
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         if (rec.written) {
             recorded = rec.n_recorded;
         }
@@ -11511,6 +14252,23 @@ private:
 
         const int64_t now  = ggml_time_ms();
         bool          wake = false;
+
+        // [move] staged moves and write-downs complete on their landing: a write-down gives its bytes back here, and a
+        // move's record that landed asks the deferred tasks again, whose next launch takes the cells
+        for (auto & s : seqs) {
+            if (s.write_down_uid != 0 && seq_write_down_finish(s) > 0) {
+                wake = true;
+            }
+            if (s.move_uid != 0 && !s.move_woken) {
+                for (const auto & e : prompt_cache->states) {
+                    if (e.uid == s.move_uid) {
+                        s.move_woken = !e.writing;
+                        wake         = wake || s.move_woken;
+                        break;
+                    }
+                }
+            }
+        }
 
         for (auto & s : seqs) {
             if (s.pieces_owed && !s.release_owed) {
@@ -11558,24 +14316,70 @@ private:
         }
 
         if (wake) {
+            n_release_woken++;
+            n_release_wake++;
             for (size_t i = std::max<size_t>(1, queue_tasks.n_deferred()); i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
+            // [wait-event] a launch waiting on its write or on this drain is asked again now; the others wait for
+            // their own event
+            queue_tasks.pop_restore_waits(WAIT_EV_WRITE | WAIT_EV_RELEASE_DONE);
         }
     }
 
 public:
-    // [release] a drain keeps the loop turning on a quiet server: a refused piece has no landing to wake it
+    // [release] a drain keeps the loop turning on a quiet server when a refused piece has no landing to wake it. A
+    // write in flight wakes the loop when it lands, so the drain waits for that instead of a timer
     bool release_drain_due() const {
         for (const auto & s : seqs) {
             if (s.release_owed || s.pieces_owed) {
-                return true;
+                return !prompt_cache->writes_in_flight();
             }
         }
         return false;
     }
 
 private:
+    // [spill-cost] the inputs a walk or drain of `s` is priced from, as the write would see them now
+    server_sequence::walk_refusal walk_refusal_of(const server_sequence & s, int kind) const {
+        server_sequence::walk_refusal w;
+        const auto & prompt = seq_prompt(s);
+        w.kind      = kind;
+        w.n_prompt  = prompt.n_tokens();
+        w.pos_max   = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
+        w.written   = s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
+        w.n_groups  = (s.slot != nullptr ? s.slot->wt_groups : s.wt_groups).size();
+        w.n_draft   = (s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups).size();
+        w.recorded  = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
+        w.retention = prompt.retention;
+        w.drops     = prompt_cache->packs ? prompt_cache->packs->drop_epoch() : 0;
+        const size_t n = prompt.tokens.size();
+        w.tail[0] = n > 0 ? prompt.tokens[n - 1] : LLAMA_TOKEN_NULL;
+        w.tail[1] = n > 1 ? prompt.tokens[n - 2] : LLAMA_TOKEN_NULL;
+        return w;
+    }
+
+    // true: the write this pass would make is the one the gates refused last time, and the refusal still holds
+    bool walk_refusal_holds(const server_sequence & s, int kind) const {
+        const auto & w = s.walk_refused[kind];
+        if (w.key == 0 || !prompt_cache->spill_cost || prompt_cache->wt_chunk_failure_pending(s.seq_id)) {
+            return false;
+        }
+        return w.same(walk_refusal_of(s, kind)) && prompt_cache->spill_key_refused(w.key, w.retention);
+    }
+
+    // after a write of `s` that staged nothing: keep the refusal if the gates made one, else forget the last
+    void walk_refusal_note(server_sequence & s, int kind, size_t staged) {
+        const uint64_t key = server_prompt_cache::spill_refused_key_take();
+        auto & w = s.walk_refused[kind];
+        if (staged == 0 && key != 0) {
+            w     = walk_refusal_of(s, kind);
+            w.key = key;
+        } else {
+            w.key = 0;
+        }
+    }
+
     // walk one chunk of an idle conversation's windows, or write its record when the walk is within a chunk of
     // the tip. The seat that drove it is gone, so the walk runs here, a chunk per pass while another request
     // keeps the loop turning; an eviction that finds it mid-walk would pay the whole distance at once
@@ -11591,9 +14395,14 @@ private:
             groups.clear();
             written = 0;
         }
-        if (groups.size() != (size_t) written / (size_t) gt) {
+        if (l2_list_windows(groups) != written / gt) {
             groups.clear(); // the two cursors describe one written point; a list that drifted off it names other rows
             (s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups).clear();
+        }
+
+        const int kind = chunk_windows_min > 0 ? 1 : 0;
+        if (walk_refusal_holds(s, kind)) {
+            return false;
         }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
@@ -11602,7 +14411,7 @@ private:
         // windows count positions; a media record is cut at the tip only, so its walk passes the held tokens
         const int n_whole       = wt_pos_of(prompt.tokens, n) / gt;
         const int n_snap        = media ? n : n_whole * gt;
-        const int remaining     = n_whole - (int) groups.size();
+        const int remaining     = n_whole - l2_list_windows(groups);
         if (remaining <= 0) {
             return false;
         }
@@ -11617,6 +14426,7 @@ private:
         server_prompt_cache::wt_record rec;
         rec.n_recorded = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
         int chosen_ckpt = 0;
+        server_prompt_cache::spill_refused_key_take();
         const size_t staged = prompt_cache->write_through_groups(prompt, tail ? n : n_snap, groups, ctx_tgt, ctx_dft,
                                                                 s.seq_id, out, tail, chunk_windows, n_whole,
                                                                 s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups,
@@ -11631,8 +14441,9 @@ private:
                 s.wt_ckpt_depth = chosen_ckpt;
             }
         }
+        walk_refusal_note(s, kind, staged);
         if (staged == 0) {
-            return false; // the permit is full: the next pass asks again
+            return false; // the permit is full or a gate refused: the next pass asks again
         }
 
         groups  = std::move(out);
@@ -11647,7 +14458,7 @@ private:
                 s.wt_n_recorded = rec.n_recorded;
             }
         }
-        written = (int) groups.size() * gt;
+        written = l2_list_windows(groups) * gt;
         if (s.slot != nullptr) {
             s.slot->wt_n_whole = n_whole;
         } else {
@@ -11995,10 +14806,18 @@ private:
     void publish_live() {
         {
             int n_proc = 0;
+            int n_run  = 0;
             for (const auto & slot : slots) {
                 n_proc += slot.is_processing() ? 1 : 0;
+                n_run  += slot.is_processing() && !slot.audio_wait && slot.state != SLOT_STATE_WAIT_OTHER ? 1 : 0;
+            }
+            int n_susp = 0;
+            for (const auto & sq : seqs) {
+                n_susp += sq.mid_flight() && !sq.seated() ? 1 : 0;
             }
             g_actx_processing.store(n_proc);
+            g_actx_running.store(n_run);
+            g_actx_suspended.store(n_susp);
             g_actx_deferred.store((int) queue_tasks.queue_tasks_deferred_size());
             g_actx_installing.store(prompt_cache && prompt_cache->install_in_flight() ? 1 : 0);
             if (g_progress_ms.load(std::memory_order_relaxed) == 0) {
@@ -12021,7 +14840,7 @@ private:
         metrics.l2_wear   = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
         rt_refresh(false);
         live_metrics      = metrics;
-        live_n_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
+        live_n_deferred   = (int) server_req_metrics_count(SERVER_REQ_DEFERRED);
         live_n_processing = 0;
         live_n_idle_slots = 0;
 
@@ -12142,6 +14961,19 @@ private:
     }
 
     void update_slots() {
+        loop_pass++;
+        // [session-release] a release that waited for its turns is looked at once the pass is over
+        struct session_release_guard {
+            server_context_impl * self;
+            ~session_release_guard() {
+                try {
+                    self->session_release_poll();
+                } catch (const std::exception & e) {
+                    SRV_ERR("session-release: %s\n", e.what());
+                }
+            }
+        } session_guard{this};
+
         // one pass of the loop is one unit of work (the loop waits for tasks outside it), so its wall time is the
         // busy time a rate can be taken against
         struct loop_busy_guard {
@@ -12151,6 +14983,8 @@ private:
 
             loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {}
             ~loop_busy_guard() {
+                self->batch_live = false;
+                self->anti_churn_end_pass();
                 m.loop_busy_us += (uint64_t) (ggml_time_us() - t0);
                 const int64_t tp = ggml_time_us();
                 self->publish_live();
@@ -12159,8 +14993,43 @@ private:
                     p.cur_pub    = ggml_time_us() - tp;
                     p.t_prev_end = ggml_time_us();
                 }
+                // [wait-event] LLAMA_SERVER_TEST_PASS_PROFILE=1: what this pass spent on waiting restores. A pass
+                // with no event must show none, whatever number of them is deferred
+                static const bool wait_pass_profile = std::getenv("LLAMA_SERVER_TEST_PASS_PROFILE") != nullptr;
+                if (wait_pass_profile) {
+                    SRV_DBG("%s", string_format("__TEST_TAG_WAIT_PASS__ pass %llu deferred %zu relaunched %zu relaunch_us %lld\n",
+                            (unsigned long long) self->loop_pass, self->queue_tasks.n_deferred(),
+                            self->pass_wait_relaunched, (long long) self->pass_wait_relaunch_us).c_str());
+                }
+                // cleared at the end of the pass: the relaunches are made by process_new_tasks(), before the next one
+                self->pass_wait_relaunched  = 0;
+                self->pass_wait_relaunch_us = 0;
+                // [io-wait] the same, for the lookups LLAMA_SERVER_IO_WAIT_SKIP adds: counted from the tasks processed
+                // before this pass through its end, then cleared
+                if (wait_pass_profile) {
+                    SRV_DBG("%s", string_format("__TEST_TAG_IO_PASS__ pass %llu deferred %zu io_lookups %zu io_lookup_us %lld probes %llu\n",
+                            (unsigned long long) self->loop_pass, self->queue_tasks.n_deferred(),
+                            self->pass_io_lookups, (long long) self->pass_io_lookup_us,
+                            (unsigned long long) self->n_io_probes).c_str());
+                }
+                self->pass_io_lookups   = 0;
+                self->pass_io_lookup_us = 0;
             }
         } busy_guard(metrics, this, ggml_time_us());
+
+        // test only: a pause per pass while a seat generates, so a generation outlasts the events a case orders around it
+        static const int64_t test_step_delay_us = [] {
+            const char * v = std::getenv("LLAMA_SERVER_TEST_STEP_DELAY_US");
+            return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 0;
+        }();
+        if (test_step_delay_us > 0) {
+            for (const auto & s : slots) {
+                if (s.state == SLOT_STATE_GENERATING) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(test_step_delay_us));
+                    break;
+                }
+            }
+        }
 
         // [rt-sched] the tick's wall time is the step's price: draft, forward, sampling and the sends
         struct rt_tick_guard {
@@ -12221,6 +15090,9 @@ private:
         if (prompt_cache) {
             prompt_cache->poll_writes();
 
+            // [session-release] a record of a released session that just landed goes before anything restores it
+            session_release_poll();
+
             // [mover] a record read off the loop finished: the task that asked for it is deferred, and one seat
             // handover puts it back in line. The seat it lost is not held for it in the meantime
             prompt_cache->prune_fetches();
@@ -12229,11 +15101,20 @@ private:
             // [defer-wake-all] tasks that share one read are all ready when it lands; a task that still finds no
             // seat is deferred again, so the extra pops cost a defer each and nothing else
             size_t n_fetched = prompt_cache->poll_fetches();
+            // [wait-event] the tasks whose read landed go back by name; a pop by count can pick another task
+            // first, and the one whose bytes are here is then left with no wake at all
+            const size_t n_fetch_popped = n_fetched > 0 ? pop_fetch_ready() : 0;
+            size_t n_pop = n_fetched > n_fetch_popped ? n_fetched - n_fetch_popped : 0;
             if (n_fetched > 0 && params_base.defer_wake_all) {
-                n_fetched = std::max(n_fetched, queue_tasks.n_deferred());
+                n_pop = std::max(n_pop, queue_tasks.n_deferred());
             }
-            for (size_t i = n_fetched; i > 0; --i) {
+            for (size_t i = n_pop; i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+            }
+            // [io-wait] a restore waiting for cells was not a candidate for that pop until its bound passed, and the
+            // read it was waiting for is the event it needed: its bytes are here, so it asks for the cells again now
+            if (io_wait_skip() && n_fetched > 0 && queue_tasks.has_wait_event(WAIT_EV_FETCH)) {
+                queue_tasks.pop_restore_waits(WAIT_EV_FETCH);
             }
 
             // [restore-slice] a grouped install is owed the loop between its slices: one pass installs at most the
@@ -12241,6 +15122,7 @@ private:
             // restore. A job whose seat or task went away ends here, and a job that ended wakes the task waiting for
             // it - the queue answers that key as "not before the install is over"
             if (prompt_cache->install_in_flight()) {
+                const uint64_t groups0 = prompt_cache->n_groups_installed.load();
                 prompt_cache->install_slices(prompt_cache->install_slice_us,
                     [this](llama_seq_id sid) {
                         const server_sequence * sq = seq_by_id(sid);
@@ -12264,10 +15146,18 @@ private:
                         seq_mem.seq_rm(sid, -1, -1);
                     });
 
+                // [stall] an install that put groups in this pass is progress, with no seat computing
+                if (prompt_cache->n_groups_installed.load() != groups0) {
+                    progress_mark();
+                }
+
                 metrics.n_restore_dropped   = prompt_cache->install_dropped_total;
                 metrics.n_restore_cancelled = prompt_cache->install_cancelled_total;
 
-                for (size_t i = prompt_cache->poll_installs(); i > 0; --i) {
+                // [wait-event] an install that ended wakes its own task by name, then the rest by count
+                const size_t n_installed = prompt_cache->poll_installs();
+                const size_t n_named     = n_installed > 0 ? pop_fetch_ready() : 0;
+                for (size_t i = n_installed > n_named ? n_installed - n_named : 0; i > 0; --i) {
                     queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
                 }
 
@@ -12285,15 +15175,63 @@ private:
         if (queue_tasks.restore_wait_expired(ggml_time_ms())) {
             queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
         }
+        // [restore-priced-exit] and so does a priced wait's stall bound, on the loop's pass count
+        if (queue_tasks.restore_stall_due(loop_pass)) {
+            queue_tasks.pop_restore_stalls(loop_pass);
+        }
 
-        // [restore-wait] cells freed by any path (an eviction, a park, a sequence dropped) are a reason to ask
-        // again; a release asks on its own. Free cells only, so an idle loop does not cycle the waits
+        // [wait-event] every seat idle, work deferred and no progress for wait_rescan_ms: a wake was missed or
+        // never posted. Every waiter asks again once; a task still waiting for its read stays where it is
+        if (wait_rescan_due()) {
+            wait_rescan_last_ms = ggml_time_ms();
+            wait_rescan_gen++;
+            n_wait_rescans++;
+            const size_t n = queue_tasks.pop_deferred_if([this](const server_task & t) {
+                return t.fetch_key == 0 || !prompt_cache || prompt_cache->fetch_ready(t.fetch_key);
+            });
+            SRV_DBG("__TEST_TAG_WAIT_RESCAN__ %zu deferred asked again with every seat idle\n", n);
+        }
+
+        // [wait-event] cells freed by any path (an eviction, a park, a sequence dropped) are a reason to ask again;
+        // a release asks on its own. Each wait is popped only by the event it waits for, and only while such a
+        // waiter exists - an idle pass asks O(1) and walks no queue
         {
             const size_t n_free = params_base.kv_unified ? pool_cells_free() : 0;
-            if (n_free > restore_wait_free_seen && queue_tasks.has_restore_waits()) {
-                queue_tasks.pop_restore_waits();
+            if (n_free > restore_wait_free_seen && queue_tasks.has_wait_event(WAIT_EV_CELLS)) {
+                queue_tasks.pop_restore_waits(WAIT_EV_CELLS);
             }
             restore_wait_free_seen = n_free;
+
+            // [hol] a peer went down or came back: a wait priced against its records asks again, and falls back to
+            // another source or a prefill when the record is gone
+            if (queue_tasks.has_restore_waits()) {
+                cache_vfs_expire_down();   // [peer-wait] a down window that ran out is a reason to ask again
+            }
+            const uint64_t peer_epoch = cache_vfs_peer_epoch();
+            if (peer_epoch != restore_wait_peer_seen) {
+                restore_wait_peer_seen = peer_epoch;
+                if (queue_tasks.has_wait_event(WAIT_EV_PEER)) {
+                    queue_tasks.pop_restore_waits(WAIT_EV_PEER);
+                }
+            }
+        }
+        // [arena] state arena room comes back from a landing or a release, and a landing is the write a launch
+        // may be waiting for; the arena is asked about only while a waiter wants it
+        if (prompt_cache) {
+            const bool want_write = queue_tasks.has_wait_event(WAIT_EV_WRITE);
+            const bool want_arena = queue_tasks.has_wait_event(WAIT_EV_ARENA);
+            if (want_write || want_arena) {
+                const uint64_t landed  = prompt_cache->n_writes_landed;
+                const size_t   ar_used = want_arena ? wait_arena_used() : restore_wait_arena_seen;
+                if (want_write && landed != restore_wait_landed_seen) {
+                    queue_tasks.pop_restore_waits(WAIT_EV_WRITE);
+                }
+                if (want_arena && ar_used < restore_wait_arena_seen) {
+                    queue_tasks.pop_restore_waits(WAIT_EV_ARENA);
+                }
+                restore_wait_landed_seen = landed;
+                restore_wait_arena_seen  = ar_used;
+            }
         }
         spec_round_lap(__LINE__);
 
@@ -12508,6 +15446,9 @@ private:
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
                 const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
+                if (sched_obs.on()) {
+                    SRV_INF("[sched] %s\n", sched_obs.summary(ggml_time_ms()).c_str());
+                }
                 SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, sequence copies %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
                         cache_held / G, n_held, prompt_cache ? prompt_cache->limit_size / (1024.0 * 1024.0) : 0.0,
@@ -12519,11 +15460,29 @@ private:
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
-                SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost\n",
+                SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
+                        "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
-                        (unsigned long long) n_install_lost);
-                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu\n",
-                        (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned);
+                        (unsigned long long) n_install_lost, (unsigned long long) n_restore_arena_waits,
+                        (unsigned long long) n_restore_wait_unchanged, (unsigned long long) n_wait_rescans);
+                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
+                        "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
+                        "tier waits skipped for a busy seat: %llu, moves staged %llu (completed %llu), write-downs staged "
+                        "%llu (landed %llu)\n",
+                        (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned,
+                        (unsigned long long) n_release_not_now, (unsigned long long) n_release_woken,
+                        (unsigned long long) (prompt_cache ? prompt_cache->n_room_wait_skipped : 0),
+                        (unsigned long long) n_move_staged_waits, (unsigned long long) n_move_staged,
+                        (unsigned long long) n_write_down_staged, (unsigned long long) n_write_down_landed);
+                SRV_INF("[mem] full pool: moves refused %llu, retries waiting for a change %llu, victims kept their seat "
+                        "%llu, dropped for a re-prefill %llu prefills + %llu generations, launches without an id %llu, "
+                        "backfills %llu (held %llu, moved out at the reservation %llu)\n",
+                        (unsigned long long) n_pool_move_refused, (unsigned long long) n_pool_move_waited,
+                        (unsigned long long) n_pool_kept, (unsigned long long) n_pool_drop_prefill,
+                        (unsigned long long) n_pool_drop_gen, (unsigned long long) n_pool_no_id,
+                        (unsigned long long) (bf_classes[0].n_backfilled + bf_classes[1].n_backfilled +
+                                              bf_classes[2].n_backfilled),
+                        (unsigned long long) n_hol_waits, (unsigned long long) n_bf_parked);
                 {
                     size_t n_fr = 0, b_fr = 0;
                     common_state_buf_fresh_stats(n_fr, b_fr);
@@ -12551,16 +15510,38 @@ private:
                                 n_in, b_in / (1024.0 * 1024.0), n_wait, b_wait / (1024.0 * 1024.0));
                     }
                 }
+                if (n_move_media_declined > 0) {
+                    SRV_INF("[mem] media sequences the disk move declined (kept resident, no host copy): %llu\n",
+                            (unsigned long long) n_move_media_declined);
+                }
                 if (metrics.n_restore_dropped > 0) {
                     SRV_INF("[mem] restores dropped for a gone task: %llu, each released its seat\n",
                             (unsigned long long) metrics.n_restore_dropped);
                 }
                 // restore read buffers: allocs should stop growing once the first restores have run
                 const auto bp = cache_buf_pool::shared().stats();
+                if (prompt_cache && prompt_cache->reserve_pool) {
+                    const auto rp = prompt_cache->reserve_pool->stats();
+                    SRV_INF("[mem] l2 reserve: %zu MiB, %zu MiB in use, %llu blocking installs, %llu not now, %llu groups past it\n",
+                            prompt_cache->reserve_pool->max_idle_bytes() >> 20, rp.bytes_out >> 20,
+                            (unsigned long long) prompt_cache->reserve_uses.load(std::memory_order_relaxed),
+                            (unsigned long long) rp.n_not_now,
+                            (unsigned long long) prompt_cache->n_reserve_oversize.load(std::memory_order_relaxed));
+                }
+                {
+                    uint64_t nb = 0, bb = 0;
+                    cache_pack_store::bounce_stats(nb, bb);
+                    if (nb > 0) {
+                        SRV_INF("[mem] l2 bounce reads (heap, non-arena destinations): %llu, %.1f MiB\n",
+                                (unsigned long long) nb, bb / (1024.0 * 1024.0));
+                    }
+                }
                 if (bp.n_alloc > 0) {
-                    SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB | allocs %llu, reuses %llu, frees %llu\n",
+                    SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB (peak %zu of a %zu MiB cap, %llu not now) | allocs %llu, reuses %llu, frees %llu\n",
                             bp.bytes_idle >> 20, bp.n_idle, cache_buf_pool::shared().max_idle_bytes() >> 20,
-                            bp.bytes_out >> 20, (unsigned long long) bp.n_alloc, (unsigned long long) bp.n_reuse,
+                            bp.bytes_out >> 20, bp.peak_out >> 20, cache_buf_pool::shared().max_out_bytes() >> 20,
+                            (unsigned long long) bp.n_not_now,
+                            (unsigned long long) bp.n_alloc, (unsigned long long) bp.n_reuse,
                             (unsigned long long) bp.n_free);
                 }
             }
@@ -12607,12 +15588,58 @@ private:
         for (;;) {
             bool progressed = false;
 
+            const auto bf_head = params_base.kv_unified ? queue_tasks.cell_head() : server_queue::cell_head_info{};
             for (auto * sp : seq_mid_flight(/*resident_only*/ false)) {
                 server_sequence & s = *sp;
 
-                const bool     nobody_new = queue_tasks.queue_tasks_deferred_size() == 0;
+                // [ladder] a prefill whose cells were dropped does not start again at token 0: it is launched again, and
+                // the launch asks the cache for the longest prefix it holds (rungs 0-4) like any arrival. Its record is
+                // where its rows still are; the drop only gave the cells back
+                if (s.dropped && s.in_prefill && s.task && prompt_cache != nullptr && !s.task->is_parent() &&
+                        !s.task->is_child()) {
+                    // the task leaves the sequence whole: it is still being served, so it is not released
+                    server_task again = std::move(const_cast<server_task &>(*s.task));
+                    s.task.reset();
+                    SRV_WRN("[ladder] task %d's prefill was dropped from the pool: it is launched again and restores the "
+                            "longest prefix the cache holds instead of starting at token 0\n", again.id);
+                    SRV_DBG("%s", "__TEST_TAG_DROP_RELAUNCH__\n");
+                    n_pool_drop_relaunched++;
+                    seq_erase(s, /*rm_cells*/ false);
+                    defer_task(std::move(again));
+                    queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+                    progressed = true;
+                    break; // the list changed: start over
+                }
+
+                // [move] its record is being written so its cells can go: seated now it would only be suspended again.
+                // Once the record landed the move completes here, so a staged sequence never waits for pressure that
+                // has gone; one the move no longer applies to resumes where it is
+                if (!s.offloaded() && seq_move_staged_pending(s)) {
+                    if (seq_move_to_disk_staged(s) < 0) {
+                        continue;
+                    }
+                }
+
+                // [backfill] a later arrival that left the pool does not come back while the head it overran still
+                // waits for its cells: it would only grow into them and be moved out again
+                if (bf_head.set && s.offloaded() && s.task && bf_head.arrival < s.task->arrival_key() &&
+                        std::max(0, s.task->lane) >= bf_head.lane) {
+                    continue;
+                }
+
+                // [anti-churn] a moved sequence resumes only after a release or more free cells since it moved:
+                // a timer is not a change, and a resume into the same pool is parked again in the same second
+                if (anti_churn_enabled() && !pool_changed_since(s.move_mark)) {
+                    continue;
+                }
+
+                // [anti-churn] aging is retired there, so new work that holds an idle seat back has to be work the
+                // seat would serve now. A launch waiting for cells keeps its order through bf_head above
+                const bool     nobody_new = (anti_churn_enabled() && s.offloaded()
+                                             ? queue_tasks.n_deferred_seat_takers()
+                                             : queue_tasks.queue_tasks_deferred_size()) == 0;
                 const int64_t  waited_ms  = ggml_time_ms() - s.t_suspended_ms;
-                const bool     aged       = params_base.slot_resume_after_ms >= 0 &&
+                const bool     aged       = !anti_churn_enabled() && params_base.slot_resume_after_ms >= 0 &&
                                             waited_ms >= params_base.slot_resume_after_ms;
                 // the teeth: --slot-deadline-preempt (default off). Without it an aged sequence wins a seat that frees
                 // up on its own and nothing is taken from anyone, as before
@@ -12638,13 +15665,36 @@ private:
                 // 30 s floor, and a restore that succeeds clears it. A sequence past its deadline is never gated -
                 // RULE 1 is a guarantee on time asleep, not a suggestion
                 if (s.offloaded() && !force && s.t_next_resume_ms > ggml_time_ms()) {
-                    continue;
+                    // [pool-drop] a dropped sequence waits for cells to free, not for a clock
+                    if (!s.dropped || !pool_changed_since(s.move_mark)) {
+                        continue;
+                    }
                 }
 
                 // the seat a preemption freed for this sequence, if one was needed on the way
                 server_slot * taken = nullptr;
+                double        sched_restore_ms = -1.0;
 
                 if (s.offloaded()) {
+                    // [anti-churn] only into room its whole need fits in: finished residents are evictable for it,
+                    // but a running generation is not - no victim and no retry into a pool it does not fit beside
+                    if (anti_churn_enabled()) {
+                        const size_t need = seq_whole_need(s);
+                        if (need > pool_cells_free()) {
+                            pool_grow(need - pool_cells_free(), /*urgent*/ false, "resuming a suspended generation");
+                        }
+                        size_t evictable = 0;
+                        for (const auto & o : seqs) {
+                            if (o.seq_id >= 0 && !o.offloaded() && !o.mid_flight() && !seq_running(o)) {
+                                evictable += seq_prompt(o).tokens.size();
+                            }
+                        }
+                        const size_t held = pool_cells_held();
+                        if (need > pool_cells_free() + evictable ||
+                                (held > evictable ? held - evictable : 0) + need > (size_t) llama_n_ctx(ctx_tgt)) {
+                            continue;
+                        }
+                    }
                     // it needs an id back: a free one, one more from the model, or a finished conversation's (saved
                     // first) - never another yielded generation's, that would only move the problem along. Past the
                     // deadline, a running generation's (RULE 1).
@@ -12656,6 +15706,17 @@ private:
                         }
                     }
                     if (id < 0) {
+                        // the pool could not give it an id now (an eviction is written in pieces, no ceiling
+                        // room): back it off like a failed restore, and let the work held behind its deadline
+                        // go - new work must not wait for a generation the pool cannot bring back
+                        if (!force) {
+                            s.n_resume_failures++;
+                            s.t_next_resume_ms = ggml_time_ms() + std::min<int64_t>(
+                                    200LL << std::min(s.n_resume_failures, 7), 30000);
+                            if (aged && queue_tasks.n_deferred() > 0) {
+                                queue_tasks.pop_all_deferred();
+                            }
+                        }
                         continue;
                     }
 
@@ -12665,6 +15726,7 @@ private:
                     // this one is skipped, not the list: a resident generation behind it may be holding exactly the cells
                     // it waits for, and has to run to free them.
                     bool may_wait = false;
+                    const int64_t sched_t_restore = ggml_time_us();
                     seq_id_reserved = id;
                     bool restored = seq_restore_with_room(s, id, may_wait);
                     while (!restored && force && may_wait) {
@@ -12684,8 +15746,14 @@ private:
                             if (s.n_resume_failures++ == 0) {
                                 SRV_WRN("failed to resume a suspended generation (%d tokens in): no room in the KV pool yet, waiting\n", n_gen_at);
                             }
+                            if (s.dropped) {
+                                s.move_mark = pool_mark_now(SIZE_MAX);
+                            }
                             s.t_next_resume_ms = ggml_time_ms() + std::min<int64_t>(
                                     200LL << std::min(s.n_resume_failures, 7), 30000);
+                            if (aged && queue_tasks.n_deferred() > 0) {
+                                queue_tasks.pop_all_deferred();
+                            }
                             continue;
                         }
 
@@ -12704,6 +15772,11 @@ private:
 
                     s.n_resume_failures = 0;
                     s.t_next_resume_ms  = 0;
+                    sched_restore_ms = (ggml_time_us() - sched_t_restore) / 1000.0;
+                    if (sched_obs.stats_on) {
+                        sched_obs.stats.add(SS_RESUME_MS, sched_stats::tier_bucket(s.in_prefill ? 0 : 1, (int64_t) s.prompt.tokens.size()),
+                                            sched_restore_ms, ggml_time_ms());
+                    }
                 }
 
                 // the seat, in rising order of cost: the one a preemption just freed; an idle one; a new one; and past
@@ -12727,7 +15800,14 @@ private:
                     slot->seat_release(); // its idle sequence stays resident
                 }
                 slot->seat_acquire(s);
+                // [anti-churn] a sequence just resumed is not moved out again before the pool changes: the pool as
+                // it is now is the state it has to see change (a release, more free cells) to be parked again
+                if (anti_churn_enabled()) {
+                    s.move_mark = pool_mark_now(SIZE_MAX);
+                }
                 // [pool-admit] the copy this resume paid for buys a turn: the pool may not take it again first
+                sched_explain_resume(*slot, taken != nullptr ? SA_RESUME_PREEMPTED : aged && !nobody_new ? SA_RESUME_DEADLINE
+                                     : SA_RESUME_IDLE, waited_ms, sched_restore_ms, aged);
                 slot->n_gen_floor = (int64_t) slot->stats.n_gen + pool_turn_tokens_for(slot->prompt.n_tokens());
 
                 if (aged) {
@@ -12817,8 +15897,11 @@ private:
         // [restore-slice] an install in flight breaks the premise: the loop does have work running - the install
         // is filling its spans - and the wait ends when it claims and the reservation goes. Failing the waiter
         // here would be the fix's own way of killing a seat that was only waiting out a sub-second install
+        // [anti-churn] a pass that moved a victim out ends with nothing admitted by design: the freed cells are the
+        // next pass's, so its empty batch is not a stuck pool
         if (batch.size() == 0 && !(prompt_cache != nullptr && params_base.restore_install_slice_ms > 0 &&
-                                   prompt_cache->install_in_flight())) {
+                                   prompt_cache->install_in_flight()) && !seq_moves_in_flight() &&
+                !anti_churn_pass_closed()) {
             batch.slot_batched = nullptr; // set when the generating slots were collected, before admission refused them
 
             server_slot * stuck = nullptr;
@@ -12897,7 +15980,13 @@ private:
                         }
 
                         metrics.add_decode(n_prompt, n_gen, (uint64_t) dt_us);
+                        // [spill-cost] a prompt pass is a prefill rate sample: what the worth gate prices a re-prefill with
+                        if (prompt_cache && n_prompt > 0) {
+                            prompt_cache->spill_cost_saw_prefill((int) n_prompt, dt_us / 1000.0);
+                        }
+                        bf_note_decode(n_prompt, n_gen, dt_us);
                         progress_mark();
+                        sched_note_step(n_prompt, n_gen, dt_us);
 
                         // [spec-ctrl] the verify's price by rows, a pure-decode view only, without the draft
                         if (n_prompt == 0 && n_gen > 0 && common_speculative_wants_cost(spec.get())) {
@@ -12997,6 +16086,9 @@ private:
             if (!slot.is_processing() || slot.task->type != SERVER_TASK_TYPE_TTS) {
                 return;
             }
+
+            // [stall] a TTS step decodes outside the shared batch, and is progress all the same
+            progress_mark();
 
             llama_set_embeddings(ctx_tgt, true);
 
@@ -13150,6 +16242,7 @@ private:
                 if (decode(n_batch, 0)) {
                     const int64_t dt_us = ggml_time_us() - t_dec;
                     metrics.add_decode(0, (uint64_t) n_tokens, (uint64_t) dt_us);
+                    bf_note_decode(0, (uint64_t) n_tokens, dt_us);
                     progress_mark();
                     if (rt_tr_on) {
                         server_rt_trace_view v;
@@ -13315,6 +16408,7 @@ private:
 
         // start populating the batch for this iteration
         batch.clear();
+        batch_live = true;
         snap_locked = false;
 
         rt_plan_tick();
@@ -13849,12 +16943,27 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
-                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                    int32_t n_add = std::min<int32_t>((int32_t) slot.preempt_tokens.size() - slot.prompt.n_tokens(),
+                                                      n_batch - batch.size());
+                    if (params_base.kv_unified) {
+                        // [pool-drop] a recompute that has not started waits until the pool holds all of it, unless it
+                        // is the protected sequence; every chunk is admitted like a prefill's
+                        if (slot.prompt.n_tokens() == 0 && &slot != pool_protected() &&
+                                pool_cells_free() < slot.preempt_tokens.size() + pool_resume_margin()) {
+                            return;
+                        }
+                        if (n_add <= 0 || !pool_admit(slot, n_add, "a recompute")) {
+                            return;
+                        }
+                        if (slot.state != SLOT_STATE_PREEMPTED) {
+                            return;
+                        }
+                    } else if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
 
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
-                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                    while (n_add-- > 0 && slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
                         add_ok &= batch.add(slot.seq_id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
                         slot.prompt.tokens.push_back(cur_tok);
@@ -14538,6 +17647,13 @@ private:
 
                     bool has_mtmd = false;
 
+                    // [media-store] the chunks below the prompt's cached prefix are in the KV: their data goes.
+                    // LLAMA_SERVER_MEDIA_DROP_TEST: all of it goes, as after a lost state, and is decoded again
+                    if (input_tokens.has_media()) {
+                        static const bool drop_test = getenv("LLAMA_SERVER_MEDIA_DROP_TEST") != nullptr;
+                        input_tokens.drop_data_below(drop_test ? SIZE_MAX : (size_t) slot.prompt.n_tokens());
+                    }
+
                     // check if we should process the mtmd chunk
                     while (true) {
                         auto cur_token_idx = slot.prompt.n_tokens();
@@ -14553,6 +17669,17 @@ private:
                         const size_t n_chunk_tokens = mtmd_input_chunk_get_n_tokens(input_tokens.find_chunk(cur_token_idx).get());
                         if (!pool_admit(slot, (int32_t) n_chunk_tokens, "an image chunk")) {
                             return;
+                        }
+
+                        // [media-store] the chunk's data, decoded again from its file if it was let go
+                        if (!slot.mbatch.contains(cur_token_idx)) {
+                            const int mst = media_ensure(slot, cur_token_idx);
+                            if (mst < 0) {
+                                return; // the slot is done, skip it entirely
+                            }
+                            if (mst == 0) {
+                                return; // no room in the media store now: this slot waits for references to drop
+                            }
                         }
 
                         // process the mtmd chunk
@@ -14582,7 +17709,8 @@ private:
                         {
                             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
                             // the chunk is already in the KV cache at this point, so we don't need to keep its data around
-                            slot.prompt.tokens.push_back_placeholder(chunk.get());
+                            slot.prompt.tokens.push_back_placeholder(chunk);
+                            input_tokens.drop_data_below((size_t) slot.prompt.n_tokens());
                         }
 
                         has_mtmd = true;
@@ -14901,6 +18029,7 @@ private:
                         n_chunk_max -= tail_absorb;
                     }
                     int32_t n_chunk = std::min(n_chunk_max, slot.task->n_tokens() - slot.prompt.n_tokens());
+                    sched_explain_chunk(slot, n_chunk_max, n_batch, capped, watching);
 
                     // every place the unbalanced flow ends a checkpoint segment, for a prompt at n tokens
                     // last_ck >= 0 stands in for the depth of the last checkpoint, for a plan that looks ahead
@@ -15401,6 +18530,19 @@ private:
             return false;
         }
 
+        // [media-store] the data of every chunk left, before anything goes in the batch
+        input_tokens.drop_data_below((size_t) slot.prompt.n_tokens());
+        for (size_t idx = slot.prompt.n_tokens(); idx < (size_t) slot.task->n_tokens(); idx++) {
+            if (input_tokens[idx] != LLAMA_TOKEN_NULL || slot.mbatch.contains(idx)) {
+                continue;
+            }
+            const int mst = media_ensure(slot, idx);
+            if (mst <= 0) {
+                return false;
+            }
+            idx += mtmd_input_chunk_get_n_tokens(input_tokens.find_chunk(idx).get()) - 1;
+        }
+
         while (slot.prompt.n_tokens() < slot.task->n_tokens()) {
             const auto cur_token_idx = slot.prompt.n_tokens();
             const llama_token cur_tok = input_tokens[cur_token_idx];
@@ -15443,8 +18585,11 @@ private:
                 }
             }
 
-            slot.prompt.tokens.push_back_placeholder(chunk.get());
+            slot.prompt.tokens.push_back_placeholder(chunk);
         }
+
+        // [media-store] in the batch: the batch holds the chunks until it is decoded
+        input_tokens.drop_data_below((size_t) slot.prompt.n_tokens());
 
         return true;
     }
@@ -15964,6 +19109,12 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
+                // [media-store] the prompt is in the KV and decoded: the embeddings and the chunks' data go
+                if (slot.task->tokens.has_media()) {
+                    slot.mbatch = {};
+                    slot.task->tokens.drop_data_below(SIZE_MAX);
+                }
+
                 // [delta] max_tokens 0 is a prefill-only turn: the prompt is in the cache and nothing is sampled
                 if (params_base.delta_turns && slot.n_predict_max == 0) {
                     slot.i_batch = -1;
@@ -16402,6 +19553,526 @@ private:
     // modulo test only lands when the jump happens to hit a multiple. The
     // threshold is crossed by any jump and re-armed one quantum past wherever
     // n_gen actually is.
+    // [sched] S0 of the adaptive scheduler: EXPLAIN records, the statistics and the shadow plan. Observation only -
+    // no decision reads any of it, and with every --sched-* flag off none of it runs
+    void sched_init() {
+        if (params_base.sched_explain <= 0 && !params_base.sched_stats && !params_base.sched_shadow) {
+            return;
+        }
+        sched_obs.init((size_t) params_base.sched_explain, params_base.sched_explain_log, params_base.sched_stats,
+                       params_base.sched_shadow);
+        sched_observer_set(&sched_obs);
+        SRV_INF("[sched] observing: explain ring %d%s, stats %s, shadow %s\n", params_base.sched_explain,
+                sched_obs.log_lines ? " (logged)" : "", sched_obs.stats_on ? "on" : "off",
+                sched_obs.shadow_on ? "on" : "off");
+    }
+
+    void sched_emit(sched_explain_rec & r) {
+        r.t_ms = ggml_time_ms();
+        if (sched_obs.record(r)) {
+            char buf[1024];
+            SRV_INF("%s\n", sched_explain_format(r, buf, sizeof(buf)));
+        }
+    }
+
+    sched_cost sched_costs() const {
+        return sched_cost{ sched_obs.stats, ggml_time_ms() };
+    }
+
+    static void sched_trust_merge(sched_trust & acc, sched_trust t) {
+        if (t != ST_NONE && (acc == ST_NONE || t > acc)) {
+            acc = t;
+        }
+    }
+
+    static bool sched_in_prefill(const server_slot & s) {
+        return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_DONE_PROMPT ||
+               s.state == SLOT_STATE_STARTED;
+    }
+
+    int sched_streams() const {
+        int n = 0;
+        for (const auto & s : slots) {
+            n += s.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
+        return n;
+    }
+
+    // [sched] ANALYZE: one decode call's rate, keyed by the shape it ran at
+    void sched_note_step(uint64_t n_prompt, uint64_t n_gen, int64_t dt_us) {
+        if (!sched_obs.stats_on || dt_us <= 0) {
+            return;
+        }
+        int     streams = 0;
+        int64_t d_gen   = 0;
+        int64_t d_pre   = 0;
+        for (const auto & s : slots) {
+            if (s.state == SLOT_STATE_GENERATING) {
+                streams++;
+                d_gen = std::max<int64_t>(d_gen, s.prompt.n_tokens());
+            } else if (sched_in_prefill(s)) {
+                d_pre = std::max<int64_t>(d_pre, s.prompt.n_tokens());
+            }
+        }
+        const int64_t now = ggml_time_ms();
+        if (n_prompt > 0) {
+            sched_obs.stats.add(SS_PREFILL_TPS, sched_stats::prefill_bucket(d_pre, n_gen > 0 ? streams : 0),
+                                (double) n_prompt / (dt_us / 1e6), now);
+        } else if (n_gen > 0) {
+            sched_obs.stats.add(SS_DECODE_MS, sched_stats::decode_bucket((int) n_gen, std::max(streams, 1), d_gen),
+                                dt_us / 1000.0, now);
+        }
+    }
+
+    // [sched] the seats a victim was chosen from: the rule that pruned each, the shadow cost of the rest, and the one
+    // the cost model would have taken - the cheapest that frees enough, else the largest
+    void sched_explain_victim(const char * site, uint8_t action, const server_slot * victim, size_t n_more,
+                              const server_slot * keep, const server_slot * asker, bool drop_rung) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_VICTIM;
+        r.action = victim != nullptr ? action : (uint8_t) SA_VICTIM_NONE;
+        r.site   = site;
+        r.heur   = 2;
+        const server_slot * who = asker != nullptr ? asker : keep;
+        r.task   = who != nullptr && who->task ? who->task->id : -1;
+        r.slot   = who != nullptr ? who->id : -1;
+        r.chosen = victim != nullptr ? victim->id : -1;
+        r.v[0]   = (int64_t) n_more;
+
+        const sched_cost    cost  = sched_costs();
+        const server_slot * prot  = pool_protected();
+        sched_trust         trust = ST_NONE;
+        int    best = -1, biggest = -1, actual = -1;
+        double best_ms = 0.0;
+        for (const auto & s : slots) {
+            if (r.n_cand >= SCHED_EXPLAIN_CANDS) {
+                break;
+            }
+            sched_explain_cand & c = r.cand[r.n_cand];
+            c = sched_explain_cand{};
+            const bool gen   = s.state == SLOT_STATE_GENERATING;
+            const bool pre   = sched_in_prefill(s);
+            const bool media = s.prompt.tokens.has_media();
+            c.slot     = (int16_t) s.id;
+            c.task     = s.task ? s.task->id : -1;
+            c.n_tokens = s.prompt.n_tokens();
+            c.flags    = (gen ? SCF_GEN : 0) | (pre ? SCF_PREFILL : 0) | (media ? SCF_MEDIA : 0) |
+                         (&s == prot ? SCF_PROTECTED : 0) | (&s == victim ? SCF_CHOSEN : 0);
+            if (!s.is_processing() || !s.task || !s.bound() || s.task->is_parent() || s.task->is_child() || !(gen || pre)) {
+                c.rule = SR_OUT;
+            } else if (&s == keep) {
+                c.rule = SR_R1;
+            } else if (&s == asker && action != SA_VICTIM_SELF) {
+                c.rule = SR_R9;
+            } else if (gen && drop_rung && media) {
+                c.rule = SR_R6;
+            } else if (gen && !drop_rung && !pool_may_take_runner(s, asker)) {
+                c.rule = params_base.pool_admit_policy == 0 ? SR_R6 : SR_R10;
+            } else if (pre && !pool_parkable(s, keep, asker)) {
+                c.rule = SR_R8;
+            } else if (!drop_rung && !pool_changed_since(s.seq->move_mark)) {
+                c.rule = SR_R2;
+            }
+            if (&s == victim) {
+                actual = r.n_cand;
+            }
+            if (c.rule == SR_NONE) {
+                sched_trust t = ST_NONE;
+                const double ms = cost.victim_ms(gen, drop_rung, c.n_tokens, c.n_tokens, &t);
+                sched_trust_merge(trust, t);
+                c.cost_ms = ms >= 0.0 ? (float) ms : -1.0f;
+                if (ms >= 0.0 && (size_t) c.n_tokens >= n_more && (best < 0 || ms < best_ms)) {
+                    best    = r.n_cand;
+                    best_ms = ms;
+                }
+                if (biggest < 0 || c.n_tokens > r.cand[biggest].n_tokens) {
+                    biggest = r.n_cand;
+                }
+            }
+            r.n_cand++;
+        }
+        r.v[1] = r.n_cand;
+        if (actual >= 0) {
+            r.est[0] = r.cand[actual].cost_ms;
+        }
+        if (sched_obs.shadow_on) {
+            int pick = actual;
+            r.trust  = trust;
+            if (trust == ST_TRUSTED) {
+                r.mode = SM_COST;
+                pick   = best >= 0 ? best : biggest;
+            } else {
+                r.mode = SM_HEURISTIC;
+            }
+            r.shadow_chosen = pick >= 0 ? r.cand[pick].slot : -1;
+            r.shadow        = pick < 0 ? SA_VICTIM_NONE : (r.cand[pick].flags & SCF_GEN) ? SA_VICTIM_RUNNER : SA_VICTIM_PREFILL;
+            if (pick >= 0) {
+                r.cand[pick].flags |= SCF_SHADOW;
+                r.est[1] = r.cand[pick].cost_ms;
+            }
+            r.agree = r.shadow_chosen == r.chosen;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] a victim's move, read off its sequence when the move returns: which path took it out, and how long
+    struct sched_move_probe {
+        server_context_impl * ctx = nullptr;
+        server_slot *         slot = nullptr;
+        server_sequence *     seq  = nullptr;
+        const char *          site = "";
+        bool                  parking = false;
+        int64_t               t0_us   = 0;
+        int                   n_kv    = 0;
+        int                   task    = -1;
+        uint64_t              kept0   = 0;
+        double                est_ms  = -1.0;
+
+        sched_move_probe(server_context_impl & c, server_slot & sl, bool park, const char * where, bool on = true) {
+            if (!on || !c.sched_obs.on() || sl.seq == nullptr) {
+                return;
+            }
+            ctx     = &c;
+            slot    = &sl;
+            seq     = sl.seq;
+            site    = where;
+            parking = park;
+            t0_us   = ggml_time_us();
+            n_kv    = sl.prompt.n_tokens();
+            task    = sl.task ? sl.task->id : -1;
+            kept0   = c.n_pool_kept;
+        }
+        ~sched_move_probe() {
+            if (ctx != nullptr) {
+                ctx->sched_move_done(*this);
+            }
+        }
+    };
+
+    void sched_move_done(const sched_move_probe & p) {
+        const double ms = (ggml_time_us() - p.t0_us) / 1000.0;
+        uint8_t path;
+        if (n_pool_kept != p.kept0 || p.slot->seq == p.seq) {
+            path = SA_MOVE_KEPT;
+        } else if (!p.seq->offloaded()) {
+            path = SA_MOVE_STAGED;
+        } else if (p.seq->dropped) {
+            path = SA_MOVE_DROP;
+        } else if (!p.seq->data_tgt.empty()) {
+            path = SA_MOVE_HOST;
+        } else {
+            path = SA_MOVE_DISK;
+        }
+        const int64_t now = ggml_time_ms();
+        sched_trust trust = ST_NONE;
+        const double est = sched_costs().move_ms(path, p.n_kv, &trust);
+        if (sched_obs.stats_on && (path == SA_MOVE_DISK || path == SA_MOVE_HOST) && p.n_kv > 0) {
+            sched_obs.stats.add(SS_MOVE_MS, sched_stats::tier_bucket(path, p.n_kv), ms * 1000.0 / p.n_kv, now);
+            sched_obs.stats.add(SS_PARK_MS, sched_stats::tier_bucket(p.parking ? 0 : 1, p.n_kv), ms, now);
+        }
+        sched_explain_rec r;
+        r.type   = SD_MOVE;
+        r.action = path;
+        r.site   = p.site;
+        r.task   = p.task;
+        r.slot   = p.slot->id;
+        r.est[0] = (float) ms;
+        r.est[1] = (float) est;
+        r.v[0]   = p.n_kv;
+        r.v[1]   = p.parking ? 1 : 0;
+        sched_emit(r);
+    }
+
+    // [sched] a task launched or deferred, and by which gate
+    void sched_explain_admit(const server_task & task, uint8_t action, const server_slot * slot) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_ADMIT;
+        r.action = action;
+        r.task   = task.id;
+        r.cls    = (int8_t) std::clamp(task.lane, -1, 2);
+        r.slot   = slot != nullptr ? slot->id : -1;
+        r.chosen = r.slot;
+        r.heur   = action == SA_LAUNCH ? 5 : 0;
+        r.v[0]   = (int64_t) task.tokens.size();
+        r.v[1]   = task.lane;
+        sched_admit_seen = task.id;
+        if (sched_obs.shadow_on) {
+            // the design brings an offloaded sequence back by its own reservation, not by holding all new work
+            // behind --slot-resume-after (H8): that gate is the one admission the shadow plan does not take
+            r.mode   = SM_HEURISTIC;
+            r.trust  = ST_NONE;
+            r.shadow = action == SA_DEFER_AGED ? (uint8_t) SA_LAUNCH : action;
+            r.agree  = r.shadow == r.action;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] a later arrival against the head waiting for pool cells: the EASY verdict and what it was computed
+    // from. The shadow plan allows only SPARE while the rates it rests on are untrusted (H1)
+    void sched_explain_cells(const server_task & task, const server_queue::cell_head_info & head, backfill_verdict v,
+                             const backfill_view & bv) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_CELLS;
+        r.action = (uint8_t) v;
+        r.site   = "backfill";
+        r.task   = task.id;
+        r.cls    = (int8_t) std::clamp(task.lane, -1, 2);
+        r.heur   = 1;
+        const auto fin = [](double x) { return std::isfinite(x) ? (float) x : -1.0f; };
+        r.est[0] = fin(bv.f.reserve_s);
+        r.est[1] = fin(bv.c.finish_s);
+        r.est[2] = fin(bv.c.move_s);
+        r.est[3] = (float) bv.overrun;
+        r.v[0]   = (int64_t) bv.c.cells;
+        r.v[1]   = (int64_t) bv.f.spare;
+        r.v[2]   = (int64_t) head.need;
+        r.v[3]   = head.id;
+        if (sched_obs.shadow_on) {
+            const int64_t now = ggml_time_ms();
+            const int streams = sched_streams();
+            sched_trust trust = ST_NONE;
+            sched_trust_merge(trust, sched_obs.stats.get(SS_PREFILL_TPS, sched_stats::prefill_bucket(0, streams > 0 ? 1 : 0), now).trust);
+            sched_trust_merge(trust, sched_obs.stats.get(SS_DECODE_MS, sched_stats::decode_bucket(std::max(streams, 1), std::max(streams, 1), 0), now).trust);
+            r.trust = trust;
+            if (trust == ST_TRUSTED) {
+                r.mode   = SM_COST;
+                r.shadow = r.action;
+            } else {
+                r.mode   = SM_HEURISTIC;
+                r.shadow = v == BACKFILL_SPARE ? (uint8_t) SA_CELLS_SPARE : (uint8_t) SA_CELLS_NO;
+            }
+            r.agree = r.shadow == r.action;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] what a restore would read, priced before the load changes the seat
+    struct sched_restore_view {
+        bool    set    = false;
+        int64_t n      = 0;
+        int64_t cached = 0;
+        int64_t rec_n  = 0;
+        int64_t bytes  = 0;
+        int     tier   = -1;
+    };
+
+    sched_restore_view sched_restore_view_of(const server_slot & slot, const server_task & task) {
+        sched_restore_view v;
+        if (!sched_obs.on() || !prompt_cache) {
+            return v;
+        }
+        v.set    = true;
+        v.n      = (int64_t) task.tokens.size();
+        v.cached = (int64_t) slot.prompt.tokens.get_common_prefix(task.tokens);
+        const server_prompt_cache_state * cand = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
+        if (cand != nullptr) {
+            v.rec_n = (int64_t) cand->prompt.tokens.size();
+            v.bytes = (int64_t) prompt_cache->bytes_to_restore(*cand);
+            v.tier  = cand->resident ? 0 : (cand->from_peer ? 2 : 1);
+        }
+        return v;
+    }
+
+    // [sched] restore now, wait, or prefill - and the comparison D4 half computes: the record's read against
+    // prefilling the tokens it holds beyond what the seat has
+    void sched_explain_restore(const server_slot & slot, const server_task & task, const sched_restore_view & v,
+                               uint8_t action, int64_t wait_left_ms) {
+        if (!v.set) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_RESTORE;
+        r.action = action;
+        r.task   = task.id;
+        r.cls    = (int8_t) std::clamp(task.lane, -1, 2);
+        r.slot   = slot.id;
+        r.heur   = 4;
+        r.v[0]   = v.n;
+        r.v[1]   = v.cached;
+        r.v[2]   = v.bytes;
+        r.v[3]   = v.tier;
+        if (wait_left_ms >= 0) {
+            r.est[2] = (float) wait_left_ms;
+        }
+        sched_trust trust = ST_NONE;
+        double rs = -1.0, pp = -1.0;
+        if (v.tier >= 0 && v.rec_n > v.cached) {
+            const sched_cost cost = sched_costs();
+            rs = cost.restore_ms(v.tier, v.rec_n, (double) v.bytes, &trust);
+            pp = cost.prefill_span_ms(v.cached, v.rec_n, sched_streams() > 0 ? 1 : 0, &trust);
+            r.est[0] = (float) rs;
+            r.est[1] = (float) pp;
+        }
+        if (sched_obs.shadow_on) {
+            const bool restoring = action != SA_RESTORE_PREFILL;
+            r.trust = trust;
+            if (trust == ST_TRUSTED && rs >= 0.0 && pp >= 0.0) {
+                r.mode   = SM_COST;
+                const bool restore_wins = rs <= pp;
+                r.shadow = restore_wins ? (restoring ? action : (uint8_t) SA_RESTORE_NOW) : (uint8_t) SA_RESTORE_PREFILL;
+                r.agree  = restore_wins == restoring;
+            } else {
+                r.mode   = SM_HEURISTIC;
+                r.shadow = action;
+            }
+        }
+        sched_emit(r);
+    }
+
+    // [sched] the prefill chunk a pass runs at, recorded when its shape changes, against the cadence-bounded one
+    void sched_explain_chunk(const server_slot & slot, int32_t n_chunk_max, int32_t n_batch_max, bool capped,
+                             bool watching) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        const int     streams = sched_streams();
+        const int64_t depth   = slot.prompt.n_tokens();
+        const int64_t key     = ((int64_t) n_chunk_max << 12) | ((int64_t) std::min(streams, 255) << 4) |
+                                (watching ? 2 : 0) | (capped ? 1 : 0);
+        if (key == sched_chunk_key) {
+            return;
+        }
+        sched_chunk_key = key;
+
+        sched_explain_rec r;
+        r.type   = SD_CHUNK;
+        r.action = capped ? SA_CHUNK_CAPPED : SA_CHUNK_FULL;
+        r.site   = "prefill_pass";
+        r.task   = slot.task ? slot.task->id : -1;
+        r.cls    = slot.task ? (int8_t) std::clamp(slot.task->lane, -1, 2) : -1;
+        r.slot   = slot.id;
+        r.chosen = n_chunk_max;
+        r.heur   = 3;
+        r.v[0]   = n_chunk_max;
+        r.v[1]   = streams;
+        r.v[2]   = depth;
+        r.v[3]   = params_base.prefill_chunk;
+        const sched_cost cost = sched_costs();
+        sched_trust trust = ST_NONE;
+        const double tick = cost.prefill_ms(n_chunk_max, depth, streams, &trust);
+        r.est[0] = (float) tick;
+        if (sched_obs.shadow_on) {
+            r.shadow        = r.action;
+            r.shadow_chosen = n_chunk_max;
+            if (watching && streams > 0) {
+                double shadow_tick = -1.0;
+                const int32_t c = cost.cadence_chunk(std::max(n_chunk_max, n_batch_max), depth, streams,
+                                                     sched_obs.stall_ms, &trust, &shadow_tick);
+                r.trust = trust;
+                if (trust == ST_TRUSTED && c > 0) {
+                    r.mode          = SM_COST;
+                    r.shadow_chosen = c;
+                    r.shadow        = SA_CHUNK_CAPPED;
+                    r.est[1]        = (float) shadow_tick;
+                } else {
+                    r.mode = SM_HEURISTIC;
+                }
+            } else {
+                // nobody is reading a stream beside it: the whole batch, as today
+                r.mode  = SM_HEURISTIC;
+                r.trust = ST_NONE;
+            }
+            r.agree = r.shadow_chosen == r.chosen;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] a generation that gave its seat up on its quantum. A resumed one is protected by the design's minimum
+    // quantum, 4 x its measured park + resume (30 s while those are not trusted, H8); a fresh one yields as today
+    struct sched_yield_view {
+        int     task     = -1;
+        int     n_tokens = 0;
+        int64_t n_gen    = 0;
+        int64_t seated_us = 0;
+        bool    resumed  = false;
+    };
+
+    sched_yield_view sched_yield_view_of(const server_slot & slot) const {
+        sched_yield_view v;
+        if (!sched_obs.on()) {
+            return v;
+        }
+        v.task      = slot.task ? slot.task->id : -1;
+        v.n_tokens  = slot.prompt.n_tokens();
+        v.n_gen     = (int64_t) slot.stats.n_gen;
+        v.seated_us = slot.t_seated_us;
+        v.resumed   = slot.n_gen_floor > 0;
+        return v;
+    }
+
+    void sched_explain_yield(const server_slot & slot, const sched_yield_view & v, size_t n_waiting) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_YIELD;
+        r.action = SA_YIELD;
+        r.site   = v.resumed ? "quantum_after_resume" : "quantum";
+        r.task   = v.task;
+        r.slot   = slot.id;
+        r.heur   = 8;
+        r.v[0]   = v.n_gen;
+        r.v[1]   = (int64_t) n_waiting;
+        const double seated_ms = v.seated_us > 0 ? (ggml_time_us() - v.seated_us) / 1000.0 : -1.0;
+        r.est[0] = (float) seated_ms;
+        sched_trust trust = ST_NONE;
+        const sched_cost cost = sched_costs();
+        const double park   = cost.park_ms(1, v.n_tokens, &trust);
+        const double resume = cost.resume_ms(1, v.n_tokens, &trust);
+        const bool   costed = trust == ST_TRUSTED && park >= 0.0 && resume >= 0.0;
+        const double quantum = costed ? 4.0 * (park + resume) : 30000.0;
+        r.est[1] = (float) quantum;
+        if (sched_obs.shadow_on) {
+            r.mode   = costed ? SM_COST : SM_HEURISTIC;
+            r.trust  = trust;
+            r.shadow = v.resumed && seated_ms >= 0.0 && seated_ms < quantum ? SA_YIELD_KEEP : SA_YIELD;
+            r.agree  = r.shadow == r.action;
+        }
+        sched_emit(r);
+    }
+
+    // [sched] a parked or suspended sequence took a seat again. The shadow plan does not resume into a pool that
+    // has less than the resume margin left free: that is the resume the next admission parks again (R10)
+    void sched_explain_resume(const server_slot & slot, uint8_t action, int64_t waited_ms, double restore_ms, bool aged) {
+        if (!sched_obs.on()) {
+            return;
+        }
+        sched_explain_rec r;
+        r.type   = SD_RESUME;
+        r.action = action;
+        r.site   = "resume_pass";
+        r.task   = slot.task ? slot.task->id : -1;
+        r.cls    = slot.task ? (int8_t) std::clamp(slot.task->lane, -1, 2) : -1;
+        r.slot   = slot.id;
+        r.chosen = slot.id;
+        r.heur   = 8;
+        r.est[0] = (float) waited_ms;
+        r.est[1] = (float) restore_ms;
+        const size_t free_after = params_base.kv_unified ? pool_cells_free() : 0;
+        const size_t margin     = params_base.kv_unified ? restore_margin() : 0;
+        r.v[0] = slot.prompt.n_tokens();
+        r.v[1] = (int64_t) free_after;
+        r.v[2] = (int64_t) margin;
+        r.v[3] = aged ? 1 : 0;
+        if (sched_obs.shadow_on) {
+            r.mode   = SM_HEURISTIC;
+            r.trust  = ST_NONE;
+            const bool full = params_base.kv_unified && aged && free_after < margin;
+            r.shadow = full ? (uint8_t) SA_RESUME_WAIT : action;
+            r.agree  = !full;
+        }
+        sched_emit(r);
+    }
+
     void slot_maybe_yield(server_slot & slot) {
         // [hint] a background generation (a fold, a title, a probe) gives the seat up four times sooner than
         // an interactive one: nobody is reading it stream, and the person waiting behind it is. An unhinted
@@ -16451,11 +20122,13 @@ private:
             return;
         }
 
+        const sched_yield_view sched_yv = sched_yield_view_of(slot);
         // the sequence stays where it is (resident, mid-flight); only the seat is given up
         server_sequence * s = slot.seq;
         if (slot.seat_release()) {
             SLT_INF(slot, "yielded the slot after %d tokens, %zu waiting\n",
                     s->n_decoded_at_suspend, n_waiting);
+            sched_explain_yield(slot, sched_yv, n_waiting);
         }
     }
 
@@ -16686,11 +20359,27 @@ void server_context::start_loop() {
     }
     // [release] a record owed its pieces: a refused piece has no landing to wake the loop
     periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->release_drain_due() || periodic_wake(); };
+    // [wait-event] deferred work with every seat idle: the rescan is asked from update_slots(), which a quiet
+    // server only runs on a wake
+    periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->wait_rescan_due() || periodic_wake(); };
+    // [restore-slice] an install whose next group is still on its way: the stream posts no wake when it lands, so
+    // the loop asks once a second, which is also what stops a stuck install from hiding behind install_working()
+    periodic_wake = [impl = impl.get(), periodic_wake]() {
+        return (impl->prompt_cache && impl->prompt_cache->install_working()) || periodic_wake();
+    };
     // [tip] an idle seated conversation is due its tip record on a quiet server: nothing else runs the loop
     if (params.cache_tip_records) {
         periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->tip_idle_due() || periodic_wake(); };
     }
+    // [media-store] a seated prompt waits for room in the media store: a reference that drops wakes the loop
+    server_media_set_wake([impl = impl.get()]() {
+        if (impl->media_waiting.load()) {
+            impl->queue_tasks.wake();
+        }
+    });
+    periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->media_waiting.exchange(false) || periodic_wake(); };
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure, periodic_wake);
+    server_media_set_wake(nullptr);
 }
 
 void server_context::begin_shutdown() {
@@ -16816,7 +20505,35 @@ struct server_queue_feed {
     int     depth     = 0;
     int64_t done      = -1;      // the last restore progress sent
     int64_t t_sent_ms = 0;
+    int64_t t_restore_ms  = 0;   // when this request's restore was first seen, and how far it was then
+    int64_t done_restore0 = 0;
 };
+
+// [queue-pos] tokens a restore moves per ms, measured over every restore a stream watched: the ETA of a restore that
+// has not moved yet. 0 until one has been measured
+static std::atomic<double> g_restore_tok_per_ms{0.0};
+
+// the restore line: position and depth stay with it (0 = out of the queue, being restored), and the progress carries
+// an ETA from this restore's own rate, or from the measured one until it has one. eta -1: nothing measured yet
+static void sse_restore_progress(std::string & out, server_queue_feed & qf, int depth, int64_t done, int64_t total) {
+    const int64_t now = ggml_time_ms();
+    if (qf.t_restore_ms == 0) {
+        qf.t_restore_ms  = now;
+        qf.done_restore0 = done;
+    }
+    double rate = 0.0;
+    const int64_t dt = now - qf.t_restore_ms;
+    if (dt > 0 && done > qf.done_restore0) {
+        rate = (double) (done - qf.done_restore0) / (double) dt;
+        const double prev = g_restore_tok_per_ms.load(std::memory_order_relaxed);
+        g_restore_tok_per_ms.store(prev > 0.0 ? 0.8 * prev + 0.2 * rate : rate, std::memory_order_relaxed);
+    } else {
+        rate = g_restore_tok_per_ms.load(std::memory_order_relaxed);
+    }
+    const long long eta = rate > 0.0 ? (long long) ((double) std::max<int64_t>(0, total - done) / rate) : -1;
+    sse_comment(out, ": queued 0/%d\n\n", depth);
+    sse_comment(out, ": progress restore %lld/%lld tokens eta_ms %lld\n\n", (long long) done, (long long) total, eta);
+}
 
 // generator-like API for HTTP response generation
 // may have bypass_sleep = true if the task does not use ctx_server
@@ -16899,6 +20616,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (!chunk.is_object() || !chunk.contains("choices") || !chunk.at("choices").is_array()) {
                     continue;
                 }
+                // the hit header, again where a client reading the stream's end looks: the usage chunk
+                if (chunk.contains("usage") && !chunk.at("usage").is_null() && st.contains("hit")) {
+                    chunk["delta_hit"] = st.at("hit");
+                }
                 for (const auto & c : chunk.at("choices")) {
                     if (c.contains("finish_reason") && !c.at("finish_reason").is_null()) {
                         chunk["delta_state"] = st;
@@ -16908,6 +20629,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
         } else if (out.is_object()) {
             out["delta_state"] = st;
+            if (st.contains("hit")) {
+                out["delta_hit"] = st.at("hit");
+            }
         }
     };
     auto & rd = res->rd;
@@ -16980,6 +20704,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
+        if (delta != nullptr && delta->on_tokens && inputs.size() == 1) {
+            delta->on_tokens(inputs[0]);
+        }
+
         // [shard] --cache-tier-peer-fallback: a conversation this box took over when its owner did not take a forward.
         // The router reads the header and routes the next turn here
         if (!inputs.empty()) {
@@ -17020,12 +20748,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
             read_priority(req.headers, data, task);
-            task.t_arrive_us = ggml_time_us();
+            read_queue_since(req.headers, task);
+            task.t_arrive_us = req.t_arrive_us > 0 ? req.t_arrive_us : ggml_time_us();
+            task.t_gate_us   = req.t_gate_us;
             for (const auto & h : req.headers) {
                 std::string k = h.first;
                 std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
                 if (k == "x-session-id") {
-                    task.trace_key = server_rt_trace::session_key(h.second);
+                    task.trace_key  = server_rt_trace::session_key(h.second);
+                    task.session_id = h.second;
                 }
                 if (k == "x-cache-owner") {
                     task.cache_owner = h.second;
@@ -17050,6 +20781,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
             }
 
+            // after the children: only the parent's response is the one the id names
+            if (delta != nullptr && i == 0) {
+                task.delta_link = delta->link;
+            }
+
             tasks.push_back(std::move(task));
         }
 
@@ -17061,6 +20797,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 SRV_WRN("[delta] the record for %s failed: %s\n", completion_id.c_str(), e.what());
             }
         }
+        // [admit] the record above was the last read of the raw body
+        req.posted();
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
@@ -17145,9 +20883,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
             if (qf.watch->phase.load(std::memory_order_acquire) == SERVER_TASK_PHASE_RESTORING) {
                 qf.done = qf.watch->done.load(std::memory_order_relaxed);
+                const int64_t total = qf.watch->total.load(std::memory_order_relaxed);
                 sse_comment(res->data, ": restoring %s %lld/%lld tokens\n\n",
                             server_task_watch::tier_name(qf.watch->tier.load(std::memory_order_relaxed)),
-                            (long long) qf.done, (long long) qf.watch->total.load(std::memory_order_relaxed));
+                            (long long) qf.done, (long long) total);
+                sse_restore_progress(res->data, qf, qf.depth, qf.done, total);
             }
             qf.t_sent_ms = ggml_time_ms();
             SRV_DBG("[queue-pos] tasks queued at %d/%d: headers sent before the seat\n", qf.pos, qf.depth);
@@ -17244,10 +20984,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             const int64_t done = qf.watch->done.load(std::memory_order_relaxed);
                             if (done != qf.done || (due && output.empty())) {
                                 qf.done = done;
+                                const int64_t total = qf.watch->total.load(std::memory_order_relaxed);
                                 sse_comment(output, ": restoring %s %lld/%lld tokens\n\n",
                                             server_task_watch::tier_name(qf.watch->tier.load(std::memory_order_relaxed)),
-                                            (long long) done,
-                                            (long long) qf.watch->total.load(std::memory_order_relaxed));
+                                            (long long) done, (long long) total);
+                                sse_restore_progress(output, qf, depth, done, total);
                             }
                         }
                         if (due && output.empty() && qf.pos > 0) {
@@ -17371,7 +21112,13 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
           ctx_server(*ctx_server.impl),
           queue_tasks(ctx_server.impl->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
-    delta_store = std::make_unique<server_delta_store>((size_t) std::max(1, params.delta_turns_mib) << 20);
+    {
+        char host[256] = {};
+        if (gethostname(host, sizeof(host) - 1) != 0) {
+            host[0] = 0;
+        }
+        delta_backend = std::string(host) + ":" + std::to_string(params.port);
+    }
     init_routes();
     server_http_set_queue_waiting([this]() { return queue_tasks.n_waiting(); });
 
@@ -17947,6 +21694,10 @@ void server_routes::init_routes() {
 
     this->get_delta_state = [this](const server_http_req & req) {
         return handle_delta_state(req);
+    };
+
+    this->delete_session = [this](const server_http_req & req) {
+        return handle_session_release(req);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -19422,17 +23173,44 @@ json server_routes::ingest_chat(const server_http_req & req, std::vector<raw_buf
 }
 
 // [delta] the depth each tier holds of a prompt: the cache probe, run on the loop like a request
-json server_routes::delta_probe(const server_http_req & req, const llama_tokens & tokens) {
+json server_routes::delta_probe(const server_http_req & req, server_tokens tokens) {
     auto res = create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id     = res->rd.get_new_id();
-    task.tokens = server_tokens(tokens, false);
+    task.cache_probe_media = tokens.has_media();
+    task.tokens = std::move(tokens);
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
     if (!result || result->is_error()) {
         return json();
     }
     return result->to_json();
+}
+
+// [delta] a record's prompt as the server tokenizes it: with its media chunks when it has any
+static server_tokens delta_record_tokens(const server_delta_record & rec, bool has_mtmd) {
+    return rec.media ? rec.media->clone() : server_tokens(*rec.tokens, has_mtmd);
+}
+
+// the token list of a prompt with media: LLAMA_TOKEN_NULL where a chunk sits, as server_tokens keeps it
+static llama_tokens delta_token_view(const server_tokens & t) {
+    llama_tokens out(t.size());
+    for (size_t i = 0; i < t.size(); i++) {
+        out[i] = t[i];
+    }
+    return out;
+}
+
+std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id) const {
+    // a lookup reads no state of the routes; the response generator is only its channel to the loop
+    auto res = const_cast<server_routes *>(this)->create_response();
+    server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
+    task.id              = res->rd.get_new_id();
+    task.delta_lookup_id = id;
+    res->rd.post_task(std::move(task), true);
+    auto result = res->rd.next(req.should_stop);
+    const auto * probe = dynamic_cast<const server_task_result_cache_probe *>(result.get());
+    return probe != nullptr ? probe->delta : nullptr;
 }
 
 // tier name and depth of the deepest state a probe found; "gone" below `need`
@@ -19480,19 +23258,125 @@ static bool delta_verify() {
     return v;
 }
 
+// [delta] what a delta body is refused for without rendering anything: the record, the hash, the tail, the server.
+// false with a reason is a 409 resend_full, false without one a 400 (message says why)
+bool server_routes::delta_check(const server_http_req & req, const json & body, bool touch, server_delta_record_ptr & prev,
+                                std::string & reason, std::string & message, json & extra) const {
+    if (!body.at("previous_response_id").is_string()) {
+        reason  = "unknown_id";
+        message = "previous_response_id must be a string";
+        return false;
+    }
+    const std::string prev_id = body.at("previous_response_id").get<std::string>();
+    (void) touch;
+    prev = delta_lookup(req, prev_id);
+    if (!prev) {
+        reason  = "unknown_id";
+        message = "no state for " + prev_id + " on this server";
+        // why, and whether the full body that follows would still start from the previous turn's bytes
+        std::string key;
+        for (const auto & [k, v] : req.headers) {
+            if (k.size() == 12 && strcasecmp(k.c_str(), "x-session-id") == 0) {
+                key = v;
+            }
+        }
+        extra["cause"]            = server_delta_unknown_cause(prev_id, delta_backend);
+        // this request's own conversation is locked by it while the handler runs
+        const ingest_conv * own = req.ingest != nullptr && req.ingest->req.conv_lock.owns_lock() ? req.ingest->req.conv : nullptr;
+        extra["full_hits_prefix"] = ingest_get_config().enabled &&
+                                    (own != nullptr ? ingest_conv_ready(*own) : ingest_conv_holds(key));
+        return false;
+    }
+    const std::string hash = json_value(body, "conversation_hash", std::string());
+    if (hash != prev->body_hash) {
+        reason  = "hash_mismatch";
+        message = "conversation_hash does not match the request that produced " + prev_id;
+        return false;
+    }
+    if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
+        message = "a delta request needs the new messages in 'messages'";
+        return false;
+    }
+    if (server_delta_has_media(body.at("messages"))) {
+        reason  = "media";
+        message = "media in a delta tail is not supported";
+        return false;
+    }
+    const bool text_only_server = ctx_server.mctx == nullptr || token_cache_enabled();
+    if (!text_only_server || prev->single != params.chat_input_special) {
+        reason  = "template_unsafe";
+        message = "this server does not tokenize chat prompts as text";
+        return false;
+    }
+    return true;
+}
+
+static server_http_res_ptr delta_miss_response(const std::string & reason, const std::string & message,
+                                               const json & extra = json::object()) {
+    auto res = std::make_unique<server_http_res>();
+    res->status = 409;
+    res->headers["x-llama-delta-hit"] = "gone";
+    json err = {
+        { "code",    "resend_full" },
+        { "type",    "delta_miss" },
+        { "reason",  reason },
+        { "message", message },
+    };
+    for (const auto & [k, v] : extra.items()) {
+        err[k] = v;
+    }
+    res->data = safe_json_to_str({{ "error", err }});
+    SRV_INF("[delta] 409 %s: %s (before the admission stream)\n", reason.c_str(), message.c_str());
+    return res;
+}
+
+// [delta] run on the body before a streaming request waits at the admission gate: once that stream has sent its 200
+// headers a refusal can only travel inside it. nullptr: go on, the handler runs as usual
+server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) const {
+    const std::string_view raw(req.body);
+    if (raw.find("\"previous_response_id\"") == std::string_view::npos) {
+        return nullptr;
+    }
+    const json body = json::parse(req.body);
+    if (!body.contains("previous_response_id") || body.at("previous_response_id").is_null()) {
+        return nullptr;
+    }
+    if (!params.delta_turns) {
+        return delta_miss_response("disabled", "this server runs with --no-delta-turns: send the whole conversation");
+    }
+    server_delta_record_ptr prev;
+    std::string reason, message;
+    json extra = json::object();
+    if (delta_check(req, body, /*touch*/ false, prev, reason, message, extra)) {
+        return nullptr;
+    }
+    if (reason.empty()) {
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response(message, ERROR_TYPE_INVALID_REQUEST);
+        res->status = json_value(err, "code", 400);
+        res->data   = safe_json_to_str({{ "error", err }});
+        return res;
+    }
+    return delta_miss_response(reason, message, extra);
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const server_http_req & req) {
     const int64_t t_start = ggml_time_us();
 
-    auto miss = [&](const std::string & reason, const std::string & message) {
+    auto miss = [&](const std::string & reason, const std::string & message, const json & extra = json::object()) {
         auto res = create_response();
         res->status = 409;
         res->headers["x-llama-delta-hit"] = "gone";
-        res->data = safe_json_to_str({{ "error", {
+        json err = {
             { "code",    "resend_full" },
             { "type",    "delta_miss" },
             { "reason",  reason },
             { "message", message },
-        }}});
+        };
+        for (const auto & [k, v] : extra.items()) {
+            err[k] = v;
+        }
+        res->data = safe_json_to_str({{ "error", err }});
         SRV_INF("[delta] 409 %s: %s\n", reason.c_str(), message.c_str());
         return res;
     };
@@ -19510,7 +23394,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     bool                    have_spans  = false;
 
     server_delta_req dreq;
-    dreq.cmpl_id = gen_chatcmplid();
+    dreq.cmpl_id = server_delta_new_id(delta_backend);
     dreq.state   = std::make_shared<json>(json::object());
 
     const bool is_delta = maybe_delta && body.contains("previous_response_id") && !body.at("previous_response_id").is_null();
@@ -19527,8 +23411,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (rec) {
             rec->id        = dreq.cmpl_id;
             rec->body_hash = server_delta_body_hash(raw);
-            // the id is usable once the prompt is in the cache: a cancelled extension leaves the lineage where it was
-            *dreq.on_final = [store = delta_store.get(), rec]() { store->put(rec); };
+            // the id is usable once the response finished and the seat carries it: a cancelled extension leaves the
+            // lineage where it was
+            dreq.link->set_record(rec);
         } else {
             SRV_DBG("[delta] %s gets no record: %s\n", dreq.cmpl_id.c_str(), why.c_str());
         }
@@ -19540,6 +23425,38 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
     };
     double t_render_ms = 0.0, t_tokenize_ms = 0.0, t_probe_ms = 0.0;
+
+    // a prompt with media in its history is tokenized inside the completion path: the record takes its tokens there,
+    // with the chunks, and counts its seam from the end of the prompt, which is text. A delta on it keeps the prefix
+    // with the chunks and appends the tail as text
+    auto record_with_media = [&](std::shared_ptr<const json> messages) {
+        auto mtoks = std::make_shared<std::shared_ptr<const server_tokens>>();
+        dreq.on_tokens = [mtoks](const server_tokens & t) {
+            if (t.has_media()) {
+                *mtoks = std::make_shared<const server_tokens>(t.clone());
+            }
+        };
+        dreq.after_post = [&, mtoks, messages]() {
+            std::string why = "not_text_only";
+            server_delta_record_ptr rec;
+            if (*mtoks && messages && messages->is_array() && !messages->empty() && !server_delta_has_media(json::array({ messages->back() }))) {
+                const llama_tokens view = delta_token_view(**mtoks);
+                const json marked = server_delta_media_to_markers(*messages, session.media_marker());
+                rec = server_delta_record_full(vocab, session, server_delta_chat_prompt(session, params.chat_input_special),
+                                               params.chat_input_special, server_delta_select_window(marked),
+                                               messages->size(), view, nullptr, session.message_spans(), why);
+                if (rec) {
+                    rec->media = *mtoks;
+                    if (delta_verify()) {
+                        rec->history = *messages;
+                    }
+                }
+            } else if (*mtoks) {
+                why = "media_at_the_seam";
+            }
+            finish(rec, why);
+        };
+    };
 
     if (!is_delta && req.ingest != nullptr) {
         // [ingest] the byte-prefix path makes the tokens; the record takes its window from the body bytes and its
@@ -19570,6 +23487,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 finish(rec, why);
             };
             deferred = true;
+        } else if (text_only_server) {
+            json all = json::parse(std::string(raw));
+            record_with_media(std::make_shared<const json>(
+                    all.contains("messages") && all.at("messages").is_array() ? all.at("messages") : json::array()));
+            deferred = true;
         } else {
             next_why = "not_text_only";
         }
@@ -19597,35 +23519,29 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 finish(rec, why);
             };
             deferred = true;
+        } else if (text_only_server) {
+            record_with_media(std::make_shared<const json>(messages));
+            deferred = true;
         } else {
             next_why = "not_text_only";
         }
         t_render_ms = (t1 - t0) / 1000.0;
     } else {
-        if (!body.at("previous_response_id").is_string()) {
-            return miss("unknown_id", "previous_response_id must be a string");
+        server_delta_record_ptr prev;
+        std::string reason, message;
+        json extra = json::object();
+        if (!delta_check(req, body, /*touch*/ true, prev, reason, message, extra)) {
+            if (reason.empty()) {
+                auto res = create_response();
+                res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            return miss(reason, message, extra);
         }
-        const std::string prev_id = body.at("previous_response_id").get<std::string>();
-        auto prev = delta_store->get(prev_id);
-        if (!prev) {
-            return miss("unknown_id", "no state for " + prev_id + " on this server");
-        }
-        const std::string hash = json_value(body, "conversation_hash", std::string());
-        if (hash != prev->body_hash) {
-            return miss("hash_mismatch", "conversation_hash does not match the request that produced " + prev_id);
-        }
-        if (!body.contains("messages") || !body.at("messages").is_array() || body.at("messages").empty()) {
-            auto res = create_response();
-            res->error(format_error_response("a delta request needs the new messages in 'messages'", ERROR_TYPE_INVALID_REQUEST));
-            return res;
-        }
+        // another continuation of the same id finds it on whatever seat or entry this response leaves
+        dreq.link->set_parent(prev);
+        const std::string prev_id = prev->id;
         const json tail = body.at("messages");
-        if (server_delta_has_media(tail)) {
-            return miss("media", "media in a delta tail is not supported");
-        }
-        if (!text_only_server || prev->single != params.chat_input_special) {
-            return miss("template_unsafe", "this server does not tokenize chat prompts as text");
-        }
 
         json body2 = body;
         body2.erase("previous_response_id");
@@ -19637,7 +23553,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         body2["messages"] = std::move(msgs);
 
         const int64_t t0 = ggml_time_us();
-        llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session, false, /* message_spans */ false);
+        // a record with media keeps its window with marker parts the server made, never ones from the request
+        llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session,
+                                                   /* allow_media_marker_parts */ prev->media != nullptr, /* message_spans */ false);
         if (server_delta_params_key(session.templates_inputs()) != prev->params_key) {
             return miss("params_changed", "tools, template kwargs or reasoning settings differ from the previous request");
         }
@@ -19649,7 +23567,43 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         t_render_ms   = (t1 - t0) / 1000.0 - comp.t_tokenize_ms;
         t_tokenize_ms = comp.t_tokenize_ms;
 
-        if (delta_verify() && !prev->history.is_null()) {
+        // the prompt the task runs: the record's prefix, with its media chunks when it has any, then the tail as text
+        server_tokens dtoks;
+        if (prev->media) {
+            dtoks = prev->media->clone();
+            dtoks.keep_first(prev->n_stable);
+            dtoks.insert(comp.tokens.data() + prev->n_stable, comp.tokens.size() - prev->n_stable);
+            if (comp.next) {
+                comp.next->media = std::make_shared<const server_tokens>(dtoks.clone());
+            }
+        } else {
+            dtoks = server_tokens(comp.tokens, ctx_server.mctx != nullptr);
+        }
+
+        if (delta_verify() && !prev->history.is_null() && prev->media) {
+            json body3 = body;
+            body3.erase("previous_response_id");
+            body3.erase("conversation_hash");
+            json hist = prev->history;
+            for (const auto & m : tail) {
+                hist.push_back(m);
+            }
+            body3["messages"] = hist;
+            std::vector<raw_buffer> files3;
+            common_chat_session     s3;
+            oaicompat_chat_params_parse(vocab, body3, meta->chat_params, files3, s3);
+            const server_tokens full = tokenize_chat_prompt(vocab, ctx_server.mctx, s3, files3, params.chat_input_special,
+                                                            ctx_server.init_opt);
+            const size_t same = full.get_common_prefix(dtoks);
+            if (same != full.size() || full.size() != dtoks.size()) {
+                SRV_WRN("[delta] verify: the delta prompt (%zu tokens) differs from the full render (%zu) at %zu\n",
+                        dtoks.size(), full.size(), same);
+                return miss("verify_mismatch", string_format("the delta prompt differs from the full render at token %zu", same));
+            }
+            if (comp.next) {
+                comp.next->history = std::move(hist);
+            }
+        } else if (delta_verify() && !prev->history.is_null()) {
             json body3 = body;
             body3.erase("previous_response_id");
             body3.erase("conversation_hash");
@@ -19677,7 +23631,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
 
         const int64_t tp0 = ggml_time_us();
-        const json probe = delta_probe(req, comp.tokens);
+        const json probe = delta_probe(req, dtoks.clone());
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
         const int need = delta_need(*prev);
         const auto [tier, depth] = delta_best_tier(probe, need);
@@ -19691,7 +23645,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 
         spans       = comp.spans;
         have_spans  = true;
-        tokens      = server_tokens(comp.tokens, ctx_server.mctx != nullptr);
+        tokens      = std::move(dtoks);
         have_tokens = true;
         next = comp.next;
         if (!next) {
@@ -19723,16 +23677,61 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         &dreq);
 }
 
+// [session-release] the session is done for good: its seats, cache entries and delta lineage go. Always 200, an unknown
+// id answers zeros. The loop does the KV and the tier, and a delta record goes with the state that carries it; the
+// ingest lineage is dropped here, off the loop
+std::unique_ptr<server_res_generator> server_routes::handle_session_release(const server_http_req & req) {
+    auto res = create_response();
+    const std::string id   = req.get_param("id");
+    const bool        keep = req.get_param("keep") == "preamble";
+
+    int lineage = 0;
+    if (!id.empty() && ingest_get_config().enabled && ingest_forget_conv(id)) {
+        lineage++;
+    }
+
+    server_task_result_session_release out;
+    if (!id.empty() && id != "*") {
+        server_task task(SERVER_TASK_TYPE_SESSION_RELEASE);
+        task.id                    = res->rd.get_new_id();
+        task.session_id            = id;
+        task.session_keep_preamble = keep;
+        res->rd.post_task(std::move(task), true);
+
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        if (auto * r = dynamic_cast<server_task_result_session_release *>(result.get())) {
+            out.seats        = r->seats;
+            out.ram_entries  = r->ram_entries;
+            out.disk_records = r->disk_records;
+            out.cells        = r->cells;
+            out.bytes_freed  = r->bytes_freed;
+            out.deferred     = r->deferred;
+        }
+    }
+
+    out.lineage += lineage;
+    res->ok(out.to_json());
+    return res;
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const server_http_req & req) {
     auto res = create_response();
     const std::string id = req.get_param("response_id");
-    auto rec = params.delta_turns ? delta_store->get(id, false) : nullptr;
+    auto rec = params.delta_turns ? delta_lookup(req, id) : nullptr;
     if (!rec) {
         res->status = 404;
         res->data = safe_json_to_str({{ "response_id", id }, { "tier", "gone" }});
         return res;
     }
-    const json probe = delta_probe(req, *rec->tokens);
+    const json probe = delta_probe(req, delta_record_tokens(*rec, ctx_server.mctx != nullptr));
     const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec));
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();

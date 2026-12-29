@@ -1,4 +1,5 @@
 #include "common-context.cuh"
+#include "ctx-state.cuh"
 #include "common-launch.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
@@ -918,10 +919,8 @@ static void ggml_cuda_op_unary_add_mul_impl(ggml_backend_cuda_context & ctx, ggm
         }
         ggml_cuda_op_unary<op>(ctx, unary_node);
 
-        static int * dbg = nullptr;
-        if (dbg == nullptr) {
-            cudaMalloc((void **) &dbg, 2*sizeof(int));
-        }
+        static const char dbg_tag = 0;
+        int * dbg = (int *) ggml_cuda_ctx_scratch(ctx, &dbg_tag, 2*sizeof(int));
         cudaMemsetAsync(dbg, 0, sizeof(int), stream);          // bad[0] = count
         cudaMemsetAsync(dbg + 1, 0x7f, sizeof(int), stream);   // bad[1] = first index, a large int
 

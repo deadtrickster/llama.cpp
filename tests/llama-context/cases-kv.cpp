@@ -1512,6 +1512,247 @@ private:
     }
 };
 
+// a window cut into runs of rows, the unit the disk tier bounds its groups by: rows [0, inf) are the whole window
+// byte for byte, the counts are the cells, the runs installed in reverse order rebuild the same window bytes and
+// replay the conversation, and a whole-state blob cut the same way gives the live bytes of every run
+struct case_kv_span_rows : ctx_test {
+    const char * name() const override { return "kv_span_rows"; }
+
+    const char * description() const override {
+        return "a window's rows in runs: whole equals the span, runs in reverse rebuild it, the blob cuts them alike";
+    }
+
+    bool needs_baseline() const override { return true; }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_seq_max = 2;
+
+        auto ctx_src = mr.ctx(opts);
+        if (!ctx_src) {
+            return case_result::fail();
+        }
+
+        if (!llama_state_seq_span_supported(ctx_src.get())) {
+            return case_result::skip("the model has no row-addressable state to group");
+        }
+
+        const llama_model * model = llama_get_model(ctx_src.get());
+        const bool partial_has_rows = llama_state_seq_partial_has_rows(ctx_src.get());
+
+        if (partial_has_rows && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model))) {
+            return case_result::skip("the partial carries both the recurrent state and the window rows, so it cannot be composed with spans");
+        }
+
+        // another sequence first, so this one's cells do not start at 0
+        llama_tokens other(mr.tokens.begin(), mr.tokens.begin() + std::min<size_t>(3, mr.tokens.size()));
+        llama_tokens prefix(mr.tokens.begin(), mr.tokens.end() - 1);
+
+        if (prefix.size() < 6) {
+            return case_result::skip("the prompt is too short to split into windows");
+        }
+
+        for (const auto & [seq, toks] : { std::make_pair(1, &other), std::make_pair(0, &prefix) }) {
+            common_batch batch(ctx_src.get());
+            for (size_t i = 0; i < toks->size(); ++i) {
+                batch.add((*toks)[i], (llama_pos) i, (llama_seq_id) seq, i + 1 == toks->size());
+            }
+            if (llama_process(ctx_src.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return case_result::fail("failed to decode");
+            }
+        }
+
+        const int n_past = (int) prefix.size();
+
+        // up to the last position the sequence holds: a model with a delayed output holds others than the tokens'
+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_src.get()), 0);
+
+        const llama_pos win   = 4;
+        const uint32_t  run   = 3;
+        const uint32_t  n_win = (uint32_t) ((pos_max + 1 + win - 1) / win);
+
+        std::vector<uint32_t> counts(n_win, 0);
+        if (!llama_state_seq_get_span_n_rows(ctx_src.get(), 0, 0, win, n_win, counts.data())) {
+            return case_result::fail("failed to count the rows");
+        }
+
+        std::vector<llama_state_span_rows> runs;
+        std::vector<llama_state_span_rows> whole(n_win);
+        std::vector<llama_state_span_rows> probe;
+
+        uint32_t n_rows = 0;
+
+        for (uint32_t w = 0; w < n_win; ++w) {
+            const llama_pos p0 = (llama_pos) w * win;
+            const llama_pos p1 = p0 + win;
+
+            n_rows += counts[w];
+
+            whole[w] = { p0, p1, 0, UINT32_MAX };
+
+            for (uint32_t r = 0; r < counts[w]; r += run) {
+                runs.push_back({ p0, p1, r, r + run >= counts[w] ? UINT32_MAX : r + run });
+            }
+
+            // the count is exact by the slicing's own measure: a last row, and nothing past it
+            probe.push_back({ p0, p1, counts[w] > 0 ? counts[w] - 1 : 0, counts[w] });
+            probe.push_back({ p0, p1, counts[w], UINT32_MAX });
+        }
+
+        if (n_rows == 0) {
+            return case_result::fail("no window counts a row");
+        }
+
+        {
+            std::vector<llama_state_span_rows> none = { { 0, 0, 0, UINT32_MAX } };
+            std::vector<std::vector<uint8_t>>  empty, got;
+            if (!get_rows(ctx_src.get(), none, empty) || !get_rows(ctx_src.get(), probe, got)) {
+                return case_result::fail("failed to read the probes");
+            }
+
+            for (uint32_t w = 0; w < n_win; ++w) {
+                const bool last_has_row = counts[w] == 0 || got[2 * w].size() > empty[0].size();
+                const bool past_is_none = blobs_equal(got[2 * w + 1], empty[0]);
+
+                if (!last_has_row || !past_is_none) {
+                    TLOG_ERR("%s: window %u counts %u rows: last row %s, rows past it %s\n", __func__, w, counts[w],
+                            last_has_row ? "there" : "missing", past_is_none ? "none" : "present");
+                    return case_result::fail("a window's row count is not its rows");
+                }
+            }
+        }
+
+        std::vector<std::vector<uint8_t>> bytes_whole, bytes_runs, bytes_spans;
+        if (!get_rows(ctx_src.get(), whole, bytes_whole) || !get_rows(ctx_src.get(), runs, bytes_runs)) {
+            return case_result::fail("failed to read the rows");
+        }
+
+        for (uint32_t w = 0; w < n_win; ++w) {
+            const llama_pos p0 = (llama_pos) w * win;
+
+            std::vector<uint8_t> span(llama_state_seq_get_size_span(ctx_src.get(), 0, p0, p0 + win));
+            if (span.empty() || llama_state_seq_get_data_span(ctx_src.get(), span.data(), span.size(), 0, p0, p0 + win) != span.size()) {
+                return case_result::fail("failed to read a span");
+            }
+
+            if (!blobs_equal(span, bytes_whole[w])) {
+                return case_result::fail("rows [0, inf) of a window are not the window's span");
+            }
+
+            bytes_spans.push_back(std::move(span));
+        }
+
+        const size_t n_full_src = llama_state_seq_get_size_ext(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+
+        std::vector<uint8_t> recr;
+        const size_t n_recr = llama_state_seq_get_size_ext(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (!partial_has_rows && n_recr > 0) {
+            recr.resize(n_recr);
+            if (llama_state_seq_get_data_ext(ctx_src.get(), recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != n_recr) {
+                return case_result::fail("failed to read the partial state");
+            }
+        }
+
+        // the runs installed last to first, into a context whose pool places them differently
+        {
+            auto ctx  = mr.ctx(opts);
+            auto smpl = mr.sampler();
+            if (!ctx) {
+                return case_result::fail();
+            }
+
+            if (!recr.empty() && llama_state_seq_set_data_ext(ctx.get(), recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != recr.size()) {
+                return case_result::fail("failed to restore the partial state");
+            }
+
+            for (size_t i = bytes_runs.size(); i-- > 0;) {
+                const auto & b = bytes_runs[i];
+                if (llama_state_seq_set_data_span(ctx.get(), b.data(), b.size(), 0) != b.size()) {
+                    TLOG_ERR("%s: run %zu [%d, %d) rows [%u, %u) did not install\n", __func__, i, runs[i].p0, runs[i].p1, runs[i].r0, runs[i].r1);
+                    return case_result::fail("a run of rows did not install");
+                }
+            }
+
+            if (llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != n_full_src) {
+                return case_result::fail("the runs installed a state of another size: a row twice or a row missing");
+            }
+
+            std::vector<std::vector<uint8_t>> again;
+            if (!get_rows(ctx.get(), whole, again)) {
+                return case_result::fail("failed to re-read the windows");
+            }
+
+            for (uint32_t w = 0; w < n_win; ++w) {
+                if (!blobs_equal(again[w], bytes_spans[w])) {
+                    return case_result::fail("a window rebuilt from its runs differs byte for byte from the original");
+                }
+            }
+
+            if (!common_replay_last_token(ctx.get(), mr.tokens.back(), n_past)) {
+                return case_result::fail("failed to replay the last token over the restored rows");
+            }
+
+            int np = n_past + 1;
+            if (!generate_tokens_compare(ctx.get(), smpl.get(), np, mr.params.n_predict, 0, mr.baseline, NMSE_THRESHOLD)) {
+                return case_result::fail("a conversation rebuilt from runs of rows did not replay the baseline");
+            }
+        }
+
+        // the off-seat split cuts a whole-state blob into the same runs
+        if (!partial_has_rows) {
+            std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+            if (state.empty() || llama_state_seq_get_data_ext(ctx_src.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != state.size()) {
+                return case_result::fail("failed to read the whole state");
+            }
+
+            std::unique_ptr<llama_state_blob, decltype(&llama_state_blob_free)> blob(
+                    llama_state_blob_init(ctx_src.get(), state.data(), state.size()), llama_state_blob_free);
+            if (!blob) {
+                return case_result::fail("the whole state could not be indexed");
+            }
+
+            for (uint32_t w = 0; w < n_win; ++w) {
+                const llama_pos p0 = (llama_pos) w * win;
+                if (llama_state_blob_n_rows(blob.get(), p0, p0 + win) != counts[w]) {
+                    return case_result::fail("the blob counts a window's rows differently from the live sequence");
+                }
+            }
+
+            for (size_t i = 0; i < runs.size(); ++i) {
+                const auto & sp = runs[i];
+                std::vector<uint8_t> got(llama_state_blob_get_size_span_rows(blob.get(), sp.p0, sp.p1, sp.r0, sp.r1));
+                if (llama_state_blob_get_data_span_rows(blob.get(), got.data(), got.size(), sp.p0, sp.p1, sp.r0, sp.r1) != got.size() ||
+                        !blobs_equal(got, bytes_runs[i])) {
+                    TLOG_ERR("%s: run %zu [%d, %d) rows [%u, %u): %zu bytes from the blob, %zu live\n", __func__, i,
+                            sp.p0, sp.p1, sp.r0, sp.r1, got.size(), bytes_runs[i].size());
+                    return case_result::fail("a run cut from the blob is not the live run");
+                }
+            }
+        }
+
+        return case_result::pass();
+    }
+
+private:
+    static bool get_rows(llama_context * ctx, const std::vector<llama_state_span_rows> & spans, std::vector<std::vector<uint8_t>> & out) {
+        const uint32_t n = (uint32_t) spans.size();
+
+        std::vector<size_t> sizes(n);
+        if (!llama_state_seq_get_spans_rows(ctx, 0, spans.data(), n, sizes.data(), nullptr)) {
+            return false;
+        }
+
+        out.assign(n, {});
+        std::vector<uint8_t *> dsts(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            out[i].resize(sizes[i]);
+            dsts[i] = out[i].data();
+        }
+
+        return llama_state_seq_get_spans_rows(ctx, 0, spans.data(), n, sizes.data(), dsts.data());
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -1613,6 +1854,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_kv_span>());
     cases.push_back(std::make_unique<case_kv_blob_split>());
+    cases.push_back(std::make_unique<case_kv_span_rows>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
     cases.push_back(std::make_unique<case_skipped_rows>());

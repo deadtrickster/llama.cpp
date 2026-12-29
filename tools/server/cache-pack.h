@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -101,6 +102,9 @@ class cache_buf_pool {
 public:
     // `max_idle_bytes` 0: nothing is kept, every buffer goes back to the heap
     explicit cache_buf_pool(size_t max_idle_bytes);
+    // [l2-reserve] a fixed pool: `n` buffers of `cap` bytes made now, nothing allocated later, any idle buffer at least
+    // as large as an ask serves it. What the two restore paths that cannot yield read through
+    cache_buf_pool(size_t n, size_t cap);
     ~cache_buf_pool();
 
     cache_buf_pool(const cache_buf_pool &) = delete;
@@ -109,8 +113,18 @@ public:
     // the process's pool, capped by LLAMA_SERVER_L2_BUF_POOL_MIB. Never destroyed: a store may free into it at exit
     static cache_buf_pool & shared();
 
-    // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed
-    uint8_t * acquire(size_t cap, size_t & got);
+    // [l2-ring] the bytes one restore ring may hold in flight (LLAMA_SERVER_L2_RING_MIB, default 64). The readers'
+    // cap is a whole number of these (LLAMA_SERVER_L2_RINGS, default 8) unless LLAMA_SERVER_L2_BUF_OUT_MIB names it
+    static size_t ring_bytes();
+
+    // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed, or "not
+    // now" (`*not_now` set) when a fresh allocation would take the bytes readers hold past the readers' cap: the
+    // caller waits, yields or skips, nothing is allocated past the cap. An idle buffer is reused either way, so what
+    // the pool holds is at most the readers' cap plus the idle cap. A
+    // request larger than the whole cap is a failure, not "not now": no give_back could ever make room for it
+    uint8_t * acquire(size_t cap, size_t & got, bool * not_now = nullptr);
+    // wait up to `ms` for a give_back; false when none came
+    bool      wait_give_back(int64_t ms);
     void      give_back(uint8_t * p, size_t cap);
 
     // what a fresh allocation is rounded to: 16 steps per power of two, so a class is within 1/16 of any request
@@ -124,10 +138,16 @@ public:
         size_t   n_idle     = 0;
         size_t   bytes_idle = 0;
         size_t   bytes_out  = 0; // held by readers now
+        size_t   peak_out   = 0; // the most ever held by readers at once
+        uint64_t n_not_now  = 0; // fresh allocations refused at the out cap
     };
 
     counters stats() const;
     size_t   max_idle_bytes() const { return max_idle_; }
+    size_t   max_out_bytes() const { return max_out_; }
+    bool     fixed() const { return fixed_; }
+    // the readers' cap in bytes, 0 = none: for tests, which cannot set it per pool through the environment
+    void     set_max_out_bytes(size_t n) { std::lock_guard<std::mutex> lk(mtx_); max_out_ = n; }
 
 private:
     struct item {
@@ -135,10 +155,13 @@ private:
         size_t    cap;
     };
 
-    mutable std::mutex mtx_;
-    std::vector<item>  idle_; // oldest first: an over-cap give_back frees from the front
-    const size_t       max_idle_;
-    counters           c_;
+    mutable std::mutex      mtx_;
+    std::condition_variable cv_out_; // a give_back, for a reader told "not now"
+    std::vector<item>       idle_; // oldest first: an over-cap give_back frees from the front
+    const size_t            max_idle_;
+    size_t                  max_out_ = 0; // 0 = no cap
+    bool                    fixed_   = false; // [l2-reserve] the buffers made at construction are all there is
+    counters                c_;
 };
 
 // the bytes of one group on their way out of a pack, aligned to ALIGN so a direct read can land in them: the
@@ -177,7 +200,7 @@ public:
 
     // room for a read of `cap` bytes, ALIGN aligned. false when the allocation failed. With a pool the buffer
     // comes from it and release() gives it back there
-    bool reserve(size_t cap, cache_buf_pool * pool = nullptr);
+    bool reserve(size_t cap, cache_buf_pool * pool = nullptr, bool * not_now = nullptr);
     // the group really holds `n` bytes: what a hash and an install are given
     void commit(size_t n) { n_ = n <= cap_ ? n : cap_; }
 
@@ -287,6 +310,16 @@ public:
     // out, and everything that places bytes - a pack, a record - asks before it writes there
     bool dir_takes_writes(size_t d) const;
 
+    // [dir-caps] the room each directory has left under its own cap, as the caller counts it; ROOM_READ_ONLY takes a
+    // directory out of placement for good. Once set, a new group goes to the device with the most room, less what
+    // this store placed since, ties to the least written-to this run. Never set = placement by bytes written alone
+    static constexpr int64_t ROOM_READ_ONLY = INT64_MIN;
+    void set_dir_room(const std::vector<int64_t> & room);
+    // add to out[d] the payload this store holds in directory d, plus what it has placed there and not indexed yet
+    void add_bytes_by_dir(std::vector<uint64_t> & out) const;
+    // whether any of these ids sits in a pack of directory d
+    bool any_in_dir(const std::vector<cache_group_id> & ids, size_t d) const;
+
     // read a group's payload. `verify` recomputes the hash and fails on a mismatch: a torn page then costs one
     // pass over bytes that were read from disk anyway, and the caller treats it as a lost group (the restore
     // fails and the seat prefills) instead of restoring rows that are not the conversation's
@@ -319,14 +352,75 @@ public:
         uint64_t       offset = 0;
         size_t         size   = 0;
         cache_group_id id;
+
+        // [copies] the same bytes in other packs (another peer's): read in order when this one fails
+        struct copy_at {
+            int         dir    = 0;
+            std::string path;
+            uint64_t    offset = 0;
+            size_t      size   = 0;
+        };
+        std::vector<copy_at> alts;
     };
 
-    bool locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out, std::string & err) const;
+    // `owner`: the directory of the record being read (a peer's base URL and dir). Its copy of a group is read
+    // first, the others after it
+    bool locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out, std::string & err,
+                const std::string & owner = std::string()) const;
+
+    // [copies] the copy of `id` at `path`/`offset` failed its read (punched, gone, short, bad hash): it leaves the
+    // index, and the next copy takes its place. False when it was the last one: the group is gone from this store
+    bool drop_copy(const cache_group_id & id, const std::string & path, uint64_t offset);
+
+    // [copies] the copy of `id` at `path`/`offset` in this (local, writable) store read back as other bytes: it
+    // leaves the index. Never punches: whatever made it zeros already gave the space back
+    void drop_local(const cache_group_id & id, const std::string & path, uint64_t offset);
+
+    // [copies] how many copies of `id` the index knows, for tests and logs
+    size_t n_copies(const cache_group_id & id) const;
+
+    // [copies] a punch is recorded next to its pack in pkp-<key>-<seq>.holes, a file of journal-shaped records:
+    // a reader of the pack over the network cannot see a hole, and a new record type in the journal would make an
+    // older reader drop every record after it
+    static std::string holes_path(const std::string & pack_path);
     bool locate_one(const cache_group_id & id, located_group & out) const;
+
+    // [l2-reserve] one group read in pieces through memory the caller owns, for a group larger than the caller's
+    // buffer: the bytes come out in order, and the caller hashes them as they come if it needs the verify the
+    // stream makes before handing a whole group over. Resolved the way locate() does, including a local copy a
+    // peer's store prefers
+    struct piece_reader {
+        piece_reader() = default;
+        ~piece_reader() { close(); }
+
+        piece_reader(const piece_reader &) = delete;
+        piece_reader & operator=(const piece_reader &) = delete;
+
+        bool open(const cache_pack_store & store, const cache_group_id & id, std::string & err);
+        // the next bytes of the group into `dst`, which holds `cap` bytes: at most `n` of them. 0 at the end, or
+        // on failure with `err` set
+        size_t read(uint8_t * dst, size_t cap, size_t n, std::string & err);
+
+        size_t size() const { return size_; }
+        int    dir()  const { return dir_; }
+        void   close();
+
+    private:
+        int         fd_     = -1;
+        bool        direct_ = false;
+        bool        remote_ = false;
+        std::string path_;
+        int         dir_    = -1;
+        uint64_t    offset_ = 0;
+        size_t      size_   = 0;
+        size_t      done_   = 0;
+    };
 
     // [shard] a store this one's reads try first: a peer's store over the network prefers this box's own packs,
     // so the part of a conversation this box already holds (a shared preamble) is not fetched. Set before use
-    void set_prefer(const cache_pack_store * other) { prefer_ = other; }
+    void set_prefer(cache_pack_store * other) { prefer_ = other; }
+    // [ladder] whether a read of this id finds bytes: the preferred store or this one's index
+    bool readable(const cache_group_id & id) const;
     size_t n_preferred() const { return n_preferred_.load(); }
 
     // where read_many() and stream take their buffers: the process's pool unless a caller gives another, which
@@ -346,9 +440,17 @@ public:
         stream(const stream &) = delete;
         stream & operator=(const stream &) = delete;
 
-        // start reading `ids` out of `store`, `ring` groups in flight. False when there is nothing to read: no ids,
-        // or every one of them names no rows. The store must outlive the stream
-        bool begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring);
+        // start reading `ids` out of `store`: at most `ring` groups and `ring_bytes` of buffers in flight (0: the
+        // pool's ring_bytes()), and always the group the caller waits for, however large. False when there is
+        // nothing to read: no ids, or every one of them names no rows. The store must outlive the stream
+        // `pool`: where the ring takes its buffers instead of the store's. `no_wait`: a slot told not-now fails the
+        // stream instead of waiting for a buffer to come back (a caller that holds the loop cannot wait on others)
+        // Buffers are taken in group order, so a stream waiting for its first group's buffer holds none: a stream
+        // takes memory only once its first group fits, and cannot wait on its own later groups
+        // `owner`: the record's directory, whose copy of each group is read first (see locate())
+        bool begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring,
+                   cache_buf_pool * pool = nullptr, bool no_wait = false, size_t ring_bytes = 0,
+                   const std::string & owner = std::string());
 
         // the next group in the order the ids were given: `i` is its index among them. False when the stream is
         // finished or failed, and then `err` says which. The bytes stay the stream's: `buf` is valid until the next
@@ -359,18 +461,36 @@ public:
         void cancel();
 
         // [shard] whether next() would return without waiting: the group is read, the read failed, or it is over.
-        // A sliced install over the network asks this so the loop never waits on the wire
+        // A sliced install over the network asks this so the loop never waits on the wire. Asking gives back the
+        // group the caller holds, as next() would: a group past the ring is admitted only once that one is back
         bool ready();
         // the same, waiting up to `us` for it: a loop with nothing else to do sleeps here instead of spinning
         bool wait_ready(int64_t us);
 
+        // [read-workers] N > 0: the groups are read by N threads that take the next turn whatever its pack, instead
+        // of one thread per pack file. A record spread over many packs otherwise reads about one group at a time
+        static void set_workers(int n);
+        static int  workers();
+
         size_t n_devices() const { return n_dev_; }
         bool   started()   const { return started_; }
+        // [row-prefetch] the groups not read yet come from `pool` from now on. An install that claims a read-ahead
+        // must not wait for arena buffers that restores still waiting for cells hold: what was read ahead stays
+        // in the arena until it is installed, the rest is read through the shared pool like any restore
+        void use_pool(cache_buf_pool * pool);
+
+        // [row-prefetch] the read stopped on an error: a stream kept for later is not handed to an install then
+        bool   failed_now() { std::lock_guard<std::mutex> lk(mtx_); return failed_; }
+        // the largest group this stream reads, in bytes as read (ALIGN rounded)
+        size_t max_group_bytes() const { return max_group_; }
+        // begin() refused: the pool is fixed and a group is larger than its buffers. Nothing was read or asked for
+        bool   too_big() const { return too_big_; }
 
     private:
         struct slot {
             cache_group_bytes buf;
-            int                state = 0; // 0 free, 1 being read, 2 ready
+            size_t            bytes = 0; // buf.capacity(), kept under mtx_ for the ring's byte count
+            int               state = 0; // 0 free, 1 being read, 2 ready
         };
 
         struct job {
@@ -384,11 +504,23 @@ public:
         void release_held();
         // every slot's buffer back to the pool, once no worker can touch them
         void drop_bufs();
+        // whether a buffer of `cap` serves a group of `need` without a size-class change
+        bool buf_fits(size_t cap, size_t need) const;
+        // under mtx_: the buffers free slots kept for later groups go back to the pool. A slot told not-now
+        // calls this first, so a stream never waits on bytes it holds itself
+        size_t drop_kept_locked(size_t except);
+        // one admitted turn: its buffer, the read and the verify. False when the worker should stop
+        bool read_turn(size_t turn, int fd, bool direct);
+        // under mtx_: whether `turn` may take a buffer now (the ring's order, slots and bytes)
+        bool admit_ok_locked(size_t turn) const;
 
-        cache_buf_pool *           pool_ = nullptr;
+        std::atomic<cache_buf_pool *> pool_ {nullptr};   // [row-prefetch] swapped once when an install claims a read-ahead
+        cache_pack_store *         store_ = nullptr; // [copies] told which copy failed, so the next read skips it
+        bool                       no_wait_ = false;
         bool                       held_      = false;
         size_t                     held_slot_ = 0;
         std::vector<located_group> want_;
+        std::vector<size_t>        need_; // per group: the bytes its read asks for (ALIGN rounded)
         std::vector<job>           jobs_;
         std::vector<slot>          slots_;
         std::vector<std::thread>   threads_;
@@ -397,8 +529,14 @@ public:
         std::string                err_;
         size_t                     turn_      = 0; // the next group the caller takes
         size_t                     delivered_ = 0; // how many the caller has taken back: what frees a slot
+        size_t                     admitted_  = 0; // the next group allowed to take a buffer: they go in order
+        size_t                     ring_bytes_ = 0;
+        size_t                     held_bytes_ = 0; // what the slots' buffers hold, under mtx_
+        size_t                     max_group_ = 0;
+        bool                       too_big_   = false;
         size_t                     n_dev_     = 0;
         size_t                     n_jobs_    = 0;
+        size_t                     claim_     = 0; // [read-workers] the next turn a worker takes, under mtx_
         bool                       started_   = false;
         bool                       stop_      = false;
         bool                       failed_    = false;
@@ -439,6 +577,10 @@ public:
     // promised at the submit and handed over to the entry when it lands
     void pin(const std::vector<cache_group_id> & ids);
     void unpin(const std::vector<cache_group_id> & ids);
+
+    // bumps whenever groups leave the index, so a caller that priced a list against the store can tell that a
+    // later pin_missing() could answer differently without asking it
+    uint64_t drop_epoch() const { return drops_.load(std::memory_order_relaxed); }
 
     // how many of these ids the store cannot read back - neither indexed, nor on its way in under a pin. A caller
     // holding a list of ids (a seat's write-through cursor) asks this before it writes a record that names them
@@ -493,6 +635,9 @@ public:
     // neighbour - the filesystem's hole granularity is the page, and 4 KiB is the page everywhere this runs
     static constexpr uint32_t ALIGN = 4096;
 
+    // [l2-arena] group reads that went through a heap bounce (a destination that cannot take the padded read)
+    static void bounce_stats(uint64_t & n_reads, uint64_t & bytes);
+
     static uint64_t align_up(uint64_t n) {
         return (n + ALIGN - 1) & ~(uint64_t) (ALIGN - 1);
     }
@@ -524,6 +669,14 @@ private:
         // this run wrote to each device, so only those bytes may be credited back when a punch gives them up: an
         // id replayed from a journal was never in the figure, and subtracting it pins that device near zero
         bool ours = false;
+
+        // [copies] a read-only store's other copies of the same bytes, in other packs: up to three
+        struct copy {
+            int      pack   = -1;
+            uint64_t offset = 0;
+            uint64_t size   = 0;
+        };
+        std::vector<copy> more;
     };
 
     struct pack {
@@ -537,6 +690,8 @@ private:
 
         // journal bytes already read into the index: what refresh() continues from, so a record is replayed once
         uint64_t    journal_pos = 0;
+        // [copies] .holes bytes already applied to the index
+        uint64_t    holes_pos   = 0;
 
         // the file is gone - its first write failed and the pack it was created for holds nothing. The slot stays
         // (an index entry may name it) but it is never chosen again, and it is not a sequence number: the next
@@ -565,6 +720,17 @@ private:
 
     static constexpr uint32_t REC_MAGIC   = 0x4C4A5043; // "CJPL"
     static constexpr uint32_t TYPE_APPEND = 1;
+    static constexpr uint32_t TYPE_HOLE   = 2;   // only ever in a .holes file
+
+    // [copies] the copies of the entry at `it` without the one at pack `pi`, `offset`: the next copy is promoted.
+    // False when no copy is left (the caller erases the entry). Under mtx_
+    bool drop_copy_locked(std::map<cache_group_id, entry>::iterator it, int pi, uint64_t offset);
+    // [copies] a newly replayed copy of an id the index has: kept as another copy (read-only stores), up to four
+    void add_copy_locked(entry & have, const entry & e);
+    // [copies] apply a pack's .holes past holes_pos. Under mtx_
+    size_t apply_holes(pack & p, int pack_index);
+    // [copies] append the punched ids of one pack to its .holes. Under mtx_
+    void note_holes(const pack & p, const std::vector<std::pair<cache_group_id, std::pair<uint64_t, uint64_t>>> & punched);
 
     uint64_t model_hash() const;
 
@@ -587,7 +753,7 @@ private:
     void index_put(entry e);
     bool parse_pack_name_any(const std::string & name, uint64_t & seq, std::string & key) const;
     std::vector<std::string> aliases_;
-    const cache_pack_store * prefer_ = nullptr;
+    cache_pack_store *       prefer_ = nullptr;
     cache_buf_pool *         buf_pool_ = &cache_buf_pool::shared();
     mutable std::atomic<size_t> n_preferred_ {0};
 
@@ -613,10 +779,17 @@ private:
     std::map<cache_group_id, int> pinned_;
 
     std::vector<pack> packs_;
+    // [copies] locations a read found gone (410, zeros, another hash): kept across open() and refresh(), which
+    // replay journals that still name them, so a copy that failed once is never located again. By location, not by
+    // id: another box's copy of the same bytes stays readable
+    std::set<std::pair<std::string, uint64_t>> dead_locs_;
     std::vector<int> current_;   // the pack being appended to, per directory
     std::vector<char> dead_;     // 1 while a device is out of placement: it refused the bytes and its wait has not run out
     std::vector<int64_t> dead_until_; // when a refused device is tried again
     std::vector<int>   refusals_;     // how many times in a row: the second refusal waits longer than the first
+    std::vector<int64_t>  room_;       // [dir-caps] per directory, from set_dir_room(); empty = no caps
+    std::vector<uint64_t> since_room_; // bytes placed per directory since room_ was set
+    std::vector<uint64_t> inflight_;   // bytes placed per directory whose groups are not indexed yet
 
     // which directory a new pack goes to: the least written-to so far among the devices that are not waiting out a
     // refusal, ties to the lower index. A device whose wait ran out is back in placement here. dirs_.size() when
@@ -638,6 +811,7 @@ private:
     size_t n_torn_records_ = 0;
     bool   deferred_ = false; // the last reclaim() found a batch in flight and left the punch for the next pass
     std::atomic<bool> punch_pending_ {false}; // a punch is waiting for the writer to be between batches
+    std::atomic<uint64_t> drops_ {0};
 
     mutable std::mutex mtx_;
     // held by the writer threads for the whole batch they are writing, which happens without the index lock.

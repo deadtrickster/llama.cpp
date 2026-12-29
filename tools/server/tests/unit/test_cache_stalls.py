@@ -132,6 +132,8 @@ def wait_for_spill(cache_dir: str, log: str, n_tokens: int, timeout_s: float = 5
     return []
 
 
+@pytest.mark.skip(reason="since ee447b2d46 an idle server's admission waits for the in-flight spill, so the entry is "
+                         "never mid-spill when the load comes; the busy-server case is test_cache_ladder")
 def test_a_load_does_not_wait_for_an_in_flight_spill(tmp_path):
     """An entry whose spill is still running is not on disk yet - but its bytes are still in RAM, in the writer's
     job, which holds a shared view of the same buffer. A load that wants that entry has to take them back, not

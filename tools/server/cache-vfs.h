@@ -62,9 +62,19 @@ struct cache_vfs_counters {
     std::atomic<uint64_t> served_raw{0};
     std::atomic<uint64_t> served_wire{0};
     std::atomic<uint64_t> us_z{0};
+    // [peer-retry] connections asked again after a failure, and ranges that went on from the bytes already in
+    std::atomic<uint64_t> retries{0};
+    std::atomic<uint64_t> resumed{0};
 };
 
 cache_vfs_counters & cache_vfs_stats();
+
+// [hol] changes whenever a peer goes down or comes back
+uint64_t cache_vfs_peer_epoch();
+// [peer-wait] whether every path to the peer `path` names is in its down window
+bool cache_vfs_down(const std::string & path);
+// end the down windows that have run out, so the epoch says the peer may be asked again
+void cache_vfs_expire_down();
 
 // [wire] byte-shuffle + zstd-1 on fetches, negotiated per request: a reader that has it on asks, a server that has
 // it on answers compressed. Disk formats do not change. False when the build has no zstd
@@ -77,6 +87,11 @@ void cache_vfs_add_path(const std::string & base, const std::string & alt);
 
 // [stripe] a remote read past 16 MiB runs as up to n parallel range requests (1 = one request, the default)
 void cache_vfs_set_streams(int n);
+
+// [serve-pending] a writer that is in the middle of a record says so with a <name>.pending marker beside it: a
+// listing names the record, and a read of a name that is pending waits for it to land instead of answering a
+// miss. How long a wait may be, in ms (default 10000; 0 turns the whole thing off)
+void cache_vfs_set_pending_wait_ms(int ms);
 
 // [stripe] bytes, wire bytes and busy time per path, one line
 std::string cache_vfs_path_summary();

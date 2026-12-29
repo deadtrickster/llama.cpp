@@ -1,0 +1,31 @@
+[Unit]
+Description=llama-cache-serve: this box's disk cache tier served read-only to its peer
+Documentation=file:///home/dead/darwin-fork/deploy/tools/server/CACHE-SERVE.md
+# the listeners are llama-cache-serve.socket's: a restart refuses no connect, they wait in its backlog. Started
+# without the socket unit the serve binds the addresses itself, as before
+Requires=llama-cache-serve.socket
+After=llama-cache-serve.socket
+
+[Service]
+Type=simple
+# the two addresses llama-server used to serve on: the Thunderbolt address and the LAN one, exactly as the
+# launcher's --cache-serve named them. The peer lists them in --cache-tier-peer-url and the router in
+# [pool.shard.peer_urls], so neither of those changes
+ExecStart=/home/dead/darwin-fork/deploy/llama-cache-serve \
+	--dir /home/dead/darwin-fork/kvcache \
+	--listen 10.99.13.1:18099 \
+	--listen 10.99.12.1:18099 \
+	--forward http://127.0.0.1:18098 \
+	--zstd
+Restart=always
+RestartSec=2
+# a forwarded record goes through a fixed 16 MiB queue and the readers use 8 MiB buffers: the serve costs the same
+# whatever the size of the record, and it must never be what a stalled forward takes the box's memory with
+MemoryMax=1G
+# reads of the tier are the model server's second priority on the same disk
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+
+[Install]
+WantedBy=default.target

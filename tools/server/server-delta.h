@@ -8,19 +8,24 @@
 #include "chat.h"
 
 #include <functional>
+#include <deque>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 struct server_delta_record {
     std::string id;
     std::string body_hash;   // sha256 hex of the request body through the last element of `messages`
     std::string params_key;  // everything but the messages that changes the render
 
-    std::shared_ptr<const llama_tokens> tokens; // the request's prompt tokens
+    std::shared_ptr<const llama_tokens> tokens; // the request's prompt tokens, LLAMA_TOKEN_NULL where media sits
+
+    // the same prompt with its media chunks, when it has any: a delta keeps its prefix and appends the tail as text
+    std::shared_ptr<const server_tokens> media;
 
     // the history's render without the generation prompt ends in the seam part: tokens before it, its text and mark,
     // and its own token count when it is a whole part of the prompt (-1 when the generation prompt cut it)
@@ -47,28 +52,70 @@ struct server_delta_record {
     int64_t t_made_ms = 0;
     int64_t t_used_ms = 0;
 
+    // read back from a cache record: no tokens of its own. They are that record's first n_tokens_rec (text tokens and
+    // media ids hashing to hash_rec), then the text tokens in extra; media_rec says the prompt had media
+    int32_t                    n_tokens_rec = -1;
+    server_tokens::prompt_hash hash_rec     = {};
+    bool                       media_rec    = false;
+    llama_tokens               extra;
+
     size_t bytes() const;
 };
 
 using server_delta_record_ptr = std::shared_ptr<server_delta_record>;
 
-// records by response id, LRU over a byte budget
-struct server_delta_store {
-    explicit server_delta_store(size_t budget_bytes) : budget(budget_bytes) {}
+// [delta] a response's record as the conversation's state carries it: on the seat, in the prompt cache's entries and in
+// their disk and peer records, so it lives exactly as long as some tier holds that state. The seat takes it when the
+// response finishes; the record is made on the HTTP thread meanwhile
+struct server_delta_link {
+    void set_record(server_delta_record_ptr rec);
+    void set_final();
+    // the record this response continued: another continuation of the same id still finds it here
+    void set_parent(server_delta_record_ptr rec);
 
-    void                    put(server_delta_record_ptr rec);
-    server_delta_record_ptr get(const std::string & id, bool touch = true);
-
-    size_t size() const;
-    size_t bytes_held() const;
+    // the record once the response has finished and the record is made, else nullptr
+    server_delta_record_ptr get();
+    server_delta_record_ptr parent();
+    bool has_parent();
+    // the record this response continued, whether or not this response has finished: the state of a turn still
+    // running names it, so a record written while that turn is cut carries the id the client resends against
+    server_delta_record_ptr prev();
 
   private:
-    mutable std::mutex mtx;
-    std::list<server_delta_record_ptr> lru;
-    std::unordered_map<std::string, std::list<server_delta_record_ptr>::iterator> map;
-    size_t bytes  = 0;
-    size_t budget = 0;
+    std::mutex              mtx;
+    server_delta_record_ptr rec;
+    server_delta_record_ptr par;
+    bool                    final = false;
 };
+
+using server_delta_link_ptr = std::shared_ptr<server_delta_link>;
+
+// the record as a cache record's header carries it: its prompt as the record's first n tokens (media by the record's
+// own chunk ids, no pixels) and the text after them. Empty when the record leaves the conversation's path before the
+// shorter of the two ends (a seat that moved on), or when media sits past the record's tokens. A record whose prompt
+// shares the state's history prefix up to its own stable part but re-tokenizes the seam after it (the generation
+// prompt met a different boundary in the longer prompt) is carried with its own tail as the extra tokens
+std::string server_delta_serialize(const server_delta_record & rec, const server_tokens & record_tokens);
+
+// nullptr when the bytes are not a record
+server_delta_record_ptr server_delta_deserialize(const char * data, size_t n);
+
+// the record with its tokens: as it is, or rebuilt from the tokens of the cache entry that carried it. nullptr when
+// those tokens are no longer the ones the record was written with
+server_delta_record_ptr server_delta_resolve(const server_delta_record_ptr & rec, const server_tokens & entry_tokens);
+
+// [delta] response ids carry where they were made: 6 chars of this backend (host and port), 6 of this process, 20
+// random, after "chatcmpl-". An unknown id is then told apart: another backend's, an earlier process's, or ours
+std::string server_delta_new_id(const std::string & backend);
+
+// the ids of this process's responses that reached their final result (the last 64k), so an unknown id of ours is
+// told apart: its state left every tier, or the response never finished
+void server_delta_note_final(const std::string & id);
+
+// why no tier holds a record for `id`: evicted (this process finished it and its state left every tier), cancelled
+// (this process made it and the response never finished), restarted (an earlier process made it and no record
+// survived), other_backend or never_seen
+std::string server_delta_unknown_cause(const std::string & id, const std::string & backend);
 
 // one past the last byte of the last element of the top-level array `key` of a JSON object, npos when there is none
 size_t server_delta_array_end(std::string_view body, const char * key = "messages");
@@ -81,6 +128,10 @@ std::string server_delta_params_key(const common_chat_templates_inputs & in);
 
 // whether any message carries content other than text (media goes through mtmd, which the delta path does not)
 bool server_delta_has_media(const json & messages);
+
+// the messages with every media part replaced by the marker part the server renders for it: a window kept in a
+// record renders as text, and its media are the chunks the record's tokens already hold
+json server_delta_media_to_markers(const json & messages, const std::string & marker);
 
 struct server_delta_window {
     json   msgs   = json::array();
@@ -147,6 +198,10 @@ struct server_delta_req {
     std::shared_ptr<json> state; // delta_state of the final chunk; prefilled/reused are filled in from the result
     std::map<std::string, std::string> headers;
     std::function<void()> after_post; // runs once the prompt is queued
+    // runs with the prompt as it was tokenized, before it is queued: a prompt with media is only known here
+    std::function<void(const server_tokens &)> on_tokens;
+    // the record of this response, which the seat carries from the final result on
+    std::shared_ptr<server_delta_link> link = std::make_shared<server_delta_link>();
     // runs with the final result, before it is sent: a cancelled request has none
     std::shared_ptr<std::function<void()>> on_final = std::make_shared<std::function<void()>>();
 };

@@ -207,12 +207,23 @@ endif()
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
 # journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions
 llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-vfs.cpp LABEL behavior)
-target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/vendor)
 target_link_libraries(test-cache-pack PRIVATE vendor::hash cpp-httplib)
+llama_build(bench-cache-stream.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-vfs.cpp)
+target_include_directories(bench-cache-stream PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(bench-cache-stream PRIVATE vendor::hash cpp-httplib)
+
+# [sched] EXPLAIN ring, statistics and the shadow cost model, no model: bounded, allocation-free, trust transitions
+llama_build_and_test(test-server-sched-observe.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-sched-observe.cpp LABEL behavior)
+target_include_directories(test-server-sched-observe PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 
 # [rt-sched] the decode scheduler's policy against a simulated device, no model
 llama_build_and_test(test-rt-sched.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-rt-sched.cpp LABEL behavior)
 target_include_directories(test-rt-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+
+# [backfill] the head-of-line reservation and its measured rates, no model
+llama_build_and_test(test-server-backfill.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-backfill.cpp LABEL behavior)
+target_include_directories(test-server-backfill PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)

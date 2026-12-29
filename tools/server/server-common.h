@@ -7,6 +7,7 @@
 #include "chat.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "server-media.h"
 #include "subproc.h"
 
 #include "json.h"
@@ -175,6 +176,37 @@ struct server_respell {
     int added        = 0;  // tokens the prompt gained (+) or lost (-)
 };
 
+// [media-store] the largest image chunk the projector makes, in bytes of preprocessed data; 0 without vision
+size_t server_media_probe_max_chunk(mtmd_context * mctx);
+
+// [media-store] media chunks deep-copied by server_tokens since start, and the image/audio bytes they carried
+void server_media_copy_stats(uint64_t & n, uint64_t & bytes);
+
+// [media-store] a media chunk of a prompt: what it is, always, and its data while the prompt may still encode it.
+// The data lives in the media store and is shared by every prompt that holds the same chunk; nothing is copied
+struct server_media_ref {
+    mutable server_media_chunk meta;  // the chunk; without data when made from a file header or read from a record
+    mutable server_media_chunk full;  // the chunk with its data, from the store; let go once it is in the KV
+    mutable server_media_file file;   // the file it is decoded from again, set when it can be
+    server_media_key   key  = {};
+    uint32_t           part = 0;      // which chunk of its file (an image split into slices makes several)
+    uint64_t           decode_bytes = 0; // what decoding its file holds at once: the pixels and every chunk of it
+
+    const mtmd_input_chunk * get() const { return full ? full.get() : meta.get(); }
+    explicit operator bool() const { return get() != nullptr; }
+    bool has_data() const { const auto * c = get(); return c != nullptr && !mtmd_input_chunk_is_placeholder(c); }
+};
+
+// [media-store] the decoded data of a chunk did not match the chunk its file header made
+struct server_media_mismatch : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// [media-store] the client went away while its media waited for room in the store
+struct server_media_gone : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 /**
  * server_tokens is a helper to manage the input tokens and image for the server.
  * it is made this way to simplify the logic of KV cache management.
@@ -188,7 +220,7 @@ private: // disallow accessing these members directly, risking out-of-sync
 
     // map a **start** index in tokens to the image chunk
     // note: the order need to be in-sync with tokens
-    std::map<size_t, mtmd::input_chunk_ptr> map_idx_to_media;
+    std::map<size_t, server_media_ref> map_idx_to_media;
 
     // list of tokens
     //   if the token is LLAMA_TOKEN_NULL, it indicates that this position is occupied by media chunk
@@ -242,25 +274,41 @@ public:
     // note: do not use find_next_media_chunk(0) here, its upper_bound misses a chunk at index 0
     bool has_media() const;
 
-    const mtmd::input_chunk_ptr & find_chunk(size_t idx) const;
+    const server_media_ref & find_chunk(size_t idx) const;
 
     size_t n_media() const { return map_idx_to_media.size(); }
 
     // find next media chunk after idx
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
-    std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
+    std::pair<const server_media_ref *, size_t> find_next_media_chunk(size_t idx) const;
 
     void push_back(llama_token tok);
 
-    // will create a copy of the chunk if it contains non-text data
-    void push_back(const mtmd_input_chunk * chunk);
+    // a media chunk of another prompt, shared with it (its data too)
+    void push_back(const server_media_ref & ref);
 
-    // same as push_back, but media chunks are stored as placeholders (no image/audio data)
-    // only use this if the chunk will never be encoded again (e.g. it is already in the KV cache)
-    void push_back_placeholder(const mtmd_input_chunk * chunk);
+    // same as push_back, but without the data: the chunk is already in the KV cache and is never encoded again
+    void push_back_placeholder(const server_media_ref & ref);
 
-    // appends server tokens, updates the media map. copies media chunks.
-    void push_back(server_tokens & tokens);
+    // appends server tokens, updates the media map. shares media chunks.
+    void push_back(const server_tokens & tokens);
+
+    // [media-store] after tokenizing with chunks made from file headers: the files go into the store, the chunks'
+    // data is found there or decoded into it, and chunks decoded at tokenization are counted. `wait`: block for room
+    // (throws when the client goes away); a prompt whose data needs more than the whole store is sent on without it
+    // and decoded at prefill, a chunk at a time. `from_header[i]`: file i was tokenized from its header
+    void bind_media(mtmd_context * mctx, const std::vector<raw_buffer> & files, const std::vector<bool> & from_header);
+
+    // [media-store] the data of the chunk at idx, decoded again from its file if it was let go. NOT_NOW: no room
+    // now, try again when references drop. Never blocks; decodes one file
+    server_media_status ensure_data(mtmd_context * mctx, size_t idx) const;
+
+    // [media-store] let go of the data of the chunks that start below n (they are in the KV cache); a chunk that
+    // cannot be decoded again keeps it. Returns how many were let go
+    size_t drop_data_below(size_t n) const;
+
+    // [media-store] a finished prompt kept for reference: its chunks keep their metadata only
+    void release_media() const;
 
     // for compatibility with context shift and prompt truncation
     void insert(const llama_tokens & inp_tokens);
@@ -280,6 +328,7 @@ public:
     void set_token(llama_pos pos, llama_token id);
 
     size_t size() const { return tokens.size(); }
+    size_t capacity() const { return tokens.capacity(); }
 
     bool empty() const { return tokens.empty(); }
 
@@ -303,7 +352,11 @@ public:
     // check text token IDs and the mapping between media chunks and token ranges
     bool validate(const struct llama_context * ctx) const;
 
-    server_tokens clone() const;
+    // the media chunks are shared, not copied; with_data keeps their data, for a prompt that may still encode it
+    server_tokens clone(bool with_data = false) const;
+
+    // clone() written into this object's own buffers: no allocation when they are large enough
+    void assign(const server_tokens & other);
 
     // [respell] the same prompt spelled the way a cached sequence already holds it, where the two say the same
     // bytes. `cached` is the sequence a restore or a reuse would take: a seat's prompt, or a record's
@@ -455,7 +508,8 @@ json oaicompat_chat_params_parse(
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
     bool allow_media_marker_parts = false, // only for messages built by the server, never from the request
-    bool message_spans = true);            // false: the caller finds or sets the session's message spans
+    int  message_spans = 1);               // 0: the caller finds or sets the session's message spans; 2: deferred,
+                                           // see common_chat_session_params::message_spans_deferred
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(
@@ -523,8 +577,9 @@ struct server_slot_stats {
     int64_t t_prompt_last = 0;
     int64_t t_gen_last    = 0;
 
-    // [queue-pos] from the request's arrival to its seat, a duration
+    // [queue-pos] from the request's arrival to its seat, a duration; t_gate_us is the part at the HTTP gate
     int64_t t_queued_us   = 0;
+    int64_t t_gate_us     = 0;
 
     // can only move one direction: start -> prompt -> gen
     void update_prompt_start() {
@@ -633,10 +688,23 @@ enum server_l2_wear_ckpt_depth : int {
     L2_WEAR_CKPT_DEPTH_COUNT,
 };
 
+// [spill-cost] why a write the tier was asked for never reached the disk: the entry's retention priority was under
+// the offload threshold, re-prefilling it costs no more than the disk round trip, or the hourly budget is spent
+enum server_l2_wear_gate : int {
+    L2_GATE_RETENTION = 0,
+    L2_GATE_WORTH,
+    L2_GATE_BUDGET,
+    L2_GATE_COUNT,
+};
+
 struct server_l2_wear {
     uint64_t kind[L2_WEAR_KIND_COUNT]            = {};
     uint64_t trigger[L2_WEAR_TRIGGER_COUNT]      = {};
     uint64_t ckpt_uses[L2_WEAR_CKPT_DEPTH_COUNT] = {};
+
+    // [spill-cost] the bytes and the count of the writes the gates refused
+    uint64_t refused[L2_GATE_COUNT]   = {};
+    uint64_t refused_n[L2_GATE_COUNT] = {};
 
     // records (not chunks) whose bytes reached the disk, and of those the ones unlinked without a restore ever
     // reading them: the bytes that bought nothing

@@ -2227,7 +2227,7 @@ void server_decision_context::fill_task_set(
                     continue;
                 }
                 const auto & chunk = tokens.find_chunk(i);
-                task.tokens.push_back(chunk.get());
+                task.tokens.push_back(chunk);
                 i += mtmd_input_chunk_get_n_tokens(chunk.get());
             }
         } else {

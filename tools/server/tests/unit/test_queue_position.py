@@ -1,6 +1,7 @@
 import http.client
 import json
 import re
+import select
 import socket
 import threading
 import time
@@ -38,7 +39,7 @@ class Stream:
     """one streamed /completion read line by line on its own thread; `close()` is the client going away"""
 
     def __init__(self, name: str, n_predict: int, stream: bool = True, pad: int = 0, accept: bool = False,
-                 chat: bool = False):
+                 chat: bool = False, extra: dict | None = None):
         self.name = name
         self.path = "/v1/chat/completions" if chat else "/completion"
         if chat:
@@ -47,6 +48,7 @@ class Stream:
         else:
             body = {"prompt": f"Once upon a time {name}", "n_predict": n_predict, "temperature": 0.0,
                     "ignore_eos": True, "stream": stream, "cache_prompt": False}
+        body.update(extra or {})
         if pad:
             body["x_pad"] = "x" * pad   # a body past the gate's 64 KiB floor; the server ignores the field
         self.body = json.dumps(body)
@@ -294,14 +296,56 @@ def gate_server():
     server.extra_args = ["--http-admit", "1"]
 
 
+class Trickle:
+    """a POST to the ingest path whose body stops one byte short. The gate admits it on its declared length, so it
+    holds that many bytes there until finish() sends the rest or close() drops it"""
+
+    def __init__(self, host: str, port: int, path: str, body: dict):
+        self.data = json.dumps(body).encode()
+        self.sock = socket.create_connection((host, port), timeout=300)
+        head = (f"POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(self.data)}\r\nConnection: close\r\n\r\n")
+        self.sock.sendall(head.encode() + self.data[:-1])
+
+    def answered(self) -> bool:
+        """the server answered or hung up before the body was complete"""
+        r, _, _ = select.select([self.sock], [], [], 0)
+        return bool(r)
+
+    def finish(self) -> tuple[int, bytes]:
+        self.sock.sendall(self.data[-1:])
+        out = b""
+        while True:
+            chunk = self.sock.recv(1 << 16)
+            if not chunk:
+                break
+            out += chunk
+        self.sock.close()
+        head, _, rest = out.partition(b"\r\n\r\n")
+        return int(head.split(b" ", 2)[1]), rest
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+def gate_holder() -> Trickle:
+    """a request leaves the gate once its work is posted, so the holder is one whose body never completes"""
+    a = Trickle(server.server_host, server.server_port, "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "A"}], "max_tokens": 8, "x_pad": "x" * PAD})
+    wait_for(lambda: metric(metrics(), "http_admitted") == 1, 30, "A to hold the gate")
+    return a
+
+
 def test_gate_stream_gets_positions_with_accept():
     global server
     gate_server()
     server.start()
 
-    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()   # admitted at once: the gate holds it until it ends
-    assert a.got_data.wait(60), "A never started"
-    assert "x-llama-queue-position" not in a.headers, a.headers
+    a = gate_holder()
 
     b = Stream("B", HOLD_N, pad=PAD, accept=True).start()
     assert b.got_headers.wait(HEADERS_S), "B: no headers while at the gate"
@@ -332,8 +376,7 @@ def test_gate_stream_cancel_shifts_the_others():
     gate_server()
     server.start()
 
-    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
-    assert a.got_data.wait(60)
+    a = gate_holder()
     b = Stream("B", 16, pad=PAD, accept=True).start()
     assert b.got_headers.wait(HEADERS_S)
     c = Stream("C", 16, pad=PAD, accept=True).start()
@@ -342,7 +385,7 @@ def test_gate_stream_cancel_shifts_the_others():
 
     b.close()
     wait_for(lambda: (1, 1) in c.queued(), 10, "C to move to 1/1 after B's cancel")
-    assert not a.done.is_set()
+    assert not a.answered()
     assert metric(metrics(), "queue_depth") == 1
 
     a.close()
@@ -355,8 +398,7 @@ def test_gate_stream_without_accept_waits_silent():
     gate_server()
     server.start()
 
-    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
-    assert a.got_data.wait(60)
+    a = gate_holder()
     b = Stream("B", 8, pad=PAD).start()
     time.sleep(1.5)
     assert not b.got_headers.is_set(), "without Accept: text/event-stream a gate wait sends nothing"
@@ -372,8 +414,7 @@ def test_gate_stream_accept_without_stream_is_an_error_event():
     gate_server()
     server.start()
 
-    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
-    assert a.got_data.wait(60)
+    a = gate_holder()
     b = Stream("B", 8, stream=False, pad=PAD, accept=True).start()
     assert b.got_headers.wait(HEADERS_S)
     assert b.headers.get("content-type", "").startswith("text/event-stream"), b.headers
@@ -391,8 +432,7 @@ def test_gate_stream_chat_through_the_ingest_ring():
     gate_server()
     server.start()
 
-    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
-    assert a.got_data.wait(60)
+    a = gate_holder()
     b = Stream("B", 16, pad=PAD, accept=True, chat=True).start()
     assert b.got_headers.wait(HEADERS_S), "B: no headers while at the gate"
     assert b.headers.get("x-llama-queue-position") == "1", b.headers
@@ -405,3 +445,41 @@ def test_gate_stream_chat_through_the_ingest_ring():
     text = "".join(json.loads(l[5:])["choices"][0]["delta"].get("content") or ""
                    for l in b.lines if l.startswith("data:") and l != "data: [DONE]" and json.loads(l[5:])["choices"])
     assert text, b.lines[:8]
+
+
+# --- [delta] a delta turn the server refuses is a real 409, also for a stream that would wait at the gate ----
+
+def test_gate_stream_delta_refusal_is_a_409_not_an_event():
+    """the refusal is decided before the gate stream sends its 200 headers: the client sees the status it acts on"""
+    global server
+    gate_server()
+    server.start()
+
+    a = gate_holder()
+    b = Stream("B", 16, pad=PAD, accept=True, chat=True,
+               extra={"previous_response_id": "chatcmpl-nobody", "conversation_hash": "0" * 64}).start()
+    assert b.done.wait(HEADERS_S), "B: a refused delta waited at the gate"
+    assert b.status == 409, (b.status, b.headers, b.lines[:3])
+    assert "x-llama-queue-position" not in b.headers, b.headers
+    err = json.loads("".join(b.lines))["error"]
+    assert err["code"] == "resend_full" and err["reason"] == "unknown_id", err
+    assert not a.answered(), "the gate holder was disturbed"
+    a.close()
+
+
+def test_gate_stream_refusal_after_admission_carries_its_status():
+    """a refusal only the handler can make comes after the 200 headers: its event names the status it stands for"""
+    global server
+    gate_server()
+    server.start()
+
+    a = gate_holder()
+    b = Stream("B", 16, pad=PAD, accept=True, chat=True, extra={"n": 0}).start()
+    assert b.got_headers.wait(HEADERS_S)
+    assert b.status == 200 and b.headers.get("x-llama-queue-position") == "1", (b.status, b.headers)
+    a.close()
+    assert b.done.wait(60)
+    data = [l for l in b.lines if l.startswith("data:")]
+    assert len(data) == 1, b.lines
+    e = json.loads(data[0][5:])["error"]
+    assert e["status"] >= 400, e

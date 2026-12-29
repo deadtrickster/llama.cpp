@@ -762,9 +762,11 @@ struct common_params {
     int32_t timeout_write       = timeout_read;  // http write timeout in seconds
     int32_t sse_ping_interval   = 30;            // SSE ping interval in seconds
     int32_t n_threads_http      = -1;    // number of threads to process HTTP requests (TODO: support threadpool)
-    int32_t http_admit          = -1;    // [admit] large POSTs parsed at once; -1 = the seats + 4, 0 = no gate
+    int32_t http_admit          = -1;    // [admit] -1 = gate by bytes only, N > 0 = also N requests, 0 = no gate
     int32_t http_admit_mib      = 256;   // [admit] raw bytes of the admitted requests at once
     int32_t http_wait_mib       = 512;   // [admit] raw bytes the waiting requests may hold; over it a 503
+    int32_t media_store_chunks  = 64;    // [media-store] decoded media chunks held at once; 0 = no store, no cap
+    int32_t media_store_mib     = 0;     // [media-store] byte cap; 0 = the chunks times the largest chunk the projector makes
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
@@ -784,6 +786,8 @@ struct common_params {
     // [cache-pool] the directories this replica writes its disk cache into, one per device; repeatable. The
     // budget (--cache-tier-disk-mib) is one figure across all of them. Empty = --slot-save-path alone
     std::vector<std::string> cache_dirs;
+    // [dir-caps] per entry of cache_dirs, from PATH@MIB: -1 = no cap of its own, 0 = read-only, N = MiB
+    std::vector<int64_t> cache_dir_caps;
     int32_t cache_spill_seconds =  0;    // [l2-spill] spill resident cache entries to disk every N seconds (0 = only on full/exit/sleep)
     int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
     int32_t cache_reap_seconds   = 0;    // reap spilled entries idle longer than N seconds from disk (0 = size-only)
@@ -853,6 +857,9 @@ struct common_params {
     // [restore-slice] install a grouped restore in slices of at most N ms of install work per loop pass, so the other
     // seats decode between them. 0 = one blocking install, as before
     int32_t restore_install_slice_ms = 0;
+    int32_t restore_peer_wait_ms = 0; // [peer-wait] 0 = a peer that stops answering rolls the restore back
+    int32_t restore_prefetch_mib = 0; // [row-prefetch] 0 = rows are read after the cells are granted
+    int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
     // under the same byte and count caps. A conversation that hops replicas or comes back from disk otherwise keeps
@@ -908,6 +915,9 @@ struct common_params {
     std::vector<std::string> cache_serve;
     // [shard] the endpoints also take records forwarded by a reader that restored a conversation from here
     bool cache_serve_ingest = false;
+    // [shard] the URL peers are told to reach this box's records on, when that is not the listener's address (a
+    // llama-cache-serve holds the public one and this server keeps the writes on loopback)
+    std::string cache_serve_advertise;
     // [shard] another box's --cache-tier-serve endpoint: its records are matched on a miss and streamed into RAM
     std::vector<std::string> cache_peer_url;
     // [shard] a conversation restored from a --cache-tier-peer-url box is written by that box: this one forwards
@@ -927,6 +937,7 @@ struct common_params {
     bool cache_wire_zstd = false;
     // [stripe] parallel range requests for one big remote read (1 = one request)
     int32_t cache_peer_streams = 1;
+    int32_t cache_read_workers = 0; // [read-workers] 0 = a reader thread per pack file
     // [stripe] more URLs of a peer: "BASE,ALT[,ALT...]", BASE as given to --cache-tier-peer-url
     std::vector<std::string> cache_peer_alt;
     // [shard] forwarded rows and checkpoint states go in bodies of at most N MiB, the record in its own (0 = one body)
@@ -1086,6 +1097,12 @@ struct common_params {
     int32_t delta_turns_mib = 512;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
+
+    // [sched] observation only: EXPLAIN records, the statistics collector and the shadow cost model; see --sched-explain
+    int32_t sched_explain     = 0;     // ring size, 0 = off
+    bool    sched_explain_log = false; // one log line per record
+    bool    sched_stats       = false; // measured rates per shape, at /sched/stats and /metrics
+    bool    sched_shadow      = false; // what the cost model would choose, beside each decision
 
     // enable built-in tools
     std::vector<std::string> server_tools;
@@ -1803,6 +1820,8 @@ size_t common_state_buf_pool_release(size_t keep_bytes);
 void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 // the fixed state arena (LLAMA_STATE_BUF_ARENA_MIB): its size, the bytes in use, and requests it could not place
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
+// whether `p` lies inside the state arena's mapping (false with no arena)
+bool common_state_buf_in_arena(const void * p);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

@@ -46,6 +46,35 @@ struct uploaded_file {
     std::string content_type;
 };
 
+// [admit] a request's raw bytes counted at the HTTP admission gate, given back on release or destruction
+struct server_http_admit {
+    size_t  n          = 0;
+    int64_t t_admit_us = 0;
+    bool    held       = false;
+
+    server_http_admit() = default;
+    server_http_admit(size_t n, int64_t t_admit_us) : n(n), t_admit_us(t_admit_us), held(true) {}
+    server_http_admit(const server_http_admit &) = delete;
+    server_http_admit & operator=(const server_http_admit &) = delete;
+    server_http_admit(server_http_admit && o) noexcept : n(o.n), t_admit_us(o.t_admit_us), held(o.held) {
+        o.held = false;
+    }
+    server_http_admit & operator=(server_http_admit && o) noexcept {
+        if (this != &o) {
+            release();
+            n          = o.n;
+            t_admit_us = o.t_admit_us;
+            held       = o.held;
+            o.held     = false;
+        }
+        return *this;
+    }
+    ~server_http_admit() { release(); }
+
+    void release();
+    explicit operator bool() const { return held; }
+};
+
 struct server_http_req {
     std::map<std::string, std::string> params; // path_params + query_params
     std::map<std::string, std::string> headers; // used by MCP proxy
@@ -54,8 +83,15 @@ struct server_http_req {
     std::string body;
     std::map<std::string, uploaded_file> files; // used for file uploads (form data)
     const std::function<bool()> & should_stop;
-    std::shared_ptr<void> admit; // [admit] held until the response is done
-    struct ingest_slot * ingest = nullptr; // [ingest] the body is in this slot's ring, not in `body`
+    mutable server_http_admit admit; // [admit] the request's place at the gate, given back once its work is posted
+    mutable struct ingest_slot * ingest = nullptr; // [ingest] the body is in this slot's ring, not in `body`
+    uint64_t ingest_lease = 0;
+    int64_t t_arrive_us = 0; // [admit] when the request reached the server, before the gate; 0 = not known
+    int64_t t_gate_us   = 0; // [admit] time it waited at the gate
+
+    // the handler has parsed the body and posted its tasks: the gate's place and the receive ring go now, not when
+    // the tasks are seated or answered
+    void posted() const;
 
     std::string get_param(const std::string & key, const std::string & def = "") const {
         auto it = params.find(key);
@@ -66,7 +102,7 @@ struct server_http_req {
     }
 };
 
-// [admit] requests parsed and in the server, and those waiting with only their raw body
+// [admit] requests whose bodies are resident past the gate, and those waiting with only their raw body
 void server_http_admit_stats(int & n_in, size_t & bytes_in, int & n_wait, size_t & bytes_wait);
 // [queue-pos] how many requests wait for a seat inside the server, ahead of those at the gate
 void server_http_set_queue_waiting(std::function<int()> fn);
@@ -108,9 +144,11 @@ struct server_http_context {
     void join();
 
     void get(const std::string & path, const handler_t & handler) const;
-    void post(const std::string & path, const handler_t & handler) const;
+    // precheck: run on the body before a streaming request waits at the admission gate, whose stream sends its 200
+    // headers at once. A response it returns is the answer, with its own status; nullptr lets the request wait
+    void post(const std::string & path, const handler_t & handler, const handler_t & precheck = nullptr) const;
     // [ingest] like post(), with the body received into a fixed ring unless LLAMA_SERVER_INGEST=0
-    void post_ingest(const std::string & path, const handler_t & handler) const;
+    void post_ingest(const std::string & path, const handler_t & handler, const handler_t & precheck = nullptr) const;
     void del(const std::string & path, const handler_t & handler) const;
     void ws(const std::string & path, const ws_handler_t & handler) const;
 

@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <dlfcn.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +24,13 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// a media chunk as server_tokens holds it once its data is in the KV: the chunk without the store's data reference
+static server_media_ref media_ref_of(const mtmd_input_chunk * chunk) {
+    server_media_ref ref;
+    ref.meta = server_media_chunk(mtmd_input_chunk_copy(chunk), mtmd_input_chunk_free);
+    return ref;
+}
 
 // unit tests for server internal components, no model required
 // upstream's disk prompt cache and deferred-queue order are not used by this fork (its own cache tier and ranked
@@ -189,13 +198,14 @@ static void test_server_tokens_get_hash(testing & t) {
     {
         mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
         const mtmd_input_chunk * image = chunks[1];
+        const server_media_ref   image_ref = media_ref_of(image);
         const size_t n_image = mtmd_input_chunk_get_n_tokens(image);
         const size_t i_image = 10;
 
         auto make_mtmd = [&](bool with_image, llama_token last) {
             server_tokens res(make_tokens(i_image), true);
             if (with_image) {
-                res.push_back(image);
+                res.push_back(image_ref);
             }
             while (res.size() < i_image + n_image) {
                 res.push_back(5);
@@ -225,6 +235,229 @@ static void test_server_tokens(testing & t) {
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("get_hash", test_server_tokens_get_hash);
+}
+
+//
+// server_prompt_cache: the install hold and the restore commit
+//
+
+// a sliced install holds its entry `loading` across passes; a resume reading the same record by uid must leave that
+// hold standing, or the next erase() frees the entry under the install's iterator
+static void test_prompt_cache_unspill_keeps_install_hold(testing & t) {
+    const auto dir = std::filesystem::temp_directory_path() / ("test-server-component-hold-" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+
+    server_prompt_cache cache(64, 0, dir.string(), 0);
+
+    cache.states.emplace_back();
+    auto it = std::prev(cache.states.end());
+    it->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
+    it->spill_path    = (dir / "l2p-missing.spill").string();
+    it->uid           = 1;
+    server_prompt_cache::entry_hold(*it);   // install_begin()'s hold
+
+    cache.unspill(*it);
+    t.assert_true("the install's hold survives a read of the same entry", it->loading);
+
+    cache.erase(it);
+    const bool kept = cache.states.size() == 1;
+    t.assert_true("erase() marks a held entry instead of freeing it", kept);
+
+    if (kept) {
+        t.assert_true("marked dropped", it->dropped);
+
+        // what install_claim() does once the install is done
+        server_prompt seat;
+        server_prompt_cache::entry_release(*it);
+        cache.install_commit_entry(it, seat);
+        t.assert_equal("the seat took the conversation", (size_t) 64, seat.tokens.size());
+        t.assert_equal("the entry stays as the file's index", (size_t) 64, it->prompt.tokens.size());
+
+        cache.sweep_dropped();
+        t.assert_equal("swept once the install let go", (size_t) 0, cache.states.size());
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+// the holds nest in any order: an install that ends while a read of its record still holds the entry gives back its
+// own hold only. A flag restored by the reader brought the install's hold back, and the entry was never freed
+static void test_prompt_cache_holds_nest(testing & t) {
+    server_prompt_cache cache(64, 0);
+
+    cache.states.emplace_back();
+    auto it = std::prev(cache.states.end());
+    it->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
+
+    server_prompt_cache::entry_hold(*it);                 // the sliced install
+    {
+        server_prompt_cache::entry_hold_guard read(*it);  // unspill_into() of the same record
+        server_prompt_cache::entry_release(*it);          // the install ends while the read is inside
+        t.assert_true("the read still holds it", it->loading > 0);
+        cache.erase(it);
+        t.assert_true("erase() under the read marks it", cache.states.size() == 1 && it->dropped);
+    }
+    t.assert_equal("no hold is left once both ended", (uint32_t) 0, it->loading);
+
+    cache.sweep_dropped();
+    t.assert_equal("the entry is freed", (size_t) 0, cache.states.size());
+}
+
+// a write job holds the entry it writes for as long as the record is in flight: an erase() that meets the write
+// marks the entry dropped and leaves it in the list, and the write landing is what lets it go. Without the hold
+// the entry left the list under its job, and the record it was writing landed as an orphan the poll then unlinked
+static void test_prompt_cache_write_holds_entry(testing & t) {
+    const auto dir = std::filesystem::temp_directory_path() / ("test-server-component-write-" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+
+    // the writer stalls inside the record, so the erase lands while the write is in flight
+    setenv("LLAMA_SERVER_L2_WRITE_STALL_MS", "300", 1);
+
+    server_prompt_cache cache(64, 0, dir.string(), 0);
+
+    cache.states.emplace_back();
+    auto it = std::prev(cache.states.end());
+    it->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
+    it->resident      = true;
+    it->uid           = 1;
+    it->data.main.resize(1024 * 1024);
+    std::memset(it->data.main.data(), 7, it->data.main.size());
+
+    t.assert_true("the entry was handed to the writer", cache.spill(*it, /*release_ram*/ true) > 0);
+    t.assert_true("the write holds its entry", it->loading > 0);
+
+    cache.erase(it);
+    const bool kept = cache.states.size() == 1;
+    t.assert_true("erase() marks a writing entry instead of freeing it", kept);
+    if (kept) {
+        t.assert_true("marked dropped", it->dropped);
+    }
+
+    unsetenv("LLAMA_SERVER_L2_WRITE_STALL_MS");
+
+    // the landing gives the hold back and the poll that saw it sweeps the entry: the write cannot be applied to
+    // an entry that is gone, and the entry cannot be freed while the write names it
+    cache.wait_writes();
+    t.assert_equal("the entry is freed once the write let go of it", (size_t) 0, cache.states.size());
+
+    std::filesystem::remove_all(dir);
+}
+
+// [alloc-count] heap calls of one restore commit, counted when tools/server/bench/alloc-count.c is preloaded: the
+// seat's buffers are reused and media chunks shared, so nothing scales with the prompt
+static void test_prompt_cache_commit_allocs(testing & t) {
+    using fn_t = void (*)(uint64_t *, uint64_t *);
+    const auto fn = (fn_t) dlsym(RTLD_DEFAULT, "llama_alloc_counts");
+    if (fn == nullptr) {
+        t.skip("LD_PRELOAD=libllama-alloc-count.so to count");
+        return;
+    }
+
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    const server_media_ref image_ref = media_ref_of(chunks[1]);
+
+    auto conversation = [&](size_t n_text, llama_token tok, int n_images) {
+        server_tokens res(llama_tokens(n_text, tok), true);
+        for (int i = 0; i < n_images; ++i) {
+            res.push_back(image_ref);
+            res.insert(llama_tokens(16, tok));
+        }
+        return res;
+    };
+
+    auto checkpoint = [](int64_t n) {
+        auto c      = std::make_shared<common_prompt_checkpoint>();
+        c->n_tokens = n;
+        return std::shared_ptr<const common_prompt_checkpoint>(c);
+    };
+
+    auto count = [&](const std::function<void()> & f) {
+        uint64_t n0 = 0, b0 = 0, n1 = 0, b1 = 0;
+        fn(&n0, &b0);
+        f();
+        fn(&n1, &b1);
+        return std::make_pair(n1 - n0, b1 - b0);
+    };
+
+    t.test("spilled", [&](testing & t) {
+        server_prompt_cache cache(64, 0);
+
+        cache.states.emplace_back();
+        auto it = std::prev(cache.states.end());
+        it->prompt.tokens = conversation(8192, 3, 2);
+        it->prompt.checkpoints.push_back(checkpoint(4096));
+        it->spill_path    = "/nonexistent/l2p-commit.spill";
+        it->resident      = true;
+
+        // the seat held another conversation of the same size before the restore
+        server_prompt seat;
+        seat.tokens = conversation(8192, 5, 2);
+        seat.checkpoints.push_back(checkpoint(2048));
+
+        const auto [n, b] = count([&] { cache.install_commit_entry(it, seat); });
+        t.log("spilled commit: " + std::to_string(n) + " allocations, " + std::to_string(b) + " bytes");
+
+        t.assert_equal("the seat has the conversation", it->prompt.tokens.size(), seat.tokens.size());
+        t.assert_true("same tokens", seat.tokens.get_common_prefix(it->prompt.tokens) == seat.tokens.size());
+        t.assert_equal("the seat has the entry's checkpoint", (size_t) 1, seat.checkpoints.size());
+        t.assert_true("the index holds no checkpoint", it->prompt.checkpoints.empty());
+        t.assert_equal("no allocation", (uint64_t) 0, n);
+    });
+
+    t.test("spilled, the seat held a longer prompt", [&](testing & t) {
+        server_prompt_cache cache(64, 0);
+
+        cache.states.emplace_back();
+        auto it = std::prev(cache.states.end());
+        it->prompt.tokens = conversation(2048, 3, 1);
+        it->spill_path    = "/nonexistent/l2p-commit.spill";
+        it->resident      = true;
+
+        server_prompt seat;
+        seat.tokens = conversation(65536, 5, 1);
+
+        const auto [n, b] = count([&] { cache.install_commit_entry(it, seat); });
+        t.log("spilled commit over a longer seat: " + std::to_string(n) + " allocations, " + std::to_string(b) + " bytes");
+
+        t.assert_true("the index holds at most twice its tokens", it->prompt.tokens.capacity() <= 2 * it->prompt.tokens.size());
+        t.assert_true("one exact copy of the tokens", n <= 2 && b < 4 * (it->prompt.tokens.size() + 64) * sizeof(llama_token));
+    });
+
+    t.test("preamble", [&](testing & t) {
+        server_prompt_cache cache(64, 0);
+
+        cache.states.emplace_back();
+        auto it = std::prev(cache.states.end());
+        it->prompt.tokens = conversation(4096, 3, 1);
+        it->prompt.checkpoints.push_back(checkpoint(1024));
+        it->prompt.checkpoints.push_back(checkpoint(2048));
+        it->prompt.pinned_n_tokens = { 2048 };
+        it->preamble = true;
+        it->resident = true;
+        it->sessions = { "*" };   // a preamble already read by a conversation without a session
+
+        server_prompt seat;
+        seat.tokens = conversation(8192, 5, 1);
+        seat.checkpoints.push_back(checkpoint(512));
+        seat.checkpoints.push_back(checkpoint(768));
+        seat.pinned_n_tokens = { 768 };
+
+        const auto [n, b] = count([&] { cache.install_commit_entry(it, seat); });
+        t.log("preamble commit: " + std::to_string(n) + " allocations, " + std::to_string(b) + " bytes");
+
+        t.assert_true("same tokens", seat.tokens.size() == it->prompt.tokens.size() &&
+                      seat.tokens.get_common_prefix(it->prompt.tokens) == seat.tokens.size());
+        t.assert_equal("checkpoints", (size_t) 2, seat.checkpoints.size());
+        t.assert_true("the entry keeps its prompt", it->resident && it->prompt.tokens.size() == 4096 + 16 + mtmd_input_chunk_get_n_tokens(chunks[1]));
+        t.assert_equal("no allocation", (uint64_t) 0, n);
+    });
+}
+
+static void test_prompt_cache_commit(testing & t) {
+    t.test("unspill_keeps_install_hold", test_prompt_cache_unspill_keeps_install_hold);
+    t.test("holds_nest",                 test_prompt_cache_holds_nest);
+    t.test("write_holds_entry",          test_prompt_cache_write_holds_entry);
+    t.test("commit_allocs",              test_prompt_cache_commit_allocs);
 }
 
 //
@@ -1515,6 +1748,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
+    t.test("prompt_cache_commit",             test_prompt_cache_commit);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("decision_escape",                 test_decision_escape);

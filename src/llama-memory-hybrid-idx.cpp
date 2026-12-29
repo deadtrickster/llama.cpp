@@ -388,20 +388,20 @@ int64_t llama_memory_hybrid_idx::seq_n_cells(llama_seq_id seq_id) const {
                                          (mem_idx ? mem_idx->seq_n_cells(seq_id) : -1) });
 }
 
-void llama_memory_hybrid_idx::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
-    llama_memory_hybrid::state_write_span(io, seq_id, p0, p1);
+void llama_memory_hybrid_idx::state_write_span_rows(llama_io_write_i * const * ios, const llama_state_span_rows * spans, uint32_t n, llama_seq_id seq_id) const {
+    llama_memory_hybrid::state_write_span_rows(ios, spans, n, seq_id);
 
     // [TAG_HYBRID_IDX_STATE] last, so the indexer stays a pure suffix of the stream here as well
     if (mem_idx) {
-        mem_idx->state_write_span(io, seq_id, p0, p1);
+        mem_idx->state_write_span_rows(ios, spans, n, seq_id);
     }
 }
 
-void llama_memory_hybrid_idx::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
-    llama_memory_hybrid::state_write_spans(ios, n, seq_id, p0, win);
+void llama_memory_hybrid_idx::state_span_n_rows(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts) const {
+    llama_memory_hybrid::state_span_n_rows(seq_id, p0, win, n, counts);
 
     if (mem_idx) {
-        mem_idx->state_write_spans(ios, n, seq_id, p0, win);
+        mem_idx->state_span_n_rows(seq_id, p0, win, n, counts);
     }
 }
 
@@ -413,9 +413,21 @@ void llama_memory_hybrid_idx::state_read_span(llama_io_read_i & io, llama_seq_id
     try {
         get_mem_attn()->state_read_span_sinfo(io, seq_id, mem_idx ? &sinfos_attn : nullptr, nullptr);
 
-        // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write_span
+        // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write_span_rows
         if (mem_idx) {
             mem_idx->state_read_span_sinfo(io, seq_id, nullptr, &sinfos_attn);
+
+            // row i of the indexer section went into the cell the attention part put its row i in. That is the
+            // same token only while both parts list a span's rows in one order: check it, a slip is silent otherwise
+            for (const auto & si : sinfos_attn) {
+                for (size_t k = 0; k < si.idxs.size(); ++k) {
+                    for (const uint32_t idx : si.idxs[k]) {
+                        if (get_mem_attn()->cell_pos(si.strm[k], idx) != mem_idx->cell_pos(si.strm[k], idx)) {
+                            throw std::runtime_error("span install: an indexer row landed on another token's cell");
+                        }
+                    }
+                }
+            }
 
             // these are new cells, so whatever the pooled indexer remembered about them no longer holds
             if (!sinfos_attn.empty()) {

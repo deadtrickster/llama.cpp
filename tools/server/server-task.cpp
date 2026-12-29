@@ -436,6 +436,7 @@ json result_prompt_progress::to_json() const {
         {"cache",     cache},
         {"processed", processed},
         {"time_ms",   time_ms},
+        {"eta_ms",    eta_ms()},
     };
 }
 
@@ -2208,6 +2209,24 @@ std::string server_task_result_metrics::to_metrics() {
                        << metrics.l2_wear.ckpt_uses[i] << "\n";
         }
 
+        // [spill-cost] the writes the disk write gates kept off the disk, by which gate refused them
+        {
+            static const char * const gates[] = { "retention", "worth", "budget" };
+            static_assert(sizeof(gates) / sizeof(gates[0]) == L2_GATE_COUNT, "a gate without a label");
+            prometheus << "# HELP llamacpp:cache_write_refused_total Writes the disk cache tier's gates refused, by gate\n"
+                       << "# TYPE llamacpp:cache_write_refused_total counter\n";
+            for (int i = 0; i < L2_GATE_COUNT; i++) {
+                prometheus << "llamacpp:cache_write_refused_total{gate=\"" << gates[i] << "\"} "
+                           << metrics.l2_wear.refused_n[i] << "\n";
+            }
+            prometheus << "# HELP llamacpp:cache_write_refused_bytes_total Bytes the disk cache tier's gates kept off the disk\n"
+                       << "# TYPE llamacpp:cache_write_refused_bytes_total counter\n";
+            for (int i = 0; i < L2_GATE_COUNT; i++) {
+                prometheus << "llamacpp:cache_write_refused_bytes_total{gate=\"" << gates[i] << "\"} "
+                           << metrics.l2_wear.refused[i] << "\n";
+            }
+        }
+
         // [ram-first] what the RAM tier holds and serves, and the disk bytes each class cost
         const auto & w = metrics.l2_wear;
         prometheus << "# HELP llamacpp:cache_class_write_bytes_total Bytes the disk cache tier wrote, by request class\n"
@@ -2332,6 +2351,7 @@ static void sse_write_stats(common_json_writer & w, const server_slot_stats & st
     w.raw(",").key("predicted_per_token_ms").f64(st.t_gen_per_token_ms());
     w.raw(",").key("predicted_per_second").f64(st.n_gen_tps());
     w.raw(",").key("queued_ms").f64(st.t_queued_us / 1000.0);
+    w.raw(",").key("gate_ms").f64(st.t_gate_us / 1000.0);
     if (st.n_draft_tokens > 0) {
         w.raw(",").key("draft_n").u64(st.n_draft_tokens);
         w.raw(",").key("draft_n_accepted").u64(st.n_draft_accepted);
@@ -2344,6 +2364,7 @@ static void sse_write_progress(common_json_writer & w, const result_prompt_progr
     w.raw(",").key("cache").i64(p.cache);
     w.raw(",").key("processed").i64(p.processed);
     w.raw(",").key("time_ms").i64(p.time_ms);
+    w.raw(",").key("eta_ms").i64(p.eta_ms());
     w.raw("}");
 }
 

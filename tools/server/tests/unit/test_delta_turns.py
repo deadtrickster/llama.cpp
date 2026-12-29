@@ -100,6 +100,7 @@ class Conversation:
         self.prev_id = None
         self.prev_hash = None
         self.last = None
+        self.headers: dict | None = None
 
     def turn(self, delta: bool = True, extra: dict | None = None) -> requests.Response:
         if delta and self.prev_id is not None:
@@ -108,7 +109,7 @@ class Conversation:
             # the delta fields are volatile: after the messages. The hash of this body is what the next turn sends
         else:
             b, h = body_bytes(self.history, extra)
-        res = post(self.server, b)
+        res = post(self.server, b, self.headers)
         self.last = res
         if res.status_code == 200:
             body = res.json()
@@ -206,7 +207,9 @@ def push_until(server: ServerProcess, a: Conversation, want: str, limit: int = 1
     probe = {}
     for i in range(limit):
         state_of(Conversation(server, f"other{i}").turn())
-        probe = server.make_request("GET", f"/v1/delta/{a.prev_id}").body
+        res = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+        # the record goes with the last state that held it: an unknown id is a state gone from every tier
+        probe = res.body if res.status_code != 404 else {"tier": "gone"}
         if probe.get("tier") == want:
             break
     return probe
@@ -235,7 +238,7 @@ def test_gone_after_eviction_is_409(tmp_path):
     assert probe.get("tier") == "gone", probe
     a.add_user("Continue the story.")
     err = error_of(a.turn())
-    assert err["reason"] == "gone", err
+    assert err["reason"] in ("gone", "unknown_id"), err
     # the retry rule: the whole conversation, which answers with a new id
     st = state_of(a.turn(delta=False))
     assert st["hit"] == "full" and st["response_id"]
@@ -251,12 +254,105 @@ def test_gone_after_disk_gc_is_409(tmp_path):
     probe = push_until(server, a, "gone", limit=24)
     assert probe.get("tier") == "gone", f"the disk tier kept the state: {probe}"
     a.add_user("Continue the story.")
-    assert error_of(a.turn())["reason"] == "gone"
+    assert error_of(a.turn())["reason"] in ("gone", "unknown_id")
     server.stop()
 
 
-def test_restart_is_409_unknown_id(tmp_path):
+# a record rides the state it describes: the disk tier's record carries it through a restart
+def test_restart_hits_the_record_on_disk(tmp_path):
     server = make_server(tmp_path, disk=True)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    a.add_user("Continue the story.")
+    state_of(a.turn())
+    server.stop()
+    server.start()
+    probe = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+    assert probe.status_code == 200 and probe.body["tier"] == "disk", probe.body
+    a.add_user("And then?")
+    st = state_of(a.turn())
+    assert st["hit"] == "disk" and st["reused"] > st["prefilled"], st
+    server.stop()
+
+
+# a shutdown with a turn in flight writes the state of that turn, and it must still name the last response that
+# finished: that is the id the client resends against when the cut request never answered. The template ends the
+# assistant prompt with a space, so the reply's first word tokenizes with that space in the next render: the
+# generation prompt's last token is not a token prefix of the conversation that continues it. Turn 2's own record
+# does not fit the tiny disk tier, so the record the shutdown writes is the only one that can carry the id
+def test_restart_after_an_inflight_turn_keeps_the_last_finished_id(tmp_path):
+    os.makedirs(tmp_path, exist_ok=True)
+    tmpl = tmp_path / "space-prompt.jinja"
+    tmpl.write_text(
+        "{% for m in messages %}{{ '<|im_start|>' + m['role'] + '\\n ' + m['content'] + '<|im_end|>\\n' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n ' }}{% endif %}")
+    server = make_server(tmp_path, disk=True, disk_mib=2, n_ctx=8192, template=str(tmpl))
+    server.n_predict = None
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    a.add_user("Continue the story.")
+    state_of(a.turn())
+    prev_id, prev_hash = a.prev_id, a.prev_hash
+    # turn 3's tail opens with a reply that starts with a letter: the assistant prompt's trailing space
+    # tokenizes with it, while the model's own reply starts with a digit the tokenizer keeps apart
+    tail = [{"role": "assistant", "content": "Answer the question."}, {"role": "user", "content": "And then?"}]
+
+    # turn 3: its answer never arrives, the server is stopped while it is generating
+    b, _ = body_bytes(tail, None, previous_response_id=prev_id, conversation_hash=prev_hash,
+                      max_tokens=4096, stream=True)
+    res = requests.post(server.make_url("/v1/chat/completions"), data=b, stream=True,
+                        headers={"Content-Type": "application/json"}, timeout=600)
+    assert res.status_code == 200, res.text[:500]
+    started = False
+    for line in res.iter_lines():
+        line = line.decode()
+        if line.startswith("data: ") and "[DONE]" not in line:
+            chunk = json.loads(line[6:])
+            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            if delta.get("content") or delta.get("reasoning_content"):
+                started = True
+                break
+    assert started, "turn 3 never started generating"
+    server.stop()
+    res.close()
+
+    server.start()
+    # the client's retry of turn 3 names turn 2's id: it hits the state rather than answering unknown_id
+    b, _ = body_bytes(tail, None, previous_response_id=prev_id, conversation_hash=prev_hash)
+    st = state_of(post(server, b))
+    assert st["hit"] == "disk" and st["reused"] > st["prefilled"], st
+    probe = server.make_request("GET", f"/v1/delta/{prev_id}")
+    assert probe.status_code == 200, probe.body
+    server.stop()
+
+
+# another replica that reads this one's directory finds the record in the peer's header and continues the turn
+def test_peer_replica_hits_the_record(tmp_path):
+    a_srv = make_server(tmp_path / "a", disk=True)
+    a_srv.start()
+    a = Conversation(a_srv, "A")
+    state_of(a.turn())
+    a.add_user("Continue the story.")
+    state_of(a.turn())
+    a_srv.stop()
+
+    b_srv = make_server(tmp_path / "b", disk=True)
+    b_srv.cache_disk_peer = [str(tmp_path / "a" / "cache")]
+    b_srv.start()
+    try:
+        a.server = b_srv
+        a.add_user("And then?")
+        st = state_of(a.turn())
+        assert st["hit"] in ("disk", "peer") and st["reused"] > st["prefilled"], st
+    finally:
+        b_srv.stop()
+
+
+# without a disk tier nothing survives a restart, and the 409 says the id is an earlier process's
+def test_restart_without_disk_is_409_unknown_id(tmp_path):
+    server = make_server(tmp_path)
     server.start()
     a = Conversation(server, "A")
     state_of(a.turn())
@@ -446,6 +542,9 @@ def test_a_cancelled_extension_leaves_the_lineage_where_it_was(tmp_path):
     time.sleep(2)
 
     assert server.make_request("GET", f"/v1/delta/{cancelled_id}").status_code == 404
+    b, _ = body_bytes([{"role": "user", "content": "hi"}], None, previous_response_id=cancelled_id, conversation_hash="0")
+    err = error_of(post(server, b))
+    assert err["reason"] == "unknown_id" and err["cause"] == "cancelled", err
     assert server.make_request("GET", f"/v1/delta/{kept_id}").status_code == 200
     # the lineage goes on from its last complete extension
     shadow.history = shadow.history[:kept_sent]
@@ -472,7 +571,7 @@ def test_two_lineages_of_one_session_and_the_old_one_ages_out(tmp_path):
     server.stop()
 
     # no RAM tier and one seat: once the session moves to the shadow lineage, the old one is collected by the
-    # normal eviction and a delta on it is a 409, not a pin
+    # normal eviction and a delta on it is a 409, not a pin. Its record went with its state
     server = make_server(tmp_path / "gc", slots=1, cache_ram=0, template=SHADOW_TEMPLATE)
     server.start()
     main = Lineage(server, [SYSTEM, {"role": "user", "content": "Long conversation " * 40}], "s-4")
@@ -482,7 +581,7 @@ def test_two_lineages_of_one_session_and_the_old_one_ages_out(tmp_path):
         state_of(shadow.send(summary(i + 1) if i else [], extend=True, priority="batch"))
     main.history.append({"role": "assistant", "content": "ok"})
     err = error_of(main.send([{"role": "user", "content": "still there?"}], extend=False))
-    assert err["reason"] == "gone", err
+    assert err["reason"] in ("gone", "unknown_id"), err
     st = state_of(shadow.send([{"role": "user", "content": "go on"}], extend=False))
     assert st["hit"] == "seat", st
     server.stop()
@@ -546,3 +645,90 @@ def test_one_id_continued_by_two_branches(tmp_path, concurrent):
     st = state_of(branch(server, base, [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "third"}]))
     assert st["hit"] in ("seat", "ram"), st
     server.stop()
+
+
+def test_unknown_id_says_why(tmp_path):
+    """an unknown id's 409 names its cause, and whether the full body will start from the previous turn's bytes"""
+    b, _ = body_bytes([{"role": "user", "content": "hi"}], None, previous_response_id="chatcmpl-nope",
+                      conversation_hash="0")
+
+    # one seat, no RAM or disk tier: B's turn takes A's state, and A's record goes with it
+    server = make_server(tmp_path / "one", cache_ram=0)
+    server.start()
+    try:
+        assert error_of(post(server, b))["cause"] == "never_seen"
+
+        a = Conversation(server, "A")
+        a.headers = {"X-Session-Id": "sess-a"}
+        state_of(a.turn())
+        bconv = Conversation(server, "B")
+        state_of(bconv.turn())
+        a.add_user("Continue the story.")
+        err = error_of(a.turn())
+        assert err["reason"] == "unknown_id" and err["cause"] == "evicted", err
+        assert err["full_hits_prefix"] is True, err
+
+        # a session the ingest path holds nothing for
+        c = Conversation(server, "C")
+        c.prev_id, c.prev_hash, c.sent = a.prev_id, a.prev_hash, len(c.history)
+        c.headers = {"X-Session-Id": "sess-nobody"}
+        c.add_user("More.")
+        err = error_of(c.turn())
+        assert err["full_hits_prefix"] is False, err
+
+        # another backend's id
+        other = make_server(tmp_path / "two")
+        other.start()
+        try:
+            d = Conversation(other, "D")
+            state_of(d.turn())
+            d.server = server
+            d.add_user("Continue.")
+            assert error_of(d.turn())["cause"] == "other_backend"
+        finally:
+            other.stop()
+
+        # an earlier process of this backend: the same host and port
+        e = Conversation(server, "E")
+        state_of(e.turn())
+        port = server.server_port
+        server.stop()
+        import utils as _u
+        _u._PORTS_TAKEN.add(port)
+        server.server_port = port
+        server._port_claimed = True
+        server.start()
+        e.add_user("Continue.")
+        assert error_of(e.turn())["cause"] == "restarted"
+    finally:
+        server.stop()
+
+
+def test_the_hit_is_echoed_in_the_usage_chunk(tmp_path):
+    """x-llama-delta-hit is a header, sent before the stream; the stream's usage chunk says the same at its end"""
+    server = make_server(tmp_path)
+    server.start()
+    try:
+        c = Conversation(server, "U")
+        state_of(c.turn())
+        c.add_user("Go on.")
+        b, _ = body_bytes(c.history[c.sent:], None, previous_response_id=c.prev_id, conversation_hash=c.prev_hash,
+                          stream=True, stream_options={"include_usage": True})
+        res = requests.post(server.make_url("/v1/chat/completions"), data=b, stream=True,
+                            headers={"Content-Type": "application/json"}, timeout=600)
+        assert res.status_code == 200
+        hits = []
+        for line in res.iter_lines():
+            line = line.decode()
+            if line.startswith("data: ") and "[DONE]" not in line:
+                chunk = json.loads(line[6:])
+                if chunk.get("usage"):
+                    hits.append(chunk.get("delta_hit"))
+        assert hits == [res.headers["x-llama-delta-hit"]], (hits, res.headers.get("x-llama-delta-hit"))
+
+        # and a non-streamed body carries it beside delta_state
+        c2 = Conversation(server, "V")
+        body = c2.turn().json()
+        assert body["delta_hit"] == "full", body.get("delta_hit")
+    finally:
+        server.stop()

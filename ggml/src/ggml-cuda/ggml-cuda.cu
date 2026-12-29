@@ -5,6 +5,7 @@
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/ctx-state.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/p2p-probe.cuh"
@@ -1184,6 +1185,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_lookahead_free(lookahead);
 #endif
     ggml_cuda_l2warm_free(l2warm);
+    ggml_cuda_ctx_state_drop(*this);
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3499,7 +3501,7 @@ static void ggml_cuda_dump_graph_once(const ggml_cgraph * cgraph) {
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph_key graph_key) {
     ggml_cuda_dump_graph_once(cgraph);
     // [hc-res] a BF16 residual lives within one graph
-    ggml_cuda_hc_res16_reset(cuda_ctx->device);
+    ggml_cuda_hc_res16_reset(*cuda_ctx);
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -3714,7 +3716,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (nodes_to_skip != 0) {
                     if (!use_cuda_graph) {
                         ggml_cuda_det_hash_node(*cuda_ctx, cgraph->nodes[i + nodes_to_skip], i + nodes_to_skip);
+                        ggml_cuda_det_hash_group_srcs(*cuda_ctx, cgraph, i, nodes_to_skip);
                     }
+                    ggml_cuda_fusion_overlap_audit(cgraph, i, nodes_to_skip);
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",

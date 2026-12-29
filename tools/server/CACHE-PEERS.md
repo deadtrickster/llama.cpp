@@ -7,6 +7,10 @@ stays the only place it writes, punches, journals and evicts.
 The reason is a failover: a conversation cached on one replica is otherwise a cold prefill on the other, and
 at 140k tokens that is minutes.
 
+A directory can also be served by `llama-cache-serve`, a process with no model loaded: it answers the same
+routes on the same address while the model server restarts, and forwards the two write routes to it.
+[CACHE-SERVE.md](CACHE-SERVE.md).
+
 ## What is read, and when
 
 Each peer directory is **listed at startup**, and its records are indexed beside this replica's own: only the

@@ -19,6 +19,10 @@
 #include "peg-vm.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string_view>
+#include <unordered_map>
+#include <random>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -2105,6 +2109,153 @@ size_t common_chat_session::message_start_chars(size_t k) const {
     return chars;
 }
 
+// [spans] the turn offsets from renders whose long strings are stubs: a stub keeps the string's first and last bytes
+// around a tag naming its content, so a prefix render costs the template's work and not the conversation's bytes.
+// The stub render is compared with the full render where each input part that is a whole long string reads as its
+// stub; an offset that falls inside an input part is not trusted and is found by the real render instead
+static const std::string & span_stub_tag() {
+    static const std::string tag = [] {
+        std::random_device rd;
+        char buf[40];
+        snprintf(buf, sizeof(buf), "~~span%08x%08x:", rd(), rd());
+        return std::string(buf);
+    }();
+    return tag;
+}
+
+static constexpr size_t SPAN_STUB_MIN = 512; // strings up to this size are rendered as they are
+static constexpr size_t SPAN_STUB_END = 64;
+
+static std::string span_stub(const std::string & s) {
+    size_t h = SPAN_STUB_END;
+    while (h > 0 && ((unsigned char) s[h] & 0xC0) == 0x80) {
+        h--;
+    }
+    size_t t = s.size() - SPAN_STUB_END;
+    while (t < s.size() && ((unsigned char) s[t] & 0xC0) == 0x80) {
+        t++;
+    }
+    char id[24];
+    snprintf(id, sizeof(id), "%016llx~~", (unsigned long long) std::hash<std::string>{}(s));
+    std::string out;
+    out.reserve(h + span_stub_tag().size() + sizeof(id) + (s.size() - t));
+    out.append(s, 0, h);
+    out += span_stub_tag();
+    out += id;
+    out.append(s, t, std::string::npos);
+    return out;
+}
+
+static std::atomic<uint64_t> g_span_real_renders{0};
+
+uint64_t common_chat_span_real_renders() {
+    return g_span_real_renders.load(std::memory_order_relaxed);
+}
+
+static bool span_stub_verify() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_CHAT_SPANS_VERIFY");
+        return e != nullptr && atoi(e) > 0;
+    }();
+    return v;
+}
+
+static bool span_stub_on() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_CHAT_SPANS_STUB");
+        return e == nullptr || atoi(e) > 0;
+    }();
+    return v;
+}
+
+namespace {
+// the full render with its long input strings read as stubs, and where each part starts in both
+struct span_stub_view {
+    bool                ok = false;
+    std::string         text;   // the full render, stubs in place of the long input strings
+    std::vector<size_t> v_start; // part starts in text
+    std::vector<size_t> f_start; // part starts in the real render
+    std::vector<uint8_t> kind;   // 0 template text, 1 input as it is, 2 stubbed input
+    size_t              f_size = 0;
+
+    // the real render's offset of offset c of a stub render, npos when it falls inside an input part
+    size_t map(size_t c) const {
+        if (c >= text.size()) {
+            return c == text.size() ? f_size : std::string::npos;
+        }
+        const size_t i = std::upper_bound(v_start.begin(), v_start.end(), c) - v_start.begin() - 1;
+        if (kind[i] != 0 && c != v_start[i]) {
+            return std::string::npos;
+        }
+        return f_start[i] + (c - v_start[i]);
+    }
+};
+}
+
+static int32_t chat_head_min() {
+    // LLAMA_CHAT_HEAD_MIN overrides the floor (tests run models whose whole context is smaller than it)
+    static const int32_t n = [] {
+        const char * env = getenv("LLAMA_CHAT_HEAD_MIN");
+        return env != nullptr ? std::max(1, atoi(env)) : 512;
+    }();
+    return n;
+}
+
+void common_chat_session::count_spans(const std::function<int32_t(size_t chars)> & count_raw) const {
+    const common_chat_span_chars & sc = span_chars;
+    // the same offset is often asked twice (the preamble end is the first user turn): counted once
+    size_t  last_chars = std::string::npos;
+    int32_t last_count = 0;
+    const auto count = [&](size_t chars) -> int32_t {
+        if (chars == 0) {
+            return 0;
+        }
+        if (chars != last_chars) {
+            last_chars = chars;
+            last_count = count_raw(chars);
+        }
+        return last_count;
+    };
+    spans = common_chat_msg_spans();
+    if (sc.has_system) {
+        if (sc.has_head) {
+            const int32_t head = count(sc.head);
+            if (head >= chat_head_min() && sc.head < sc.full_size) {
+                spans.lead_ends.push_back(head);
+            }
+        }
+        for (const size_t c : sc.system_ends) {
+            const int32_t at = count(c);
+            if (spans.lead_ends.size() < 2 && (spans.lead_ends.empty() || spans.lead_ends.back() < at)) {
+                spans.lead_ends.push_back(at);
+            }
+        }
+        spans.preamble_end = count(sc.preamble);
+    }
+    if (sc.has_first) {
+        spans.add(COMMON_CHAT_ROLE_USER, count(sc.first_user), 0);
+    }
+    if (sc.has_last) {
+        spans.add(COMMON_CHAT_ROLE_USER, count(sc.last_user), 0);
+    }
+    spans_filled  = !spans.spans.empty();
+    spans_pending = false;
+}
+
+void common_chat_session::finish_spans_default() const {
+    const std::string full = prompt_parts.str();
+    const llama_vocab * vocab = span_vocab;
+    count_spans([&](size_t chars) {
+        return (int32_t) common_tokenize(vocab, full.substr(0, chars), /*add_special*/ false, /*parse_special*/ true).size();
+    });
+}
+
+void common_chat_session::finish_message_spans(const std::function<int32_t(size_t chars)> & count) {
+    if (spans_pending) {
+        count_spans(count);
+    }
+}
+
 common_chat_session::common_chat_session(const common_chat_templates *        tmpls,
                                          const llama_vocab *                  vocab,
                                          const common_chat_templates_inputs & inputs,
@@ -2123,55 +2274,130 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     if (vocab != nullptr && params.message_spans) {
         const std::string full = prompt_parts.str();
         const auto & msgs = inputs.messages;
+        common_chat_span_chars & sc = span_chars;
+        sc.full_size = full.size();
 
         // where message k begins in the prompt: the template's render of everything BEFORE it is a prefix of the
         // full render (both go through the same template in the same state), so its length is the boundary. A
         // render of message k itself is not usable: a template that treats its last message specially - the
         // newest turn carries fields the history turns had stripped - renders history differently, and matching
-        // it put the first user turn at 180k in a 180k conversation
-        const auto turn_at = [&](size_t k) -> int32_t {
-            if (k == 0 || full.empty()) {
-                return 0;
+        // it put the first user turn at 180k in a 180k conversation. Each k is rendered once
+        // the inputs with their long strings stubbed, and the full render read the same way
+        common_chat_templates_inputs inputs_s;
+        span_stub_view view;
+        if (span_stub_on()) {
+            std::unordered_map<std::string_view, std::string> stub_of;
+            inputs_s = inputs;
+            const auto stub_field = [&](std::string & dst, const std::string & real) {
+                if (real.size() > SPAN_STUB_MIN) {
+                    auto it = stub_of.find(real);
+                    if (it == stub_of.end()) {
+                        it = stub_of.emplace(std::string_view(real), span_stub(real)).first;
+                    }
+                    dst = it->second;
+                }
+            };
+            for (size_t i = 0; i < msgs.size(); i++) {
+                stub_field(inputs_s.messages[i].content, msgs[i].content);
+                stub_field(inputs_s.messages[i].reasoning_content, msgs[i].reasoning_content);
+                for (size_t j = 0; j < msgs[i].content_parts.size(); j++) {
+                    stub_field(inputs_s.messages[i].content_parts[j].text, msgs[i].content_parts[j].text);
+                }
             }
-            common_chat_templates_inputs in = inputs;
-            in.messages.assign(msgs.begin(), msgs.begin() + k);
-            in.add_generation_prompt = false;
-            const std::string past = common_chat_templates_apply(tmpls, in).prompt.str();
+            size_t f = 0;
+            for (const auto & part : prompt_parts.parts) {
+                view.v_start.push_back(view.text.size());
+                view.f_start.push_back(f);
+                auto it = part.is_input() ? stub_of.find(part.text) : stub_of.end();
+                if (it != stub_of.end()) {
+                    view.text += it->second;
+                    view.kind.push_back(2);
+                } else {
+                    view.text += part.text;
+                    view.kind.push_back(part.is_input() ? 1 : 0);
+                }
+                f += part.text.size();
+            }
+            view.f_size = f;
+            view.ok = !stub_of.empty();
+        }
+
+        // the common prefix of a render of `in` with the full one: from the stub view when it can say, else the real render
+        const auto common_with_full = [&](const std::function<common_chat_templates_inputs()> & make_real,
+                                          const common_chat_templates_inputs * in_stub) -> size_t {
+            size_t got = std::string::npos;
+            if (view.ok && in_stub != nullptr) {
+                const std::string past_s = common_chat_templates_apply(tmpls, *in_stub).prompt.str();
+                size_t c = 0;
+                while (c < past_s.size() && c < view.text.size() && past_s[c] == view.text[c]) {
+                    c++;
+                }
+                got = view.map(c);
+                if (got != std::string::npos && !span_stub_verify()) {
+                    return got;
+                }
+            }
+            g_span_real_renders.fetch_add(1, std::memory_order_relaxed);
+            const std::string past = common_chat_templates_apply(tmpls, make_real()).prompt.str();
             size_t chars = 0;
             while (chars < past.size() && chars < full.size() && past[chars] == full[chars]) {
                 chars++;
             }
-            return (int32_t) common_tokenize(vocab, full.substr(0, chars),
-                                             /*add_special*/ false, /*parse_special*/ true).size();
+            if (got != std::string::npos && got != chars) {
+                GGML_ABORT("message span: the stub render puts a turn at byte %zu, the real render at %zu", got, chars);
+            }
+            return chars;
+        };
+
+        std::vector<size_t> start_chars(msgs.size() + 1, std::string::npos);
+        const auto turn_at = [&](size_t k) -> size_t {
+            if (k == 0 || full.empty()) {
+                return 0;
+            }
+            if (start_chars[k] != std::string::npos) {
+                return start_chars[k];
+            }
+            const auto make_real = [&]() {
+                common_chat_templates_inputs in = inputs;
+                in.messages.assign(msgs.begin(), msgs.begin() + k);
+                in.add_generation_prompt = false;
+                return in;
+            };
+            common_chat_templates_inputs in_s;
+            if (view.ok) {
+                in_s = inputs_s;
+                in_s.messages.resize(k);
+                in_s.add_generation_prompt = false;
+            }
+            start_chars[k] = common_with_full(make_real, view.ok ? &in_s : nullptr);
+            return start_chars[k];
         };
 
         // the end of the leading system/tools block: the preamble, and the depth that must not move. A resumed
         // tool conversation starts with system, then assistant/tool messages, and only then a user turn - pinning
         // "the first user turn" there puts the state 171k into the conversation and a new one every turn
         if (!msgs.empty() && msgs[0].role == "system") {
+            sc.has_system = true;
             // [head] what the template renders before the first message's text - a reasoning-effort line, the
             // tools block - is shared by every conversation with the same tools, whatever its system prompt says.
             // Its end is where the first message's text starts: the common prefix with a render that changes only
             // that text. A short head prefills faster than its state is copied out and back
-            // LLAMA_CHAT_HEAD_MIN overrides the floor (tests run models whose whole context is smaller than it)
-            static const int32_t n_head_min = [] {
-                const char * env = getenv("LLAMA_CHAT_HEAD_MIN");
-                return env != nullptr ? std::max(1, atoi(env)) : 512;
-            }();
             try {
-                common_chat_templates_inputs in = inputs;
-                in.messages[0].content = in.messages[0].content == "\x01" ? "\x02" : "\x01";
-                in.messages[0].content_parts.clear();
-                const std::string other = common_chat_templates_apply(tmpls, in).prompt.str();
-                size_t chars = 0;
-                while (chars < other.size() && chars < full.size() && other[chars] == full[chars]) {
-                    chars++;
+                const std::string probe = msgs[0].content == "\x01" ? "\x02" : "\x01";
+                const auto make_real = [&]() {
+                    common_chat_templates_inputs in = inputs;
+                    in.messages[0].content = probe;
+                    in.messages[0].content_parts.clear();
+                    return in;
+                };
+                common_chat_templates_inputs in_s;
+                if (view.ok) {
+                    in_s = inputs_s;
+                    in_s.messages[0].content = probe;
+                    in_s.messages[0].content_parts.clear();
                 }
-                const int32_t head = (int32_t) common_tokenize(vocab, full.substr(0, chars),
-                                                               /*add_special*/ false, /*parse_special*/ true).size();
-                if (head >= n_head_min && chars < full.size()) {
-                    spans.lead_ends.push_back(head);
-                }
+                sc.head     = common_with_full(make_real, view.ok ? &in_s : nullptr);
+                sc.has_head = true;
             } catch (const std::exception &) {
                 // a template that rejects the probe has no head boundary to offer
             }
@@ -2180,28 +2406,31 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
             // only the system messages are preamble: a leading assistant turn is history, not the head a client
             // re-sends unchanged, and pinning its end put a second, meaningless pin in every conversation
             while (k < msgs.size() && msgs[k].role == "system") {
-                const int32_t at = turn_at(k + 1);
-                if (spans.lead_ends.size() < 2 && (spans.lead_ends.empty() || spans.lead_ends.back() < at)) {
-                    spans.lead_ends.push_back(at);
-                }
+                sc.system_ends.push_back(turn_at(k + 1));
                 k++;
             }
-            spans.preamble_end = turn_at(k);
+            sc.preamble = turn_at(k);
         }
 
         for (size_t k = 0; k < msgs.size(); k++) {
             if (msgs[k].role == "user") {
-                spans.add(COMMON_CHAT_ROLE_USER, turn_at(k), 0);
+                sc.has_first  = true;
+                sc.first_user = turn_at(k);
                 break;
             }
         }
         for (size_t k = msgs.size(); k-- > 0; ) {
             if (msgs[k].role == "user") {
-                spans.add(COMMON_CHAT_ROLE_USER, turn_at(k), 0);
+                sc.has_last  = true;
+                sc.last_user = turn_at(k);
                 break;
             }
         }
-        spans_filled = !spans.spans.empty();
+        span_vocab    = vocab;
+        spans_pending = true;
+        if (!params.message_spans_deferred) {
+            finish_spans_default();
+        }
     }
     result.role  = "assistant";
 

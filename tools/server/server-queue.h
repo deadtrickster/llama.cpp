@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -20,12 +21,23 @@ struct server_queue {
     // [queue-pos] buckets of the wait histogram, see observe_wait()
     static constexpr int n_wait_buckets = 12;
 
+    struct cell_head_info {
+        bool    set        = false;
+        int     id         = -1;
+        int     lane       = 1;
+        size_t  need       = 0;
+        int64_t started_ms = 0;
+        // [queue-since] the head's arrival key: a later arrival is compared by arrival, not by task id
+        server_task_arrival arrival;
+    };
+
 private:
     int id = 0;
     bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
     bool next_response = false; // a NEXT_RESPONSE without its task object, see post_next_response()
+    std::atomic<bool> wake_requested{false}; // [media-store] see wake()
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
     bool shutting_down = false; // set once, before the cache is flushed on the way out
@@ -64,6 +76,39 @@ public:
     // flag: no task is built, and a yield's worker does not decline and re-queue it
     void post_next_response();
 
+    // [media-store] go round the loop once, without a task: room the loop waits for has come free. Takes no lock, so
+    // it may run from a reference dropped under the queue's lock; a wake lost to the race is the loop's 1 s poll
+    void wake();
+
+    // [media-store] every deferred task, under the queue's lock; `fn` must not call back into the queue
+    template <typename F>
+    void visit_deferred(F && fn) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        for (const auto & t : queue_tasks_deferred) {
+            fn(t);
+        }
+    }
+
+    // [anti-churn] every deferred task, newest arrival first, so the head of the line is seen last; `fn`
+    // returns false to stop early and must not call back into the queue
+    template <typename F>
+    void visit_deferred_newest_first(F && fn) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        std::vector<const server_task *> order;
+        order.reserve(queue_tasks_deferred.size());
+        for (const auto & t : queue_tasks_deferred) {
+            order.push_back(&t);
+        }
+        std::sort(order.begin(), order.end(), [](const server_task * a, const server_task * b) {
+            return b->arrival_key() < a->arrival_key();
+        });
+        for (const auto * t : order) {
+            if (!fn(*t)) {
+                break;
+            }
+        }
+    }
+
     int post(server_task && task, bool front = false);
 
     // multi-task version of post()
@@ -81,6 +126,9 @@ public:
     // out; a task with no fetch key (0) is always ready. A not-ready task is not moved to the main queue - the
     // one that is ready goes instead
     std::function<bool(uint64_t)> fetch_ready;
+    // [wait-event] has the event a deferred task waits on moved? Set by the server and asked under the lock: a pop
+    // by count must not hand its wake to a waiter that would only be deferred again
+    std::function<bool(const server_task &)> wait_ready;
     // is a deferred task still waiting for the read with this key? (the mover's prune asks)
     bool deferred_with_fetch(uint64_t key) {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -100,6 +148,15 @@ public:
         return restore_wait_earliest_ms != 0 && now_ms >= restore_wait_earliest_ms;
     }
 
+    // [restore-priced-exit] has a deferred wait reached its stall bound? One load per pass, no lock
+    bool restore_stall_due(uint64_t pass) const {
+        const uint64_t e = restore_stall_earliest.load(std::memory_order_relaxed);
+        return e != 0 && pass >= e;
+    }
+
+    // [restore-priced-exit] the waits whose stall bound is due go back in line to ask again. Returns how many
+    size_t pop_restore_stalls(uint64_t pass);
+
   private:
     std::atomic<uint64_t> wait_hist[n_wait_buckets] = {};
     std::atomic<uint64_t> wait_count{0};
@@ -111,14 +168,34 @@ public:
     int      cancelled_next = 0;
 
     int64_t restore_wait_earliest_ms = 0;   // guarded by mutex_tasks; 0 = nothing waiting
+    // [wait-event] which events the deferred tasks wait on, O(1) to ask without walking the list
+    uint8_t deferred_wait_events = 0;
+    // [restore-priced-exit] the earliest stall bound among deferred waits, in loop passes; written under
+    // mutex_tasks, read by the loop without it
+    std::atomic<uint64_t> restore_stall_earliest{0};
     void recompute_restore_wait_locked() {
         restore_wait_earliest_ms = 0;
+        deferred_wait_events     = 0;
+        uint64_t stall_earliest  = 0;
         for (const auto & t : queue_tasks_deferred) {
+            deferred_wait_events |= t.wait_events;
+            if (t.restore_wait_stall_due != 0 && (stall_earliest == 0 || t.restore_wait_stall_due < stall_earliest)) {
+                stall_earliest = t.restore_wait_stall_due;
+            }
             if (t.restore_wait_deadline_ms != 0
                     && (restore_wait_earliest_ms == 0 || t.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
                 restore_wait_earliest_ms = t.restore_wait_deadline_ms;
             }
         }
+        restore_stall_earliest.store(stall_earliest, std::memory_order_relaxed);
+    }
+
+    // [wait-event] the cell head is walked only when the queue changed: a pass that pops nothing must not walk
+    // every waiting task (the decode step's cost would grow with the number of waiters)
+    mutable bool             cell_head_dirty = true;
+    mutable cell_head_info   cell_head_cache;
+    void invalidate_cell_head_locked() {
+        cell_head_dirty = true;
     }
 
   public:
@@ -136,9 +213,26 @@ public:
     // task was queued is stale by the time a seat frees up
     void pop_deferred_task(int id_slot, const std::function<int(const server_task &)> & rank_fn = {});
 
-    // [restore-wait] every launch waiting for pool cells goes back in line to ask again: cells may have freed.
-    // Returns how many. A launch still short is deferred again with its bound unchanged
-    size_t pop_restore_waits();
+    // [restore-wait] the launches deferred on `events` (server_task::WAIT_EV_*) go back in line to ask again.
+    // Returns how many. A launch whose wait did not change is deferred again by the server without a launch
+    size_t pop_restore_waits(uint8_t events);
+
+    // [wait-event] is any deferred task waiting on one of these events? O(1), guarded by mutex_tasks
+    bool has_wait_event(uint8_t events) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return (deferred_wait_events & events) != 0;
+    }
+
+    // [backfill] the launch waiting for pool cells that holds the reservation: the best class, then the earliest
+    // [io-wait] a launch waiting on bytes moving (a read, or a write it owes landing) is not one of them: only a
+    // memory refusal holds the reservation, so a wait on I/O leaves the head
+    cell_head_info cell_head();
+
+    // [hol] every deferred task goes back in line to ask again: a head of the line left
+    size_t pop_all_deferred();
+
+    // [wait-event] the deferred tasks `pred` picks go back in line, in list order at the front. Returns how many
+    size_t pop_deferred_if(const std::function<bool(const server_task &)> & pred);
 
     bool has_restore_waits() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -234,6 +328,19 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    // [seats] deferred tasks an idle seat would serve now. A task waiting for its own read or install, for bytes to
+    // move, or for pool cells cannot take a seat this pass
+    size_t n_deferred_seat_takers() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        size_t n = 0;
+        for (const auto & t : queue_tasks_deferred) {
+            if (t.fetch_key == 0 && !t.io_wait && t.restore_wait_deadline_ms == 0) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     // [queue-pos] a request's 1-based place among the tasks waiting for a seat, in arrival order, and how many wait.
     // Waiting: deferred, or back in the main queue for a retry, and holding no seat (a sliced restore holds one).
     // `pos` is 0 when none of `ids` waits. A walk of the lists under the lock, nothing allocated
@@ -303,7 +410,25 @@ private:
     std::vector<server_task_result_ptr> queue_results;
 
     std::mutex mutex_results;
-    std::condition_variable condition_results;
+
+    // a reader blocked in recv*(): send() wakes only the readers of the result's task, so a token does not wake
+    // every request waiting for a seat. Guarded by mutex_results
+    struct reader_wait {
+        const std::unordered_set<int> * ids;
+        std::condition_variable         cv;
+    };
+    std::vector<reader_wait *> readers;
+
+    // registers a reader for one recv*() call; mutex_results is held whenever the list is touched
+    struct reader_scope {
+        std::vector<reader_wait *> & list;
+        reader_wait *                self;
+        reader_scope(std::vector<reader_wait *> & list, reader_wait * self) : list(list), self(self) { list.push_back(self); }
+        ~reader_scope() { list.erase(std::find(list.begin(), list.end(), self)); }
+    };
+
+    void notify_readers_locked(int id_task);
+    void notify_all_readers_locked();
 
 public:
     // add the id_task to the list of tasks waiting for response

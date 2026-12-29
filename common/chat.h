@@ -481,6 +481,27 @@ struct common_chat_session_params {
     // find the user-turn starts (renders and tokenizes the prefixes); false leaves them empty, for a caller that
     // finds or sets them itself
     bool message_spans = true;
+
+    // with message_spans: find the turns' byte offsets now and count their tokens later, either from the caller's
+    // own tokenization (finish_message_spans) or by tokenizing the prefixes when message_spans() is first read
+    bool message_spans_deferred = false;
+};
+
+// message-span renders of the real conversation, process-wide: the stub renders answer the rest (LLAMA_CHAT_SPANS_STUB)
+uint64_t common_chat_span_real_renders();
+
+// byte offsets in the prompt that message_spans() is counted from
+struct common_chat_span_chars {
+    bool                has_system = false;
+    bool                has_head   = false;
+    size_t              head       = 0;
+    std::vector<size_t> system_ends; // after each leading system message
+    size_t              preamble   = 0;
+    bool                has_first  = false;
+    size_t              first_user = 0;
+    bool                has_last   = false;
+    size_t              last_user  = 0;
+    size_t              full_size  = 0;
 };
 
 // the output parser's state of one session, see common_chat_session::feed(): kept in a pool so a session allocates
@@ -534,11 +555,22 @@ class common_chat_session {
     // where the user turns begin, in prompt tokens: the first user turn (the end of the system/tools preamble) and
     // the last. Found from the template's own render of those messages, so it does not depend on the delimiters
     // being extractable - a specialized handler produces none, and then first/last_user_message_pos() were -1
-    const common_chat_msg_spans & message_spans() const { return spans; }
+    const common_chat_msg_spans & message_spans() const {
+        if (spans_pending) {
+            finish_spans_default();
+        }
+        return spans;
+    }
 
     // where message k begins in prompt(), in bytes: the common prefix of the template's render of messages [0, k)
     // with the full render (how message_spans() finds a turn, before it tokenizes)
     size_t message_start_chars(size_t k) const;
+
+    // deferred spans: true until they are counted. count(chars) is the number of tokens of prompt().str()[0, chars)
+    // tokenized as one string with special tokens parsed and nothing added
+    bool                           message_spans_pending() const { return spans_pending; }
+    const common_chat_span_chars & message_span_chars() const { return span_chars; }
+    void finish_message_spans(const std::function<int32_t(size_t chars)> & count);
 
     void apply_sampling(common_params_sampling & sampling) const;
 
@@ -566,8 +598,14 @@ class common_chat_session {
 
     common_chat_parser_params  parser_params;
     common_chat_msg_delimiters delimiters;
-    common_chat_msg_spans      spans;
-    bool                       spans_filled = false;
+    mutable common_chat_msg_spans  spans;
+    mutable bool                   spans_filled  = false;
+    mutable bool                   spans_pending = false;
+    common_chat_span_chars         span_chars;
+    const llama_vocab *            span_vocab = nullptr;
+
+    void finish_spans_default() const;
+    void count_spans(const std::function<int32_t(size_t chars)> & count) const;
     // what message_spans() needs to render a message in context, kept from the constructor
     const common_chat_templates * tmpls = nullptr;
     common_chat_templates_inputs  inputs;

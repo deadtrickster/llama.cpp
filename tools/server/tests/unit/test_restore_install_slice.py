@@ -58,6 +58,10 @@ TIMING   = re.compile(r"^(\S+) I slot print_timing: id\s+(\d+) \| task\s+(\d+) \
 TOKEN    = re.compile(r"^(\S+) [DI] slot \S+: id\s+(\d+) \| task\s+(\d+) \| n_gen = +(\d+), n_remaining")
 RESTORED = re.compile(r"L2: restored +(\d+) tokens as (\d+) row group.*?in ([\d.]+) ms")
 SLICED   = re.compile(r"installed in (\d+) slices of the loop: ([\d.]+) ms of install work inside ([\d.]+) ms")
+TASK_OF  = re.compile(r"\| task\s+(\d+) \|")
+PROC_TASK = re.compile(r"process_new_: processing task, id = (\d+)")
+POST_TASK = re.compile(r"post: new task, id = (\d+)")
+DEFER_TASK = re.compile(r"defer: defer task, id = (\d+)")
 
 
 def make_server(cache_dir: str | None, log: str, slice_ms: int, **kw) -> ServerProcess:
@@ -734,6 +738,15 @@ def test_a_restoring_stream_gets_early_headers_and_progress(tmp_path):
         assert len(progress) >= 2, lines[:first_data + 1]
         done = [d for d, _ in progress]
         assert done == sorted(done) and done[-1] > done[0], progress
+
+        # every restore line keeps the position beside it, and a progress line with an ETA; once the restore has
+        # moved the ETA is its own, not unknown
+        eta = [re.match(r"^: progress restore (\d+)/(\d+) tokens eta_ms (-?\d+)$", l) for l in lines[:first_data]]
+        eta = [(int(m.group(1)), int(m.group(2)), int(m.group(3))) for m in eta if m]
+        assert [(d, t) for d, t, _ in eta] == progress, (eta, progress)
+        assert all(e >= 0 for d, _, e in eta if d > eta[0][0]), eta
+        queued0 = [l for l in lines[:first_data] if re.match(r"^: queued 0/\d+$", l)]
+        assert len(queued0) >= len(progress), lines[:first_data]
         assert lines[first_data - 1] == ": seated", lines[:first_data + 1]
         assert "data: null" not in lines, lines[:first_data + 2]
     finally:
@@ -815,3 +828,452 @@ def test_a_restore_waiting_for_cells_runs_when_a_seat_frees_them(tmp_path):
     assert released is not None and landed is not None, "precondition: no release or landing line in the log"
     assert (landed - released) * 1000.0 <= WAIT_LAND_MS, (
         f"the restore landed {1000.0 * (landed - released):.0f} ms after the seat holding the cells was released")
+
+
+# --- later arrivals backfill around a restore waiting for pool cells ----
+#
+# lu3 12-27 18:21: a restore deferred for pool cells waited 1905 s while later requests took the cells it waited for.
+# Holding every later arrival behind it instead left seats idle and a 1-token probe waiting 7 min. The waiting restore
+# now holds a reservation, the time its cells are predicted free from measured rates, and a later arrival runs now
+# when it does not delay it (EASY backfilling): it fits in cells the restore never needs, it is done before the
+# reservation, or it is cheap to move out then. The restore lands as it would have with everyone held.
+
+HOL_GEN_N = 600           # the generation holding the pool, long enough for the later arrivals to come and go
+HOL_LATE = 10             # short later arrivals
+HOL_LATE_UNIT = "A short note about the harbour and the gulls that wait on the pier for the boats. "
+HOL_LAND_MS = 750         # from the release of the cells to the restore starting: one step, with room for a loaded box
+
+
+def write_record(tmp_path, cache: str) -> tuple:
+    server = make_reserve_server(cache, str(tmp_path / "write.log"), slice_ms=0)
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        rec = head + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+    return rec, probe
+
+
+def head_launch(text: str) -> tuple:
+    """(stamp the restore got its cells and started, stamp the generating seat released them, tasks launched while
+    the restore waited). The restore's own launch line comes later, after its install"""
+    lines = text.splitlines()
+    start = next(i for i, l in enumerate(lines) if "__TEST_TAG_POOL_RESTORE_WAIT__" in l)
+    released = next((stamp_of(l) for l in lines[start:] if (m := RELEASE.match(l)) and int(m.group(2)) == 0), None)
+    early = []
+    for l in lines[start:]:
+        if "[pool] restore after waiting" in l:
+            return stamp_of(l), released, early
+        m = LAUNCH.match(l)
+        if m:
+            early.append(int(m.group(3)))
+    raise AssertionError("the restore never got its cells")
+
+
+def run_backfill_case(tmp_path, reader, log_r, gen, probe, late, late_n, before_late=None):
+    recs = {k: {"stamps": [], "text": "", "timings": {}, "done": False}
+            for k in ["gen", "head"] + [f"late{i}" for i in range(len(late))]}
+    threads = []
+
+    def run(key, prompt, n, slot=None):
+        def go():
+            stream(reader, prompt, n, id_slot=slot, rec=recs[key])
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        threads.append(t)
+
+    run("gen", gen, HOL_GEN_N, slot=0)
+    deadline = time.time() + 60
+    while not recs["gen"]["stamps"] and time.time() < deadline:
+        time.sleep(0.002)
+    assert recs["gen"]["stamps"], "the generating seat never produced a token"
+
+    run("head", probe, 8, slot=1)
+    deadline = time.time() + 30
+    while "__TEST_TAG_POOL_RESTORE_WAIT__" not in read(log_r) and time.time() < deadline:
+        time.sleep(0.01)
+    assert "__TEST_TAG_POOL_RESTORE_WAIT__" in read(log_r), (
+        "precondition: the restore was admitted at once, so nothing waited:\n" + l2_lines(read(log_r)))
+    assert not recs["gen"]["done"], "precondition: the generation ended before the restore waited"
+
+    if before_late is not None:
+        before_late()
+    for i in range(len(late)):
+        run(f"late{i}", late[i], late_n)
+        time.sleep(0.02)
+
+    for t in threads:
+        t.join(timeout=240)
+    return recs
+
+
+def test_shorts_backfill_while_a_restore_waits(tmp_path):
+    cache = cache_dir_of(tmp_path, "hol")
+    rec, probe = write_record(tmp_path, cache)
+
+    log_r = str(tmp_path / "read.log")
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off")
+    server.start()
+    try:
+        gen = tok(server, GEN_UNIT * 120)[:RESERVE_CTX - len(rec) - 64 - WAIT_GEN_N]
+        late = [tok(server, f"Note {i}. " + HOL_LATE_UNIT * 2) for i in range(HOL_LATE)]
+        recs = run_backfill_case(tmp_path, server, log_r, gen, probe, late, 8)
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+    assert "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in text
+
+    # the shorts ran while the restore waited, not after it
+    gen_end = recs["gen"]["stamps"][-1]
+    held = [k for k in recs if k.startswith("late") and recs[k]["stamps"][0] > gen_end]
+    assert not held, f"{len(held)} of {HOL_LATE} short arrivals waited for the restore: {held}\n" + l2_lines(text)
+    assert "__TEST_TAG_BACKFILL_YES__" in text
+
+    # and the restore launched as it would have with everyone held: within a step of its cells being free
+    launched, released, _ = head_launch(text)
+    assert released is not None
+    assert (launched - released) * 1000.0 <= HOL_LAND_MS, (
+        f"the restore started {1000.0 * (launched - released):.0f} ms after its cells were released")
+
+
+def test_a_long_arrival_that_would_delay_the_restore_waits(tmp_path):
+    cache = cache_dir_of(tmp_path, "long")
+    rec, probe = write_record(tmp_path, cache)
+
+    log_r = str(tmp_path / "read.log")
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off")
+    server.start()
+    try:
+        gen = tok(server, GEN_UNIT * 120)[:RESERVE_CTX - len(rec) - 64 - WAIT_GEN_N]
+        late = [tok(server, "A long one. " + HOL_LATE_UNIT * 30)[:600]]
+        recs = run_backfill_case(tmp_path, server, log_r, gen, probe, late, 2000)
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+    launched, released, early = head_launch(text)
+    held = "__TEST_TAG_BACKFILL_NO__" in text
+    parked = "__TEST_TAG_BACKFILL_PARKED__" in text
+    assert held or parked, "the long arrival was let in and never moved out for the restore:\n" + l2_lines(text)
+    if held:
+        assert not early, f"the held arrival launched before the restore: tasks {early}"
+    assert (launched - released) * 1000.0 <= HOL_LAND_MS + (2000.0 if parked else 0.0), (
+        f"the restore started {1000.0 * (launched - released):.0f} ms after its cells were released")
+
+
+def test_a_backfill_that_overruns_is_moved_out_at_the_reservation(tmp_path):
+    """The predictor is made optimistic (a test hook), so the long arrival is backfilled and is still running when the
+    restore's cells come back: it leaves the pool then, and the restore starts within a step plus that move"""
+    cache = cache_dir_of(tmp_path, "overrun")
+    rec, probe = write_record(tmp_path, cache)
+
+    log_r = str(tmp_path / "read.log")
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off")
+    server.env["LLAMA_SERVER_TEST_BACKFILL_OPTIMISM"] = "100"
+    server.start()
+    try:
+        gen = tok(server, GEN_UNIT * 120)[:RESERVE_CTX - len(rec) - 64 - WAIT_GEN_N]
+        late = [tok(server, "A long one. " + HOL_LATE_UNIT * 30)[:600]]
+        recs = run_backfill_case(tmp_path, server, log_r, gen, probe, late, 2000)
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+    assert "__TEST_TAG_BACKFILL_YES__" in text, "precondition: the long arrival was not backfilled"
+    assert "__TEST_TAG_BACKFILL_PARKED__" in text, "the overrunning backfill was not moved out:\n" + l2_lines(text)
+    launched, released, _ = head_launch(text)
+    assert released is not None
+    assert (launched - released) * 1000.0 <= HOL_LAND_MS + 2000.0, (
+        f"the restore started {1000.0 * (launched - released):.0f} ms after its cells were released")
+
+
+def test_a_head_whose_peer_dies_is_not_delayed_by_backfill(tmp_path):
+    """The record the waiting restore was priced against is on a peer, and the peer dies while it waits. The wait asks
+    again; the later arrivals backfill and the restore still lands within a step of its cells being free"""
+    owner_dir = cache_dir_of(tmp_path, "owner")
+    reader_dir = cache_dir_of(tmp_path, "reader")
+    rec, probe = write_record(tmp_path, owner_dir)
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    owner = make_reserve_server(owner_dir, str(tmp_path / "owner.log"), slice_ms=0)
+    owner.extra_args = ["--cache-tier-serve", f"127.0.0.1:{port}"]
+    owner.start()
+
+    log_r = str(tmp_path / "read.log")
+    reader = make_reserve_server(reader_dir, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off")
+    reader.extra_args = ["--cache-tier-peer-url", f"http://127.0.0.1:{port}"]
+    reader.start()
+    try:
+        gen = tok(reader, GEN_UNIT * 120)[:RESERVE_CTX - len(rec) - 64 - WAIT_GEN_N]
+        late = [tok(reader, f"Note {i}. " + HOL_LATE_UNIT * 2) for i in range(3)]
+        recs = run_backfill_case(tmp_path, reader, log_r, gen, probe, late, 8, before_late=owner.stop)
+    finally:
+        reader.stop()
+        owner.stop()
+
+    text = read(log_r)
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+    launched, released, _ = head_launch(text)
+    assert released is not None
+    assert (launched - released) * 1000.0 <= HOL_LAND_MS, (
+        f"the restore started {1000.0 * (launched - released):.0f} ms after its cells were released")
+
+
+# --- a restore waiting for pool cells that lands on a seat owed a write ----
+#
+# lu1 12-28 06:01: a restore waiting for cells was asked again when the last busy seat was released, took that seat by
+# prefix and found its conversation not on disk yet, so it waited for the write. The write landed and the release woke
+# the deferred tasks, but a restore wait is not ready for that wake until its bound, so the head of the line slept for
+# --pool-restore-wait-ms on an idle server with every later arrival held behind it.
+
+OWED_STEP_DELAY_US = 2000   # LLAMA_SERVER_TEST_STEP_DELAY_US: the generator's pace, so the restore arrives while it runs
+OWED_G_TOKENS = 2000        # the generator's prompt: shares HEAD with the record, and leaves the restore short of cells
+OWED_G_N = 150
+OWED_WAIT_MS = 30000        # the restore's bound: without a wake it launches only then
+OWED_LAND_MS = 5000         # from the takeover's wait to the restore's launch: the write and a few passes
+OWED_FILL = "A short note about the harbour and the gulls that wait on the pier for the boats. "
+OWED = re.compile(r"tokens that are not on disk yet: the task waits while they are written")
+
+
+def test_a_restore_waiting_on_a_seats_write_runs_when_the_write_lands(tmp_path):
+    cache = cache_dir_of(tmp_path, "owed")
+    server = make_reserve_server(cache, str(tmp_path / "write.log"), slice_ms=0)
+    server.start()
+    try:
+        rec = tok(server, HEAD, add_special=True) + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    log_r = str(tmp_path / "read.log")
+    # nothing of a finished conversation reaches the disk on its own, and its save is over the stage cap: a takeover
+    # waits while it is written in pieces
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off",
+                                 cache_wt_stage_mib=1, pool_restore_wait_ms=OWED_WAIT_MS, cache_ram=0)
+    server.env["LLAMA_SERVER_TEST_STEP_DELAY_US"] = str(OWED_STEP_DELAY_US)
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        gen = (head + tok(server, " " + OWED_FILL * 60))[:OWED_G_TOKENS]
+        assert len(gen) == OWED_G_TOKENS, f"precondition: the generator prompt is {len(gen)} tokens"
+
+        recs = {k: {"stamps": [], "text": "", "timings": {}, "done": False} for k in ("gen", "head")}
+        threads = []
+
+        def run(key, prompt, n, slot=None):
+            def go():
+                stream(server, prompt, n, id_slot=slot, rec=recs[key])
+            t = threading.Thread(target=go, daemon=True)
+            t.start()
+            threads.append(t)
+
+        run("gen", gen, OWED_G_N, slot=0)
+        deadline = time.time() + 60
+        while not recs["gen"]["stamps"] and time.time() < deadline:
+            time.sleep(0.002)
+        assert recs["gen"]["stamps"] and not recs["gen"]["done"], "precondition: seat 0 was not generating"
+
+        # seat 0 is busy, so the restore takes an empty seat and waits there for the generator's cells
+        run("head", probe, 8)
+        for t in threads:
+            t.join(timeout=OWED_WAIT_MS / 1000.0 + 60)
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    lines = text.splitlines()
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+
+    i_wait = next((i for i, l in enumerate(lines) if "__TEST_TAG_POOL_RESTORE_WAIT__" in l), None)
+    assert i_wait is not None, "precondition: the restore was admitted at once, so it never waited:\n" + l2_lines(text)
+    i_owed = next((i for i in range(i_wait, len(lines)) if OWED.search(lines[i])), None)
+    assert i_owed is not None, (
+        "precondition: the waiting restore did not land on a seat owed a write:\n" + l2_lines(text))
+
+    owed = stamp_of(lines[i_owed])
+    launched = next((stamp_of(l) for l in lines[i_owed:] if LAUNCH.match(l)), None)
+    assert launched is not None, "the restore never launched:\n" + l2_lines(text)
+    assert "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in text, (
+        f"the restore slept to its {OWED_WAIT_MS} ms bound after the write it waited for landed")
+    assert (launched - owed) * 1000.0 <= OWED_LAND_MS, (
+        f"the restore launched {1000.0 * (launched - owed):.0f} ms after it began waiting for the seat's write")
+
+
+# --- an I/O wait is a queue state, never the head of the line ----
+#
+# SGLang skips a queued restore whose bytes are not in RAM and scans on (scheduler.py:5013, 6139-6146); vLLM skips a
+# request waiting for its remote KV into `deferred_waiting` and re-queues it at the end of the pass (:1194-1247); TRT
+# keeps a loading request out of the batch in a LOADING state (:3312-3363). Here a launch that waits on bytes moving -
+# the write it owes the seat it is taking over, or the read of its own record - still counted as the head: cell_head()
+# accepts any task with a restore wait armed, and every arrival behind it is held for a reservation it cannot use
+# until the bytes are in RAM (lu1 12-28 06:01: 20 min of the queue behind one restore). With
+# LLAMA_SERVER_IO_WAIT_SKIP the wait on I/O leaves the head and holds no reservation, so an arrival behind it launches
+# at once when the cells are free; only a memory refusal is the EASY head.
+#
+# The head is made strict (LLAMA_SERVER_BACKFILL_AGING_MS=1) so the later arrival behind it is refused rather than
+# backfilled: what is measured is whether the head holds the line at all, not how optimistic the predictor is.
+
+IODW_LATE_UNIT = "A long one. " + HOL_LATE_UNIT * 40
+IODW_LATE_TOKENS = 600
+IODW_LATE_N = 2000
+IODW_LATE_SLOT = 2
+IODW_AT_ONCE_MS = 500
+IODW_GROUP_DELAY_MS = 20
+
+
+def _io_wait_skip_case(tmp_path, skip: bool) -> tuple:
+    """the lu1 06:01 shape, with one long arrival behind the restore that is waiting on the seat's write"""
+    cache = cache_dir_of(tmp_path, "io-wait")
+    server = make_reserve_server(cache, str(tmp_path / "write.log"), slice_ms=0)
+    server.start()
+    try:
+        rec = tok(server, HEAD, add_special=True) + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    log_r = str(tmp_path / "read.log")
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True, cache_write_at_reply_end="off",
+                                cache_wt_stage_mib=1, pool_restore_wait_ms=OWED_WAIT_MS, cache_ram=0)
+    server.env["LLAMA_SERVER_TEST_STEP_DELAY_US"] = str(OWED_STEP_DELAY_US)
+    # a slow device, a group at a time: the drain of the seat's record takes about a second, so the arrival behind the
+    # restore reliably lands while the restore is still waiting for it (without this the window is the ~90 ms the drain
+    # takes here, and a loaded box closes it before the arrival is even posted)
+    server.env["LLAMA_SERVER_L2_GROUP_DELAY_MS"] = str(IODW_GROUP_DELAY_MS)
+    server.env["LLAMA_SERVER_BACKFILL_AGING_MS"] = "1"
+    if skip:
+        server.env["LLAMA_SERVER_IO_WAIT_SKIP"] = "1"
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        gen = (head + tok(server, " " + OWED_FILL * 60))[:OWED_G_TOKENS]
+        assert len(gen) == OWED_G_TOKENS, f"precondition: the generator prompt is {len(gen)} tokens"
+        late = tok(server, IODW_LATE_UNIT)[:IODW_LATE_TOKENS]
+        assert len(late) == IODW_LATE_TOKENS, f"precondition: the late arrival is {len(late)} tokens"
+
+        recs = {k: {"stamps": [], "text": "", "timings": {}, "done": False} for k in ("gen", "head", "late")}
+        threads = []
+
+        def run(key, prompt, n, slot=None):
+            def go():
+                stream(server, prompt, n, id_slot=slot, rec=recs[key])
+            t = threading.Thread(target=go, daemon=True)
+            t.start()
+            threads.append(t)
+
+        run("gen", gen, OWED_G_N, slot=0)
+        deadline = time.time() + 60
+        while not recs["gen"]["stamps"] and time.time() < deadline:
+            time.sleep(0.002)
+        assert recs["gen"]["stamps"] and not recs["gen"]["done"], "precondition: seat 0 was not generating"
+
+        # seat 0 is busy, so the restore takes an empty seat and waits there for the generator's cells
+        run("head", probe, 8)
+
+        # the restore's turn comes: it takes the seat by prefix, finds the seat's own conversation not on disk yet, and
+        # waits for that write. The arrival behind it comes while it waits
+        deadline = time.time() + OWED_WAIT_MS / 1000.0 + 30
+        while not OWED.search(read(log_r)) and time.time() < deadline:
+            time.sleep(0.01)
+        assert OWED.search(read(log_r)), (
+            "precondition: the waiting restore never landed on a seat owed a write:\n" + l2_lines(read(log_r)))
+        run("late", late, IODW_LATE_N, slot=IODW_LATE_SLOT)
+
+        for t in threads:
+            t.join(timeout=OWED_WAIT_MS / 1000.0 + 90)
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    for k, r in recs.items():
+        assert r["done"] and r["stamps"], f"{k} did not finish:\n" + l2_lines(text)
+    return recs, text
+
+
+def _owed_launches(text: str) -> dict:
+    """the restore's task and the late arrival's, and when each of them launched, from the server's own log"""
+    lines = text.splitlines()
+    i_wait = next((i for i, l in enumerate(lines) if "__TEST_TAG_POOL_RESTORE_WAIT__" in l), None)
+    assert i_wait is not None, "precondition: the restore was admitted at once, so it never waited\n" + l2_lines(text)
+    i_owed = next((i for i in range(i_wait, len(lines)) if OWED.search(lines[i])), None)
+    assert i_owed is not None, (
+        "precondition: the waiting restore did not land on a seat owed a write:\n" + l2_lines(text))
+    # the owed line is slot-scoped and the seat's task is not attached yet, so the restore is the task the pass was
+    # processing when it was asked
+    restore_task = next((int(m.group(1)) for l in reversed(lines[:i_owed]) if (m := PROC_TASK.search(l))), None)
+    assert restore_task is not None, "precondition: no task was processing when the write was refused"
+
+    restore_launch = late_launch = late_task = None
+    for l in lines[i_owed:]:
+        m = LAUNCH.match(l)
+        if not m:
+            continue
+        if restore_launch is None and int(m.group(3)) == restore_task:
+            restore_launch = stamp_of(l)
+        if late_launch is None and int(m.group(2)) == IODW_LATE_SLOT:
+            late_launch = stamp_of(l)
+            late_task   = int(m.group(3))
+    assert restore_launch is not None, "the restore never launched:\n" + l2_lines(text)
+    assert late_launch is not None, "the late arrival never launched:\n" + l2_lines(text)
+
+    late_post = next((stamp_of(l) for l in lines[i_owed:] if (m := POST_TASK.search(l)) and int(m.group(1)) == late_task),
+                     None)
+    deferrals = [int(m.group(1)) for l in lines if (m := DEFER_TASK.search(l))]
+    return {
+        "restore_task":   restore_task,
+        "late_task":      late_task,
+        "restore_launch": restore_launch,
+        "late_launch":    late_launch,
+        "late_post":      late_post,
+        "late_deferrals": deferrals.count(late_task),
+    }
+
+
+def test_an_arrival_behind_a_restore_waiting_on_a_write_keeps_the_head(tmp_path):
+    """the behaviour before the flag: the restore that waits on the seat's write is the head, so the arrival behind
+    it is refused the pool and deferred"""
+    _, text = _io_wait_skip_case(tmp_path, skip=False)
+    got = _owed_launches(text)
+    assert "__TEST_TAG_IO_WAIT_SKIP__" not in text, "the flag is off: nothing may leave the head"
+    assert "__TEST_TAG_BACKFILL_NO__" in text, (
+        "the arrival behind the waiting restore was not held: nothing is proven\n" + l2_lines(text))
+    assert got["late_deferrals"] > 0, (
+        f"the arrival behind the restore launched at once (task {got['late_task']} was never deferred): "
+        "the head did not hold the line")
+
+
+def test_an_arrival_behind_a_restore_waiting_on_a_write_launches_at_once(tmp_path):
+    """the flag on: the restore waiting for the seat's write leaves the head and holds no reservation, so the arrival
+    behind it launches at once, while the restore is still waiting for its bytes"""
+    _, text = _io_wait_skip_case(tmp_path, skip=True)
+    got = _owed_launches(text)
+    assert "__TEST_TAG_IO_WAIT_SKIP__" in text, (
+        "the restore waiting on the seat's write never left the head\n" + l2_lines(text))
+    assert "__TEST_TAG_BACKFILL_NO__" not in text, (
+        "an arrival was held behind a head that waits on bytes moving\n" + l2_lines(text))
+    assert got["late_deferrals"] == 0, (
+        f"the arrival behind the I/O wait was deferred {got['late_deferrals']} time(s): it did not launch at once")
+    assert got["late_post"] is not None, "precondition: the late arrival's own post line is not in the log"
+    assert (got["late_launch"] - got["late_post"]) * 1000.0 <= IODW_AT_ONCE_MS, (
+        f"the arrival launched {1000.0 * (got['late_launch'] - got['late_post']):.0f} ms after it arrived")

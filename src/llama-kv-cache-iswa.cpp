@@ -350,14 +350,14 @@ bool llama_kv_cache_iswa::state_partial_has_rows() const {
     return kv_base->state_partial_has_rows() || kv_swa->state_partial_has_rows();
 }
 
-void llama_kv_cache_iswa::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
-    kv_base->state_write_span(io, seq_id, p0, p1);
-    kv_swa ->state_write_span(io, seq_id, p0, p1);
+void llama_kv_cache_iswa::state_write_span_rows(llama_io_write_i * const * ios, const llama_state_span_rows * spans, uint32_t n, llama_seq_id seq_id) const {
+    kv_base->state_write_span_rows(ios, spans, n, seq_id);
+    kv_swa ->state_write_span_rows(ios, spans, n, seq_id);
 }
 
-void llama_kv_cache_iswa::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
-    kv_base->state_write_spans(ios, n, seq_id, p0, win);
-    kv_swa ->state_write_spans(ios, n, seq_id, p0, win);
+void llama_kv_cache_iswa::state_span_n_rows(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts) const {
+    kv_base->state_span_n_rows(seq_id, p0, win, n, counts);
+    kv_swa ->state_span_n_rows(seq_id, p0, win, n, counts);
 }
 
 void llama_kv_cache_iswa::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {

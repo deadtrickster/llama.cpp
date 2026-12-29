@@ -4,6 +4,9 @@
 //
 
 #include "cache-pack.h"
+#include "cache-vfs.h"
+
+#include <cpp-httplib/httplib.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +16,9 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -503,6 +509,59 @@ static void test_punch(const std::string & dir) {
 
         CHECK(out == payloads[i], "the %s group next to the hole came back as other bytes", i == 0 ? "first" : "last");
     }
+
+    printf("\n");
+}
+
+//
+// [copies] a punch is told to readers over the network through the pack's .holes
+//
+static void test_holes_reach_a_reader(const std::string & dir) {
+    SECTION("a punched group leaves a reader's index through the pack's .holes");
+
+    cache_pack_store store(dir, MODEL, WINDOW);
+    std::string err;
+
+    if (!store.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    std::vector<cache_group_id> ids;
+    for (const llama_pos pos : { 0, WINDOW }) {
+        const auto payload = make_payload(pos, 3);
+        cache_group_append res;
+        if (!store.append(make_key(pos), payload.data(), payload.size(), res, err)) {
+            CHECK(false, "append %d: %s", pos, err.c_str());
+            return;
+        }
+        ids.push_back(res.id);
+    }
+    CHECK(store.ref(ids[0]), "ref of the first group failed");
+
+    // the reader indexed both groups before the punch: a reader over the network cannot ask the pack for holes
+    cache_pack_store peer(dir, MODEL, WINDOW, 1ull << 30, "pkp-", /*read_only*/ true);
+    if (!peer.open(err)) {
+        CHECK(false, "peer open: %s", err.c_str());
+        return;
+    }
+    CHECK(peer.n_copies(ids[1]) == 1, "the reader does not hold the second group before the punch");
+
+    store.mark_seeded();
+    if (store.reclaim(err) == 0) {
+        printf("skipped (%s)\n", err.empty() ? "punching not supported here" : err.c_str());
+        return;
+    }
+
+    bool holes = false;
+    for (const auto & e : std::filesystem::directory_iterator(dir)) {
+        holes = holes || e.path().extension() == ".holes";
+    }
+    CHECK(holes, "the punch left no .holes file next to its pack");
+
+    peer.refresh(err);
+    CHECK(peer.n_copies(ids[1]) == 0, "the reader still lists the punched group after a refresh");
+    CHECK(peer.n_copies(ids[0]) == 1, "the refresh took the group a record holds");
 
     printf("\n");
 }
@@ -1557,7 +1616,8 @@ static void test_buf_pool(const std::string & dir) {
 
         const uint64_t warm = pool.stats().n_alloc;
 
-        CHECK(warm > 0 && warm <= ring + 1, "the first stream allocated %llu buffers for a ring of %zu",
+        // a slot per ring place, and one more for the short last group: a slot trades its buffer on a size-class change
+        CHECK(warm > 0 && warm <= ring + 2, "the first stream allocated %llu buffers for a ring of %zu",
               (unsigned long long) warm, ring);
 
         for (int pass = 0; pass < 4; ++pass) {
@@ -1673,6 +1733,198 @@ static void test_buf_pool(const std::string & dir) {
 }
 
 //
+// [l2-ring] the ring is bounded in bytes, not groups: a stream holds at most its ring's bytes plus the one group the
+// caller waits for, a group larger than the ring is read alone, a stream under a full cap gives back what its free
+// slots kept instead of waiting on itself, and a one-buffer reserve reads one group at a time and refuses a group
+// larger than its buffer
+//
+static void drain_into(cache_pack_store & store, const std::vector<cache_group_id> & ids,
+                       const std::vector<std::vector<uint8_t>> & expect, size_t ring, cache_buf_pool * pool,
+                       bool no_wait, size_t ring_bytes, size_t & n_out, std::string & why, bool poll = false) {
+    cache_pack_store::stream s;
+
+    n_out = 0;
+    why.clear();
+
+    if (!s.begin(store, ids, ring, pool, no_wait, ring_bytes)) {
+        why = "the stream did not start";
+        return;
+    }
+
+    for (;;) {
+        size_t           i = 0;
+        cache_group_view buf;
+
+        // as a sliced install asks: never next() before the group is ready, with the previous group still held
+        if (poll) {
+            const int64_t t0 = test_now_us();
+            while (!s.wait_ready(200)) {
+                if (test_now_us() - t0 > 10 * 1000 * 1000) {
+                    why = "the next group never became ready";
+                    return;
+                }
+            }
+        }
+
+        if (!s.next(i, buf, why)) {
+            break;
+        }
+
+        const bool same = i == n_out && i < expect.size() && buf.size() == expect[i].size() &&
+                          memcmp(buf.data(), expect[i].data(), buf.size()) == 0;
+
+        CHECK(same, "group %zu (turn %zu) is not the bytes that were written", i, n_out);
+        n_out++;
+    }
+}
+
+static void test_ring_bytes(const std::string & dir) {
+    SECTION("the restore ring is bounded in bytes");
+
+    cache_pack_store store(dir, MODEL, WINDOW);
+
+    std::string err;
+
+    if (!store.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    const size_t N     = 16;
+    const size_t GROUP = 70000;
+    const size_t BIG   = 300000;
+
+    std::vector<cache_group_id>       ids;
+    std::vector<std::vector<uint8_t>> expect;
+
+    for (size_t i = 0; i < N; ++i) {
+        // one group past the ring and past the reserve, as an image window written before rows were capped
+        const auto payload = make_payload((llama_pos) i * WINDOW, 31, i == N / 2 ? BIG : GROUP);
+
+        cache_group_append res;
+
+        if (!store.append(make_key((llama_pos) i * WINDOW), payload.data(), payload.size(), res, err)) {
+            CHECK(false, "append %zu: %s", i, err.c_str());
+            return;
+        }
+
+        ids.push_back(res.id);
+        expect.push_back(payload);
+    }
+
+    const size_t c_group = cache_buf_pool::size_class(GROUP);
+    const size_t c_big   = cache_buf_pool::size_class(BIG);
+
+    // bytes in flight: a ring of 8 places but the bytes of two groups
+    {
+        cache_buf_pool pool(64u << 20);
+        pool.set_max_out_bytes(0);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, ids, expect, 8, &pool, false, 2 * c_group, n_out, why);
+
+        CHECK(why.empty() && n_out == N, "a byte-bounded stream handed out %zu of %zu: %s", n_out, N, why.c_str());
+        CHECK(pool.stats().peak_out <= 2 * c_group + c_big,
+              "a stream with a ring of %zu bytes held %zu at once", 2 * c_group, pool.stats().peak_out);
+        CHECK(pool.stats().bytes_out == 0, "a finished stream holds %zu bytes", pool.stats().bytes_out);
+    }
+
+    // a ring smaller than every group: each is read alone, and none is kept past it
+    {
+        cache_buf_pool pool(64u << 20);
+        pool.set_max_out_bytes(0);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, ids, expect, 8, &pool, false, 1, n_out, why);
+
+        CHECK(why.empty() && n_out == N, "a one-byte ring handed out %zu of %zu: %s", n_out, N, why.c_str());
+        CHECK(pool.stats().peak_out <= c_big, "a one-byte ring held %zu bytes at once, one group is %zu",
+              pool.stats().peak_out, c_big);
+
+        // and a caller that waits for readiness before taking the next group: asking gives the held group back
+        drain_into(store, ids, expect, 8, &pool, false, 1, n_out, why, /*poll =*/ true);
+
+        CHECK(why.empty() && n_out == N, "a polled one-byte ring handed out %zu of %zu: %s", n_out, N, why.c_str());
+    }
+
+    // the readers' cap holds two groups and the ring would take eight: the slots' kept buffers go back to the pool
+    // when a later group is told not-now, so the stream finishes instead of waiting on its own bytes. The cap bounds
+    // fresh allocations; an idle buffer is reused past it, so what the pool holds is at most cap + idle cap
+    {
+        cache_buf_pool pool(c_group);
+        pool.set_max_out_bytes(c_big + c_group);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        const int64_t t0 = test_now_us();
+
+        drain_into(store, ids, expect, 8, &pool, false, 64u << 20, n_out, why);
+
+        CHECK(why.empty() && n_out == N, "a stream under a two-group cap handed out %zu of %zu: %s", n_out, N,
+              why.c_str());
+        CHECK(test_now_us() - t0 < 10 * 1000 * 1000, "a stream under a two-group cap took %lld ms",
+              (long long) ((test_now_us() - t0) / 1000));
+        CHECK(pool.stats().peak_out <= c_big + 2 * c_group, "the cap of %zu and idle %zu were passed: %zu",
+              c_big + c_group, c_group, pool.stats().peak_out);
+    }
+
+    // a group larger than the whole cap fails the stream; waiting could never make room for it
+    {
+        cache_buf_pool pool(64u << 20);
+        pool.set_max_out_bytes(c_group);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, ids, expect, 8, &pool, false, 64u << 20, n_out, why);
+
+        CHECK(n_out == N / 2, "a stream stopped at the group past the cap after %zu groups, expected %zu", n_out, N / 2);
+        CHECK(why.find("larger than the readers' cap") != std::string::npos, "the failure did not name the cap: %s",
+              why.c_str());
+        CHECK(pool.stats().bytes_out == 0, "a failed stream holds %zu bytes", pool.stats().bytes_out);
+    }
+
+    // the reserve: one buffer made up front, nothing allocated later, one group at a time
+    {
+        std::vector<cache_group_id>       small_ids(ids.begin(), ids.begin() + N / 2);
+        std::vector<std::vector<uint8_t>> small_expect(expect.begin(), expect.begin() + N / 2);
+
+        cache_buf_pool reserve(1, c_group);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, small_ids, small_expect, 8, &reserve, true, reserve.max_idle_bytes(), n_out, why);
+
+        CHECK(why.empty() && n_out == N / 2, "the reserve handed out %zu of %zu: %s", n_out, N / 2, why.c_str());
+        CHECK(reserve.stats().n_alloc == 1, "the reserve allocated %llu buffers, made 1",
+              (unsigned long long) reserve.stats().n_alloc);
+        CHECK(reserve.stats().n_not_now == 0, "reading one group at a time, the reserve said not-now %llu times",
+              (unsigned long long) reserve.stats().n_not_now);
+
+        // and a record with a group larger than its buffer is refused before any read, nothing asked of the pool
+        {
+            cache_pack_store::stream s;
+
+            CHECK(!s.begin(store, ids, 8, &reserve, true, reserve.max_idle_bytes()) && s.too_big(),
+                  "the reserve started a stream with a group larger than its buffer");
+        }
+        CHECK(reserve.stats().n_not_now == 0, "refusing the oversized record asked the reserve %llu times",
+              (unsigned long long) reserve.stats().n_not_now);
+        CHECK(reserve.stats().n_alloc == 1 && reserve.stats().bytes_out == 0,
+              "the reserve allocated %llu or kept %zu bytes out", (unsigned long long) reserve.stats().n_alloc,
+              reserve.stats().bytes_out);
+    }
+
+    printf("\n");
+}
+
+//
 // a group a write has promised and not landed yet is not missing. The checkpoint selection asks this before it names
 // a state or writes it again, and asking exists() there wrote a state a second time and left one the store was about
 // to hold out of the record's list
@@ -1718,6 +1970,359 @@ static void test_exists_or_pinned(const std::string & dir) {
     printf("\n");
 }
 
+
+// a test peer on loopback: routes set by the caller, listening on a port of its own until stop()
+struct test_peer {
+    httplib::Server srv;
+    std::thread     th;
+    int             port = -1;
+
+    void start() {
+        port = srv.bind_to_any_port("127.0.0.1");
+        th   = std::thread([this] { srv.listen_after_bind(); });
+        srv.wait_until_ready();
+    }
+    ~test_peer() {
+        srv.stop();
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+    std::string base() const { return "http://127.0.0.1:" + std::to_string(port); }
+};
+
+// [peer-retry] a range the peer cut off halfway is asked again for the rest only: the second request starts at the
+// byte the first one stopped at, and the bytes put together are the file's
+static void test_vfs_range_resumes() {
+    SECTION("a broken peer range resumes at the received byte");
+
+    std::vector<char> data(4u << 20);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = (char) (i * 131 + (i >> 12));
+    }
+
+    std::mutex                                     mtx;
+    std::vector<std::pair<uint64_t, uint64_t>>     asked;
+    int                                            calls = 0;
+
+    test_peer peer;
+    peer.srv.Get(R"(/cache/v1/file/(\d+)/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
+        const uint64_t off = std::strtoull(req.get_param_value("off").c_str(), nullptr, 10);
+        const uint64_t len = std::strtoull(req.get_param_value("len").c_str(), nullptr, 10);
+        bool           cut = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            asked.emplace_back(off, len);
+            cut = calls++ == 0;
+        }
+        res.set_content_provider((size_t) len, "application/octet-stream",
+            [&data, off, len, cut](size_t o, size_t l, httplib::DataSink & sink) {
+                if (cut && o >= len / 2) {
+                    return false;   // the connection drops halfway through the first range
+                }
+                const size_t n = std::min<size_t>(l, 64u << 10);
+                return sink.write(data.data() + off + o, n);
+            });
+    });
+    peer.start();
+
+    const uint64_t    off = 4096;
+    const size_t      n   = 2u << 20;
+    std::vector<char> out(n, 0);
+    std::string       err;
+
+    const bool ok = cache_vfs_pread(peer.base() + "/d0/pkp-test-000000.pack", off, n, out.data(), err);
+
+    CHECK(ok, "the read did not survive one dropped connection: %s", err.c_str());
+    CHECK(ok && memcmp(out.data(), data.data() + off, n) == 0, "the bytes put together are not the file's");
+    CHECK(asked.size() == 2, "the range took %zu requests, expected 2", asked.size());
+    if (asked.size() == 2) {
+        CHECK(asked[0].first == off && asked[0].second == n, "the first request was not the whole range");
+        CHECK(asked[1].first > off && asked[1].first + asked[1].second == off + n,
+              "the second request asked %llu+%llu, not the rest after the received bytes",
+              (unsigned long long) asked[1].first, (unsigned long long) asked[1].second);
+    }
+}
+
+// [peer-refresh] a peer's pack size comes from a listing taken before its journal is read. A record appended in
+// between names bytes past that size; the store asks the file again instead of dropping the journal's tail
+static void test_peer_listing_behind_its_journal(const std::string & dir) {
+    SECTION("a peer listing older than its journal");
+
+    std::string        err;
+    cache_group_append a1, a2;
+    uint64_t           size_after_first = 0;
+    std::string        pack_name;
+
+    {
+        cache_pack_store w(dir, MODEL, WINDOW);
+        if (!w.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+        const auto p1 = make_payload(0, 1, 8192);
+        const auto p2 = make_payload(WINDOW, 1, 8192);
+        CHECK(w.append(make_key(0), p1.data(), p1.size(), a1, err), "append 1: %s", err.c_str());
+        for (const auto & e : std::filesystem::directory_iterator(dir)) {
+            const std::string name = e.path().filename().string();
+            if (name.size() > 5 && name.compare(name.size() - 5, 5, ".pack") == 0) {
+                pack_name        = name;
+                size_after_first = std::filesystem::file_size(e.path());
+            }
+        }
+        CHECK(w.append(make_key(WINDOW), p2.data(), p2.size(), a2, err), "append 2: %s", err.c_str());
+    }
+
+    test_peer peer;
+    // the listing: the pack as it was before the second append, everything else as it is
+    peer.srv.Get(R"(/cache/v1/list/(\d+))", [&](const httplib::Request &, httplib::Response & res) {
+        std::string body;
+        for (const auto & e : std::filesystem::directory_iterator(dir)) {
+            const std::string name = e.path().filename().string();
+            const uint64_t    size = name == pack_name ? size_after_first : std::filesystem::file_size(e.path());
+            body += name + "\t" + std::to_string(size) + "\t0\n";
+        }
+        res.set_content(body, "text/plain");
+    });
+    peer.srv.Get(R"(/cache/v1/stat/(\d+)/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
+        const std::string name = req.matches[2];
+        std::error_code   ec;
+        const uint64_t    size = std::filesystem::file_size(dir + "/" + name, ec);
+        if (ec) {
+            res.status = 404;
+            return;
+        }
+        res.set_content(name + "\t" + std::to_string(size) + "\t0\n", "text/plain");
+    });
+    peer.srv.Get(R"(/cache/v1/file/(\d+)/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
+        const std::string name = req.matches[2];
+        std::ifstream     f(dir + "/" + name, std::ios::binary);
+        std::string       all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const uint64_t    off = req.has_param("off") ? std::strtoull(req.get_param_value("off").c_str(), nullptr, 10) : 0;
+        const uint64_t    len = req.has_param("len") ? std::strtoull(req.get_param_value("len").c_str(), nullptr, 10)
+                                                     : all.size() - std::min<uint64_t>(off, all.size());
+        if (off + len > all.size()) {
+            res.status = 416;
+            return;
+        }
+        res.set_content(all.substr(off, len), "application/octet-stream");
+    });
+    peer.start();
+
+    cache_pack_store r(std::vector<std::string>{ peer.base() + "/d0" }, MODEL, WINDOW, 1ull << 30, "pkp-", true);
+    CHECK(r.open(err), "open over the peer: %s", err.c_str());
+    CHECK(r.exists(a1.id), "the group the listing covers is not indexed");
+    CHECK(r.exists(a2.id), "the group appended after the listing was dropped with the journal's tail");
+}
+
+
+// [path-cap] a peer path given as ALT@1 never carries more than one request at once while another path is up
+static void test_vfs_capped_path() {
+    SECTION("a capped peer path carries one request at once");
+
+    std::vector<char> data(1u << 20, 'x');
+    std::atomic<int>  now_b{0}, max_b{0}, served_b{0};
+
+    const auto route = [&](test_peer & p, bool capped) {
+        p.srv.Get(R"(/cache/v1/file/(\d+)/([^/]+))", [&, capped](const httplib::Request & req, httplib::Response & res) {
+            const uint64_t len = std::strtoull(req.get_param_value("len").c_str(), nullptr, 10);
+            if (capped) {
+                const int n = ++now_b;
+                int m = max_b.load();
+                while (n > m && !max_b.compare_exchange_weak(m, n)) {
+                }
+                served_b++;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            if (capped) {
+                now_b--;
+            }
+            res.set_content(std::string(data.data(), (size_t) len), "application/octet-stream");
+        });
+    };
+
+    test_peer a, b;
+    route(a, false);
+    route(b, true);
+    a.start();
+    b.start();
+
+    cache_vfs_add_path(a.base(), b.base() + "@1");
+
+    std::vector<std::thread> th;
+    std::atomic<int>         ok{0};
+    for (int t = 0; t < 8; ++t) {
+        th.emplace_back([&] {
+            for (int k = 0; k < 4; ++k) {
+                std::vector<char> out(256u << 10);
+                std::string       err;
+                if (cache_vfs_pread(a.base() + "/d0/pkp-cap-000000.pack", 0, out.size(), out.data(), err)) {
+                    ok++;
+                }
+            }
+        });
+    }
+    for (auto & x : th) {
+        x.join();
+    }
+
+    CHECK(ok == 32, "%d of 32 reads came back", ok.load());
+    CHECK(max_b <= 1, "the capped path carried %d requests at once", max_b.load());
+}
+
+// [dir-caps] placement by the room each device has left under its own cap: the most room wins, what this store
+// placed since the room was set counts against it, equals go to the least written-to, and a read-only device
+// takes nothing
+static void test_dir_room(const std::string & dir_a, const std::string & dir_b) {
+    SECTION("placement by room under per-device caps");
+
+    std::error_code ec;
+
+    std::filesystem::create_directories(dir_b, ec);
+
+    std::string err;
+
+    const auto files_in = [](const std::string & d) {
+        size_t n = 0;
+        for (const auto & item : std::filesystem::directory_iterator(d)) {
+            (void) item;
+            n++;
+        }
+        return n;
+    };
+
+    // a read-only first device: nothing lands there, by either write path
+    {
+        cache_pack_store store({ dir_a, dir_b }, MODEL, WINDOW, 1u << 20);
+
+        if (!store.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        store.set_dir_room({ cache_pack_store::ROOM_READ_ONLY, 1ll << 30 });
+
+        CHECK(!store.dir_takes_writes(0), "a read-only device says it takes writes");
+        CHECK(store.dir_takes_writes(1), "a writable device says it takes none");
+
+        std::vector<cache_group_id> ids;
+
+        for (int i = 0; i < 6; ++i) {
+            const auto payload = make_payload(i * WINDOW, 40);
+
+            cache_group_append res;
+
+            CHECK(store.append(make_key(i * WINDOW), payload.data(), payload.size(), res, err), "append: %s", err.c_str());
+            ids.push_back(res.id);
+        }
+
+        std::vector<std::vector<uint8_t>>          payloads;
+        std::vector<cache_pack_store::group_write> batch;
+
+        for (int i = 6; i < 12; ++i) {
+            payloads.push_back(make_payload(i * WINDOW, 40));
+        }
+        for (int i = 6; i < 12; ++i) {
+            cache_pack_store::group_write g;
+            g.id.key = make_key(i * WINDOW);
+            cache_pack_store::hash128(payloads[i - 6].data(), payloads[i - 6].size(), g.id.hash_hi, g.id.hash_lo);
+            g.data = payloads[i - 6].data();
+            g.n    = payloads[i - 6].size();
+            batch.push_back(g);
+            ids.push_back(g.id);
+        }
+
+        std::vector<char> deduped;
+        std::vector<char> written;
+
+        store.append_groups(batch, deduped, written, err);
+
+        CHECK(std::all_of(written.begin(), written.end(), [](char c) { return c != 0; }), "the batch did not land: %s",
+              err.c_str());
+
+        for (size_t i = 0; i < ids.size(); ++i) {
+            CHECK(!store.any_in_dir({ ids[i] }, 0) && store.any_in_dir({ ids[i] }, 1),
+                  "group %zu is not on the writable device", i);
+        }
+
+        CHECK(files_in(dir_a) == 0, "the read-only device holds %zu file(s)", files_in(dir_a));
+
+        std::vector<uint64_t> by_dir(2, 0);
+        store.add_bytes_by_dir(by_dir);
+        CHECK(by_dir[0] == 0 && by_dir[1] == 12 * 5120ull, "bytes by device %llu / %llu",
+              (unsigned long long) by_dir[0], (unsigned long long) by_dir[1]);
+
+        // every device read-only: the write fails instead of landing somewhere it may not
+        store.set_dir_room({ cache_pack_store::ROOM_READ_ONLY, cache_pack_store::ROOM_READ_ONLY });
+
+        const auto payload = make_payload(99 * WINDOW, 40);
+        cache_group_append res;
+        std::string        werr;
+
+        CHECK(!store.append(make_key(99 * WINDOW), payload.data(), payload.size(), res, werr),
+              "a group landed with every device read-only");
+        CHECK(files_in(dir_a) == 0, "the read-only device holds %zu file(s)", files_in(dir_a));
+    }
+
+    std::filesystem::remove_all(dir_a, ec);
+    std::filesystem::remove_all(dir_b, ec);
+    std::filesystem::create_directories(dir_a, ec);
+    std::filesystem::create_directories(dir_b, ec);
+
+    // the most room under the cap, less what was placed since: 64 and 40 KiB of room and 8 KiB groups go
+    // a a a b a b a b - the tie at 40/40 and every tie after it goes to the device written to less
+    {
+        cache_pack_store store({ dir_a, dir_b }, MODEL, WINDOW, 1u << 20);
+
+        if (!store.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        store.set_dir_room({ 64 << 10, 40 << 10 });
+
+        const int want[8] = { 0, 0, 0, 1, 0, 1, 0, 1 };
+
+        for (int i = 0; i < 8; ++i) {
+            const auto payload = make_payload(i * WINDOW, 41, 8192);
+
+            cache_group_append res;
+
+            if (!store.append(make_key(i * WINDOW), payload.data(), payload.size(), res, err)) {
+                CHECK(false, "append %d: %s", i, err.c_str());
+                return;
+            }
+
+            CHECK(store.any_in_dir({ res.id }, (size_t) want[i]), "group %d went to device %d, expected %d", i,
+                  1 - want[i], want[i]);
+        }
+
+        std::vector<uint64_t> by_dir(2, 0);
+        store.add_bytes_by_dir(by_dir);
+        CHECK(by_dir[0] == 5 * 8192ull && by_dir[1] == 3 * 8192ull, "bytes by device %llu / %llu",
+              (unsigned long long) by_dir[0], (unsigned long long) by_dir[1]);
+
+        // a new figure replaces the old one and what was placed since starts over
+        store.set_dir_room({ 0, 100 << 10 });
+
+        auto payload = make_payload(20 * WINDOW, 41, 8192);
+        cache_group_append res;
+
+        CHECK(store.append(make_key(20 * WINDOW), payload.data(), payload.size(), res, err) &&
+              store.any_in_dir({ res.id }, 1), "the device with room did not take the group");
+
+        // every device over its cap: the one least over takes it, and its own trim evicts afterwards
+        store.set_dir_room({ -(10 << 10), -(5 << 10) });
+
+        payload = make_payload(21 * WINDOW, 41, 8192);
+
+        CHECK(store.append(make_key(21 * WINDOW), payload.data(), payload.size(), res, err) &&
+              store.any_in_dir({ res.id }, 1), "the device least over its cap did not take the group");
+    }
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -1733,8 +2338,14 @@ int main(void) {
     { test_dir d("into");    test_dir e("into-b"); test_read_many_into(d.str(), e.str()); }
     { test_dir d("stream");  test_dir e("stream-b"); test_read_stream(d.str(), e.str()); }
     { test_dir d("pinned");  test_exists_or_pinned(d.str()); }
+    { test_dir d("room");    test_dir e("room-b"); test_dir_room(d.str(), e.str()); }
     { test_dir d("bufpool"); test_buf_pool(d.str()); }
+    { test_dir d("ringbytes"); test_ring_bytes(d.str()); }
     { test_read_direct_range(); }
+    { test_vfs_range_resumes(); }
+    { test_dir d("peerlist"); test_peer_listing_behind_its_journal(d.str()); }
+    { test_vfs_capped_path(); }
+    { test_dir d("holes");   test_holes_reach_a_reader(d.str()); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
 

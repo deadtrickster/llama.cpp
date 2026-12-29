@@ -259,6 +259,11 @@ class llama_priority_queue : public std::priority_queue<T, Container, Compare> {
 public:
     using std::priority_queue<T, Container, Compare>::priority_queue;
 
+    // empty, keeping the storage's capacity
+    void clear() {
+        this->c.clear();
+    }
+
     T pop_move() {
         T item = std::move(this->c.front());
         std::pop_heap(this->c.begin(), this->c.end(), this->comp);
@@ -979,15 +984,20 @@ struct llm_tokenizer_bpe_session {
     virtual void tokenize(const std::string & text, std::vector<llama_token> & output) {
         auto tok_pre = vocab.get_pre_type();
 
-        std::vector<std::string> word_collection;
+        // the words live in one reused buffer: a call allocates per call, not per word
+        static thread_local std::string         words_buf;
+        static thread_local std::vector<size_t> words_end;
+        static thread_local std::string         tok_str;
+
+        std::string normalized_text;
+        const std::string * src = &text;
         if (tok_pre == LLAMA_VOCAB_PRE_TYPE_NEMOTRON_3_5_EMBD) {
             static const std::string zwnj = "\xe2\x80\x8c";
-            std::string normalized_text = text;
+            normalized_text = text;
             replace_all(normalized_text, "[" + zwnj, "[");
             replace_all(normalized_text, "<" + zwnj, "<");
-            word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
+            src = &normalized_text;
         } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
-            std::string normalized_text;
             bool space = false;
             for (uint32_t cpt : unicode_cpts_from_utf8(text)) {
                 if (unicode_cpt_flags_from_cpt(cpt).is_whitespace) {
@@ -1001,17 +1011,14 @@ struct llm_tokenizer_bpe_session {
                     space = false;
                 }
             }
-            word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
+            src = &normalized_text;
         } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON) {
             // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
             // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
-            std::string normalized_text;
             for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
                 normalized_text += unicode_cpt_to_utf8(cpt);
             }
-            word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
-        } else {
-            word_collection = llama_vocab_regex_split(text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
+            src = &normalized_text;
         }
 
         int final_prev_index = -1;
@@ -1019,6 +1026,7 @@ struct llm_tokenizer_bpe_session {
         symbols_final.clear();
 
         if (vocab.get_metaspace_prepend_scheme() == LLAMA_METASPACE_PREPEND_SCHEME_ALWAYS) {
+            std::vector<std::string> word_collection = llama_vocab_regex_split(*src, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
             // Metaspace pre-tokenizer (prepend_scheme = "always"): each non-newline chunk starts with an escaped space, and each escaped space starts a new word
             std::vector<std::string> words;
             for (auto & word : word_collection) {
@@ -1037,25 +1045,34 @@ struct llm_tokenizer_bpe_session {
                     start = end;
                 }
             }
-            word_collection = std::move(words);
+            words_buf.clear();
+            words_end.clear();
+            for (const auto & w : words) {
+                words_buf += w;
+                words_end.push_back(words_buf.size());
+            }
+        } else {
+            llama_vocab_regex_split_into(*src, tokenizer.pre.regexes, tokenizer.pre.byte_encode, words_buf, words_end);
         }
 
-        for (const auto & word : word_collection) {
-            work_queue = llm_bigram_bpe::queue();
+        for (size_t w = 0; w < words_end.size(); ++w) {
+            const size_t w_start = w > 0 ? words_end[w - 1] : 0;
+            const std::string_view word(words_buf.data() + w_start, words_end[w] - w_start);
+            work_queue.clear();
             symbols.clear();
 
             int index = 0;
             size_t offset = 0;
 
             //if (vocab.tokenizer_ignore_merges && vocab.token_to_id.find(word) != vocab.token_to_id.end()) {
-            if (vocab.get_ignore_merges() && vocab.text_to_token(word) != LLAMA_TOKEN_NULL) {
-                symbols.emplace_back(llm_symbol{-1, -1, word.c_str(), word.size()});
+            if (vocab.get_ignore_merges() && vocab.text_to_token(tok_str.assign(word)) != LLAMA_TOKEN_NULL) {
+                symbols.emplace_back(llm_symbol{-1, -1, word.data(), word.size()});
                 offset = word.size();
-            } else if ((tok_pre == LLAMA_VOCAB_PRE_TYPE_GEMMA4 || tok_pre == LLAMA_VOCAB_PRE_TYPE_MMBERT) && word.find_first_not_of('\n') == std::string::npos) {
+            } else if ((tok_pre == LLAMA_VOCAB_PRE_TYPE_GEMMA4 || tok_pre == LLAMA_VOCAB_PRE_TYPE_MMBERT) && word.find_first_not_of('\n') == std::string_view::npos) {
                 // fix for gemma 4, ref: https://github.com/ggml-org/llama.cpp/pull/21343
-                auto tok = vocab.text_to_token(word);
+                auto tok = vocab.text_to_token(tok_str.assign(word));
                 if (tok != LLAMA_TOKEN_NULL) {
-                    symbols.emplace_back(llm_symbol{-1, -1, word.c_str(), word.size()});
+                    symbols.emplace_back(llm_symbol{-1, -1, word.data(), word.size()});
                     offset = word.size();
                 }
             }
@@ -1063,7 +1080,7 @@ struct llm_tokenizer_bpe_session {
             while (offset < word.size()) {
                 llm_symbol sym;
                 size_t char_len = std::min(word.size() - offset, (size_t) unicode_len_utf8(word[offset]));
-                sym.text = word.c_str() + offset;
+                sym.text = word.data() + offset;
                 sym.n = char_len;
                 offset += sym.n;
                 sym.prev = index - 1;
@@ -1124,7 +1141,7 @@ struct llm_tokenizer_bpe_session {
                     continue;
                 }
 
-                const std::string str = std::string(symbol.text, symbol.n);
+                const std::string & str = tok_str.assign(symbol.text, symbol.n);
                 const auto token = vocab.text_to_token(str);
 
                 if (token == LLAMA_TOKEN_NULL && tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {

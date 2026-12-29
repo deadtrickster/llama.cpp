@@ -373,19 +373,19 @@ bool llama_memory_hybrid::state_partial_has_rows() const {
     return mem_attn->state_partial_has_rows() || mem_recr->state_partial_has_rows();
 }
 
-void llama_memory_hybrid::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
-    mem_attn->state_write_span(io, seq_id, p0, p1);
+void llama_memory_hybrid::state_write_span_rows(llama_io_write_i * const * ios, const llama_state_span_rows * spans, uint32_t n, llama_seq_id seq_id) const {
+    mem_attn->state_write_span_rows(ios, spans, n, seq_id);
 
     if (mem_idx) {
-        mem_idx->state_write_span(io, seq_id, p0, p1);
+        mem_idx->state_write_span_rows(ios, spans, n, seq_id);
     }
 }
 
-void llama_memory_hybrid::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
-    mem_attn->state_write_spans(ios, n, seq_id, p0, win);
+void llama_memory_hybrid::state_span_n_rows(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, uint32_t * counts) const {
+    mem_attn->state_span_n_rows(seq_id, p0, win, n, counts);
 
     if (mem_idx) {
-        mem_idx->state_write_spans(ios, n, seq_id, p0, win);
+        mem_idx->state_span_n_rows(seq_id, p0, win, n, counts);
     }
 }
 
