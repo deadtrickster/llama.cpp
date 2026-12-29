@@ -7,6 +7,8 @@ Requires=llama-cache-serve.socket
 After=llama-cache-serve.socket
 
 [Service]
+# the io_uring loop registers its 32 x 1 MiB buffers, which locks them
+LimitMEMLOCK=infinity
 Type=simple
 # the two addresses llama-server used to serve on: the Thunderbolt address and the LAN one, exactly as the
 # launcher's --cache-serve named them. The peer lists them in --cache-tier-peer-url and the router in

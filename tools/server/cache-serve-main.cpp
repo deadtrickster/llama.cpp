@@ -26,7 +26,7 @@
 // --send-zc send ranges with SENDMSG_ZC: a NIC that does scatter-gather reads the buffer itself (loopback copies)
 // --splice  ranges move page cache -> pipe -> socket in the kernel's io_uring workers: no copy in this process
 // --async-send  range sends run in the kernel's io_uring workers instead of on the data thread
-// --legacy  serve with the httplib thread pool instead of the io_uring loop (also used when io_uring is refused)
+// --legacy  serve with the httplib thread pool instead of the io_uring loop (a refused io_uring exits instead)
 
 #include "cache-serve-uring.h"
 #include "cache-vfs.h"
@@ -314,13 +314,10 @@ int main(int argc, char ** argv) {
         uring = std::make_unique<cache_serve_uring>(cfg);
         std::string err;
         if (!uring->start(err)) {
-            if (err.rfind("io_uring", 0) != 0) {
-                note("%s", err.c_str());
-                return 1;
-            }
-            note("%s: serving with the httplib thread pool instead", err.c_str());
-            uring.reset();
-            legacy = true;
+            // no silent fallback: a sidecar that quietly serves through the thread pool is a different deployment.
+            // systemd restarts it; --legacy is the explicit way to run without io_uring
+            note("%s - exiting (run with --legacy to serve without io_uring)", err.c_str());
+            return 1;
         } else {
             note("one io_uring loop: %d connections, %d buffers of %zu KiB", cfg.max_conns, cfg.buffers,
                  cfg.chunk >> 10);
