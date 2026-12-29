@@ -4674,6 +4674,14 @@ ggml_cgraph * llama_context::graph_reserve(
     gf_res_prev_active = nullptr;
     graph_width_clear();
 
+    // [layer-yield] the lane graph keeps a scheduler of its own, which this reserve leaves alone. It was built
+    // against the memory of the cell count before a pool resize (its views reach into the buffers the resize
+    // freed), so it is rebuilt at its next use
+    if (gf_res_lane) {
+        gf_res_lane->reset();
+        gf_res_lane_alloc = false;
+    }
+
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
     const auto save_n_outputs = this->n_outputs;
