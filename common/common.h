@@ -860,6 +860,10 @@ struct common_params {
     int32_t restore_peer_wait_ms = 0; // [peer-wait] 0 = a peer that stops answering rolls the restore back
     int32_t restore_prefetch_mib = 0; // [row-prefetch] 0 = rows are read after the cells are granted
     int32_t mem_plan_margin_mib  = 0; // [mem-plan] MemAvailable to keep; > 0 logs the cells the pool could hold at it
+    // [mem-static] every speed buffer is made once at load at its cap, prefaulted and locked; full is "not now"
+    bool    mem_static           = false;
+    int32_t state_arena_mib      = -1; // [mem-static] the state arena; -1 = LLAMA_STATE_BUF_ARENA_MIB
+    int32_t read_buf_mib         = -1; // [mem-static] the shared group-read buffers; -1 = the readers' cap (rings x ring)
     int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
