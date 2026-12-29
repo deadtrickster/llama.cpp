@@ -25010,7 +25010,7 @@ static void delta_stub_trim(const std::string & dir, const std::string & key) {
     SRV_INF("[delta-stub] trimmed %zu files, %.1f MiB left\n", removed, total / 1048576.0);
 }
 
-void server_routes::delta_stub_write(const std::shared_ptr<server_delta_record> & rec) const {
+void server_routes::delta_stub_write(const std::shared_ptr<server_delta_record> & rec, const std::string & session) const {
     static std::atomic<uint64_t> n_written{0}, bytes_written{0};
     if (!rec || !ctx_server.prompt_cache || !delta_stub_id_ok(rec->id)) {
         return;
@@ -25021,7 +25021,7 @@ void server_routes::delta_stub_write(const std::shared_ptr<server_delta_record> 
         return;
     }
     const std::string & key = ctx_server.prompt_cache->model_key;
-    const server_delta_stub stub = server_delta_stub_encode(*rec);
+    const server_delta_stub stub = server_delta_stub_encode(*rec, session);
     if (stub.bytes.empty()) {
         return;
     }
@@ -25049,6 +25049,36 @@ void server_routes::delta_stub_write(const std::shared_ptr<server_delta_record> 
     if (n % 64 == 1) {
         delta_stub_trim(dir, key);
     }
+}
+
+int server_routes::delta_stub_drop_session(const std::string & session) const {
+    if (!ctx_server.prompt_cache || session.empty()) {
+        return 0;
+    }
+    const std::string lead = "dls-" + ctx_server.prompt_cache->model_key + "-";
+    int dropped = 0;
+    for (const auto & dir : ctx_server.prompt_cache->own_dirs()) {
+        std::error_code ec;
+        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fn = e.path().filename().string();
+            if (fn.rfind(lead, 0) != 0 || fn.size() < 4 || fn.compare(fn.size() - 4, 4, ".bin") != 0) {
+                continue;
+            }
+            // the header only: magic, window hash, session
+            std::string head(37 + 255, '\0');
+            std::ifstream f(e.path(), std::ios::binary);
+            f.read(head.data(), (std::streamsize) head.size());
+            head.resize((size_t) f.gcount());
+            if (server_delta_stub_session(head) == session) {
+                std::error_code ec2;
+                dropped += std::filesystem::remove(e.path(), ec2) ? 1 : 0;
+            }
+        }
+    }
+    if (dropped > 0) {
+        SRV_INF("[delta-stub] session %s released: %d stubs dropped\n", session.c_str(), dropped);
+    }
+    return dropped;
 }
 
 std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::string & id) const {
@@ -25463,9 +25493,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     dreq.cmpl_id = server_delta_new_id(delta_backend);
     dreq.state   = std::make_shared<json>(json::object());
     // [delta-stub] with the final chunk, before the client has the id
-    *dreq.on_final = [this, link = dreq.link]() {
-        delta_stub_write(link->get());
-    };
+    {
+        std::string session;
+        for (const auto & [k, v] : req.headers) {
+            if (k.size() == 12 && strcasecmp(k.c_str(), "x-session-id") == 0) {
+                session = v;
+            }
+        }
+        *dreq.on_final = [this, link = dreq.link, session]() {
+            delta_stub_write(link->get(), session);
+        };
+    }
 
     const bool is_delta = maybe_delta && body.contains("previous_response_id") && !body.at("previous_response_id").is_null();
     const auto * vocab  = ctx_server.vocab;
@@ -25810,6 +25848,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_session_release(cons
         }
     }
 
+    if (!id.empty() && id != "*") {
+        delta_stub_drop_session(id);
+    }
     out.lineage += lineage;
     res->ok(out.to_json());
     return res;

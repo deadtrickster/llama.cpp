@@ -112,9 +112,11 @@ struct server_delta_stub {
     std::string window;
     std::string window_hash;
 };
-server_delta_stub       server_delta_stub_encode(const server_delta_record & rec);
-// the window hash a stub names, "" when it is not a stub
+// `session`: the X-Session-Id of the request, so a session release drops its stubs
+server_delta_stub       server_delta_stub_encode(const server_delta_record & rec, const std::string & session);
+// the window hash a stub names, "" when it is not a stub; the session it was written for
 std::string             server_delta_stub_window_hash(const std::string & bytes);
+std::string             server_delta_stub_session(const std::string & bytes);
 server_delta_record_ptr server_delta_stub_decode(const std::string & bytes, const std::string & window);
 
 // [delta] response ids carry where they were made: 6 chars of this backend (host and port), 6 of this process, 20
