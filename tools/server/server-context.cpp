@@ -1411,6 +1411,13 @@ struct server_slot {
     // speculative decoding
     common_speculative * spec;
 
+    // [mtp-fold] the draft catch-up this sequence deferred, run before its draft memory is read or changed
+    void spec_flush() const {
+        if (seq_id >= 0) {
+            common_speculative_flush(spec, seq_id);
+        }
+    }
+
     llama_tokens spec_draft;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
@@ -1567,6 +1574,8 @@ struct server_slot {
     int wt_n_whole = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache, bool must_save = false, bool wait_pieces = false) const {
+        spec_flush();
+
         // [draft-state] a seat that drafts nothing records no draft either: a draft with no rows below the
         // conversation is what a later restore cannot use, so it is left out and the record stays one that a
         // restore can bring whole (see prompt_load)
@@ -2309,6 +2318,7 @@ struct server_slot {
     // knows the seat stays free.
     bool seat_release(bool notify = true) {
         GGML_ASSERT(seq && seq->slot == this);
+        spec_flush();
 
         // [park] a prefill can leave too: what is in the KV is the prompt's first prompt.n_tokens() tokens
         // (the batch's pending ones were cut off by slot_drop_pending), a state the prompt loop resumes from
@@ -2573,6 +2583,7 @@ struct server_slot {
 
 
     void release() {
+        spec_flush();
         if (is_processing()) {
             GGML_ASSERT(task);
 
@@ -2809,6 +2820,7 @@ struct server_slot {
 
     // the other slot continues from the tokens processed so far
     void copy_prompt_to(server_slot & other) const {
+        spec_flush();
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(seq_id, other.seq_id, -1, -1);
 
@@ -2820,6 +2832,7 @@ struct server_slot {
     // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
     // only for a unified KV cache, see can_share_prompt
     void copy_prefix_to(server_slot & other, int32_t n_tokens, bool exact) {
+        spec_flush();
         mem.seq_rm(other.seq_id, -1, -1);
 
         other.prompt.tokens = prompt.tokens.clone();
@@ -2839,6 +2852,7 @@ struct server_slot {
 
     void copy_state_to(server_slot & other) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
+        spec_flush();
 
         mem.seq_rm(other.seq_id,     -1, -1);
         mem.seq_cp(seq_id, other.seq_id, -1, -1);
@@ -3258,6 +3272,7 @@ private:
                         cur.update_tgt(ctx_tgt, slot.seq_id, flags);
                         llama_snapshot_select(ctx_tgt, -1);
                         if (ctx_dft != nullptr) {
+                            slot.spec_flush();
                             llama_snapshot_pos(ctx_dft, it->pos);
                             cur.update_dft(ctx_dft, slot.seq_id, flags);
                             llama_snapshot_pos(ctx_dft, -1);
@@ -7330,6 +7345,7 @@ private:
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
     // can be had any other way. This is the 1.4-13 GB path on GLM; T2.7 routes it through the prompt cache.
     bool seq_offload(server_sequence & s) {
+        common_speculative_flush(spec.get(), s.seq_id);
         GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
 
         const size_t sz_tgt =           llama_state_seq_get_size_ext(ctx_tgt, s.seq_id, state_flags(params_base));
@@ -7900,6 +7916,7 @@ private:
     // exact; its compute-buffer share, measured) and the devices what they have free, then raises the ceiling
     // on every context that shares the ids and on the speculative state - all or nothing.
     bool seq_ceiling_raise(bool urgent = false) {
+        common_speculative_flush(spec.get(), -1);
         const uint32_t n_cur = seq_ceiling();
         const uint32_t n_new = n_cur + 1;
 
@@ -7974,6 +7991,7 @@ private:
     // count. Each step is a reallocation and a re-reserve, so this runs in the quiet moment when every seat
     // is idle and nothing waits, not on every release.
     bool seq_ceiling_shrink() {
+        common_speculative_flush(spec.get(), -1);
         if (!params_base.kv_unified || seq_ceiling_pinned()) {
             return false;
         }
@@ -8367,6 +8385,7 @@ private:
         const int64_t t_start = ggml_time_us();
 
         const int armed = resize_fail_arm();
+        common_speculative_flush(spec.get(), -1);
         const bool ok = [&]() {
             if (!llama_set_n_ctx(ctx_tgt, n_new)) {
                 return false;
@@ -11569,6 +11588,7 @@ private:
         // at least the pool's size, so the draft is back in lockstep and later grows carry it along
         const uint32_t n_new = pool_pad(std::max<size_t>((size_t) n_dft + (need - have), pool_size()));
 
+        common_speculative_flush(spec.get(), -1);
         if (llama_set_n_ctx(ctx_dft, n_new)) {
             SRV_INF("[pool] draft context %d -> %u cells for a cached conversation coming back (%d tokens, %zu draft cells free)\n",
                     n_dft, n_new, cand->n_tokens_indexed(), have);
@@ -14185,6 +14205,7 @@ private:
     // lives in one conversation and goes with it; this outlives the seat, so a new conversation of the same
     // client resumes here from any seat, after an eviction or from disk. Taken before the batch at n_tokens runs
     void save_preamble_entry(server_slot & slot, int64_t n_tokens, llama_pos pos_max) {
+        slot.spec_flush();
         // a head shorter than this prefills faster than its state is copied out and back
         static constexpr int64_t n_preamble_min = 1024;
 
@@ -14598,6 +14619,7 @@ private:
 
     // returns false if the draft state could not be written completely
     bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        slot.spec_flush();
         n_written = 0;
 
         // [draft-price] test hook: darwin's files hold a draft half deeper than the conversation the file names - a
@@ -14664,6 +14686,7 @@ private:
     // returns the number of bytes consumed, 0 if there is no usable draft state
     // the draft starts empty unless the file holds a draft state that fits the draft context
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
+        slot.spec_flush();
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.seq_id, -1, -1);
         }
@@ -14699,6 +14722,7 @@ private:
                 const int32_t  n_dft = llama_n_ctx(ctx_dft);
                 const uint32_t n_new = pool_pad(n_cells + 1 + slots.size());
 
+                common_speculative_flush(spec.get(), -1);
                 if (llama_set_n_ctx(ctx_dft, n_new)) {
                     SRV_INF("[pool] draft context %d -> %" PRIu32 " cells for '%s' (%" PRIu64 " draft cells)\n",
                             n_dft, n_new, filepath.c_str(), n_cells);
@@ -15260,6 +15284,7 @@ private:
                     // [l2-wear] the cache's counters are atomics it owns, so they are copied in where the figures
                     // are read rather than kept up to date in every loop iteration
                     metrics.l2_wear          = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
+                    common_speculative_fold_stats(spec.get(), metrics.n_mtp_fold, metrics.n_mtp_fold_eager);
                     rt_refresh(true);
                     res->metrics             = metrics;
                     res->pool_size           = pool_size();
@@ -15513,6 +15538,7 @@ private:
                                 const int32_t  n_dft = llama_n_ctx(ctx_dft);
                                 const uint32_t n_new = pool_pad(n_packed + 1 + slots.size());
 
+                                common_speculative_flush(spec.get(), -1);
                                 if (llama_set_n_ctx(ctx_dft, n_new)) {
                                     SRV_INF("[pool] draft context %d -> %u cells for the slot file '%s'\n",
                                             (int) n_dft, n_new, filepath.c_str());
@@ -15793,6 +15819,7 @@ private:
     // follows a decoded view, so the rows are whole. The writer is the cache's one thread: a full permit skips
     // the chunk rather than making the request wait for it
     void prompt_write_through_slot(server_slot & slot, bool force, bool at_reply_end = false) {
+        slot.spec_flush();
         if (!prompt_cache || slot.seq_id < 0 || !slot.task ||
             slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.task->params.cache_prompt) {
             return;
@@ -19655,6 +19682,8 @@ private:
         for (auto & [slot, i] : held) {
             slot->i_batch = i;
         }
+        // [mtp-fold] the paused prefill's decode overwrites the target rows this step deferred
+        common_speculative_flush(spec.get(), -1);
         std::swap(batch, batch_yield);
         yield_nested = false;
     }
@@ -19761,6 +19790,7 @@ private:
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
                 slot.mem.seq_rm (slot.seq_id, n_keep            , n_keep + n_discard);
+                slot.spec_flush();
                 slot.mem.seq_add(slot.seq_id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
                 // add generated tokens to cache
@@ -22232,6 +22262,9 @@ private:
 
     bool decode(int32_t & n_batch, int32_t off) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
+
+        // [mtp-fold] a deferred catch-up reads rows of the last target decode, so none outlives it
+        common_speculative_flush(spec.get(), -1);
 
         metrics_pre_decode();
         lm_head_2stage_select();

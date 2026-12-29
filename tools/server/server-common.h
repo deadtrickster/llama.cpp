@@ -897,6 +897,10 @@ struct server_metrics {
     uint64_t n_spec_round_fb_budget  = 0;
     uint64_t n_spec_round_fb_other   = 0;
 
+    // [mtp-fold] MTP passes that carried a deferred catch-up, and catch-ups that ran eagerly with the fold on
+    uint64_t n_mtp_fold       = 0;
+    uint64_t n_mtp_fold_eager = 0;
+
     // sliced restores dropped because their task went away, a client's cancel not counted; each one released the
     // seat it was filling
     uint64_t n_restore_dropped = 0;
