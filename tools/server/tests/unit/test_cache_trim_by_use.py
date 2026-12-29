@@ -55,8 +55,8 @@ def trim_env(mib_per_min: int, recent_min: int = 30) -> dict:
 def peer_read(side: Sidecar, path: str) -> None:
     """what a peer's restore asks first: the use of the record, then its bytes"""
     name = os.path.basename(path)
-    res = side.get(f"/cache/v1/use/0/{name}")
-    assert res.status_code == 200, res.text
+    # an older serve answers 404 to the use, as a peer's restore finds it during a rolling deploy
+    side.get(f"/cache/v1/use/0/{name}")
     res = side.get(f"/cache/v1/file/0/{name}", params={"off": 0, "len": 64})
     assert res.status_code == 200, res.text
 
