@@ -80,6 +80,16 @@ cache_vfs_counters & cache_vfs_stats();
 uint64_t cache_vfs_peer_epoch();
 // [peer-wait] whether every path to the peer `path` names is in its down window
 bool cache_vfs_down(const std::string & path);
+
+// [loop-io] the decode loop's thread: every peer request it makes is bounded - connect and 300 ms without a byte -
+// and a deadline, when set, ends the requests of a whole pass of work (a peer refresh) at once. A peer that hung
+// or refused is skipped for a window that doubles per failure (5 s up to 2 min) and resets on an answer
+void cache_vfs_mark_loop_thread();
+struct cache_vfs_deadline {
+    explicit cache_vfs_deadline(int64_t ms);
+    ~cache_vfs_deadline();
+    int64_t prev_us;
+};
 // end the down windows that have run out, so the epoch says the peer may be asked again
 void cache_vfs_expire_down();
 
