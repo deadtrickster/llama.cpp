@@ -64,10 +64,21 @@ void eta_state::reset(int seats_, size_t pool_cells_, size_t cells_free_) {
     cells_free = (int64_t) cells_free_;
     t_floor    = 0.0;
     placed     = 0;
+    seats_now  = seats;
+    spare_now  = cells_free;
+    head_s     = ETA_INF;
+    head_cells = 0;
+    head       = false;
+    no_backfill = false;
     n_jobs     = 0;
 }
 
 bool eta_state::hold(double end_s, size_t cells) {
+    seats_now--;
+    return insert(end_s, cells);
+}
+
+bool eta_state::insert(double end_s, size_t cells) {
     if (n_jobs >= ETA_MAX_JOBS) {
         return false;
     }
@@ -116,11 +127,23 @@ static double eta_start(const eta_state & st, size_t need, double * seat_s) {
     }
 }
 
-eta_parts eta_place_fill(const eta_state & st, size_t cells, double fill_s, bool rates_known) {
+eta_parts eta_place_fill(const eta_state & st, size_t cells, double fill_s, bool rates_known, double turn_s) {
     eta_parts p;
     p.cells   = st.pool_cells > 0 ? std::min(cells, st.pool_cells) : cells;
     p.ahead   = st.placed;
     p.start_s = eta_start(st, p.cells, &p.seat_s);
+    // EASY: a free seat now, and cells the head never needs, or the head's own cells when it is done before the
+    // head starts
+    if (!st.no_backfill && !(p.start_s <= 0.0) && st.seats_now > 0 && std::isfinite(fill_s)) {
+        const bool spare    = (int64_t) p.cells <= st.spare_now;
+        const bool finishes = st.head && fill_s + std::max(0.0, turn_s) <= st.head_s &&
+                              (int64_t) p.cells <= st.spare_now + (int64_t) st.head_cells;
+        if (spare || finishes) {
+            p.start_s  = 0.0;
+            p.seat_s   = 0.0;
+            p.backfill = true;
+        }
+    }
     p.total_s = p.start_s + fill_s;
     p.known   = rates_known && std::isfinite(p.total_s);
     return p;
@@ -131,7 +154,8 @@ eta_parts eta_place(const eta_state & st, const eta_rates & r, size_t n_tokens, 
     const double restore = r.restore_s(cached, src);
     const double prefill = r.prefill_s(n_tokens - cached);
     const size_t cells   = n_tokens + (size_t) std::max(0.0, r.turn_tokens);
-    eta_parts p = eta_place_fill(st, cells, r.fixed_s + restore + prefill, r.prefill_tps > 0.0 && r.turn_s > 0.0);
+    eta_parts p = eta_place_fill(st, cells, r.fixed_s + restore + prefill, r.prefill_tps > 0.0 && r.turn_s > 0.0,
+                                 r.turn_s);
     p.restore_s = restore;
     p.prefill_s = prefill;
     p.fixed_s   = r.fixed_s;
@@ -141,11 +165,29 @@ eta_parts eta_place(const eta_state & st, const eta_rates & r, size_t n_tokens, 
 void eta_commit(eta_state & st, const eta_parts & p, double turn_s) {
     st.placed++;
     if (!std::isfinite(p.start_s) || !std::isfinite(p.total_s)) {
-        st.t_floor = ETA_INF;   // a line that never moves: nothing behind it is known
+        // a line that never moves: nothing behind it is known, and what it takes now no backfill has
+        if (p.start_s <= 0.0) {
+            st.seats_now--;
+            st.spare_now -= (int64_t) p.cells;
+        }
+        st.t_floor   = ETA_INF;
+        st.seats_now = std::min(st.seats_now, 0);
         return;
     }
     st.cells_free -= (int64_t) p.cells;
-    st.t_floor = std::max(st.t_floor, p.start_s);
+    if (p.start_s <= 0.0) {
+        st.seats_now--;
+        st.spare_now -= (int64_t) p.cells;
+    } else if (!st.head) {
+        st.head       = true;
+        st.head_s     = p.start_s;
+        st.head_cells = p.cells;
+        st.spare_now -= (int64_t) p.cells;
+    }
+    // a backfill jumped the line: the FIFO floor stays where the line is
+    if (!p.backfill) {
+        st.t_floor = std::max(st.t_floor, p.start_s);
+    }
     // holders that ended before the floor gave their cells back for good: no later placement looks earlier
     int k = 0;
     while (k < st.n_jobs && st.jobs[k].end_s <= st.t_floor) {
@@ -156,7 +198,7 @@ void eta_commit(eta_state & st, const eta_parts & p, double turn_s) {
         std::memmove(st.jobs, st.jobs + k, (size_t) (st.n_jobs - k) * sizeof(eta_job));
         st.n_jobs -= k;
     }
-    if (!st.hold(p.total_s + std::max(0.0, turn_s), p.cells)) {
+    if (!st.insert(p.total_s + std::max(0.0, turn_s), p.cells)) {
         st.t_floor = ETA_INF;   // past the table: not modelled
     }
 }

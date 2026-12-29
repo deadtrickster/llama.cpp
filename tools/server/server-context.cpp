@@ -15911,7 +15911,9 @@ private:
             }
         }
 
-        // paused generations come back before new work, at the measured resume rate
+        // paused generations come back before new work, at the measured resume rate; they and the line the scheduler
+        // already holds wait their turn, only a new arrival may backfill
+        s.tail.no_backfill = true;
         int n_paused = 0;
         for (auto & sq : seqs) {
             if (!sq.mid_flight() || sq.seated()) {
@@ -15919,7 +15921,7 @@ private:
             }
             const size_t cells = seq_prompt(sq).tokens.size();
             const double back  = bf_resume_cps.set ? cells / bf_resume_cps.value : r.restore_s(cells, ETA_SRC_DISK);
-            const eta_parts p  = eta_place_fill(s.tail, cells + (size_t) r.turn_tokens, back, r.turn_s > 0.0);
+            const eta_parts p  = eta_place_fill(s.tail, cells + (size_t) r.turn_tokens, back, r.turn_s > 0.0, r.turn_s);
             eta_commit(s.tail, p, r.turn_s);
             n_paused++;
         }
@@ -15942,9 +15944,10 @@ private:
         const int    n_typ = (n_total - n_in) + n_gate;
         const size_t typ   = (size_t) (r.typ_tokens + r.turn_tokens);
         for (int i = 0; i < n_typ; ++i) {
-            const eta_parts p = eta_place_fill(s.tail, typ, r.fill_s, r.fill_s > 0.0);
+            const eta_parts p = eta_place_fill(s.tail, typ, r.fill_s, r.fill_s > 0.0, r.turn_s);
             eta_commit(s.tail, p, r.turn_s);
         }
+        s.tail.no_backfill = false;
         s.n_running = n_run;
         s.n_waiting = n_paused + n_total;
         s.n_gate    = n_gate;

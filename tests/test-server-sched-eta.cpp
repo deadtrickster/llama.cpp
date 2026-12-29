@@ -157,6 +157,36 @@ static void test_cell_shortfall() {
     CHECK(after.start_s >= p.start_s);
 }
 
+// EASY: behind a head waiting for cells, a small request runs now if it fits the cells the head never needs, or is
+// done before the head starts; a big one waits its turn, and a long turn keeps it from borrowing the head's cells
+static void test_backfill() {
+    eta_rates r = rates();   // 1000 t/s prefill, 20 s turn
+    eta_state st;
+    st.reset(4, 100000, 30000);
+    st.hold(60.0, 70000);
+    const eta_parts head = eta_place(st, r, 50000, 0, ETA_SRC_NONE);
+    CHECK(near(head.start_s, 60.0) && !head.backfill);
+    eta_commit(st, head, r.turn_s);
+
+    const eta_parts small = eta_place(st, r, 1000, 0, ETA_SRC_NONE);
+    CHECK(small.known && small.backfill && near(small.start_s, 0.0) && near(small.total_s, 1.0));
+    const eta_parts big = eta_place(st, r, 40000, 0, ETA_SRC_NONE);
+    CHECK(!big.backfill && big.start_s >= 60.0);
+
+    eta_rates slow = r;
+    slow.turn_s = 100.0;
+    CHECK(!eta_place(st, slow, 1000, 0, ETA_SRC_NONE).backfill);
+
+    // a backfill takes a seat now; the line does not move for it
+    eta_commit(st, small, r.turn_s);
+    CHECK(st.seats_now == 2 && near(st.t_floor, 60.0));
+    // no seat free now: nothing backfills
+    eta_state full;
+    full.reset(1, 100000, 90000);
+    full.hold(30.0, 1000);
+    CHECK(near(eta_place(full, r, 1000, 0, ETA_SRC_NONE).start_s, 30.0));
+}
+
 // rates not measured: nothing is known, and an unknown placement leaves everything behind it unknown
 static void test_cold() {
     eta_rates r;
@@ -252,6 +282,7 @@ int main() {
     test_seats_busy();
     test_n_waiters();
     test_cell_shortfall();
+    test_backfill();
     test_cold();
     test_board();
     test_cost();
