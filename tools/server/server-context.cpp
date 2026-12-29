@@ -3760,7 +3760,8 @@ private:
         return strcmp(e, "1") == 0 ? std::string(llama_build_info()) : std::string(e);
     }
 
-    std::string build_prompt_cache_model_key(bool legacy = false) const {
+    // pool_total: the content key as it was before it named the per-sequence window, read as an alias
+    std::string build_prompt_cache_model_key(bool legacy = false, bool pool_total = false) const {
         std::string desc;
         {
             char buf[256] = {0};
@@ -3784,7 +3785,13 @@ private:
         fp += "|n_vocab=" + std::to_string(llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)));
         fp += "|n_params=" + std::to_string(llama_model_n_params(model_tgt));
         if (!portable) {
-            fp += "|n_ctx="  + std::to_string(n_ctx);
+            // a unified pool's size is how many conversations fit, not the shape of one: keyed by it, a box whose
+            // pool was resized could not read its peers' records and re-prefilled every conversation moved to it
+            if (by_content && !pool_total && params_base.kv_unified) {
+                fp += "|n_ctx_slot=" + std::to_string(n_ctx_slot());
+            } else {
+                fp += "|n_ctx="  + std::to_string(n_ctx);
+            }
         }
         fp += "|type_k=" + std::to_string((int) params_base.cache_type_k);
         fp += "|type_v=" + std::to_string((int) params_base.cache_type_v);
@@ -4542,8 +4549,15 @@ private:
                 if (legacy != prompt_cache->model_key) {
                     prompt_cache->model_key_aliases = { legacy };
                 }
-                SRV_INF(" - L2: model key %s (%s), also reading %s (path)\n", prompt_cache->model_key.c_str(),
-                        params_base.cache_model_key.c_str(), legacy.c_str());
+                // this pool size's records from before the key named the window stay readable here
+                const std::string by_pool = build_prompt_cache_model_key(/*legacy*/ false, /*pool_total*/ true);
+                std::string       also;
+                if (by_pool != prompt_cache->model_key && by_pool != legacy) {
+                    prompt_cache->model_key_aliases.push_back(by_pool);
+                    also = " and " + by_pool + " (pool size)";
+                }
+                SRV_INF(" - L2: model key %s (%s), also reading %s (path)%s\n", prompt_cache->model_key.c_str(),
+                        params_base.cache_model_key.c_str(), legacy.c_str(), also.c_str());
             }
             prompt_cache->has_mtmd       = mctx != nullptr;
             prompt_cache->state_dtype    = params_base.cache_state_dtype;
@@ -13231,7 +13245,9 @@ private:
                         const std::string theirs = slot_file_geometry(filepath);
                         const std::string mine   = build_prompt_cache_model_key();
 
-                        if (!theirs.empty() && theirs != mine) {
+                        // a file this pool wrote before the key named the window is still this geometry
+                        if (!theirs.empty() && theirs != mine &&
+                                theirs != build_prompt_cache_model_key(/*legacy*/ false, /*pool_total*/ true)) {
                             SLT_WRN(*slot, "'%s' was written under another geometry (%s; this server is %s): not "
                                     "restored, and not removed\n", filepath.c_str(), theirs.c_str(), mine.c_str());
 
