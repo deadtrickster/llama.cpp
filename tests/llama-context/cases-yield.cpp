@@ -804,6 +804,196 @@ struct case_layer_yield_stale_src : ctx_test {
     }
 };
 
+// a pool grow between two prefill parts. The lane graph that stepped inside the first part's pauses keeps its own
+// scheduler, which the reserve of the grow leaves alone: built against the KV tensors of the old cell count, which
+// the grow frees, it must not be reused for the steps inside the next part's pauses. The reference steps right
+// after each part, with the same grow at the same point, so both runs hold the same cells in the same order
+struct case_layer_yield_resize : ctx_test {
+    const char * name() const override { return "yield-resize"; }
+
+    const char * description() const override {
+        return "the pool grows between two prefill parts: the steps inside the next part's pauses are bit-identical";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const int32_t n_layer = llama_model_n_layer(mr.model);
+
+        constexpr llama_pos    n_dec_prompt = 8;
+        constexpr llama_pos    n_prefill    = 64;
+        constexpr int32_t      n_parts      = 3;
+        constexpr uint32_t     n_ctx0       = 512;
+        constexpr uint32_t     n_grow       = 256;
+
+        if (n_layer < 2) {
+            return case_result::skip("one layer: nothing to pause between");
+        }
+        if (arch_reserves_single_seq(mr.model)) {
+            return case_result::skip("the graph reserve takes one sequence");
+        }
+        const int32_t n_steps = n_parts * (n_layer - 1); // one pause per layer boundary with every = 1
+
+        const auto make = [&]() {
+            ctx_opts opts;
+            opts.n_ctx      = n_ctx0;
+            opts.n_batch    = 128;
+            opts.n_ubatch   = 64;
+            opts.n_seq_max  = 3;
+            opts.kv_unified = 1;
+            return mr.ctx(opts);
+        };
+
+        const auto grow = [&](llama_context * ctx) {
+            return llama_set_n_ctx(ctx, n_ctx0 + n_grow) && llama_n_ctx(ctx) == n_ctx0 + n_grow;
+        };
+
+        // n_parts decodes of n_prefill tokens; after_part runs once a part is decoded, outside every pause
+        const int32_t n_out = 5;
+        std::vector<int32_t> out_idxs;
+        for (int32_t i = n_prefill - n_out; i < n_prefill; ++i) {
+            out_idxs.push_back(i);
+        }
+        const auto prefill = [&](llama_context * ctx, std::vector<float> & out, const std::function<bool(int32_t)> & after_part) {
+            out.clear();
+            for (int32_t part = 0; part < n_parts; ++part) {
+                common_batch batch(ctx);
+                for (llama_pos i = 0; i < n_prefill; ++i) {
+                    const llama_pos pos = part * n_prefill + i;
+                    batch.add(gen_token(n_vocab, YIELD_SEQ_PREFILL, pos), pos, YIELD_SEQ_PREFILL, i >= n_prefill - n_out);
+                }
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    return false;
+                }
+                std::vector<float> rows;
+                if (!read_rows(ctx, n_vocab, false, out_idxs, rows)) {
+                    return false;
+                }
+                out.insert(out.end(), rows.begin(), rows.end());
+                if (after_part && !after_part(part)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const auto after = [&](llama_context * ctx, llama_pos pos_dec, std::vector<float> & out) {
+            common_batch batch(ctx);
+            for (llama_seq_id s : { YIELD_SEQ_DEC[0], YIELD_SEQ_PREFILL, YIELD_SEQ_DEC[1] }) {
+                const llama_pos pos = s == YIELD_SEQ_PREFILL ? n_parts * n_prefill : pos_dec;
+                batch.add(gen_token(n_vocab, s, pos), pos, s, true);
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return false;
+            }
+            return read_rows(ctx, n_vocab, false, { 0, 1, 2 }, out);
+        };
+
+        const auto warm = [&](llama_context * ctx) {
+            return decode_gen(ctx, n_vocab, YIELD_SEQ_DEC[0], 0, n_dec_prompt) &&
+                   decode_gen(ctx, n_vocab, YIELD_SEQ_DEC[1], 0, n_dec_prompt);
+        };
+
+        // reference: each prefill part, then the decoder steps that run inside its pauses, the pool growing
+        // after the first part's steps
+        yield_trace ref;
+        bool grew = false;
+        {
+            llama_context_ptr ctx = make();
+            if (!ctx) {
+                return case_result::fail("context init failed");
+            }
+            if (llama_get_memory(ctx.get()) == nullptr) {
+                return case_result::skip("no memory: nothing to decode beside a prefill");
+            }
+            CTX_REQUIRE(warm(ctx.get()), "reference: decoder prompts failed");
+            int32_t k = 0;
+            const auto steps = [&](int32_t part) {
+                for (int32_t j = 0; j < n_steps / n_parts; ++j, ++k) {
+                    ref.dec.emplace_back();
+                    if (!decode_step(ctx.get(), n_vocab, false, n_dec_prompt + k, ref.dec.back())) {
+                        return false;
+                    }
+                }
+                if (part == 0) {
+                    grew = grow(ctx.get());
+                }
+                return true;
+            };
+            CTX_REQUIRE(prefill(ctx.get(), ref.prefill, steps), "reference: prefill or decode step failed");
+            if (!grew) {
+                return case_result::skip("the pool of this model does not grow");
+            }
+            CTX_REQUIRE(after(ctx.get(), n_dec_prompt + n_steps, ref.after), "reference: final step failed");
+        }
+
+        // the same work with the decoder steps inside the prefill's pauses, the pool growing after the first part
+        yield_trace got;
+        int64_t n_yield  = 0;
+        int32_t n_inside = 0;
+        yield_state st;
+        {
+            llama_context_ptr ctx = make();
+            if (!ctx) {
+                return case_result::fail("context init failed");
+            }
+            CTX_REQUIRE(warm(ctx.get()), "yield: decoder prompts failed");
+
+            st.ctx     = ctx.get();
+            st.bs      = false;
+            st.n_vocab = n_vocab;
+            st.pos     = n_dec_prompt;
+            st.n_steps = n_steps;
+            st.trace   = &got;
+            CTX_REQUIRE(llama_set_layer_yield(ctx.get(), 1, 32, yield_cb, &st), "llama_set_layer_yield refused");
+            if (!llama_layer_yield_ready(ctx.get()) || llama_get_memory(ctx.get()) == nullptr) {
+                return case_result::skip("the context cannot pause (no memory or a refusing configuration)");
+            }
+
+            const auto grow_after_first = [&](int32_t part) { return part != 0 || grow(ctx.get()); };
+            CTX_REQUIRE(prefill(ctx.get(), got.prefill, grow_after_first), "yield: prefill or grow failed");
+            CTX_REQUIRE(st.ok, "yield: a decode step inside a pause failed");
+            n_yield  = llama_layer_yield_count(ctx.get());
+            n_inside = n_steps - st.n_steps;
+
+            llama_set_layer_yield(ctx.get(), 0, 0, nullptr, nullptr);
+            // the steps the pauses did not run, so both runs end at the same place
+            while (st.n_steps > 0) {
+                got.dec.emplace_back();
+                CTX_REQUIRE(decode_step(ctx.get(), n_vocab, false, st.pos, got.dec.back()), "yield: decode step failed");
+                st.pos++;
+                st.n_steps--;
+            }
+            CTX_REQUIRE(after(ctx.get(), n_dec_prompt + n_steps, got.after), "yield: final step failed");
+        }
+
+        if (n_yield == 0) {
+            return case_result::skip("no l_out-<il> or l_last-<il> node in the graph");
+        }
+        CTX_REQUIRE(n_yield == n_steps, std::to_string(n_yield) + " pauses, expected " + std::to_string(n_steps));
+        CTX_REQUIRE(n_inside == n_steps, "only " + std::to_string(n_inside) + " of " + std::to_string(n_steps) +
+                " decoder steps ran inside the pauses");
+        CTX_REQUIRE(st.refused, "a decode of the paused sequence was not refused");
+        CTX_REQUIRE(got.dec.size() == ref.dec.size(), "step count differs");
+
+        logits_diff diff;
+        CTX_REQUIRE(rows_equal(got.prefill, ref.prefill, diff),
+                "prefill logits differ (max diff " + std::to_string(diff.diff_max) + ")");
+        for (size_t k = 0; k < ref.dec.size(); ++k) {
+            logits_diff d;
+            CTX_REQUIRE(rows_equal(got.dec[k], ref.dec[k], d),
+                    "decoder step " + std::to_string(k) + " differs (max diff " + std::to_string(d.diff_max) + ")");
+        }
+        logits_diff da;
+        CTX_REQUIRE(rows_equal(got.after, ref.after, da),
+                "the step after the prefill differs (max diff " + std::to_string(da.diff_max) + ")");
+
+        TLOG_INF("%s: %s: the pool grew %u -> %u cells after the first part, %lld pauses, %d decoder steps inside them, all logits bit-identical\n",
+                __func__, name(), n_ctx0, n_ctx0 + n_grow, (long long) n_yield, n_inside);
+
+        return case_result::pass();
+    }
+};
+
 } // namespace
 
 std::vector<ctx_test_ptr> make_yield_cases() {
@@ -815,6 +1005,7 @@ std::vector<ctx_test_ptr> make_yield_cases() {
     res.emplace_back(new case_layer_yield(true,  false, 1, 1024, true, 4));
     res.emplace_back(new case_layer_yield_unbind());
     res.emplace_back(new case_layer_yield_draft_rm());
+    res.emplace_back(new case_layer_yield_resize());
     res.emplace_back(new case_layer_yield_stale_src(true,  false));
     res.emplace_back(new case_layer_yield_stale_src(false, false));
     res.emplace_back(new case_layer_yield_stale_src(true,  true));
