@@ -9,53 +9,13 @@ from urllib.parse import urlparse
 import pytest
 from utils import *
 
+from test_cache_probe import _mk, _probe, _spill, _turn
 from test_cache_serve_sidecar import Sidecar
 
 # [idle-progress] a restore that reads its record from a peer at a slow but steady rate: nothing runs, the task waits on
 # the read, and bytes keep arriving. That is progress, and the idle watchdog must not force a release under it.
 
-N_PROMPT = 400
 SECONDS = 4.0   # the throttled read of the record, against a 1 s stuck bound
-
-
-def _mk(cache_dir: str, log: str, extra: list[str] | None = None, env: dict | None = None) -> ServerProcess:
-    sp = ServerPreset.tinyllama2()
-    sp.n_slots = 1
-    sp.n_ctx = 4096
-    sp.n_batch = 128
-    sp.n_predict = None
-    sp.temperature = 0.0
-    sp.kv_unified = True
-    sp.cache_ram = 0
-    sp.slot_save_path = cache_dir
-    sp.cache_tier_disk_mib = 256
-    sp.cache_group_tokens = 0     # whole-state records: one read unit, so only the peer's bytes show the progress
-    sp.spec_type = "none"
-    sp.n_threads = 2
-    sp.debug = True
-    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
-    if env:
-        sp.env.update(env)
-    sp.extra_args = list(extra or [])
-    sp.log_path = log
-    return sp
-
-
-def _tokens(sp: ServerProcess, n: int) -> list:
-    text = ""
-    while True:
-        text += "The lighthouse keeper climbed the spiral stairs each dusk and polished the great lens. "
-        r = sp.make_request("POST", "/tokenize", data={"content": text})
-        assert r.status_code == 200
-        if len(r.body["tokens"]) >= n:
-            return r.body["tokens"][:n]
-
-
-def _turn(sp: ServerProcess, toks: list) -> dict:
-    r = sp.make_request("POST", "/completion", data={
-        "prompt": toks, "n_predict": 4, "temperature": 0.0, "cache_prompt": True}, timeout=120)
-    assert r.status_code == 200, r.body
-    return r.body
 
 
 class _Throttle:
@@ -111,14 +71,15 @@ class _Throttle:
 
 
 def test_a_slow_peer_read_is_progress_for_the_idle_watchdog(tmp_path):
+    # the record, on the owner's disk: pushed out of a small RAM tier by the conversations after it
     owner = str(tmp_path / "owner")
     os.makedirs(owner)
-    # the record, on the owner's disk: written at the reply end, flushed by a clean stop
-    w = _mk(owner, str(tmp_path / "owner.log"))
-    w.start(timeout_seconds=120)
+    w = _mk(str(tmp_path / "owner.log"), cache_ram=2, disk=owner, group_tokens=0)
+    w.start(timeout_seconds=180)
     try:
-        toks = _tokens(w, N_PROMPT)
-        _turn(w, toks)
+        toks = _spill(w)
+        time.sleep(0.5)
+        assert _probe(w, toks)["best"]["tier"] == "disk", "precondition: the record is on the owner's disk"
     finally:
         w.stop()
     recs = glob.glob(os.path.join(owner, "l2p-*.spill"))
@@ -130,12 +91,15 @@ def test_a_slow_peer_read_is_progress_for_the_idle_watchdog(tmp_path):
     mine = str(tmp_path / "mine")
     os.makedirs(mine)
     log = str(tmp_path / "reader.log")
-    r = _mk(mine, log, extra=["--cache-tier-peer-url", proxy.base],
+    # whole-state records and the default read unit: one unit, so only the peer's bytes show the progress
+    r = _mk(log, cache_ram=2, disk=mine, group_tokens=0,
             env={"LLAMA_SERVER_IDLE_STUCK_MS": "1000", "LLAMA_ARG_RESTORE_PREFETCH_MIB": "0"})
-    r.start(timeout_seconds=120)
+    r.extra_args = (r.extra_args or []) + ["--cache-tier-peer-url", proxy.base]
+    r.debug = True
+    r.start(timeout_seconds=180)
     try:
         t0 = time.time()
-        body = _turn(r, toks)
+        body = _turn(r, toks, n_predict=4)
         took = time.time() - t0
     finally:
         r.stop()
