@@ -1034,9 +1034,9 @@ struct server_sequence {
     int64_t t_release_moved_ms = 0;   // when its pieces last staged something
 
     // a conversation wants these cells and this one is not on disk yet: it is written in pieces, and the deferred
-    // launch is retried once its record has landed. `release_free`: a drain that made no progress gave up
-    bool release_owed = false;
-    bool release_free = false;
+    // launch is retried once its record has landed. A drain that cannot progress keeps the cells and says so
+    bool    release_owed            = false;
+    int64_t t_release_stall_log_ms = 0;
 
     // [move] a move to disk staged while a seat was busy: the record of `move_n` tokens being written (its uid, once
     // the record itself is staged), and the windows already staged before it. The cells stay until the record lands
@@ -5746,7 +5746,7 @@ private:
                     // written in pieces on the passes that follow, so a later eviction finds it on disk
                     s.pieces_owed = s.pieces_owed || seq_drain_possible(s);
                     return false;
-                } else if (!s.release_free && seq_drain_possible(s)) {
+                } else if (seq_drain_possible(s)) {
                     // not now: the drain writes it in pieces, and its landing asks the deferred tasks again. A forced
                     // eviction on an idle server waited for its pieces and was still refused (a full permit, the
                     // arena): it waits for the drain too rather than dropping the only copy
@@ -11280,7 +11280,7 @@ private:
                     return false;
                 }
                 if (!saved && !prompt_cache->contains(slot.prompt) &&
-                        !prompt_cache->keep_refused_save && slot.seq != nullptr && !slot.seq->release_free &&
+                        !prompt_cache->keep_refused_save && slot.seq != nullptr &&
                         seq_drain_possible(*slot.seq)) {
                     server_sequence & owed = *slot.seq;
                     if (!owed.release_owed) {
@@ -15294,6 +15294,15 @@ private:
 
     // [release] the sequences owed the rest of a split record: a piece each per pass, until a record covers them. A
     // drain that stages nothing for a minute stops. One a deferred launch waits for wakes the deferred tasks when done
+    // [release] how long a drain may stage nothing before it is reported, and reported again (test: LLAMA_SERVER_RELEASE_STALL_MS)
+    static int64_t release_stall_ms() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SERVER_RELEASE_STALL_MS");
+            return e != nullptr && std::atoll(e) > 0 ? (int64_t) std::atoll(e) : (int64_t) 60000;
+        }();
+        return v;
+    }
+
     void prompt_release_drain() {
         if (!prompt_cache) {
             return;
@@ -15340,8 +15349,7 @@ private:
                 continue;
             }
 
-            const char * why       = nullptr;
-            bool         abandoned = false;
+            const char * why = nullptr;
             seq_owner_refused(s);
             if (seq_running(s) || s.offloaded() || s.mid_flight() || seq_installing(s) || !seq_drain_possible(s)) {
                 why = "it is no longer waiting to be written";
@@ -15351,19 +15359,25 @@ private:
                 s.t_release_moved_ms = now;   // the owner has not answered the forward yet
             } else if (seq_drain_step(s)) {
                 s.t_release_moved_ms = now;
-            } else if (now - s.t_release_moved_ms > 60000) {
-                why       = "nothing could be staged for 60 s, the cells are let go";
-                abandoned = true;
+            } else if (now - s.t_release_moved_ms > release_stall_ms() &&
+                       now - s.t_release_stall_log_ms >= release_stall_ms()) {
+                // [release] the state is on no disk: its cells stay, whatever waits for them. Once per interval this
+                // is said loudly and the deferred tasks are asked again, so they can plan around the cells, not on them
+                s.t_release_stall_log_ms = now;
                 n_release_abandoned++;
+                wake = true;
+                SRV_ERR("[release] sequence %d (%d tokens): nothing of its record could be staged for %lld s. Its state "
+                        "is on no disk, so its cells are kept and the eviction stays not now\n", s.seq_id,
+                        seq_prompt(s).n_tokens(), (long long) ((now - s.t_release_moved_ms) / 1000));
             }
 
             if (why != nullptr) {
                 SRV_INF("[release] sequence %d (%d tokens): %s, the deferred tasks are asked again\n", s.seq_id,
                         seq_prompt(s).n_tokens(), why);
-                s.release_owed = false;
-                s.pieces_owed  = false;
-                s.release_free = abandoned;
-                wake           = true;
+                s.release_owed           = false;
+                s.pieces_owed            = false;
+                s.t_release_stall_log_ms = 0;
+                wake                     = true;
             }
         }
 
@@ -16772,7 +16786,7 @@ private:
                         (unsigned long long) n_restore_wait_unchanged, (unsigned long long) n_wait_rescans,
                         (unsigned long long) n_ladder_relaunches,
                         (unsigned long long) (prompt_cache ? prompt_cache->n_install_cell_waits.load() : 0));
-                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
+                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains stalled (cells kept): %llu, "
                         "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
                         "tier waits skipped for a busy seat: %llu, moves staged %llu (completed %llu), write-downs staged "
                         "%llu (landed %llu)\n",

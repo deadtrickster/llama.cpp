@@ -458,3 +458,40 @@ def test_a_move_to_disk_does_not_stall_the_server_loop(tmp_path):
     assert len(cancelled) < 2, (
         f"the server loop left {len(cancelled)} /slots reads unanswered while a suspended generation moved to disk: "
         f"{cancelled[:3]}")
+
+
+def test_a_drain_that_cannot_progress_keeps_the_cells_and_says_so(tmp_path):
+    """One sequence id for two conversations. The first one's pieces cannot be staged: one piece in flight fills
+    the permit and the writer is stuck on it. The drain used to give up after a minute and hand the cells over with
+    the state on no disk. Now it reports the stall, loudly and again each interval, and the cells stay"""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    # one sequence id: the second conversation can only have the first one's cells
+    env = {**ARENA, "LLAMA_SERVER_L2_WRITE_DELAY_MS": "120000", "LLAMA_SERVER_RELEASE_STALL_MS": "1500"}
+    server = deep_server(cache_dir, log, "--cache-tier-write-at-reply-end", "off", "--cache-tier-wt-permit-mib", "1",
+                         "--seq-max", "1", env=env)
+    server.start()
+    try:
+        chat(server, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX * 36}])
+        taker = threading.Thread(target=lambda: server.make_request("POST", "/v1/chat/completions", data={
+            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Another topic. " + SNOW * 30}],
+            "n_predict": 8, "cache_prompt": True}, timeout=120), daemon=True)
+        taker.start()
+        # past the minute the drain used to give up at
+        deadline = time.time() + 80
+        text = ""
+        while time.time() < deadline:
+            text = open(log, errors="replace").read()
+            if "the cells are let go" in text or text.count("cells are kept") >= 2:
+                break
+            time.sleep(0.2)
+        time.sleep(2)
+        text = open(log, errors="replace").read()
+    finally:
+        kill(server)
+
+    assert "not on disk yet" in text, "precondition: nothing waited for the first conversation's cells"
+    assert "the cells are let go" not in text and "conversation lost" not in text, "the stalled drain gave the cells away"
+    assert "its cells are kept and the eviction stays not now" in text, "the stall was not reported"
