@@ -464,3 +464,34 @@ def test_a_paused_victim_never_waits_on_nothing(tmp_path):
         assert tag in run.out, f"{tag} never finished: the victim or the work behind it waited on nothing\n" + \
             _lines(log, "[priced-pause]", "resum")
     assert "__TEST_TAG_PRICED_PAUSE_RESUMED__" in text or "__TEST_TAG_PRICED_PAUSE_RELEASED_STUCK__" in text
+
+
+def test_idle_residents_give_their_cells_to_a_waiting_restore(tmp_path):
+    # [cells-source] nothing runs, the pool is held by finished conversations, and a saved one comes back short of
+    # cells: the finished residents are what frees them. They are evicted (their state is saved first) and the
+    # return is restored, not left waiting for a seat to free cells that no seat holds
+    log = os.path.join(str(tmp_path), "server.log")
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152, env={"LLAMA_SERVER_ANTI_CHURN": "1"})
+    sp.start()
+    try:
+        pa = _prompt_of(sp, SENT_A, N_A)
+        first = _gen(sp, pa, A_REPLY, cache=True)
+        follow = pa + first["content"] + " And what happened next? "
+        # finished conversations fill the pool: A's state goes to disk under them
+        fills = [_prompt_of(sp, sent, 300) for sent in (SENT_G1, SENT_G2, SENT_C)]
+        ts = [threading.Thread(target=_gen, args=(sp, p, 16, True)) for p in fills]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=120)
+        t0 = time.time()
+        out = _gen(sp, follow, 8, cache=True)
+        took = time.time() - t0
+        text = _log(log)
+    finally:
+        sp.stop()
+    assert "purging slot" in text or "evicting sequence" in text, \
+        "precondition: A's state never left the pool, nothing is proven"
+    assert out["timings"].get("cache_n", 0) >= 0.8 * N_A, f"the return was not restored: {out['timings']}"
+    assert took < 30, f"the return waited {took:.1f} s with nothing running"
+    assert "idle with" not in text or "NONE" not in text, "a waiter had no wake source"

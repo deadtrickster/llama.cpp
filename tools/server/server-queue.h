@@ -240,6 +240,18 @@ public:
         return restore_wait_earliest_ms != 0;
     }
 
+    // [idle-watch] every task waiting for a seat, under the lock; for a check that runs only while nothing runs
+    void for_each_waiting(const std::function<void(const server_task &)> & fn) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        for (const auto * q : { &queue_tasks_deferred, &queue_tasks }) {
+            for (const auto & t : *q) {
+                if (t.defer_seq >= 0) {
+                    fn(t);
+                }
+            }
+        }
+    }
+
     size_t n_deferred() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return queue_tasks_deferred.size();
