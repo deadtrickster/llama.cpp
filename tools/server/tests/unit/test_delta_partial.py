@@ -58,6 +58,8 @@ def test_a_delta_after_its_owner_was_killed_runs_partial_and_answers_like_the_fu
         st = state_of(r2)
         assert st["hit"] == "partial", st
         assert st["gap"] > 0 and st["depth"] >= 0, st
+        # a killed owner is not waited for: its sidecar cannot reach it, so nothing is coming
+        assert st["host_ms"] < 10000, st
         log = pool.log("y")
         assert f"[delta-stub] {id1}: resolved from" in log, "the id was not resolved from x's stub"
         assert "hit partial" in log

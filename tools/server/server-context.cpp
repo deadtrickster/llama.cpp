@@ -25553,16 +25553,14 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
                 const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
                 p.state = "unreachable";
                 if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err)) {
-                    if (p.seen) {
-                        p.state = "stopping";   // it answered a moment ago: it is going down, its stop is landing
-                    }
-                    return;   // the box is down: what it wrote is in its listing, if it is listed at all
+                    return;   // the box is down or hung: what it wrote is in its listing, if it is listed at all
                 }
                 p.seen = true;
                 if (p.status != 200 && p.status != 404) {
-                    // the sidecar answers for a model server that is not up: stopping (its flush is landing) or
-                    // restarting. Its listing gets the records the stop writes
-                    p.state = "stopping";
+                    // the sidecar could not reach its model server (refused or timed out): crashed or hung, nothing
+                    // is coming and the id's stub is read at once. Any other refusal is a server that says it is
+                    // stopping: its flush is landing and is waited for
+                    p.state = reply.find("no answer from") != std::string::npos ? "down" : "stopping";
                     return;
                 }
                 try {
@@ -26059,7 +26057,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         // a record with media keeps its window with marker parts the server made, never ones from the request
         llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session,
                                                    /* allow_media_marker_parts */ prev->media != nullptr, /* message_spans */ false);
-        if (server_delta_params_key(session.templates_inputs()) != prev->params_key) {
+        const auto & tin = session.templates_inputs();
+        if (server_delta_params_key(tin) != prev->params_key && server_delta_params_key(tin, true) != prev->params_key) {
             return miss("params_changed", "tools, template kwargs or reasoning settings differ from the previous request");
         }
         auto comp = server_delta_compose_prompt(vocab, *prev, session, tail);

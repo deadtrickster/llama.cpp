@@ -109,6 +109,7 @@ what it sent.
   turn. Unset, such a delta runs as `partial`.
 - `hash_mismatch` - `conversation_hash` is missing or does not match.
 - `params_changed` - tools, template kwargs or reasoning settings differ from the previous request.
+  They are compared by value: JSON key order and `1.0` against `1` do not count.
 - `lora_changed` - the previous turn's state was made under another LoRA adapter config (adapter files and scales,
   the `lora` field or the server's default) than this request runs.
 - `prefix_changed` - the template renders the earlier messages differently once the new ones are
