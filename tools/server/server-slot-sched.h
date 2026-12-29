@@ -795,14 +795,12 @@ struct server_prompt_cache {
     int64_t shutdown_deadline_us  = 0;   // 0 = no bound
     bool    shutdown_out_of_time() const { return shutdown_deadline_us != 0 && ggml_time_us() > shutdown_deadline_us; }
 
-    // [shutdown-flush] an exit keeps what a sequence holds a record for: from the exit flush on, no reap, budget
-    // trim, supersession or release may unlink the entry a sequence's uid names, or the restart loses a
-    // conversation that was in RAM or on the pool when the process stopped. During the run the disk budget still
-    // decides as before (a record over --cache-tier-disk-mib is dropped and the resume prefills)
+    // [shutdown-flush] no reap, budget trim, supersession or release may unlink the entry a sequence's uid names: it is
+    // a parked task's only copy, and a longer record of its prefix does not hold a hybrid model's state at that depth
     bool    shutdown_keep        = false;
     std::function<bool(uint64_t)> uid_held;
     bool entry_held_by_sequence(uint64_t uid) const {
-        return shutdown_keep && uid != 0 && uid_held && uid_held(uid);
+        return uid != 0 && uid_held && uid_held(uid);
     }
     // [shutdown-flush] the entry of `uid` is still in the tier and its record is on disk (or resident and about to
     // be spilled): what a suspended sequence with no host copy needs confirmed before the process exits
