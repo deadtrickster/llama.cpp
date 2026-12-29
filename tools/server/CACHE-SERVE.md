@@ -12,7 +12,7 @@ cannot tell which of the two answered, and while the model server is down the si
 ## What it serves
 
 `/cache/v1/dirs`, `/list/N`, `/stat/N/name`, `/file/N/name?off=&len=`: the routes and the byte ranges the
-in-process endpoint has, from the same `cache_vfs_server` code. Nothing is opened for writing:
+in-process endpoint has, byte for byte (`test-cache-serve-uring` compares the two on every route). Nothing is opened for writing:
 
 - **Only whole records.** A record is written to `<name>.tmp`, fsynced and renamed; a name the sidecar lists is
   one that ends as a record or a pack, and a `.tmp` of a record still being written matches nothing - not the
@@ -27,6 +27,45 @@ in-process endpoint has, from the same `cache_vfs_server` code. Nothing is opene
   llama-server when `--forward` names it (a bounded 16 MiB queue between the two, so a forwarded record of any
   size costs the same). With no server behind it (a restart, or no `--forward`) they answer `503` and the
   directory is untouched.
+
+## How it serves: one io_uring loop and a ledger thread
+
+`llama-cache-serve` runs three threads: main (flags, signals), **data** and **ledger**. It does not use httplib's
+thread pool (`--legacy` still does, and so does a kernel that refuses io_uring).
+
+The data thread is one io_uring loop for every listener and every connection:
+
+- **accept** is multishot per listener. Connections come from a slab of `--max-conns` (default 512), each with a fixed
+  4 KiB request buffer, a 1 KiB response buffer and a path buffer. Past the bound a connection is answered `503`
+  (`at its --max-conns connections`) and closed, and the log says so.
+- **a request** is parsed in place: request line, `Content-Length`, `Connection`, `X-Cache-Z`, `Expect`. Keep-alive
+  connections idle out after `--idle-ms` (5000), a send or a partial request that makes no progress for 30 s ends
+  the connection. Both are linked timeouts on the operation.
+- **a range** takes buffers from a pool of `--buffers` (32) x `--chunk-kib` (1024). A range holds one buffer, and a
+  second one while nobody waits, so the next chunk is read while the last one is sent. Reads are `O_DIRECT` into
+  buffers registered with the ring (aligned blocks around the range, the edges cut off on send); a filesystem that
+  refuses `O_DIRECT` gets buffered reads and `POSIX_FADV_DONTNEED`, as before. A range that finds no free buffer
+  waits in a FIFO, so later ranges never starve it.
+- **between chunks** the name is checked against the inode the response opened and the next chunk against
+  `SEEK_HOLE`: a reaped record or a punched group ends the body short, as it always did.
+- **the pending wait** is a 20 ms timer on the connection, not a parked thread.
+- **zstd frames** (`--zstd`, builds with zstd) are compressed on the data thread, one 1 MiB frame at a time, and sent
+  as HTTP chunks.
+- **the write routes** are proxied on the loop: connect, send the head and the body as it arrives, one pool buffer at
+  a time, read the model server's answer and return it. No queue and no thread per forward.
+- **a listing** is built from `getdents64` into a pool buffer, and goes out chunked when it does not fit one.
+
+Everything above is allocated by `start()`. The data thread allocates nothing per request once warm
+(`test-cache-serve-uring` counts it). Metadata calls (`open`, `stat`, `lseek(SEEK_HOLE)`, `getdents64`) are
+synchronous on the loop: dentry-cache lookups, not data.
+
+`/cache/v1/serve-stats` prints the loop's counters: connections, refusals, buffer waits, pending waits, forwards,
+the ledger thread's snapshot generation.
+
+The ledger thread is the seat of the segment ledger's Raft member (`fleet/designs/segment-ledger.md`). Today it is
+a stub. The seam is in `cache-serve-ledger.h`: the data thread pushes a read pin open and close around every
+range it serves (and every `410`) into a fixed SPSC ring, never blocking; the ledger thread publishes its snapshot
+through a triple buffer the data thread reads without a lock.
 
 ## The record that is still being written
 
@@ -76,6 +115,14 @@ record and were snapshotted before it landed.
 | `--forward URL` | the llama-server that owns the store, e.g. `http://127.0.0.1:18098`. Its two write routes are proxied there. |
 | `--zstd` | answer the compressed fetch (`--cache-tier-wire-zstd`). |
 | `--pending-wait-ms N` | how long a read of a record the writer said it is writing waits for it, in ms (default 10000; 0 turns off both the wait and the listing of pending records). |
+| `--max-conns N` | connections held at once (default 512); past it a connection is answered `503` and closed. |
+| `--buffers N`, `--chunk-kib N` | the range buffer pool (default 32 x 1024 KiB): all the file data in flight. |
+| `--idle-ms N` | a keep-alive connection with no request for this long is closed (default 5000). |
+| `--no-direct` | buffered reads with `POSIX_FADV_DONTNEED` instead of `O_DIRECT`. |
+| `--send-zc` | ranges go out with `SENDMSG_ZC`: a NIC with scatter-gather reads the pool buffer itself, and the buffer returns to the pool on the kernel's notification. Off by default (loopback copies anyway). |
+| `--splice` | ranges move page cache -> pool pipe -> socket inside the kernel's io_uring workers (up to 16 of them): no copy in this process. Pages still in a socket buffer when they are dropped stay cached, so it leaves page cache behind. Off by default. |
+| `--async-send` | range sends run in the kernel's io_uring workers (up to 16) instead of on the data thread; reads stay `O_DIRECT`. Off by default. |
+| `--legacy` | the httplib thread pool instead of the io_uring loop. |
 
 The directories must be listed the way the server pools them: `--slot-save-path` first, then each
 `--cache-tier-dir` in order, deduplicated. On darwin that is one directory (`$DARWIN_CACHE_DIR`), so `d0` is it.

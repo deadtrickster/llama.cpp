@@ -215,6 +215,24 @@ llama_build(bench-cache-stream.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack
 target_include_directories(bench-cache-stream PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(bench-cache-stream PRIVATE vendor::hash cpp-httplib)
 
+# [serve-uring] the sidecar's io_uring serve against the httplib one, byte for byte, with the data thread's
+# allocations counted: none once warm. bench-cache-serve drives concurrent ranges at a running sidecar
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    llama_build_and_test(test-cache-serve-uring.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-serve-uring.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-vfs.cpp LABEL behavior)
+    target_include_directories(test-cache-serve-uring PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/vendor)
+    target_link_libraries(test-cache-serve-uring PRIVATE cpp-httplib)
+    llama_build(bench-cache-serve.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-vfs.cpp)
+    target_include_directories(bench-cache-serve PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/vendor)
+    target_link_libraries(bench-cache-serve PRIVATE cpp-httplib)
+    if (LLAMA_ZSTD_INCLUDE AND LLAMA_ZSTD_LIB)
+        foreach(t test-cache-serve-uring bench-cache-serve)
+            target_include_directories(${t} PRIVATE ${LLAMA_ZSTD_INCLUDE})
+            target_compile_definitions(${t} PRIVATE LLAMA_CACHE_ZSTD)
+            target_link_libraries(${t} PRIVATE ${LLAMA_ZSTD_LIB})
+        endforeach()
+    endif()
+endif()
+
 # [sched] EXPLAIN ring, statistics and the shadow cost model, no model: bounded, allocation-free, trust transitions
 llama_build_and_test(test-server-sched-observe.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-sched-observe.cpp LABEL behavior)
 target_include_directories(test-server-sched-observe PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
