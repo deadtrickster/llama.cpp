@@ -184,6 +184,8 @@ private:
 // per writer that runs at the same time, then they are reused. nullptr when the first allocation failed
 constexpr size_t CACHE_DIRECT_BUF_CAP = 8u << 20;
 uint8_t * cache_direct_buf_take();
+// [mem-static] make `n` buffers now; from then on a take waits up to 2 s for one and never allocates
+bool      cache_direct_buf_make_static(size_t n);
 void      cache_direct_buf_give(uint8_t * b);
 
 // the bytes of one group on their way out of a pack, aligned to ALIGN so a direct read can land in them: the

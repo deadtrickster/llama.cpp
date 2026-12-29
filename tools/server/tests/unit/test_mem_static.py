@@ -52,6 +52,7 @@ def test_static_greedy_unchanged(tmp_path):
         if name == "static":
             text = _log(log)
             assert "[mem-static] state arena 64 MiB (exact runs, strict), group-read region 16 MiB" in text
+            assert "direct-write buffers 6 x 8 MiB" in text
             assert "[prefault] warmup decoded" in text, "the warmup did not run a full ubatch"
     assert runs["static"] == runs["plain"], "the static buffers changed the greedy tokens"
 

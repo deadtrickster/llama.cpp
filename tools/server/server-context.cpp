@@ -4947,13 +4947,19 @@ private:
             SRV_ERR("[mem-static] cannot make the group-read region of %zu MiB (or it was made before)\n", read_bytes >> 20);
             return false;
         }
+        // the direct-write buffers: the record writer, the pack appends and the restores' bounces share them
+        constexpr size_t n_direct = 6;
+        if (!cache_direct_buf_make_static(n_direct)) {
+            SRV_ERR("%s", "[mem-static] cannot make the direct-write buffers\n");
+            return false;
+        }
         if (!params_base.warmup) {
             SRV_WRN("%s", "[mem-static] --no-warmup: the device pools grow under the first long prompt\n");
         }
         params_base.warmup_ubatch = true;
-        SRV_INF("[mem-static] state arena %lld MiB (exact runs, strict), group-read region %zu MiB, made in %.1f ms; "
-                "device pools by a full-ubatch warmup\n", (long long) arena_mib, read_bytes >> 20,
-                (ggml_time_us() - t0) / 1000.0);
+        SRV_INF("[mem-static] state arena %lld MiB (exact runs, strict), group-read region %zu MiB, direct-write "
+                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", (long long) arena_mib,
+                read_bytes >> 20, n_direct, CACHE_DIRECT_BUF_CAP >> 20, (ggml_time_us() - t0) / 1000.0);
         return true;
     }
 

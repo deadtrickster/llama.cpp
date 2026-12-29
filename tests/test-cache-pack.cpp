@@ -2356,6 +2356,32 @@ static void test_dir_room(const std::string & dir_a, const std::string & dir_b) 
     printf("\n");
 }
 
+// [mem-static] the direct-write buffers made at load are all there is: a take with none free waits, then answers
+// nullptr (the caller writes or reads buffered), and a buffer given back is the next one taken
+static void test_direct_bufs_static() {
+    SECTION("fixed direct-write buffers");
+
+    uint8_t * held = cache_direct_buf_take();   // made before the pool is fixed: it joins the pool on give
+    cache_direct_buf_give(held);
+    CHECK(cache_direct_buf_make_static(2), "the direct-write buffers were not made");
+    CHECK(!cache_direct_buf_make_static(2), "a second make_static made more");
+
+    uint8_t * a = cache_direct_buf_take();
+    uint8_t * b = cache_direct_buf_take();
+    CHECK(a != nullptr && b != nullptr && a != b, "two buffers were not handed out");
+    const int64_t t0 = test_now_us();
+    uint8_t * c = cache_direct_buf_take();
+    const int64_t waited = test_now_us() - t0;
+    CHECK(c == nullptr && waited >= 1000000, "a third take allocated (%p) or did not wait (%lld us)", (void *) c,
+          (long long) waited);
+    cache_direct_buf_give(a);
+    CHECK(cache_direct_buf_take() == a, "the buffer given back was not the next one taken");
+    cache_direct_buf_give(a);
+    cache_direct_buf_give(b);
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -2379,6 +2405,8 @@ int main(void) {
     { test_dir d("peerlist"); test_peer_listing_behind_its_journal(d.str()); }
     { test_vfs_capped_path(); }
     { test_dir d("holes");   test_holes_reach_a_reader(d.str()); }
+    // last: it makes the process's direct-write buffers fixed
+    { test_direct_bufs_static(); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
 

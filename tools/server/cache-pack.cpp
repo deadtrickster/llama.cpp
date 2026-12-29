@@ -1511,18 +1511,27 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
 namespace {
 struct pack_direct_bufs {
     static constexpr size_t CAP = CACHE_DIRECT_BUF_CAP;
-    std::mutex             mtx;
-    std::vector<uint8_t *> free;
+    std::mutex              mtx;
+    std::condition_variable cv;
+    std::vector<uint8_t *>  free;
+    bool                    fixed = false; // [mem-static] the buffers made at load are all there is
 
     pack_direct_bufs() { free.reserve(64); } // giving a buffer back must not allocate
 
     uint8_t * take() {
         {
-            std::lock_guard<std::mutex> lk(mtx);
+            std::unique_lock<std::mutex> lk(mtx);
+            // [mem-static] none free is "not now": wait for one, then nullptr, which every caller takes as buffered
+            if (fixed) {
+                cv.wait_for(lk, std::chrono::seconds(2), [&] { return !free.empty(); });
+            }
             if (!free.empty()) {
                 uint8_t * b = free.back();
                 free.pop_back();
                 return b;
+            }
+            if (fixed) {
+                return nullptr;
             }
         }
         void * b = nullptr;
@@ -1530,8 +1539,11 @@ struct pack_direct_bufs {
     }
 
     void give(uint8_t * b) {
-        std::lock_guard<std::mutex> lk(mtx);
-        free.push_back(b);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            free.push_back(b);
+        }
+        cv.notify_one();
     }
 };
 
@@ -1539,6 +1551,24 @@ pack_direct_bufs & direct_bufs() {
     static pack_direct_bufs * b = new pack_direct_bufs(); // never destroyed: writers may run at exit
     return *b;
 }
+}
+
+bool cache_direct_buf_make_static(size_t n) {
+    auto & d = direct_bufs();
+    std::lock_guard<std::mutex> lk(d.mtx);
+    if (d.fixed || n == 0 || n > d.free.capacity()) {
+        return false;
+    }
+    while (d.free.size() < n) {
+        void * b = nullptr;
+        if (::posix_memalign(&b, cache_pack_store::ALIGN, pack_direct_bufs::CAP) != 0) {
+            return false;
+        }
+        std::memset(b, 0, pack_direct_bufs::CAP); // prefault
+        d.free.push_back((uint8_t *) b);
+    }
+    d.fixed = true;
+    return true;
 }
 
 uint8_t * cache_direct_buf_take() {
