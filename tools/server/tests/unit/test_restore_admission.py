@@ -59,6 +59,7 @@ def _mk(log_path: str, restore_wait_ms: int | None) -> ServerProcess:
     sp.n_predict = 64            # the server's -n caps every request; it must not cap these ones
     sp.temperature = 0.0
     sp.cache_ram = 0             # the disk tier alone: what the eviction writes lands on disk
+    sp.no_cache_idle_slots = True  # the scenario keeps a finished conversation seated; the idle valve would save and clear it
     sp.slot_save_path = None     # set by the caller (a tmp dir per test)
     sp.spec_type = "none"
     sp.server_slots = True       # the scenario polls /slots to time B's turn
