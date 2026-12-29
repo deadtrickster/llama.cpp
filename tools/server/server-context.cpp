@@ -23657,10 +23657,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         const json probe = delta_probe(req, dtoks.clone());
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
         const int need = delta_need(*prev);
+        // an unanswered probe (client gone, probe error) has no tiers: "gone, deepest 0" would read as a lost state
+        if (!probe.is_object() || !probe.contains("per_tier")) {
+            return miss("gone", string_format("the probe for the state of %s was not answered (client gone or probe "
+                                              "error)", prev_id.c_str()));
+        }
         const auto [tier, depth] = delta_best_tier(probe, need);
         if (tier == "gone") {
-            return miss("gone", string_format("the state of %s is gone from every tier (deepest %d of %d tokens)",
-                                              prev_id.c_str(), depth, prev->n_stable));
+            return miss("gone", string_format("the state of %s is gone from every tier (deepest %d of %d tokens, %d needed)",
+                                              prev_id.c_str(), depth, prev->n_stable, need));
         }
         hit = tier;
         prev->t_used_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
