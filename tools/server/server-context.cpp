@@ -17834,7 +17834,12 @@ private:
                                       slots.size() < seat_cap() ||
                                       force;
                 if (!can_seat) {
-                    // oldest suspension first: if this one cannot be seated, the younger ones cannot either
+                    // oldest suspension first: if this one cannot be seated, the younger ones cannot either. Except a
+                    // paused victim: new work does not hold it back, so it is still asked (lu3 19:52, an older parked
+                    // sequence ended every pass before the victim and the work behind the victim waited on it)
+                    if (pp.active && !pp_reserved) {
+                        continue;
+                    }
                     break;
                 }
 
