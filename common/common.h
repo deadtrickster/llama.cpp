@@ -864,6 +864,11 @@ struct common_params {
     bool    mem_static           = false;
     int32_t state_arena_mib      = -1; // [mem-static] the state arena; -1 = LLAMA_STATE_BUF_ARENA_MIB
     int32_t read_buf_mib         = -1; // [mem-static] the shared group-read buffers; -1 = the readers' cap (rings x ring)
+    // [mem-plan] -c from MemAvailable after the load and the fixed buffers, less the margin; -c given is a ceiling
+    bool    mem_plan             = false;
+    int32_t mem_plan_pools_mib   = -1; // [mem-plan] device pools grown by the first ubatches; -1 = 1280 with a GPU, else 0
+    int64_t mem_plan_host_fixed  = 0;  // [mem-plan] bytes the server makes after the context, set by the server
+    int64_t mem_plan_dev_fixed   = 0;  // [mem-plan] device bytes the server makes after the context (mmproj)
     int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,

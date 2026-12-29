@@ -4012,6 +4012,9 @@ private:
         if (params_base.mem_static && !is_resume && !mem_static_make()) {
             return false;
         }
+        if (params_base.mem_plan) {
+            mem_plan_server_fixed(has_mmproj ? &mmproj_usage : nullptr);
+        }
 
         llama_init = common_init_from_params(params_base);
 
@@ -4952,6 +4955,35 @@ private:
                 "device pools by a full-ubatch warmup\n", (long long) arena_mib, read_bytes >> 20,
                 (ggml_time_us() - t0) / 1000.0);
         return true;
+    }
+
+    // [mem-plan] what the server makes after the context, at its cap: the plan reserves it before sizing the pool. The
+    // state arena and the group-read region are made already and are in MemAvailable
+    void mem_plan_server_fixed(const mtmd_memory_usage * mm) {
+        constexpr double MiB = 1024.0 * 1024.0;
+        const bool    cache    = params_base.cache_ram_mib != 0 || !params_base.slot_save_path.empty() ||
+                                 !params_base.cache_dirs.empty() || params_base.cache_disk_mib != 0;
+        const int64_t prefetch = cache ? (int64_t) params_base.restore_prefetch_mib << 20 : 0;
+        const int64_t http     = ((int64_t) params_base.http_admit_mib + params_base.http_wait_mib) << 20;
+        int64_t media = 0;
+        bool    media_est = false;
+        int64_t mm_host = 0, mm_dev = 0;
+        if (mm != nullptr) {
+            if (params_base.media_store_chunks > 0) {
+                media_est = params_base.media_store_mib <= 0;
+                media = media_est ? (int64_t) params_base.media_store_chunks * (32 << 20)
+                                  : (int64_t) params_base.media_store_mib << 20;
+            }
+            for (const auto & [dev, size] : mm->backend_mem_usage) {
+                (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ? mm_host : mm_dev) += (int64_t) size;
+            }
+        }
+        params_base.mem_plan_host_fixed = prefetch + http + media + mm_host;
+        params_base.mem_plan_dev_fixed  = mm_dev;
+        SRV_INF("[mem-plan] server buffers at their caps: row prefetch %.1f MiB, http bodies %.1f MiB (admitted %d + "
+                "waiting %d), media store %.1f MiB%s, mmproj %.1f MiB host + %.1f MiB device\n",
+                prefetch / MiB, http / MiB, params_base.http_admit_mib, params_base.http_wait_mib, media / MiB,
+                media_est ? " (32 MiB a chunk, --media-store-mib sets it)" : "", mm_host / MiB, mm_dev / MiB);
     }
 
     // unlike load_model(), this is only called once during initialization
@@ -15493,7 +15525,7 @@ private:
 
         // [mem-plan] the lowest MemAvailable is what -c can be raised against: sampled each second, because a
         // restore or a seat raise dips it for seconds and the minute line would miss the dip
-        if (params_base.mem_plan_margin_mib > 0) {
+        if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
             const int64_t now = ggml_time_ms();
             if (now - t_last_avail_ms >= 1000) {
                 t_last_avail_ms = now;
@@ -15675,7 +15707,7 @@ private:
                                 ar_largest >> 20, ar_exact ? "exact" : "buddy");
                     }
                 }
-                if (params_base.mem_plan_margin_mib > 0) {
+                if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
                     mem_plan_log();
                 }
                 {

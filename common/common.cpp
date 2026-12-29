@@ -1802,6 +1802,200 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+// [mem-plan] MemAvailable in bytes now, 0 when it cannot be read
+static size_t common_mem_available() {
+    size_t kib = 0;
+    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %zu kB", &kib) == 1) {
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    return kib << 10;
+}
+
+// [mem-plan] what a context of n_ctx cells costs beside the weights, measured without allocating: context and compute
+// buffers per device and on the host, the MTP or draft context included. A draft model's weights load after the
+// context, so they are reported apart as `dft_model`
+struct common_mem_plan_cost {
+    std::vector<ggml_backend_dev_t> devs;
+    std::vector<int64_t>            dev;      // per device: context + compute
+    int64_t                         host = 0; // context + compute in host buffers
+    int64_t                         dft_model = 0;
+};
+
+static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, common_mem_plan_cost & out) {
+    const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    try {
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+        cparams.n_ctx = n_ctx;
+        uint32_t n_gpu_layers = 0, n_skip = 0, n_ctx_train = 0, n_expert = 0;
+        common_fit_loaded loaded_main;
+        common_fit_loaded * keep_main = (has_draft || spec_mtp) && params.speculative.draft.ctx_paired ? &loaded_main : nullptr;
+        const auto mem = common_get_device_memory_data(params.model.get_paths(), &mparams, &cparams, out.devs,
+            n_gpu_layers, n_skip, n_ctx_train, n_expert, keep_main, log_level);
+        out.dev.assign(out.devs.size(), 0);
+        std::vector<int64_t> compute(out.devs.size(), 0);
+        for (size_t i = 0; i < out.devs.size(); i++) {
+            out.dev[i] = (int64_t) mem[i].context;
+            compute[i] = (int64_t) mem[i].compute;
+        }
+        out.host = (int64_t) (mem.back().context + mem.back().compute);
+        if (has_draft || spec_mtp) {
+            common_params params_dft = common_base_params_to_speculative(params);
+            auto mparams_dft = common_model_params_to_llama(params_dft);
+            auto cparams_dft = common_context_params_to_llama(params_dft);
+            if (spec_mtp) {
+                cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            }
+            cparams_dft.n_rs_seq  = 0;
+            cparams_dft.n_ctx     = n_ctx;
+            cparams_dft.ctx_other = loaded_main.ctx.get();
+            std::vector<ggml_backend_dev_t> devs_dft;
+            uint32_t n_expert_dft = 0;
+            const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft,
+                devs_dft, n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+            const bool shared = params.speculative.draft.ctx_paired && devs_dft == out.devs &&
+                mem.back().compute_shareable && mem_dft.back().compute_shareable;
+            for (size_t j = 0; j < devs_dft.size(); j++) {
+                for (size_t i = 0; i < out.devs.size(); i++) {
+                    if (devs_dft[j] == out.devs[i]) {
+                        out.dev[i] += (int64_t) mem_dft[j].context;
+                        compute[i]  = shared ? std::max(compute[i], (int64_t) mem_dft[j].compute)
+                                             : compute[i] + (int64_t) mem_dft[j].compute;
+                        out.dft_model += has_draft ? (int64_t) mem_dft[j].model : 0;
+                    }
+                }
+            }
+            out.host      += (int64_t) (mem_dft.back().context + mem_dft.back().compute);
+            out.dft_model += has_draft ? (int64_t) (mem_dft.back().model - mem_dft.back().model_lazy) : 0;
+        }
+        for (size_t i = 0; i < out.devs.size(); i++) {
+            out.dev[i] += compute[i];
+        }
+    } catch (const std::exception & e) {
+        COM_ERR("[mem-plan] the dry run at %u cells failed: %s\n", n_ctx, e.what());
+        return false;
+    }
+    return true;
+}
+
+// [mem-plan] -c from memory, after the weights are in: what is available less the margin, the context's fixed cost and
+// the server's capped buffers, divided by what one cell costs, measured by two dry runs. On an integrated GPU the device
+// buffers are RAM too. False refuses the start: the plan does not hold the fixed seats at the per-slot cap
+static bool common_mem_plan_apply(common_params & params, llama_context_params & cparams) {
+    constexpr double MiB  = 1024.0 * 1024.0;
+    constexpr int64_t STEP = 4096;
+    const int64_t avail   = (int64_t) common_mem_available();
+    const int64_t margin  = (int64_t) params.mem_plan_margin_mib << 20;
+    if (margin == 0) {
+        COM_WRN("%s", "[mem-plan] no margin: the pool takes everything available after the fixed buffers\n");
+    }
+    const uint32_t per_slot = cparams.n_ctx_seq_max;
+    const uint32_t c1 = (uint32_t) GGML_PAD(std::max<uint32_t>(per_slot, 16384), STEP);
+    const uint32_t c2 = c1 + 65536;
+
+    common_mem_plan_cost m1, m2;
+    if (!common_mem_plan_measure(params, c1, m1) || !common_mem_plan_measure(params, c2, m2)) {
+        return false;
+    }
+    const size_t nd = m1.devs.size();
+    std::vector<double> dev_pc(nd), dev_fx(nd);
+    for (size_t i = 0; i < nd; i++) {
+        dev_pc[i] = (double) (m2.dev[i] - m1.dev[i]) / (c2 - c1);
+        dev_fx[i] = m1.dev[i] - dev_pc[i] * c1;
+    }
+    const double host_pc = (double) (m2.host - m1.host) / (c2 - c1);
+    const double host_fx = m1.host - host_pc * c1;
+    const int64_t pools  = params.mem_plan_pools_mib >= 0 ? (int64_t) params.mem_plan_pools_mib << 20
+                                                          : (nd > 0 ? (int64_t) 1280 << 20 : 0);
+    const int64_t srv_host = params.mem_plan_host_fixed;
+    const int64_t srv_dev  = params.mem_plan_dev_fixed;
+
+    // the RAM: every host buffer, and on an integrated GPU every device buffer too
+    double ram_pc = host_pc;
+    double ram_fx = host_fx + srv_host + m1.dft_model;
+    for (size_t i = 0; i < nd; i++) {
+        if (ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            ram_pc += dev_pc[i];
+            ram_fx += dev_fx[i] + pools + srv_dev;
+        }
+    }
+    if (nd == 0) {
+        ram_fx += srv_dev;
+    }
+    int64_t cells = ram_pc > 0 ? (int64_t) ((avail - margin - ram_fx) / ram_pc) : INT64_MAX;
+    const char * bound = "memory available";
+
+    // each device: its free memory (GTT on an integrated GPU) less 1 GiB
+    std::vector<int64_t> dev_free(nd), dev_total(nd), dev_cells(nd, INT64_MAX);
+    for (size_t i = 0; i < nd; i++) {
+        size_t fr = 0, tot = 0;
+        ggml_backend_dev_memory(m1.devs[i], &fr, &tot);
+        dev_free[i]  = (int64_t) fr;
+        dev_total[i] = (int64_t) tot;
+        if (dev_pc[i] > 0 && fr > 0) {
+            dev_cells[i] = (int64_t) ((dev_free[i] - (1ll << 30) - dev_fx[i] - pools - srv_dev) / dev_pc[i]);
+            if (dev_cells[i] < cells) {
+                cells = dev_cells[i];
+                bound = "device memory";
+            }
+        }
+    }
+    if (params.n_ctx > 0 && cells > (int64_t) params.n_ctx) {
+        cells = params.n_ctx;
+        bound = "-c (a ceiling)";
+    }
+    cells = std::max<int64_t>(0, cells) / STEP * STEP;
+    // every fixed seat holds a conversation at the per-slot cap
+    const int64_t floor_cells = std::max<int64_t>((int64_t) per_slot * std::max(1, params.n_parallel), STEP);
+    const bool ok = cells >= floor_cells;
+
+    std::string b;
+    b += string_format("[mem-plan] MemAvailable after the weights and the fixed buffers: %10.1f MiB\n", avail / MiB);
+    b += string_format("[mem-plan]  - margin (--mem-plan-margin-mib)                  %10.1f MiB\n", margin / MiB);
+    b += string_format("[mem-plan]  - context, fixed, host (compute, outputs)         %10.1f MiB\n", host_fx / MiB);
+    for (size_t i = 0; i < nd; i++) {
+        b += string_format("[mem-plan]  - context, fixed, %-8s (%s) %10.1f MiB%s\n", ggml_backend_dev_name(m1.devs[i]),
+            ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "RAM " : "own ", dev_fx[i] / MiB,
+            ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "" : " (not RAM)");
+    }
+    b += string_format("[mem-plan]  - device pools the first ubatches grow           %10.1f MiB\n", pools / MiB);
+    b += string_format("[mem-plan]  - server buffers made after the context (host)  %10.1f MiB\n", srv_host / MiB);
+    b += string_format("[mem-plan]  - server buffers made after the context (device)%10.1f MiB\n", srv_dev / MiB);
+    if (m1.dft_model > 0) {
+        b += string_format("[mem-plan]  - draft model weights                          %10.1f MiB\n", m1.dft_model / MiB);
+    }
+    b += string_format("[mem-plan] per cell: %.0f B host", host_pc);
+    for (size_t i = 0; i < nd; i++) {
+        b += string_format(" + %.0f B %s", dev_pc[i], ggml_backend_dev_name(m1.devs[i]));
+    }
+    b += string_format(" = %.0f B of RAM, %.0f cells per GiB (dry runs at %u and %u cells)\n", ram_pc,
+        ram_pc > 0 ? (1024.0 * MiB) / ram_pc : 0.0, c1, c2);
+    for (size_t i = 0; i < nd; i++) {
+        b += string_format("[mem-plan] %s: %.1f of %.1f MiB free, room for %lld cells\n", ggml_backend_dev_name(m1.devs[i]),
+            dev_free[i] / MiB, dev_total[i] / MiB, (long long) dev_cells[i]);
+    }
+    b += string_format("[mem-plan] -c %lld (%s bound, steps of %lld), floor %lld (the fixed seats at the per-slot cap): %s\n",
+        (long long) cells, bound, (long long) STEP, (long long) floor_cells, ok ? "fits" : "REFUSED");
+    if (ok) {
+        COM_INF("%s", b.c_str());
+    } else {
+        COM_ERR("%s", b.c_str());
+        return false;
+    }
+    params.n_ctx  = (int32_t) cells;
+    cparams.n_ctx = (uint32_t) cells;
+    return true;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     common_moe_cache_fit(params);
@@ -1918,6 +2112,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (params.sampling.backend_sampling) {
         cparams.samplers   = pimpl->samplers_seq_config.data();
         cparams.n_samplers = pimpl->samplers_seq_config.size();
+    }
+
+    if (params.mem_plan && !common_mem_plan_apply(params, cparams)) {
+        COM_ERR("%s", "[mem-plan] the plan does not fit: refusing to start\n");
+        return;
     }
 
     llama_context * lctx = llama_init_from_model(model, cparams);

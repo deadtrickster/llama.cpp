@@ -3194,6 +3194,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_READ_BUF_MIB"));
     add_opt(common_arg(
+        {"--mem-plan"},
+        "[mem-plan] size the KV pool from memory: after the weights are in and the fixed buffers are made, -c is "
+        "MemAvailable less --mem-plan-margin-mib, the context's fixed cost and the server's capped buffers, divided by "
+        "the bytes per cell, in steps of 4096 and capped by the device's free memory. A -c given is a ceiling. The "
+        "plan is logged as one block; a start whose plan does not hold the fixed seats (--parallel) at the per-slot "
+        "cap is refused. Implies --mem-static (default: off)",
+        [](common_params & params) {
+            params.mem_plan   = true;
+            params.mem_static = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN"));
+    add_opt(common_arg(
+        {"--mem-plan-pools-mib"}, "N",
+        "[mem-plan] device pools the first ubatches grow (scratch, MoE f16, BLAS workspace), which a dry run does not "
+        "see. -1 = 1280 with a GPU, 0 without (default: -1)",
+        [](common_params & params, int value) {
+            params.mem_plan_pools_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_POOLS_MIB"));
+    add_opt(common_arg(
         {"--restore-peer-wait-ms"}, "N",
         "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
         "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "
