@@ -482,15 +482,18 @@ struct test_top_k : public test_case {
     const std::array<int64_t, 4> ne;
     const int k;
     const bool ties;
+    // the indices in the same order in every run, not only the same set: a consumer that reads the list in list
+    // order (flash attention over row lists) sums in that order
+    const bool order;
     ggml_tensor * input {};
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, k, ties);
+        return order ? VARS_TO_STR5(type, ne, k, ties, order) : VARS_TO_STR4(type, ne, k, ties);
     }
 
     test_top_k(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {16, 10, 10, 10},
-            int k = 4, bool ties = false);
+            int k = 4, bool ties = false, bool order = false);
 
     double max_err() override {
         return 0.0;
