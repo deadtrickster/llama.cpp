@@ -9066,6 +9066,69 @@ private:
         return false;
     }
 
+    // [idle-watch] nothing runs and work waits: every waiter must have something that will wake it. A seat release or
+    // freed cells cannot come with nothing running, so a waiter that has only those waits on nothing - the 17:34
+    // stall's shape. Each second of it one line names every waiter's wake source; a waiter with none is a bug, and it
+    // is asked again now (the deferred line popped, a paused victim's reservation released) and counted
+    int64_t  idle_watch_ms       = 0;
+    uint64_t n_idle_unwakeable   = 0;
+    void idle_watch() {
+        const int64_t now = ggml_time_ms();
+        if (now - idle_watch_ms < 1000) {
+            return;
+        }
+        idle_watch_ms = now;
+        if (pool_has_runner()) {
+            return;
+        }
+        int n = 0, n_none = 0;
+        std::string list;
+        const auto add = [&](const char * what, int id, const char * src) {
+            n++;
+            if (src == nullptr) {
+                n_none++;
+                src = "NONE";
+            }
+            if (list.size() < 900) {
+                list += string_format("%s%s %d: %s", list.empty() ? "" : "; ", what, id, src);
+            }
+        };
+        queue_tasks.for_each_waiting([&](const server_task & t) {
+            const char * src = nullptr;
+            if (t.fetch_key != 0) {
+                src = "its read or install";
+            } else if (t.restore_wait_deadline_ms != 0) {
+                src = "its restore wait's timer";
+            } else if (t.pause_recheck_ms != 0) {
+                src = "its pause recheck timer";
+            } else if (t.wait_events & (WAIT_EV_WRITE | WAIT_EV_ARENA | WAIT_EV_PEER | WAIT_EV_RELEASE_DONE | WAIT_EV_FETCH)) {
+                src = "a write, arena, peer or drain event";
+            } else if (t.wait_events == 0 && !t.wait_armed) {
+                src = "the next pass";
+            }
+            add("task", t.id, src);
+        });
+        for (const auto & sq : seqs) {
+            if (!sq.mid_flight() || sq.seated() || !sq.task) {
+                continue;
+            }
+            add("suspended task", sq.task->id, sq.t_next_resume_ms > 0 || !anti_churn_enabled() ? "its resume timer"
+                                               : "its resume (nothing gates it with no seat running)");
+        }
+        if (n == 0) {
+            return;
+        }
+        SRV_WRN("[sched] idle with %d waiting: %s\n", n, list.c_str());
+        if (n_none > 0) {
+            n_idle_unwakeable += n_none;
+            SRV_WRN("[sched] %d waiter(s) had no wake source with nothing running: the line is asked again%s\n", n_none,
+                    pp.active ? " and the paused victim's reservation is released" : "");
+            SRV_DBG("%s", "__TEST_TAG_IDLE_UNWAKEABLE__\n");
+            pp.active = false;
+            queue_tasks.pop_all_deferred();
+        }
+    }
+
     // [cells-source] a paused victim holds the next reservation, and work behind it waits for it. When it cannot come
     // back and nothing runs that could make room, the reservation waits on nothing: it is released, the work behind
     // it runs (and frees what it frees), and the victim asks again as any suspended generation does
@@ -16614,6 +16677,7 @@ private:
 
     void publish_live() {
         eta_publish();
+        idle_watch();
         {
             int n_proc = 0;
             int n_run  = 0;
@@ -17314,11 +17378,13 @@ private:
                         (unsigned long long) n_hol_waits, (unsigned long long) n_bf_parked);
                 if (params_base.sched_priced_pause) {
                     SRV_INF("[mem] priced pause: %llu taken (%llu kept their seat, %llu resumed), held: %llu waiting the "
-                            "bound, %llu reservation near, %llu no victim, %llu not priced\n",
+                            "bound, %llu reservation near, %llu no victim, %llu not priced; released stuck %llu, idle "
+                            "waiters with no wake %llu\n",
                             (unsigned long long) n_pp_verdict[PAUSE_TAKE], (unsigned long long) n_pp_kept,
                             (unsigned long long) n_pp_resumed, (unsigned long long) n_pp_verdict[PAUSE_WAIT],
                             (unsigned long long) n_pp_verdict[PAUSE_NEAR], (unsigned long long) n_pp_verdict[PAUSE_NO_VICTIM],
-                            (unsigned long long) n_pp_verdict[PAUSE_COLD]);
+                            (unsigned long long) n_pp_verdict[PAUSE_COLD], (unsigned long long) n_pp_released_stuck,
+                            (unsigned long long) n_idle_unwakeable);
                 }
                 {
                     size_t n_fr = 0, b_fr = 0;
