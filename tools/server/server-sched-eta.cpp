@@ -131,9 +131,10 @@ eta_parts eta_place(const eta_state & st, const eta_rates & r, size_t n_tokens, 
     const double restore = r.restore_s(cached, src);
     const double prefill = r.prefill_s(n_tokens - cached);
     const size_t cells   = n_tokens + (size_t) std::max(0.0, r.turn_tokens);
-    eta_parts p = eta_place_fill(st, cells, restore + prefill, r.prefill_tps > 0.0 && r.turn_s > 0.0);
+    eta_parts p = eta_place_fill(st, cells, r.fixed_s + restore + prefill, r.prefill_tps > 0.0 && r.turn_s > 0.0);
     p.restore_s = restore;
     p.prefill_s = prefill;
+    p.fixed_s   = r.fixed_s;
     return p;
 }
 
@@ -215,7 +216,7 @@ eta_parts eta_board::probe(size_t n_tokens, size_t cached, eta_src src, int64_t 
     const double age = std::max<int64_t>(0, now_ms - snap_.t_ms) / 1000.0;
     if (std::isfinite(p.start_s)) {
         p.start_s = std::max(0.0, p.start_s - age);
-        p.total_s = p.start_s + p.restore_s + p.prefill_s;
+        p.total_s = p.start_s + p.fixed_s + p.restore_s + p.prefill_s;
     }
     if (std::isfinite(p.seat_s)) {
         p.seat_s = std::max(0.0, p.seat_s - age);
@@ -262,13 +263,13 @@ int eta_format_json(char * buf, size_t n, const eta_parts & p, const eta_meta & 
     const double cells = std::isfinite(p.start_s) && std::isfinite(p.seat_s) ? p.start_s - p.seat_s : -1.0;
     const int r = snprintf(buf, n,
         "{\"known\":%s,\"eta_ms\":%lld,\"wait_ms\":%lld,\"wait_seat_ms\":%lld,\"wait_cells_ms\":%lld,"
-        "\"restore_ms\":%lld,\"prefill_ms\":%lld,\"ahead\":%d,\"n\":%zu,\"d\":%zu,\"src\":\"%s\","
+        "\"restore_ms\":%lld,\"prefill_ms\":%lld,\"fixed_ms\":%lld,\"ahead\":%d,\"n\":%zu,\"d\":%zu,\"src\":\"%s\","
         "\"seats\":%d,\"running\":%d,\"waiting\":%d,\"gate\":%d,\"cells_free\":%lld,\"prefill_tps\":%.1f,"
         "\"restore_tps\":%.1f,\"turn_ms\":%lld,\"age_ms\":%lld}",
         p.known ? "true" : "false", eta_ms_or_neg(p.total_s), eta_ms_or_neg(p.start_s),
         seat >= 0.0 ? (long long) std::llround(seat * 1000.0) : -1LL,
         cells >= 0.0 ? (long long) std::llround(cells * 1000.0) : -1LL, eta_ms_or_neg(p.restore_s),
-        eta_ms_or_neg(p.prefill_s), p.ahead, n_tokens, cached, eta_src_str(src), m.seats, m.n_running, m.n_waiting,
+        eta_ms_or_neg(p.prefill_s), eta_ms_or_neg(p.fixed_s), p.ahead, n_tokens, cached, eta_src_str(src), m.seats, m.n_running, m.n_waiting,
         m.n_gate, (long long) m.cells_free, m.prefill_tps, m.restore_tps, eta_ms_or_neg(m.turn_s),
         (long long) m.age_ms);
     return r < 0 ? 0 : std::min(r, (int) n - 1);

@@ -58,6 +58,12 @@ static void test_no_waiters() {
     CHECK(near(eta_place(st, r, 2000, 1000, ETA_SRC_PEER).restore_s, 0.1));
     CHECK(near(eta_place(st, r, 2000, 1000, ETA_SRC_NONE).total_s, 1.0));   // caller passes d=0 for none
 
+    // the fixed part is paid by every request
+    eta_rates fx = r;
+    fx.fixed_s = 0.5;
+    p = eta_place(st, fx, 2000, 1000, ETA_SRC_DISK);
+    CHECK(near(p.total_s, 1.6) && near(p.fixed_s, 0.5));
+
     // no restore measured: a saved prefix is not known, never priced as something else
     eta_rates cold = r;
     cold.restore_tps[ETA_SRC_DISK] = 0.0;
