@@ -4,7 +4,10 @@
 #include "llama-graph.h"
 #include "llama-recycle.h"
 
+#include <array>
+#include <atomic>
 #include <map>
+#include <shared_mutex>
 #include <initializer_list>
 #include <algorithm>
 #include <memory>
@@ -171,7 +174,29 @@ static inline std::string llama_memory_resize_report_join(std::initializer_list<
     return res;
 }
 
+// [stream] bumped before a sequence's cells change, so a reader on another thread can tell its read went stale.
+// Sequences share a counter modulo its size: a collision only costs a reader a retry
+struct llama_memory_epoch {
+    std::atomic<uint64_t>                  all{0};
+    std::array<std::atomic<uint64_t>, 256> seq{};
+
+    void bump(llama_seq_id s) {
+        if (s < 0) {
+            all.fetch_add(1);
+        } else {
+            seq[(uint32_t) s % seq.size()].fetch_add(1);
+        }
+    }
+    uint64_t get(llama_seq_id s) const {
+        return all.load() + (s < 0 ? 0 : seq[(uint32_t) s % seq.size()].load());
+    }
+};
+
 struct llama_memory_i {
+    llama_memory_epoch epoch;
+    // [stream] held shared by a plan read on another thread, exclusive while the buffers are resized
+    std::shared_mutex  layout_mtx;
+
     // this callback is used to filter out layers that should not be included in the cache
     using layer_filter_cb = std::function<bool(int32_t il)>;
 

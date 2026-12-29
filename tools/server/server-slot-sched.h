@@ -704,10 +704,10 @@ struct server_prompt_cache {
     void l2_append_rows(l2_write_job & job);
     // the checkpoint states a job carries go to their store; a failure fails the job
     void l2_append_ckpt(l2_write_job & job);
-    // [stream] a job written on the server thread: pinned as l2_enqueue pins one, handed to poll_writes as landed
-    void l2_land_now(std::shared_ptr<l2_write_job> job);
-    // [stream] nothing queued, being written or pending beside the jobs: a write on this thread lands in order
-    bool l2_writer_idle() const;
+    // [stream] a pass planned on the server thread, named, written or forwarded here on the writer thread
+    void l2_stream_job(l2_write_job & job);
+    bool l2_stream_forward_rows(l2_write_job & job);
+    void l2_stream_forward_record(l2_write_job & job);
 
     // [shard] the writer thread's sends for a job whose conversation another box owns
     void l2_forward_rows(l2_write_job & job);
@@ -1095,7 +1095,21 @@ struct server_prompt_cache {
     // through the direct-write buffers instead; and the ones told not now because the writer still had work
     uint64_t    n_wt_streamed     = 0;
     uint64_t    bytes_wt_streamed = 0;
-    uint64_t    n_wt_stream_busy  = 0;
+    std::atomic<uint64_t> n_wt_stream_busy{0};   // writer passes that found no direct-write buffer
+    // [stream] a pass may be read on the writer thread, of a sequence nothing decodes into
+    bool                                wt_stream_ok = false;
+    std::function<bool(llama_seq_id)>   seq_idle;
+    std::set<llama_seq_id>              wt_stream_seqs;   // a pass on its way: the next waits for its landing
+    struct wt_stream_landing {
+        llama_seq_id                seq = -1;
+        server_tokens               tokens;      // the prefix it covers
+        std::vector<cache_group_id> groups;
+        std::vector<cache_group_id> draft_groups;
+        bool                        record = false;
+        int                         n_snap = 0;
+        int                         ckpt_depth = 0;
+    };
+    std::vector<wt_stream_landing>      wt_stream_landed;
     // [shard] this box's first --cache-tier-serve URL: what X-Cache-Owner-Now names
     std::string serve_url;
 

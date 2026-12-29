@@ -124,20 +124,20 @@ def _mtp_server(cache_dir: str, log: str, env: dict) -> ServerProcess:
     sp.cache_ram = 0
     sp.slot_save_path = cache_dir
     sp.cache_tier_disk_mib = 256
-    sp.cache_wt_tokens = 32
+    sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 32
     sp.n_ctx_checkpoints = 4
     sp.checkpoint_min_step = 128
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_ARG_DELTA_DURABLE_MS": "0", **env}
-    sp.extra_args = ["--cache-tier-record-at-tip"]
+    sp.extra_args = ["--cache-tier-write-at-reply-end", "off", "--seq-max", "1"]
     return sp
 
 
 @pytest.mark.parametrize("model", ["hybrid", "mtp"])
 def test_a_streamed_write_through_writes_the_staged_bytes(tmp_path, model):
-    """the same conversation written through twice, staged and streamed (LLAMA_SERVER_L2_WT_STREAM=1): the records,
-    the row packs and the checkpoint states are the same files, byte for byte"""
+    """the same conversation written twice, staged and streamed (LLAMA_SERVER_L2_WT_STREAM=1), when a new one takes
+    its only sequence: the records, the row packs and the checkpoint states are the same files, byte for byte"""
     files = {}
     for name, env in (("staged", {}), ("streamed", {"LLAMA_SERVER_L2_WT_STREAM": "1"})):
         cache_dir = str(tmp_path / name)
@@ -146,9 +146,9 @@ def test_a_streamed_write_through_writes_the_staged_bytes(tmp_path, model):
         if model == "mtp":
             sp = _mtp_server(cache_dir, log, env)
         else:
-            sp = make_server(cache_dir, log, "--cache-tier-record-at-tip", env=env, n_ctx=4096,
+            sp = make_server(cache_dir, log, "--cache-tier-write-at-reply-end", "off", "--seq-max", "1", env=env, n_ctx=4096,
                              override_kv="qwen4exp.context_length=int:4096", cache_ram=0, n_ctx_checkpoints=4,
-                             checkpoint_min_step=128)
+                             checkpoint_min_step=128, cache_wt_tokens=0)
         if name == "staged" and os.environ.get("LLAMA_ARENA_STAGED_BIN"):
             sp.server_path = os.environ["LLAMA_ARENA_STAGED_BIN"]   # another build's staged files, for an A/B
         sp.start()
@@ -162,15 +162,18 @@ def test_a_streamed_write_through_writes_the_staged_bytes(tmp_path, model):
                                                                   "n_predict": 8, "cache_prompt": True, "temperature": 0.0})
                 assert r.status_code == 200, r.body
                 assert r.body["timings"].get("draft_n", 0) > 0, "no draft: the MTP context never ran"
+                r = sp.make_request("POST", "/completion", data={"prompt": "Another topic. " + SNOW * 8,
+                                                                  "n_predict": 4, "cache_prompt": True, "temperature": 0.0})
+                assert r.status_code == 200, r.body
             else:
-                first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX * 30}]
+                # one turn: a second launch saves the first while its seat is busy, which only the staged path writes
+                first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Q. " + FOX * 30 + SNOW * 5}]
                 r = sp.make_request("POST", "/v1/chat/completions", data={"messages": first, "n_predict": 8,
                                                                            "cache_prompt": True})
                 assert r.status_code == 200
-                second = first + [{"role": "assistant", "content": r.body["choices"][0]["message"]["content"]},
-                                  {"role": "user", "content": "And then? " + SNOW * 5}]
-                r = sp.make_request("POST", "/v1/chat/completions", data={"messages": second, "n_predict": 8,
-                                                                           "cache_prompt": True})
+                # the only sequence goes to another conversation: the first is written as it leaves
+                r = sp.make_request("POST", "/v1/chat/completions", data={"messages": [
+                    {"role": "user", "content": "Another topic. " + SNOW * 8}], "n_predict": 4, "cache_prompt": True})
                 assert r.status_code == 200
             time.sleep(1)
         finally:

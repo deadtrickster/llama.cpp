@@ -9,6 +9,10 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+
+#include <bitset>
+#include <mutex>
+#include <shared_mutex>
 #include "llama-lm-head.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
@@ -2017,6 +2021,7 @@ bool llama_context::memory_update(bool optimize) {
             moe_cache->borrow_invalidate();
         }
 
+        memory->epoch.bump(-1);   // [stream] a shift or a move changes every sequence's cells
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
         }
@@ -3655,6 +3660,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // [stream] the sequences this batch writes, before anything is written
+    {
+        std::bitset<256> seen;
+        for (const auto & tok : batch_inp.tokens) {
+            for (const auto sid : tok.seq_ids) {
+                const uint32_t k = (uint32_t) sid % 256;
+                if (!seen.test(k)) {
+                    seen.set(k);
+                    memory->epoch.bump(sid);
+                }
+            }
+        }
+    }
+
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                 __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
@@ -3985,6 +4004,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
+                memory->epoch.bump(s);
                 memory->seq_rm(s, pos_min[s], -1);
             }
 
@@ -5642,87 +5662,79 @@ private:
     std::vector<uint8_t> narrowed;
 };
 
-// the bytes a host write would lay down, handed out through one buffer: full pieces as it fills, the rest at finish()
-class llama_io_write_push : public llama_io_write_i {
+// [stream] what a host write would lay down, as a plan: framing bytes copied, tensor ranges named for a later read
+struct llama_state_plan {
+    struct piece {
+        ggml_tensor * t;      // nullptr: frame[off, off + n); never touched outside the layout lock
+        size_t        off;
+        size_t        n;      // source bytes for a tensor range
+        ggml_type     type;   // what the range is stored as
+        size_t        row_in  = 0;   // a narrowed range: its rows as read and as stored, 0 for a plain one
+        size_t        row_out = 0;
+    };
+    struct section {
+        size_t           p0    = 0;
+        size_t           p1    = 0;
+        size_t           bytes = 0;
+        llama_memory_i * mem   = nullptr;   // whose epoch and layout lock the reads answer to
+        llama_seq_id     seq   = -1;
+        uint64_t         epoch = 0;
+    };
+    std::vector<uint8_t> frame;
+    std::vector<piece>   pieces;
+    std::vector<section> sections;
+
+    // the batched read of one buffer, reused
+    std::vector<const ggml_tensor *> rt;
+    std::vector<size_t>              ro, rs, rd;
+    std::vector<uint8_t>             row, narrowed;
+};
+
+class llama_io_write_plan : public llama_io_write_i {
 public:
-    llama_io_write_push(uint8_t * buf, size_t cap, llama_state_push_fn push, void * ud)
-        : buf(buf), cap(cap), push(push), ud(ud) {}
+    explicit llama_io_write_plan(llama_state_plan & p) : p(p) {}
 
     void write(const void * src, size_t size) override {
-        const uint8_t * p = static_cast<const uint8_t *>(src);
-        while (size > 0) {
-            const size_t k = std::min(size, cap - fill);
-            memcpy(buf + fill, p, k);
-            advance(k);
-            p    += k;
-            size -= k;
+        if (size == 0) {
+            return;
         }
+        const size_t at = p.frame.size();
+        p.frame.insert(p.frame.end(), static_cast<const uint8_t *>(src), static_cast<const uint8_t *>(src) + size);
+        if (!p.pieces.empty() && p.pieces.back().t == nullptr && p.pieces.back().off + p.pieces.back().n == at &&
+                p.pieces.size() > p.sections.back().p0) {
+            p.pieces.back().n += size;
+        } else {
+            p.pieces.push_back({ nullptr, at, size, GGML_TYPE_COUNT, 0, 0 });
+        }
+        written += size;
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        while (size > 0) {
-            const size_t k = std::min(size, cap - fill);
-            ggml_backend_tensor_get(tensor, buf + fill, offset, k);
-            advance(k);
-            offset += k;
-            size   -= k;
+        if (size > 0) {
+            p.pieces.push_back({ tensor, offset, size, tensor->type, 0, 0 });
+            written += size;
         }
     }
 
     void write_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
-        if (type == tensor->type) {
-            write_tensor(tensor, offset, size);
-            return;
-        }
-        // a row at a time: the narrowing is per row, so the bytes are the whole range's
-        const size_t row_in  = llama_io_row_loaded(tensor, type);
-        const size_t row_out = llama_io_row_stored(tensor, type);
-        if (row_in == 0 || size % row_in != 0) {
-            throw std::runtime_error("a narrowed range that is not whole rows");
-        }
-        row.resize(row_in);
-        narrowed.resize(row_out);
-        for (size_t at = 0; at < size; at += row_in) {
-            ggml_backend_tensor_get(tensor, row.data(), offset + at, row_in);
-            llama_io_narrow(tensor, type, row.data(), row_in, narrowed.data());
-            write(narrowed.data(), row_out);
+        if (size > 0) {
+            llama_state_plan::piece pc = { tensor, offset, size, type };
+            if (type != tensor->type) {
+                pc.row_in  = llama_io_row_loaded(tensor, type);
+                pc.row_out = llama_io_row_stored(tensor, type);
+            }
+            p.pieces.push_back(pc);
+            written += type == tensor->type ? size : llama_io_stored_size(tensor, size, type);
         }
     }
 
     size_t n_bytes() override {
-        return size_written;
-    }
-
-    void finish() {
-        if (fill > 0) {
-            flush();
-        }
+        return written;
     }
 
 private:
-    void advance(size_t k) {
-        fill         += k;
-        size_written += k;
-        if (fill == cap) {
-            flush();
-        }
-    }
-
-    void flush() {
-        if (!push(ud, buf, fill)) {
-            throw std::runtime_error("the reader of the state stopped");
-        }
-        fill = 0;
-    }
-
-    uint8_t *           buf;
-    size_t              cap;
-    llama_state_push_fn push;
-    void *              ud;
-    size_t              fill         = 0;
-    size_t              size_written = 0;
-    std::vector<uint8_t> row;
-    std::vector<uint8_t> narrowed;
+    llama_state_plan & p;
+    size_t             written = 0;
 };
 
 class llama_io_read_file : public llama_io_read_i {
@@ -6268,6 +6280,7 @@ size_t llama_context::state_seq_set_data_span(llama_seq_id seq_id, const uint8_t
 
 size_t llama_context::state_seq_set_data_span_io(llama_seq_id seq_id, llama_io_read_i & io) {
     try {
+        memory->epoch.bump(seq_id);
         memory->state_read_span(io, seq_id);
 
         return io.n_bytes();
@@ -6570,6 +6583,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
+        memory->epoch.bump(-1);
         memory->state_read(io);
     }
 
@@ -6586,6 +6600,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        memory->epoch.bump(seq_id);
         memory->state_read(io, seq_id, flags);
     }
 
@@ -6755,6 +6770,7 @@ void llama_context::opt_epoch_iter(
     const uint32_t n_batch  = std::min(this->n_batch(),  n_ctx);
     const uint32_t n_ubatch = std::min(this->n_ubatch(), n_batch);
 
+    memory->epoch.bump(-1);
     memory->clear(true);
 
     for (uint32_t pos_ctx = 0; pos_ctx < n_ctx; pos_ctx += n_batch) {
@@ -7125,10 +7141,24 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 }
 
 bool llama_set_n_seq_max(llama_context * ctx, uint32_t n_seq_max) {
+    auto * mem = ctx->get_memory();
+    if (mem == nullptr) {
+        return ctx->set_n_seq_max(n_seq_max);
+    }
+    // a plan read on another thread sees the bump under this lock and stops before any tensor moves
+    std::unique_lock<std::shared_mutex> lk(mem->layout_mtx);
+    mem->epoch.bump(-1);
     return ctx->set_n_seq_max(n_seq_max);
 }
 
 bool llama_set_n_ctx(llama_context * ctx, uint32_t n_ctx) {
+    auto * mem = ctx->get_memory();
+    if (mem == nullptr) {
+        return ctx->set_n_ctx(n_ctx);
+    }
+    // a plan read on another thread sees the bump under this lock and stops before any tensor moves
+    std::unique_lock<std::shared_mutex> lk(mem->layout_mtx);
+    mem->epoch.bump(-1);
     return ctx->set_n_ctx(n_ctx);
 }
 
@@ -7485,6 +7515,7 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
         return;
     }
 
+    mem->epoch.bump(-1);
     mem->clear(data);
 }
 
@@ -7497,6 +7528,7 @@ bool llama_memory_seq_rm(
         return true;
     }
 
+    mem->epoch.bump(seq_id);
     return mem->seq_rm(seq_id, p0, p1);
 }
 
@@ -7510,6 +7542,7 @@ void llama_memory_seq_cp(
         return;
     }
 
+    mem->epoch.bump(seq_id_dst);
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
@@ -7520,6 +7553,7 @@ void llama_memory_seq_keep(
         return;
     }
 
+    mem->epoch.bump(-1);
     mem->seq_keep(seq_id);
 }
 
@@ -7533,6 +7567,7 @@ void llama_memory_seq_add(
         return;
     }
 
+    mem->epoch.bump(seq_id);
     mem->seq_add(seq_id, p0, p1, delta);
 }
 
@@ -7546,6 +7581,7 @@ void llama_memory_seq_div(
         return;
     }
 
+    mem->epoch.bump(seq_id);
     mem->seq_div(seq_id, p0, p1, d);
 }
 
@@ -7721,72 +7757,201 @@ size_t llama_state_seq_set_data_span_pull(llama_context * ctx, uint8_t * buf, si
     return ctx->state_seq_set_data_span_io(seq_id, io);
 }
 
-size_t llama_state_seq_get_data_push(llama_context * ctx, uint8_t * buf, size_t buf_cap,
-                                     llama_state_push_fn push, void * ud, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (ctx == nullptr || buf == nullptr || buf_cap == 0 || push == nullptr || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
-        return 0;
-    }
-
-    ctx->synchronize();
-
-    llama_io_write_push io(buf, buf_cap, push, ud);
-
-    const size_t n = ctx->state_seq_get_data_io(seq_id, io, flags);
-    if (n == 0) {
-        return 0;
-    }
-    try {
-        io.finish();
-    } catch (const std::exception &) {
-        return 0;
-    }
-    return n;
+llama_state_plan * llama_state_plan_init(void) {
+    return new llama_state_plan();
 }
 
-size_t llama_state_seq_get_span_rows_push(llama_context * ctx, uint8_t * buf, size_t buf_cap,
-                                          llama_state_push_fn push, void * ud, llama_seq_id seq_id,
-                                          const llama_state_span_rows * span) {
-    if (ctx == nullptr || buf == nullptr || buf_cap == 0 || push == nullptr || span == nullptr) {
-        return 0;
-    }
-
-    ctx->synchronize();
-
-    llama_io_write_push io(buf, buf_cap, push, ud);
-
-    const size_t n = ctx->state_seq_get_span_rows_io(seq_id, *span, io);
-    if (n == 0) {
-        return 0;
-    }
-    try {
-        io.finish();
-    } catch (const std::exception &) {
-        return 0;
-    }
-    return n;
+void llama_state_plan_free(llama_state_plan * plan) {
+    delete plan;
 }
 
-size_t llama_state_seq_get_data_span_push(llama_context * ctx, uint8_t * buf, size_t buf_cap,
-                                          llama_state_push_fn push, void * ud, llama_seq_id seq_id,
-                                          llama_pos p0, llama_pos p1) {
-    if (ctx == nullptr || buf == nullptr || buf_cap == 0 || push == nullptr) {
-        return 0;
+template <typename F>
+static int32_t llama_state_plan_add(llama_state_plan * plan, llama_context * ctx, llama_seq_id seq_id, F && capture) {
+    if (plan == nullptr || ctx == nullptr) {
+        return -1;
     }
+    ctx->synchronize();   // the rows a batch wrote are in place before anyone reads them
 
-    ctx->synchronize();
+    llama_state_plan::section sec;
+    sec.p0    = plan->pieces.size();
+    sec.mem   = ctx->get_memory();
+    sec.seq   = seq_id;
+    sec.epoch = sec.mem != nullptr ? sec.mem->epoch.get(seq_id) : 0;
+    plan->sections.push_back(sec);
+    const size_t frame0 = plan->frame.size();
 
-    llama_io_write_push io(buf, buf_cap, push, ud);
-
-    const size_t n = ctx->state_seq_get_data_span_io(seq_id, p0, p1, io);
+    llama_io_write_plan io(*plan);
+    const size_t n = capture(io);
     if (n == 0) {
+        plan->pieces.resize(sec.p0);
+        plan->frame.resize(frame0);
+        plan->sections.pop_back();
+        return -1;
+    }
+    plan->sections.back().p1    = plan->pieces.size();
+    plan->sections.back().bytes = n;
+    return (int32_t) plan->sections.size() - 1;
+}
+
+int32_t llama_state_plan_add_data(llama_state_plan * plan, llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        return -1;
+    }
+    return llama_state_plan_add(plan, ctx, seq_id, [&](llama_io_write_i & io) { return ctx->state_seq_get_data_io(seq_id, io, flags); });
+}
+
+int32_t llama_state_plan_add_span_rows(llama_state_plan * plan, llama_context * ctx, llama_seq_id seq_id,
+                                       const llama_state_span_rows * span) {
+    if (span == nullptr) {
+        return -1;
+    }
+    return llama_state_plan_add(plan, ctx, seq_id, [&](llama_io_write_i & io) { return ctx->state_seq_get_span_rows_io(seq_id, *span, io); });
+}
+
+int32_t llama_state_plan_add_data_span(llama_state_plan * plan, llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    return llama_state_plan_add(plan, ctx, seq_id, [&](llama_io_write_i & io) { return ctx->state_seq_get_data_span_io(seq_id, p0, p1, io); });
+}
+
+size_t llama_state_plan_size(const llama_state_plan * plan, int32_t section) {
+    if (plan == nullptr || section < 0 || (size_t) section >= plan->sections.size()) {
         return 0;
     }
+    return plan->sections[section].bytes;
+}
+
+static bool llama_state_plan_read_impl(llama_state_plan * plan, int32_t section, uint8_t * buf, size_t cap,
+                                       llama_state_push_fn push, void * ud);
+
+bool llama_state_plan_read(llama_state_plan * plan, int32_t section, uint8_t * buf, size_t cap,
+                           llama_state_push_fn push, void * ud) {
     try {
-        io.finish();
-    } catch (const std::exception &) {
-        return 0;
+        return llama_state_plan_read_impl(plan, section, buf, cap, push, ud);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return false;
     }
-    return n;
+}
+
+static bool llama_state_plan_read_impl(llama_state_plan * plan, int32_t section, uint8_t * buf, size_t cap,
+                                       llama_state_push_fn push, void * ud) {
+    if (plan == nullptr || section < 0 || (size_t) section >= plan->sections.size() || buf == nullptr || cap == 0 ||
+            push == nullptr) {
+        return false;
+    }
+    auto & P = *plan;
+    const auto & sec = P.sections[section];
+
+    size_t fill = 0;
+    // the epoch is asked under the layout lock before any tensor is touched: a resize or a write to the sequence
+    // since the capture ends the read there
+    const auto still = [&]() { return sec.mem == nullptr || sec.mem->epoch.get(sec.seq) == sec.epoch; };
+    // the device ranges of this buffer, read in one call before it is handed out
+    const auto flush_reads = [&]() {
+        if (P.rt.empty()) {
+            return true;
+        }
+        bool ok = true;
+        {
+            std::shared_lock<std::shared_mutex> lk;
+            if (sec.mem != nullptr) {
+                lk = std::shared_lock<std::shared_mutex>(sec.mem->layout_mtx);
+            }
+            ok = still();
+            if (ok) {
+                ggml_backend_tensor_get_n(P.rt.data(), buf, P.ro.data(), P.rs.data(), P.rd.data(), P.rt.size());
+            }
+        }
+        P.rt.clear();
+        P.ro.clear();
+        P.rs.clear();
+        P.rd.clear();
+        return ok;
+    };
+    const auto emit = [&]() {
+        if (!flush_reads()) {
+            return false;
+        }
+        const bool ok = push(ud, buf, fill);
+        fill = 0;
+        return ok;
+    };
+    const auto copy = [&](const uint8_t * src, size_t n) {
+        while (n > 0) {
+            const size_t k = std::min(n, cap - fill);
+            memcpy(buf + fill, src, k);
+            fill += k;
+            src  += k;
+            n    -= k;
+            if (fill == cap && !emit()) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (size_t i = sec.p0; i < sec.p1; ++i) {
+        const auto & pc = P.pieces[i];
+        if (pc.t == nullptr) {
+            if (!copy(P.frame.data() + pc.off, pc.n)) {
+                return false;
+            }
+            continue;
+        }
+        if (pc.row_in == 0) {
+            size_t off = pc.off;
+            size_t n   = pc.n;
+            while (n > 0) {
+                const size_t k = std::min(n, cap - fill);
+                P.rt.push_back(pc.t);
+                P.ro.push_back(off);
+                P.rs.push_back(k);
+                P.rd.push_back(fill);
+                fill += k;
+                off  += k;
+                n    -= k;
+                if (fill == cap && !emit()) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        // a narrowed range a row at a time: the narrowing is per row, so the bytes are the whole range's
+        const size_t row_in  = pc.row_in;
+        const size_t row_out = pc.row_out;
+        if (pc.n % row_in != 0) {
+            return false;
+        }
+        P.row.resize(row_in);
+        P.narrowed.resize(row_out);
+        if (!flush_reads()) {
+            return false;
+        }
+        for (size_t at = 0; at < pc.n; at += row_in) {
+            {
+                std::shared_lock<std::shared_mutex> lk;
+                if (sec.mem != nullptr) {
+                    lk = std::shared_lock<std::shared_mutex>(sec.mem->layout_mtx);
+                }
+                if (!still()) {
+                    return false;
+                }
+                ggml_backend_tensor_get(pc.t, P.row.data(), pc.off + at, row_in);
+                llama_io_narrow(pc.t, pc.type, P.row.data(), row_in, P.narrowed.data());
+            }
+            if (!copy(P.narrowed.data(), row_out)) {
+                return false;
+            }
+        }
+    }
+    if (fill > 0) {
+        return emit();
+    }
+    return true;
+}
+
+uint64_t llama_state_seq_epoch(const llama_context * ctx, llama_seq_id seq_id) {
+    const auto * mem = ctx != nullptr ? ctx->get_memory() : nullptr;
+    return mem != nullptr ? mem->epoch.get(seq_id) : 0;
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

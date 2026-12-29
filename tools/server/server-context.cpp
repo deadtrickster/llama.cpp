@@ -4839,6 +4839,16 @@ private:
             prompt_cache->peer_fallback       = params_base.cache_peer_fallback;
             prompt_cache->fwd_batch_bytes     = (size_t) params_base.cache_peer_forward_batch_mib << 20;
             prompt_cache->fwd_zero_copy       = params_base.mem_static;
+            // [stream] a pass of an idle sequence may be read on the writer thread
+            prompt_cache->wt_stream_ok        = true;
+            prompt_cache->seq_idle            = [this](llama_seq_id id) {
+                for (const auto & s : seqs) {
+                    if (s.seq_id == id) {
+                        return !seq_running(s) && !s.mid_flight() && !seq_installing(s);
+                    }
+                }
+                return false;
+            };
             if (!params_base.cache_serve.empty()) {
                 prompt_cache->serve_url = "http://" + params_base.cache_serve[0];
             }
@@ -15874,6 +15884,45 @@ private:
     size_t arena_fail_seen = 0;
     uint64_t n_arena_shed = 0, bytes_arena_shed = 0;
 
+    // [stream] the list and record point of a pass that landed, if the sequence still holds what it covered and its
+    // list has not moved since: otherwise the next pass walks it again and dedups what is on disk
+    void apply_wt_stream_landings() {
+        if (!prompt_cache || prompt_cache->wt_stream_landed.empty()) {
+            return;
+        }
+        auto landed = std::move(prompt_cache->wt_stream_landed);
+        prompt_cache->wt_stream_landed.clear();
+        const int gt = prompt_cache->group_tokens;
+        for (auto & l : landed) {
+            for (auto & s : seqs) {
+                if (s.seq_id != l.seq) {
+                    continue;
+                }
+                const auto & prompt = seq_prompt(s);
+                if (l.tokens.size() > prompt.tokens.size() || prompt.tokens.get_common_prefix(l.tokens) != l.tokens.size()) {
+                    break;
+                }
+                auto & groups  = s.slot != nullptr ? s.slot->wt_groups       : s.wt_groups;
+                auto & dgroups = s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups;
+                auto & written = s.slot != nullptr ? s.slot->wt_n_tokens     : s.wt_n_tokens;
+                if (l2_list_windows(l.groups) < l2_list_windows(groups)) {
+                    break;
+                }
+                groups  = std::move(l.groups);
+                dgroups = std::move(l.draft_groups);
+                written = l2_list_windows(groups) * gt;
+                if (l.record) {
+                    (s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded) = l.n_snap;
+                    if (l.ckpt_depth > 0) {
+                        (s.slot != nullptr ? s.slot->wt_ckpt_depth : s.wt_ckpt_depth) = l.ckpt_depth;
+                    }
+                }
+                (s.slot != nullptr ? s.slot->wt_n_whole : s.wt_n_whole) = l2_list_windows(groups);
+                break;
+            }
+        }
+    }
+
     void arena_shed_recorded_ckpts() {
         size_t size = 0, used = 0, n_fail = 0;
         common_state_buf_arena_stats(size, used, n_fail);
@@ -15960,7 +16009,7 @@ private:
                         seq_drain_done(s)) {
                     s.pieces_owed        = false;
                     s.t_release_moved_ms = 0;
-                } else if (seq_drain_step(s) || s.t_release_moved_ms == 0) {
+                } else if (seq_drain_step(s) || s.t_release_moved_ms == 0 || prompt_cache->wt_stream_seqs.count(s.seq_id) != 0) {
                     s.t_release_moved_ms = now;
                 } else if (now - s.t_release_moved_ms > 60000) {
                     SRV_WRN("[release] sequence %d: nothing of its record could be staged for 60 s, its pieces stop\n",
@@ -15982,6 +16031,8 @@ private:
                 why = "a record covers it";
             } else if (!prompt_cache->forward_of(seq_prompt(s)).empty() && seq_record_in_flight(s)) {
                 s.t_release_moved_ms = now;   // the owner has not answered the forward yet
+            } else if (prompt_cache->wt_stream_seqs.count(s.seq_id) != 0) {
+                s.t_release_moved_ms = now;   // [stream] a pass of it is on the writer
             } else if (seq_drain_step(s)) {
                 s.t_release_moved_ms = now;
             } else if (now - s.t_release_moved_ms > release_stall_ms() &&
@@ -17440,6 +17491,9 @@ private:
         // whole length, is written down once it has been idle long enough
         prompt_idle_write();
 
+        // [stream] a pass that landed on the writer moves its sequence's list and record point
+        apply_wt_stream_landings();
+
         // [arena] checkpoint states a landed record carries give the strict arena its room back
         arena_shed_recorded_ckpts();
 
@@ -17753,10 +17807,10 @@ private:
                             (unsigned long long) prompt_cache->n_reserve_oversize.load(std::memory_order_relaxed));
                 }
                 if (prompt_cache) {
-                    SRV_INF("[mem] past the full arena: %llu write-throughs streamed (%.1f MiB), %llu not now for a busy "
-                            "writer | %llu idle conversations gave up recorded checkpoint states (%.1f MiB)\n",
+                    SRV_INF("[mem] past the full arena: %llu write-throughs streamed (%.1f MiB), %llu without a direct-write "
+                            "buffer | %llu idle conversations gave up recorded checkpoint states (%.1f MiB)\n",
                             (unsigned long long) prompt_cache->n_wt_streamed, prompt_cache->bytes_wt_streamed / (1024.0 * 1024.0),
-                            (unsigned long long) prompt_cache->n_wt_stream_busy, (unsigned long long) n_arena_shed,
+                            (unsigned long long) prompt_cache->n_wt_stream_busy.load(), (unsigned long long) n_arena_shed,
                             bytes_arena_shed / (1024.0 * 1024.0));
                 }
                 {
