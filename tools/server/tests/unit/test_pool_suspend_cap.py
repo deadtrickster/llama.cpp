@@ -342,32 +342,57 @@ def test_a_write_down_the_disk_already_covers_keeps_the_copy(tmp_path):
             f"conversation {i} diverged after a write-down was refused and its copy kept")
 
 
-# TODO: a parked record is protected from the trim since 46c861a04f, so this scenario no longer loses it and fails on
-# its own guard. Lose the record by deleting the file instead (record-gone -> re-prefill path).
+def _delete_written_down_records(log_path: str, kv: str, stop: threading.Event, deleted: list[str]) -> None:
+    """each time the log says a suspended state was written down, delete the record files written in the last
+    seconds: the disk loses the record under a sequence that still names it"""
+    seen = 0
+    while not stop.is_set():
+        try:
+            n = len(WROTE_DOWN.findall(_log(log_path)))
+        except OSError:
+            n = 0
+        if n > seen:
+            seen = n
+            now = time.time()
+            for name in os.listdir(kv):
+                path = os.path.join(kv, name)
+                if name.startswith("l2p-") and name.endswith(".spill") and now - os.path.getmtime(path) < 3.0:
+                    os.remove(path)
+                    deleted.append(name)
+        time.sleep(0.02)
+
+
 def test_a_state_whose_record_is_gone_is_prefilled_again(tmp_path):
-    """--cache-tier-disk-mib 1 drops the record the write-down just wrote, so the sequence's uid names an entry that is no
-    longer in the tier when the pool has room for it again. Nothing can be installed under the id: the prompt is
-    processed again (the answer is the one an uninterrupted turn gives) rather than the restore failing into a
-    500 for the waiter."""
+    """The record a write-down just wrote is deleted from the disk (a parked record is protected from the tier's own
+    trim, so the test takes the file away itself), and the sequence's uid names an entry with no file behind it when
+    the pool has room for it again. Nothing can be installed under the id: the prompt is processed again (the answer
+    is the one an uninterrupted turn gives) rather than the restore failing into a 500 for the waiter."""
     kv = str(tmp_path / "kv")
     os.makedirs(kv)
     log = str(tmp_path / "gone.log")
     sp = _mk(log, kv)
-    sp.cache_tier_disk_mib = 1   # an 11 MiB record is over this budget, and the next trim pass drops it
     sp.start(timeout_seconds=180)
+    stop = threading.Event()
+    deleted: list[str] = []
     try:
         _wait_ready(sp)
         prompts = [_prompt_of(sp, PROMPT_TOKENS) for _ in range(N_CONV)]
         alone = [_complete(sp, prompts[i], i) for i in range(N_CONV)]
+        watcher = threading.Thread(target=_delete_written_down_records, args=(log, kv, stop, deleted))
+        watcher.start()
         contended = _contended(sp, prompts, N_CONV)
+        stop.set()
+        watcher.join()
         text = _log(log)
     finally:
+        stop.set()
         sp.stop()
 
     assert WROTE_DOWN.search(text), (
         "no write-down landed, so no record could go missing: " + _pool_lines(text))
+    assert deleted, "a write-down landed but no record file was there to delete: " + _pool_lines(text)
     assert STATE_GONE.search(text), (
-        "the dropped record was not reported gone on the resume: the path proved nothing\n" + _pool_lines(text))
+        "the deleted record was not reported gone on the resume: the path proved nothing\n" + _pool_lines(text))
     assert REPREFILLED.search(text), (
         "a state whose record is gone was not prefilled again\n" + _pool_lines(text))
     assert not RESTORE_FAILED.search(text), (
