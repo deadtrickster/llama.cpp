@@ -478,16 +478,20 @@ def test_idle_residents_give_their_cells_to_a_waiting_restore(tmp_path):
         first = _gen(sp, pa, A_REPLY, cache=True)
         follow = pa + first["content"] + " And what happened next? "
         # finished conversations fill the pool: A's state goes to disk under them
-        for sent in (SENT_G1, SENT_G2, SENT_C):
-            _gen(sp, _prompt_of(sp, sent, 300), 16, cache=True)
+        fills = [_prompt_of(sp, sent, 300) for sent in (SENT_G1, SENT_G2, SENT_C)]
+        ts = [threading.Thread(target=_gen, args=(sp, p, 16, True)) for p in fills]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=120)
         t0 = time.time()
         out = _gen(sp, follow, 8, cache=True)
         took = time.time() - t0
         text = _log(log)
     finally:
         sp.stop()
-    assert "do not fit" in text or "more cells than the pool has free" in text or "evicting sequence" in text, \
-        "precondition: the return never needed the residents' cells"
+    assert "purging slot" in text or "evicting sequence" in text, \
+        "precondition: A's state never left the pool, nothing is proven"
     assert out["timings"].get("cache_n", 0) >= 0.8 * N_A, f"the return was not restored: {out['timings']}"
     assert took < 30, f"the return waited {took:.1f} s with nothing running"
     assert "idle with" not in text or "NONE" not in text, "a waiter had no wake source"
