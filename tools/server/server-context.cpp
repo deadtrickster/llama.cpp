@@ -25169,16 +25169,14 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
                 const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
                 p.state = "unreachable";
                 if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err)) {
-                    if (p.seen) {
-                        p.state = "stopping";   // it answered a moment ago: it is going down, its stop is landing
-                    }
-                    return;   // the box is down: what it wrote is in its listing, if it is listed at all
+                    return;   // the box is down or hung: what it wrote is in its listing, if it is listed at all
                 }
                 p.seen = true;
                 if (p.status != 200 && p.status != 404) {
-                    // the sidecar answers for a model server that is not up: stopping (its flush is landing) or
-                    // restarting. Its listing gets the records the stop writes
-                    p.state = "stopping";
+                    // the sidecar could not reach its model server (refused or timed out): crashed or hung, nothing
+                    // is coming and the id's stub is read at once. Any other refusal is a server that says it is
+                    // stopping: its flush is landing and is waited for
+                    p.state = reply.find("no answer from") != std::string::npos ? "down" : "stopping";
                     return;
                 }
                 try {
