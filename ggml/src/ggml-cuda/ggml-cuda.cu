@@ -1326,6 +1326,9 @@ struct ggml_backend_cuda_buffer_context {
     size_t mapped      = 0;
     size_t granularity = 0;
 
+    // [kv-memfd] host memory the caller owns, registered for the device: unregistered on free, never cudaFree'd
+    void * host_registered = nullptr;
+
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)) {
@@ -1340,6 +1343,11 @@ struct ggml_backend_cuda_buffer_context {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
         }
 #endif // GGML_USE_HIP
+        if (host_registered != nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaHostUnregister(host_registered));
+            return;
+        }
         if (reserved == 0) {
             CUDA_CHECK(cudaFree(dev_ptr));
             return;
@@ -4905,6 +4913,7 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
     props->caps = {
         /* .async                 = */ true,
         /* .host_buffer           = */ host_buffer,
+        // [kv-memfd] the interface has it, the cap stays off: with it on, model loading would wrap mmap'd weights
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ events,
         /* .mmap_support          = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
@@ -5566,6 +5575,32 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 
+// [kv-memfd] a device buffer over host memory the caller keeps (a memfd mapping another process holds): registered
+// and mapped for the device, so kernels read and write it in place. On an iGPU this is the same DRAM the device
+// allocates from
+static ggml_backend_buffer_t ggml_backend_cuda_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size,
+                                                                           size_t max_tensor_size) {
+    GGML_UNUSED(max_tensor_size);
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    ggml_cuda_set_device(dev_ctx->device);
+    if (cudaHostRegister(ptr, size, cudaHostRegisterMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        GGML_LOG_ERROR("%s: registering %.2f MiB of host memory for device %d failed\n", __func__, size / 1048576.0,
+                       dev_ctx->device);
+        return nullptr;
+    }
+    void * dev_ptr = nullptr;
+    if (cudaHostGetDevicePointer(&dev_ptr, ptr, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        CUDA_CHECK(cudaHostUnregister(ptr));
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(dev_ctx->device, dev_ptr);
+    ctx->host_registered = ptr;
+    return ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(dev_ctx->device), ggml_backend_cuda_buffer_interface, ctx,
+                                    size);
+}
+
 static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .get_name                = */ ggml_backend_cuda_device_get_name,
     /* .get_description         = */ ggml_backend_cuda_device_get_description,
@@ -5575,7 +5610,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .init_backend            = */ ggml_backend_cuda_device_init_backend,
     /* .get_buffer_type         = */ ggml_backend_cuda_device_get_buffer_type,
     /* .get_host_buffer_type    = */ ggml_backend_cuda_device_get_host_buffer_type,
-    /* .buffer_from_host_ptr    = */ NULL,
+    /* .buffer_from_host_ptr    = */ ggml_backend_cuda_device_buffer_from_host_ptr,
     /* .supports_op             = */ ggml_backend_cuda_device_supports_op,
     /* .supports_buft           = */ ggml_backend_cuda_device_supports_buft,
     /* .offload_op              = */ ggml_backend_cuda_device_offload_op,
