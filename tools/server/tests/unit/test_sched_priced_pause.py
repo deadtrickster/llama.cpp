@@ -495,3 +495,49 @@ def test_idle_residents_give_their_cells_to_a_waiting_restore(tmp_path):
     assert out["timings"].get("cache_n", 0) >= 0.8 * N_A, f"the return was not restored: {out['timings']}"
     assert took < 30, f"the return waited {took:.1f} s with nothing running"
     assert "idle with" not in text or "NONE" not in text, "a waiter had no wake source"
+
+
+def test_nothing_running_and_nothing_launching_is_forced_whatever_the_waiters_claim(tmp_path):
+    # [idle-progress] lu2 19:47: nothing ran, nine waited, the idle watch named a wake source for every one of them each
+    # second, and nothing launched for 40 s+. The shape: a paused victim holds the next reservation and cannot come back
+    # (here by a test knob), and the work behind it waits on it. With no launch and no resume for the stuck bound, the
+    # release path is forced: idle residents evicted, the reservation released, the line asked again
+    log = os.path.join(str(tmp_path), "server.log")
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152,
+             env={"LLAMA_SERVER_ANTI_CHURN": "1", "LLAMA_SERVER_TEST_RESERVED_VICTIM_STALLS": "1",
+                  "LLAMA_SERVER_IDLE_STUCK_MS": "2000"})
+    sp.start()
+    try:
+        pg1 = _prompt_of(sp, SENT_G1, N_G)
+        pa = _prompt_of(sp, SENT_A, N_A)
+        first = _gen(sp, pa, A_REPLY, cache=True)
+        follow = pa + first["content"] + " And what happened next? "
+        behind = [_prompt_of(sp, SENT_C + f" Part {i}. ", 400) for i in range(2)]
+        run = Run()
+
+        def go(tag, prompt, n, cache):
+            run.sent[tag] = time.time()
+            run.out[tag] = _gen(sp, prompt, n, cache)
+            run.done[tag] = time.time()
+
+        threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False))]
+        threads[0].start()
+        _wait_decoded(sp, 1, TRIGGER)
+        ta = threading.Thread(target=go, args=("a", follow, A_REPLY, True))
+        ta.start()
+        threads.append(ta)
+        ta.join(timeout=120)
+        # the work that arrives behind the paused victim's reservation
+        for i, p in enumerate(behind):
+            t = threading.Thread(target=go, args=(f"b{i}", p, 8, True))
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join(timeout=120)
+        text = _log(log)
+    finally:
+        sp.stop()
+    assert _paused(log), "precondition: nothing was paused:\n" + _lines(log, "[priced-pause]")
+    for tag in ("a", "b0", "b1", "g1"):
+        assert tag in run.out, f"{tag} never finished: nothing ran and nothing launched\n" + _lines(log, "[sched]")
+    assert "__TEST_TAG_IDLE_FORCED__" in text, "the release path was never forced"

@@ -17760,6 +17760,17 @@ private:
                 }
                 // [priced-pause] and then it holds the reservation: work waiting behind it does not keep it off a seat
                 const bool pp_reserved = pp.active && s.task && s.task->id == pp.victim_task;
+                // test only: a reserved victim that cannot come back by a path no rule names, as the head of lu2 19:47
+                // could not, every waiter behind it claiming a wake source
+                {
+                    static const bool stall = [] {
+                        const char * e = std::getenv("LLAMA_SERVER_TEST_RESERVED_VICTIM_STALLS");
+                        return e != nullptr && std::atoi(e) != 0;
+                    }();
+                    if (stall && pp_reserved) {
+                        continue;
+                    }
+                }
 
                 // [anti-churn] aging is retired there, so new work that holds an idle seat back has to be work the
                 // seat would serve now. A launch waiting for cells keeps its order through bf_head above
