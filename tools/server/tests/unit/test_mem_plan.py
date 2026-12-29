@@ -44,11 +44,15 @@ def _greedy(sp: ServerProcess) -> list:
 
 
 def _mem_available_mib() -> int:
+    """MemAvailable less CmaFree, as the plan reads it"""
+    fields = {}
     with open("/proc/meminfo") as f:
         for line in f:
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) // 1024
-    pytest.skip("no MemAvailable")
+            k, v = line.split(":", 1)
+            fields[k] = int(v.split()[0])
+    if "MemAvailable" not in fields:
+        pytest.skip("no MemAvailable")
+    return max(0, fields["MemAvailable"] - fields.get("CmaFree", 0)) // 1024
 
 
 def test_plan_ceiling_and_greedy_unchanged(tmp_path):
@@ -170,3 +174,35 @@ def test_plan_audit_prints_the_floor(tmp_path):
     assert f and a, "no predicted floor in the plan block or in the audit line"
     # the audit prints GiB to two places
     assert abs(float(a.group(1)) * 1024 - float(f.group(1))) < 6.0, (f.group(0), a.group(0))
+
+
+KEPT_PER = re.compile(r"\[mem-plan\]  - kept graphs, host +([\d.]+) MiB \(target (\d+) x ([\d.]+) MiB( measured)?")
+WARM_PER = re.compile(r"\[mem-plan\] per kept graph: host ([\d.]+) MiB measured")
+
+
+def test_plan_prices_kept_graphs_from_the_last_warmup(tmp_path):
+    """the warm-up's touched pages per kept graph go under --slot-save-path, and the next start of the same shape
+    prices the kept graphs line from them instead of the meta buffer; CmaFree is left out of MemAvailable"""
+    save = tmp_path / "slots"
+    save.mkdir()
+    seen = []
+    for run in range(2):
+        log = str(tmp_path / f"run{run}.log")
+        sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", "1024", "--mem-static", "--state-arena-mib", "16",
+                       "--read-buf-mib", "8", "--slot-save-path", str(save)])
+        sp.env = {"LLAMA_GRAPH_WIDTH_CACHE": "1", "LLAMA_GRAPH_WIDTH_CACHE_MAX": "8"}
+        try:
+            sp.start(timeout_seconds=120)
+        finally:
+            sp.stop()
+        text = _log(log)
+        k, w, f = KEPT_PER.search(text), WARM_PER.search(text), FLOOR.search(text)
+        assert k and w and f, "no kept graphs line, warm-up line or predicted floor"
+        assert "CmaFree" in text, "the plan does not name CmaFree"
+        seen.append((float(k.group(3)), k.group(4) is not None, float(w.group(1)), float(f.group(1))))
+    (meta, meas0, warm0, floor0), (per1, meas1, _, floor1) = seen
+    assert not meas0 and meas1, seen
+    assert (save / "mem-plan-measured.txt").exists()
+    # the file holds bytes, the lines print MiB to one place
+    assert abs(per1 - warm0) <= 0.1, seen
+    assert per1 < meta, f"the measured kept graph ({per1} MiB) is not below the meta buffer price ({meta} MiB)"

@@ -1857,6 +1857,19 @@ void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
 // the arena's requested bytes now, and the peaks of its blocks and of its requests since start
 void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & peak_need);
+// [mem-plan] MemAvailable less CmaFree, and CmaFree alone, in bytes
+size_t common_mem_available();
+size_t common_mem_cma_free();
+
+// [mem-plan] what the last warm-up of the same shape measured, under --slot-save-path; -1 = not measured
+struct common_mem_plan_measured {
+    int64_t kept_graph_host = -1; // host bytes per kept target graph, touched pages
+    int64_t dev_warm        = -1; // device bytes the warm-up grew: pools and the graphs it captured
+    int32_t dev_graphs      = 0;  // device graphs the warm-up captured
+};
+bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
+void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
+
 // [mem-static] make the state arena now at `bytes` (2 MiB granules), not at first use from LLAMA_STATE_BUF_ARENA_MIB.
 // exact: a block is the run of granules a request needs, best fit, instead of a power-of-two block. strict: a request
 // it cannot place is refused (common_state_buf_full), never mapped on its own. False when it already exists or failed

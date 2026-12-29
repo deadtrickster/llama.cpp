@@ -13041,6 +13041,55 @@ static void ggml_compute_forward_lm_head_fallback(const ggml_compute_params * pa
     }
 }
 
+// ggml_internal_top_k_lead: the top_k of row i as ggml_top_k sees a row of n_pool entries that holds score row i at
+// lead[i] and -inf elsewhere. The same partial sort over the same values, so ties fall as in that dense row. Picks
+// are indices into the dense row, -1 where the value is -inf
+static void ggml_compute_forward_top_k_lead(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * score = dst->src[0];
+    const ggml_tensor * lead  = dst->src[1];
+
+    GGML_ASSERT(score->type == GGML_TYPE_F32 && score->nb[0] == sizeof(float));
+    GGML_ASSERT(lead->type == GGML_TYPE_I32 && lead->ne[0] == score->ne[1]);
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->nb[0] == sizeof(int32_t) && dst->ne[1] == score->ne[1]);
+
+    const int64_t n_pool = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t n_loc  = score->ne[0];
+    const int64_t top_k  = dst->ne[0];
+    GGML_ASSERT(top_k <= n_pool);
+
+    // kept across calls, resize() reuses the capacity
+    static thread_local std::vector<int32_t> tmp;
+    tmp.resize(n_pool);
+
+    for (int64_t i = params->ith; i < score->ne[1]; i += params->nth) {
+        const float * row = (const float *) ((const char *) score->data + i*score->nb[1]);
+        const int64_t a   = *(const int32_t *) ((const char *) lead->data + i*lead->nb[0]);
+
+        const auto val = [&](int32_t j) {
+            const int64_t w = (int64_t) j - a;
+            return w >= 0 && w < n_loc ? row[w] : -INFINITY;
+        };
+
+        for (int64_t j = 0; j < n_pool; j++) {
+            tmp[j] = (int32_t) j;
+        }
+
+        std::partial_sort(tmp.data(), tmp.data() + top_k, tmp.data() + n_pool,
+                [&](int32_t x, int32_t y) { return val(x) > val(y); });
+
+        int32_t * dst_data = (int32_t *) ((char *) dst->data + i*dst->nb[1]);
+        std::copy(tmp.data(), tmp.data() + top_k, dst_data);
+        if (top_k > 1) {
+            std::swap(dst_data[0], dst_data[1]);
+        }
+        for (int64_t k = 0; k < top_k; k++) {
+            if (!(val(dst_data[k]) > -INFINITY)) {
+                dst_data[k] = -1;
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -13049,6 +13098,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_top_k_lead", ggml_compute_forward_top_k_lead     },
     { "ggml_internal_lm_head_blocks", ggml_compute_forward_lm_head_blocks },
     { "ggml_internal_lm_head_rows",   ggml_compute_forward_lm_head_rows   },
     { "ggml_internal_lm_head_check",  ggml_compute_forward_lm_head_check  },

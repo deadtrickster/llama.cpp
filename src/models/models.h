@@ -3474,13 +3474,15 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        // pooled_runs [qsa-bd]: each run's pooled keys [idx_dim, 1, n_pool_seq], in place of pooled
         ggml_tensor * build_qsa_mask(
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * pooled,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
-                            int   il);
+                            int   il,
+  const std::vector<ggml_tensor *> * pooled_runs = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
