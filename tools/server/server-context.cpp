@@ -11279,7 +11279,19 @@ private:
                     task.wait_events = WAIT_EV_WRITE | WAIT_EV_RELEASE_DONE;
                     return false;
                 }
-                if (!saved && !prompt_cache->contains(slot.prompt) &&
+                // the conversation's own next turn keeps nearly all of it: what it drops past the divergence is the
+                // part its new turn supersedes, and waiting on that write can only stall the conversation itself
+                const size_t n_held = slot.prompt.tokens.size();
+                const bool   own    = n_held > 0 && slot.prompt.tokens.get_common_prefix(task.tokens) * 10 >= n_held * 9;
+                if (!saved && own && slot.seq != nullptr) {
+                    if (slot.seq->release_owed) {
+                        SLT_INF(slot, "sequence %d: its own continuation takes it, the write it waited for is not needed\n",
+                                slot.seq->seq_id);
+                    }
+                    slot.seq->release_owed           = false;
+                    slot.seq->t_release_stall_log_ms = 0;
+                }
+                if (!saved && !own && !prompt_cache->contains(slot.prompt) &&
                         !prompt_cache->keep_refused_save && slot.seq != nullptr &&
                         seq_drain_possible(*slot.seq)) {
                     server_sequence & owed = *slot.seq;
