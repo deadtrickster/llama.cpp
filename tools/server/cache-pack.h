@@ -322,6 +322,14 @@ public:
     size_t append_groups(const std::vector<group_write> & groups, std::vector<char> & deduped,
                          std::vector<char> & written, std::string & err);
 
+    // [stream] a group whose `n` bytes are produced in pieces straight into one direct-write buffer: `fill` writes into
+    // `buf` (`cap` bytes) and hands each piece to `put`, every one `cap` bytes but the last. The file holds what
+    // append_groups writes for the same bytes. False with `busy` set: no direct-write buffer was free, nothing placed
+    using stream_put  = std::function<bool(const uint8_t * p, size_t n)>;
+    using stream_fill = std::function<bool(uint8_t * buf, size_t cap, const stream_put & put)>;
+    bool append_stream(const cache_group_id & id, size_t n, const stream_fill & fill, bool & deduped, bool & busy,
+                       std::string & err);
+
     bool exists(const cache_group_id & id) const;
 
     // the same question for a caller that is about to write or name this group: a group a write has promised and not
@@ -773,6 +781,9 @@ private:
     // after it, which is what lets several devices be written at once while one thread does the placing
     bool write_at(const pack & p, const cache_group_id & id, const void * data, size_t n, uint64_t offset,
                   uint64_t padded, std::string & why);
+    bool write_stream_at(const pack & p, const cache_group_id & id, size_t n, uint64_t offset, uint64_t padded,
+                         const stream_fill & fill, uint8_t * buf, std::string & why);
+    bool journal_group(const pack & p, const cache_group_id & id, uint64_t offset, size_t n, std::string & why);
     // walk a journal into the index, from byte `from`, giving entries the pack slot `pack_index`. `quiet` is a tail
     // another process is still writing: a short record there is expected and is read again by the next refresh
     size_t replay(pack & p, uint64_t from, int pack_index, bool quiet);

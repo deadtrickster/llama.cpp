@@ -1713,6 +1713,10 @@ bool cache_pack_store::write_at(const pack & p, const cache_group_id & id, const
     }
 
 journal:
+    return journal_group(p, id, offset, n, why);
+}
+
+bool cache_pack_store::journal_group(const pack & p, const cache_group_id & id, uint64_t offset, size_t n, std::string & why) {
     record rec;
 
     rec.magic      = REC_MAGIC;
@@ -1730,8 +1734,227 @@ journal:
         // the payload is there and nothing points at it. that is dead space, not damage: reclaim() truncates a
         // tail the index does not claim, and the conversation in RAM never learns the write was attempted.
         // Except on a pack's first group, where there is no tail to keep: the pack goes with the attempt
-        return fail(why);
+        if (offset == 0) {
+            std::error_code ec;
+
+            std::filesystem::remove(p.path, ec);
+            std::filesystem::remove(p.journal, ec);
+        }
+
+        return false;
     }
+
+    return true;
+}
+
+// [stream] the payload as `fill` produces it, through `buf`: O_DIRECT in whole blocks where the file takes it, else
+// buffered. The bytes and the zero padding up to `padded` are the ones pack_write_direct lays down
+bool cache_pack_store::write_stream_at(const pack & p, const cache_group_id & id, size_t n, uint64_t offset,
+                                       uint64_t padded, const stream_fill & fill, uint8_t * buf, std::string & why) {
+    const size_t CAP = CACHE_DIRECT_BUF_CAP;
+
+    const auto fail = [&](const std::string & reason) {
+        if (offset == 0) {
+            std::error_code ec;
+
+            std::filesystem::remove(p.path, ec);
+            std::filesystem::remove(p.journal, ec);
+        }
+
+        why = reason;
+
+        return false;
+    };
+
+    {
+        std::ofstream create(p.path, std::ios::binary | std::ios::app);
+
+        if (!create) {
+            return fail("cannot create " + p.path);
+        }
+    }
+
+#if defined(_WIN32)
+    (void) id; (void) n; (void) fill; (void) buf; (void) CAP;
+    return fail("streamed group writes need POSIX I/O");
+#else
+    bool direct = false;
+    int  fd     = -1;
+#if defined(__linux__) && defined(O_DIRECT)
+    static const bool direct_off = [] {
+        const char * v = std::getenv("LLAMA_SERVER_PACK_DIRECT");
+        return v != nullptr && std::atoi(v) == 0;
+    }();
+    if (!direct_off && !cache_vfs_remote(p.path) && offset % ALIGN == 0 && padded % ALIGN == 0) {
+        fd     = ::open(p.path.c_str(), O_WRONLY | O_DIRECT | O_CLOEXEC);
+        direct = fd >= 0;
+    }
+#endif
+    if (!direct) {
+        fd = ::open(p.path.c_str(), O_WRONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return fail("cannot open " + p.path + " for writing");
+        }
+    }
+
+    uint64_t at    = 0;      // payload bytes written
+    bool     last  = false;  // a short piece was put: nothing may follow it
+    std::string err;
+
+    const auto pwrite_all = [&](const uint8_t * src, size_t len, uint64_t pos) {
+        for (size_t done = 0; done < len;) {
+            const ssize_t w = ::pwrite(fd, src + done, len - done, (off_t) (pos + done));
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            if (w < 0 && errno == EINVAL && direct) {
+                // the filesystem took the flag at open and refuses it now: the rest goes buffered
+                const int fl = fcntl(fd, F_GETFL);
+                if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_DIRECT) != 0) {
+                    err = std::string("write failed: ") + std::strerror(errno);
+                    return false;
+                }
+                direct = false;
+                continue;
+            }
+            if (w <= 0) {
+                err = std::string("write failed: ") + std::strerror(errno);
+                return false;
+            }
+            done += (size_t) w;
+        }
+        return true;
+    };
+
+    const stream_put put = [&](const uint8_t * src, size_t k) -> bool {
+        if (last || k == 0 || k > CAP || at + k > n) {
+            err = "a piece out of shape";
+            return false;
+        }
+        if (src != buf) {
+            std::memcpy(buf, src, k);
+        }
+        size_t len = k;
+        if (k < CAP || at + k == n) {
+            // the payload's end: zeros up to the padded end, as the copy path writes them
+            last = true;
+            len  = (size_t) std::min<uint64_t>(padded - offset - at, CAP);
+            if (len < k) {
+                err = "a piece past the padded end";
+                return false;
+            }
+            std::memset(buf + k, 0, len - k);
+        }
+        if (!pwrite_all(buf, len, offset + at)) {
+            return false;
+        }
+        at += k;
+        return true;
+    };
+
+    const bool ok = fill(buf, CAP, put) && at == n;
+    ::close(fd);
+
+    if (!ok) {
+        return fail(err.empty() ? "the group's bytes did not come out whole (" + p.path + ")" : err + " (" + p.path + ")");
+    }
+
+    return journal_group(p, id, offset, n, why);
+#endif
+}
+
+bool cache_pack_store::append_stream(const cache_group_id & id, size_t n, const stream_fill & fill, bool & deduped,
+                                     bool & busy, std::string & err) {
+    deduped = false;
+    busy    = false;
+
+    if (read_only_) {
+        err = "the store at " + dir_ + " is read-only";
+        return false;
+    }
+    if (n == 0 || id.key.n_window != n_window_) {
+        err = n == 0 ? "empty group" : "group window does not match the store's";
+        return false;
+    }
+
+    const cache_group_id key = own(id);
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (held_(key)) {
+            deduped = true;
+            return true;
+        }
+    }
+
+    uint8_t * buf = cache_direct_buf_take();
+    if (buf == nullptr) {
+        busy = true;
+        err  = "no direct-write buffer is free";
+        return false;
+    }
+
+    pack     at;
+    size_t   pack_index = 0;
+    uint64_t offset     = 0;
+    uint64_t padded     = 0;
+    int      dir        = -1;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (held_(key)) {
+            cache_direct_buf_give(buf);
+            deduped = true;
+            return true;
+        }
+        if (least_busy_dir() == dirs_.size()) {
+            cache_direct_buf_give(buf);
+            err = "every device of the pool refused the bytes";
+            return false;
+        }
+        pack & p   = current_pack();
+        at         = p;
+        pack_index = (size_t) current_[p.dir];
+        offset     = p.cursor;
+        padded     = align_up(offset + n);
+        dir        = p.dir;
+
+        p.cursor = padded;
+        appended_[dir]   += padded - offset;
+        since_room_[dir] += padded - offset;
+        inflight_[dir]   += padded - offset;
+    }
+
+    bool        ok;
+    std::string why;
+    {
+        // as append_groups: nothing punches or truncates the packs while a payload is being written
+        std::lock_guard<std::mutex> io(io_mtx_);
+        ok = write_stream_at(at, key, n, offset, padded, fill, buf, why);
+    }
+    cache_direct_buf_give(buf);
+
+    std::lock_guard<std::mutex> lock(mtx_);
+    inflight_[dir] -= std::min(inflight_[dir], padded - offset);
+    if (!ok) {
+        dir_refused(dir, why);
+        if (offset == 0) {
+            drop_pack(packs_[pack_index]);
+        }
+        err = why;
+        return false;
+    }
+
+    entry e;
+    e.id     = key;
+    e.pack   = (int) pack_index;
+    e.offset = offset;
+    e.size   = n;
+    e.ours   = true;
+    index_put(e);
+
+    refusals_[dir] = 0;
+
+    std::error_code ec;
+    packs_[pack_index].file = std::filesystem::file_size(packs_[pack_index].path, ec);
 
     return true;
 }
