@@ -259,6 +259,64 @@ server_delta_record_ptr server_delta_deserialize(const char * data, size_t n) {
     return rec;
 }
 
+static const char DELTA_STUB_MAGIC[4] = { 'D', 'L', 'S', '1' };
+
+server_delta_stub server_delta_stub_encode(const server_delta_record & rec, const std::string & session) {
+    server_delta_stub out;
+    if (!rec.tokens || rec.media || session.size() > 255) {
+        return out;
+    }
+    // the window and the render params repeat across a conversation's turns: they go to a side file named by hash
+    server_delta_record bare = rec;
+    bare.window     = json::array();
+    bare.params_key = "";
+    bare.history    = json();
+    // against no record: every token is in the stub's own extra
+    const std::string blob = server_delta_serialize(bare, server_tokens());
+    if (blob.empty()) {
+        return out;
+    }
+    out.window      = json{ { "w", rec.window }, { "p", rec.params_key } }.dump();
+    out.window_hash = hash_sha256_hex(out.window.data(), out.window.size()).substr(0, 32);
+    out.bytes.append(DELTA_STUB_MAGIC, 4);
+    out.bytes.append(out.window_hash);
+    out.bytes.push_back((char) (uint8_t) session.size());
+    out.bytes.append(session);
+    out.bytes.append(blob);
+    return out;
+}
+
+std::string server_delta_stub_window_hash(const std::string & bytes) {
+    if (bytes.size() < 4 + 32 + 1 || memcmp(bytes.data(), DELTA_STUB_MAGIC, 4) != 0 ||
+            bytes.size() < 37 + (uint8_t) bytes[36]) {
+        return "";
+    }
+    return bytes.substr(4, 32);
+}
+
+std::string server_delta_stub_session(const std::string & bytes) {
+    return server_delta_stub_window_hash(bytes).empty() ? "" : bytes.substr(37, (uint8_t) bytes[36]);
+}
+
+server_delta_record_ptr server_delta_stub_decode(const std::string & bytes, const std::string & window) {
+    if (server_delta_stub_window_hash(bytes).empty()) {
+        return nullptr;
+    }
+    const size_t at = 37 + (uint8_t) bytes[36];
+    auto rec = server_delta_deserialize(bytes.data() + at, bytes.size() - at);
+    if (!rec || rec->n_tokens_rec != 0) {
+        return nullptr;
+    }
+    const json side = json::parse_no_throw(window);
+    if (side.is_discarded() || !side.is_object() || !side.contains("w") || !side.at("w").is_array() ||
+            !side.contains("p") || !side.at("p").is_string()) {
+        return nullptr;
+    }
+    rec->window     = side.at("w");
+    rec->params_key = side.at("p").get<std::string>();
+    return server_delta_resolve(rec, server_tokens());
+}
+
 server_delta_record_ptr server_delta_resolve(const server_delta_record_ptr & rec, const server_tokens & entry_tokens) {
     if (!rec || rec->tokens) {
         return rec;

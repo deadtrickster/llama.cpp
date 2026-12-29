@@ -2881,6 +2881,7 @@ static double eta_num(double x) {
 
 struct server_context_impl {
     friend struct server_context;
+    friend struct server_routes;   // [delta-stub] the disk tier's directories and model key
 
 public:
     // only use these pointers outside of this class:
@@ -3822,7 +3823,10 @@ private:
             for (const auto & k : keys) {
                 if ((name.rfind("l2p-" + k + "-", 0) == 0 && ends(".spill")) ||
                     ((name.rfind("pkp-" + k + "-", 0) == 0 || name.rfind("pkc-" + k + "-", 0) == 0) &&
-                     (ends(".pack") || ends(".log") || ends(".holes")))) {
+                     (ends(".pack") || ends(".log") || ends(".holes"))) ||
+                    // [delta-stub] read by name; the listing leaves them out
+                    (name.rfind("dls-" + k + "-", 0) == 0 && ends(".bin")) ||
+                    (name.rfind("dlw-" + k + "-", 0) == 0 && ends(".json"))) {
                     return true;
                 }
             }
@@ -16755,11 +16759,12 @@ private:
         }
         SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
                 "prefill %.0f, fixed %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
-                "prefilled %llu, restored %lld%s; lookup %d us; busy %d\n",
+                "prefilled %llu, restored %lld%s; lookup %d us; busy %d; delta %s depth %d gap %d\n",
                 tk.id, act_ms, est, tk.eta_start_ms, tk.eta_seat_ms, tk.eta_restore_ms, eta_src_str((eta_src) tk.eta_src),
                 tk.eta_cached, tk.eta_prefill_ms, tk.eta_fixed_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
                 (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed,
-                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us, busy);
+                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us, busy,
+                tk.delta_hit.empty() ? "-" : tk.delta_hit.c_str(), tk.delta_depth, tk.delta_gap);
     }
 
     void publish_live() {
@@ -22866,7 +22871,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             // after the children: only the parent's response is the one the id names
             if (delta != nullptr && i == 0) {
-                task.delta_link = delta->link;
+                task.delta_link  = delta->link;
+                task.delta_hit   = delta->hit;
+                task.delta_depth = delta->depth;
+                task.delta_gap   = delta->gap;
             }
 
             tasks.push_back(std::move(task));
@@ -25311,11 +25319,193 @@ std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_ht
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
     const auto * probe = dynamic_cast<const server_task_result_cache_probe *>(result.get());
-    if (probe != nullptr && probe->delta && lora != nullptr) {
-        lora->rec = probe->delta_lora;
+    if (probe != nullptr && lora != nullptr) {
         lora->req = probe->req_lora;
+        if (probe->delta) {
+            lora->rec = probe->delta_lora;
+        }
     }
     return probe != nullptr ? probe->delta : nullptr;
+}
+
+static bool delta_stub_id_ok(const std::string & id) {
+    return !id.empty() && id.size() <= 128 &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
+}
+
+static uint64_t delta_stub_cap_bytes() {
+    static const uint64_t v = [] {
+        const char * e = getenv("LLAMA_DELTA_STUB_MIB");
+        return (uint64_t) (e != nullptr ? std::max(0LL, atoll(e)) : 1024LL) << 20;
+    }();
+    return v;
+}
+
+static bool delta_stub_put(const std::string & path, const std::string & bytes) {
+    const std::string tmp = path + ".w";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f || !f.write(bytes.data(), (std::streamsize) bytes.size())) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    return !ec;
+}
+
+// the oldest stubs and windows go first once they hold more than the cap; a window is touched whenever a stub names
+// it, so it outlives the stubs that need it
+static void delta_stub_trim(const std::string & dir, const std::string & key) {
+    struct f { std::filesystem::file_time_type t; uint64_t n; std::filesystem::path p; };
+    std::vector<f> all;
+    uint64_t total = 0;
+    std::error_code ec;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind("dls-" + key + "-", 0) != 0 && fn.rfind("dlw-" + key + "-", 0) != 0) {
+            continue;
+        }
+        std::error_code ec2;
+        const uint64_t n = e.file_size(ec2);
+        const auto     t = e.last_write_time(ec2);
+        if (!ec2) {
+            all.push_back({ t, n, e.path() });
+            total += n;
+        }
+    }
+    if (total <= delta_stub_cap_bytes()) {
+        return;
+    }
+    std::sort(all.begin(), all.end(), [](const f & a, const f & b) { return a.t < b.t; });
+    size_t removed = 0;
+    for (const auto & x : all) {
+        if (total <= delta_stub_cap_bytes() / 10 * 8) {
+            break;
+        }
+        std::error_code ec2;
+        if (std::filesystem::remove(x.p, ec2)) {
+            total -= x.n;
+            removed++;
+        }
+    }
+    SRV_INF("[delta-stub] trimmed %zu files, %.1f MiB left\n", removed, total / 1048576.0);
+}
+
+void server_routes::delta_stub_write(const std::shared_ptr<server_delta_record> & rec, const std::string & session) const {
+    static std::atomic<uint64_t> n_written{0}, bytes_written{0};
+    if (!rec || !ctx_server.prompt_cache || !delta_stub_id_ok(rec->id)) {
+        return;
+    }
+    // the disk tier's first directory: the one its sidecar serves as d0
+    const std::string dir = ctx_server.prompt_cache->own_dirs().front();
+    if (dir.empty()) {
+        return;
+    }
+    const std::string & key = ctx_server.prompt_cache->model_key;
+    const server_delta_stub stub = server_delta_stub_encode(*rec, session);
+    if (stub.bytes.empty()) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    const std::string wpath = dir + "/dlw-" + key + "-" + stub.window_hash + ".json";
+    size_t wnew = 0;
+    std::error_code ec;
+    if (std::filesystem::exists(wpath, ec)) {
+        std::filesystem::last_write_time(wpath, std::filesystem::file_time_type::clock::now(), ec);
+    } else if (delta_stub_put(wpath, stub.window)) {
+        wnew = stub.window.size();
+    } else {
+        SRV_WRN("[delta-stub] %s: the window could not be written to %s\n", rec->id.c_str(), dir.c_str());
+        return;
+    }
+    if (!delta_stub_put(dir + "/dls-" + key + "-" + rec->id + ".bin", stub.bytes)) {
+        SRV_WRN("[delta-stub] %s: the stub could not be written to %s\n", rec->id.c_str(), dir.c_str());
+        return;
+    }
+    const uint64_t n   = ++n_written;
+    const uint64_t tot = bytes_written += stub.bytes.size() + wnew;
+    SRV_INF("[delta-stub] %s: %zu tokens, %zu bytes, window %zu bytes%s, %.1f ms; %llu stubs, %.1f MiB written\n",
+            rec->id.c_str(), rec->tokens->size(), stub.bytes.size(), stub.window.size(), wnew ? " (new)" : "",
+            (ggml_time_us() - t0) / 1000.0, (unsigned long long) n, tot / 1048576.0);
+    if (n % 64 == 1) {
+        delta_stub_trim(dir, key);
+    }
+}
+
+int server_routes::delta_stub_drop_session(const std::string & session) const {
+    if (!ctx_server.prompt_cache || session.empty()) {
+        return 0;
+    }
+    const std::string lead = "dls-" + ctx_server.prompt_cache->model_key + "-";
+    int dropped = 0;
+    for (const auto & dir : ctx_server.prompt_cache->own_dirs()) {
+        std::error_code ec;
+        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fn = e.path().filename().string();
+            if (fn.rfind(lead, 0) != 0 || fn.size() < 4 || fn.compare(fn.size() - 4, 4, ".bin") != 0) {
+                continue;
+            }
+            // the header only: magic, window hash, session
+            std::string head(37 + 255, '\0');
+            std::ifstream f(e.path(), std::ios::binary);
+            f.read(head.data(), (std::streamsize) head.size());
+            head.resize((size_t) f.gcount());
+            if (server_delta_stub_session(head) == session) {
+                std::error_code ec2;
+                dropped += std::filesystem::remove(e.path(), ec2) ? 1 : 0;
+            }
+        }
+    }
+    if (dropped > 0) {
+        SRV_INF("[delta-stub] session %s released: %d stubs dropped\n", session.c_str(), dropped);
+    }
+    return dropped;
+}
+
+std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::string & id) const {
+    if (!ctx_server.prompt_cache || !delta_stub_id_ok(id)) {
+        return nullptr;
+    }
+    const std::string & key = ctx_server.prompt_cache->model_key;
+    const auto read = [](const std::string & path, std::string & out) {
+        uint64_t size = 0;
+        std::string err;
+        if (!cache_vfs_stat(path, size) || size == 0 || size > (256u << 20)) {
+            return false;
+        }
+        out.resize(size);
+        return cache_vfs_pread(path, 0, size, out.data(), err);
+    };
+    std::vector<std::string> dirs = ctx_server.prompt_cache->own_dirs();
+    for (const auto & base : params.cache_peer_url) {
+        std::string err;
+        const int n = cache_vfs_dirs(base, err);
+        for (int d = 0; d < n; ++d) {
+            dirs.push_back(base + "/d" + std::to_string(d));
+        }
+    }
+    const int64_t t0 = ggml_time_ms();
+    for (const auto & dir : dirs) {
+        std::string bytes, window;
+        if (!read(dir + "/dls-" + key + "-" + id + ".bin", bytes)) {
+            continue;
+        }
+        const std::string wh = server_delta_stub_window_hash(bytes);
+        if (wh.empty() || !read(dir + "/dlw-" + key + "-" + wh + ".json", window)) {
+            SRV_WRN("[delta-stub] %s: the stub in %s has no window\n", id.c_str(), dir.c_str());
+            continue;
+        }
+        if (auto rec = server_delta_stub_decode(bytes, window)) {
+            SRV_INF("[delta-stub] %s: resolved from %s, %zu tokens, %lld ms\n", id.c_str(), dir.c_str(),
+                    rec->tokens->size(), (long long) (ggml_time_ms() - t0));
+            return rec;
+        }
+        SRV_WRN("[delta-stub] %s: the stub in %s does not parse\n", id.c_str(), dir.c_str());
+    }
+    return nullptr;
 }
 
 // [delta-peer] an id made on a peer whose record is not here yet: every peer is asked to write what it holds, and the
@@ -25446,9 +25636,9 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
     return nullptr;
 }
 
-// tier name and depth of the deepest state a probe found; "gone" below `need`
-static std::pair<std::string, int> delta_best_tier(const json & probe, int need) {
-    std::string tier = "gone";
+// tier name and depth of the deepest state a probe found; "gone" below `need`, "partial" below `floor`
+static std::pair<std::string, int> delta_best_tier(const json & probe, int need, int floor) {
+    std::string tier = "partial";
     int best = 0;
     if (probe.is_object() && probe.contains("per_tier")) {
         for (const auto & t : probe.at("per_tier")) {
@@ -25462,25 +25652,40 @@ static std::pair<std::string, int> delta_best_tier(const json & probe, int need)
     if (tier == "vram") {
         tier = "seat";
     }
-    if (best < need || best == 0) {
+    if (best < need) {
         tier = "gone";
+    } else if (best < floor || best == 0) {
+        tier = "partial";
     }
     return { tier, best };
 }
 
+// LLAMA_DELTA_MIN_REUSE, opt-in: below this share of the previous prompt a delta answers 409 gone. Unset, a
+// resolved record always runs: its tokens are known, so the deepest state is restored and the gap prefilled, which
+// is what the client's full resend would cost
 static float delta_min_reuse() {
     static const float v = [] {
         const char * e = getenv("LLAMA_DELTA_MIN_REUSE");
-        return e != nullptr ? (float) atof(e) : 0.9f;
+        return e != nullptr ? (float) atof(e) : -1.0f;
     }();
     return v;
 }
 
-// the depth a state must reach to be this conversation's: past its first user turn (a shared system prompt and
+// the depth a state must reach to be this conversation's own: past its first user turn (a shared system prompt and
 // tools are any conversation's), and a share of the previous prompt
-static int delta_need(const server_delta_record & rec) {
-    const int floor_share = (int) ((float) rec.tokens->size() * delta_min_reuse());
+static int delta_floor(const server_delta_record & rec, float share) {
+    const int floor_share = (int) ((float) rec.tokens->size() * share);
     return std::max(floor_share, rec.spans.first_user_message_pos() + 1);
+}
+
+// below this a delta is refused (opt-in only)
+static int delta_need(const server_delta_record & rec) {
+    return delta_min_reuse() >= 0.0f ? delta_floor(rec, delta_min_reuse()) : 0;
+}
+
+// below this a delta runs as "partial"
+static int delta_partial_floor(const server_delta_record & rec) {
+    return delta_floor(rec, 0.9f);
 }
 
 static bool delta_verify() {
@@ -25510,6 +25715,15 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
     prev = delta_lookup(req, prev_id, false, &li);
     if (!prev) {
         prev = delta_from_peers(req, prev_id, extra, &li);
+    }
+    if (!prev) {
+        // [delta-stub] the server that made the id died before a record carried it: its tokens are in the stub, and
+        // the state is what any tier holds below them. The restore is keyed by this request's adapters
+        prev = delta_from_stub(prev_id);
+        if (prev) {
+            li.rec = li.req;
+            extra["stub"] = true;
+        }
     }
     if (!prev) {
         reason  = "unknown_id";
@@ -25662,6 +25876,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     server_delta_req dreq;
     dreq.cmpl_id = server_delta_new_id(delta_backend);
     dreq.state   = std::make_shared<json>(json::object());
+    // [delta-stub] with the final chunk, before the client has the id
+    {
+        std::string session;
+        for (const auto & [k, v] : req.headers) {
+            if (k.size() == 12 && strcasecmp(k.c_str(), "x-session-id") == 0) {
+                session = v;
+            }
+        }
+        *dreq.on_final = [this, link = dreq.link, session]() {
+            delta_stub_write(link->get(), session);
+        };
+    }
 
     const bool is_delta = maybe_delta && body.contains("previous_response_id") && !body.at("previous_response_id").is_null();
     const auto * vocab  = ctx_server.vocab;
@@ -25916,12 +26142,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             return miss("gone", string_format("the probe for the state of %s was not answered (client gone or probe "
                                               "error)", prev_id.c_str()));
         }
-        const auto [tier, depth] = delta_best_tier(probe, need);
+        const auto [tier, depth] = delta_best_tier(probe, need, delta_partial_floor(*prev));
         if (tier == "gone") {
             return miss("gone", string_format("the state of %s is gone from every tier (deepest %d of %d tokens, %d needed)",
                                               prev_id.c_str(), depth, prev->n_stable, need));
         }
         hit = tier;
+        dreq.depth = depth;
+        dreq.gap   = std::max(0, (int) comp.tokens.size() - depth);
         prev->t_used_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
 
@@ -25933,14 +26161,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (!next) {
             next_why = "no_record";
         }
-        SRV_INF("[delta] %s -> %s: hit %s depth %d, prompt %zu tokens (%d from the record, %zu new), render %.1f ms, "
-                "tokenize %.1f ms, probe %.1f ms\n", prev_id.c_str(), dreq.cmpl_id.c_str(), hit.c_str(), depth,
+        SRV_INF("[delta] %s -> %s: hit %s depth %d gap %d, prompt %zu tokens (%d from the record, %zu new), render %.1f ms, "
+                "tokenize %.1f ms, probe %.1f ms\n", prev_id.c_str(), dreq.cmpl_id.c_str(), hit.c_str(), depth, dreq.gap,
                 comp.tokens.size(), comp.n_prefix, comp.tokens.size() - comp.n_prefix, t_render_ms, t_tokenize_ms, t_probe_ms);
     }
 
     const double host_ms = (ggml_time_us() - t_start) / 1000.0;
     (*dreq.state)["hit"]     = hit;
     (*dreq.state)["host_ms"] = host_ms;
+    dreq.hit = hit;
+    if (hit == "partial") {
+        (*dreq.state)["depth"] = dreq.depth;
+        (*dreq.state)["gap"]   = dreq.gap;
+    }
     if (!deferred) {
         finish(next, next_why);
     }
@@ -25999,6 +26232,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_session_release(cons
         }
     }
 
+    if (!id.empty() && id != "*") {
+        delta_stub_drop_session(id);
+    }
     out.lineage += lineage;
     res->ok(out.to_json());
     return res;
@@ -26015,7 +26251,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const se
         return res;
     }
     const json probe = delta_probe(req, delta_record_tokens(*rec, ctx_server.mctx != nullptr), &dlora.rec);
-    const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec));
+    const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec), delta_partial_floor(*rec));
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     res->ok({

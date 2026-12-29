@@ -52,6 +52,10 @@ struct cache_serve_stats {
 // those model keys; empty serves every key (the reader opens only its own)
 bool cache_serve_tier_name(const char * name, size_t n, const std::vector<std::string> & keys);
 
+// [delta-stub] a response id's tokens (dls-<key>-<id>.bin) or a window it names (dlw-<key>-<hash>.json): served by
+// name, never listed
+bool cache_serve_stub_name(const char * name, size_t n, const std::vector<std::string> & keys);
+
 class cache_serve_uring {
 public:
     explicit cache_serve_uring(cache_serve_config cfg);

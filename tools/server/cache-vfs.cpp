@@ -1431,7 +1431,8 @@ struct cache_vfs_server::impl {
             std::string body;
 
             for (const auto & e : all) {
-                if (!name_ok(e.name)) {
+                // [delta-stub] id stubs are read by name only
+                if (!name_ok(e.name) || e.name.rfind("dls-", 0) == 0 || e.name.rfind("dlw-", 0) == 0) {
                     continue;
                 }
                 body += e.name + "\t" + std::to_string(e.size) + "\t" + std::to_string(e.mtime) + "\n";

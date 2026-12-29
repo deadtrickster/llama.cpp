@@ -333,6 +333,10 @@ struct server_task {
     int32_t eta_ahead     = 0;
     int32_t eta_cached    = 0;       // tokens it restores
     int32_t eta_lookup_us = 0;       // what finding them cost the loop
+    // [delta] the tier a delta turn ran from, and for "partial" the depth restored and the gap prefilled
+    std::string delta_hit;
+    int32_t     delta_depth = -1;
+    int32_t     delta_gap   = -1;
     uint8_t eta_src       = 0;       // eta_src
 
     // [pool-restore-wait] absolute ms until which a launch refused pool cells waits for them (0 = not waiting).
