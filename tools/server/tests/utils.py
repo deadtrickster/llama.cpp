@@ -438,6 +438,9 @@ class ServerProcess:
         env = {
             **os.environ,
             "LLAMA_SERVER_DEBUG_FAKE_TIMING": "1",
+            # [trim] a test's records are minutes old at most: the budget binds at once unless the test says otherwise
+            "LLAMA_ARG_CACHE_TIER_TRIM_RECENT_MIN": "0",
+            "LLAMA_ARG_CACHE_TIER_TRIM_MIB_PER_MIN": "0",
         }
         if self.llama_cache is not None:
             env["LLAMA_CACHE"] = self.llama_cache

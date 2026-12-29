@@ -11163,7 +11163,7 @@ void server_prompt_cache::trim_disk() {
         const size_t before = disk_size();
         const size_t bytes  = it->spill_bytes;
 
-        SRV_WRN(" - L2: disk limit reached (%.3f / %.3f GiB), removing the least recently used entry (idle %.0f s)\n",
+        SRV_WRN(" - L2: disk limit reached (%.3f / %.3f GiB), removing oldest spilled entry (idle %.0f s)\n",
                 before / (1024.0*1024.0*1024.0), limit_disk / (1024.0*1024.0*1024.0),
                 (ggml_time_us() - it->t_last_used) / 1e6);
 

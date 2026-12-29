@@ -87,7 +87,9 @@ def test_cache_dir_stays_under_cap():
                 "--cache-tier-group-tokens", "32", "--cache-tier-wt-tokens", "32"]
         with open(log, "w") as lf:
             proc = subprocess.Popen(args, stdout=lf, stderr=subprocess.STDOUT,
-                                    env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": ""})
+                                    env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "",
+                                         "LLAMA_ARG_CACHE_TIER_TRIM_RECENT_MIN": "0",
+                                         "LLAMA_ARG_CACHE_TIER_TRIM_MIB_PER_MIN": "0"})
         try:
             wait_ready(port, proc, log)
             rng = random.Random(7)
