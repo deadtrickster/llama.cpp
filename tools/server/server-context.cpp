@@ -4112,6 +4112,14 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        // [mem-static] the speed buffers are made now, before the weights, once and at their caps
+        if (params_base.mem_static && !is_resume && !mem_static_make()) {
+            return false;
+        }
+        if (params_base.mem_plan) {
+            mem_plan_server_fixed(has_mmproj ? &mmproj_usage : nullptr);
+        }
+
         llama_init = common_init_from_params(params_base);
 
         model_tgt = llama_init->model();
@@ -4769,6 +4777,7 @@ private:
             prompt_cache->peer_whole          = params_base.cache_peer_whole;
             prompt_cache->peer_fallback       = params_base.cache_peer_fallback;
             prompt_cache->fwd_batch_bytes     = (size_t) params_base.cache_peer_forward_batch_mib << 20;
+            prompt_cache->fwd_zero_copy       = params_base.mem_static;
             if (!params_base.cache_serve.empty()) {
                 prompt_cache->serve_url = "http://" + params_base.cache_serve[0];
             }
@@ -4953,6 +4962,17 @@ private:
             prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
             prompt_cache->restore_peer_wait_ms = params_base.restore_peer_wait_ms;
             prompt_cache->restore_prefetch_bytes = (size_t) params_base.restore_prefetch_mib << 20;
+            // [mem-static] the row prefetch arena is one region made now, not buffers made at the first prefetch
+            if (params_base.mem_static && prompt_cache->restore_prefetch_bytes > 0) {
+                prompt_cache->prefetch_pool = std::make_unique<cache_buf_pool>(cache_buf_pool::region_t{},
+                                                                               prompt_cache->restore_prefetch_bytes);
+                if (prompt_cache->prefetch_pool->region_bytes() == 0) {
+                    SRV_ERR("[mem-static] cannot map the row prefetch arena of %d MiB\n", params_base.restore_prefetch_mib);
+                    return false;
+                }
+                SRV_INF("[mem-static] row prefetch arena: %d MiB, one region, prefaulted and locked\n",
+                        params_base.restore_prefetch_mib);
+            }
             prompt_cache->install_share_pct = params_base.restore_install_share;
             // [restore-priced-exit] a sliced install is given the price of the prefill it replaces too: cut at that
             // price, the groups that landed stay in the sequence and the seat prefills only the rest
@@ -5043,11 +5063,163 @@ private:
             return init();
         }
 
+        if (params_base.mem_static && params_base.warmup) {
+            mem_static_warm_graphs();
+        }
+
         if (callback_state) {
             callback_state(SERVER_STATE_READY, {});
         }
 
         return true;
+    }
+
+    // [mem-static] the state arena (exact runs, strict) and the shared group-read region, made once before the weights,
+    // prefaulted and locked; the device pools grow in a full-ubatch warmup. What fills up is "not now" from here on
+    bool mem_static_make() {
+        // the cells and the sequence ids are paid for at load: a ceiling that moved would re-reserve the compute
+        // buffers and reallocate the recurrent state while serving
+        if (!params_base.pool_static || params_base.n_seq_max <= 0) {
+            SRV_ERR("%s", "[mem-static] needs --pool-static and --seq-max N\n");
+            return false;
+        }
+        const char *  env       = std::getenv("LLAMA_STATE_BUF_ARENA_MIB");
+        const int64_t arena_mib = params_base.state_arena_mib >= 0 ? params_base.state_arena_mib
+                                : (env != nullptr ? std::atoll(env) : 0);
+        if (arena_mib <= 0) {
+            SRV_ERR("%s", "[mem-static] needs a state arena: --state-arena-mib N (or LLAMA_STATE_BUF_ARENA_MIB)\n");
+            return false;
+        }
+        const size_t read_bytes = params_base.read_buf_mib >= 0 ? (size_t) params_base.read_buf_mib << 20
+                                                                : cache_buf_pool::readers_cap();
+        if (read_bytes == 0) {
+            SRV_ERR("%s", "[mem-static] --read-buf-mib 0 leaves no buffer for a group read\n");
+            return false;
+        }
+        const int64_t t0 = ggml_time_us();
+        if (!common_state_buf_arena_init((size_t) arena_mib << 20, /*exact*/ true, /*strict*/ true)) {
+            SRV_ERR("[mem-static] cannot make the state arena of %lld MiB (or it was made before)\n", (long long) arena_mib);
+            return false;
+        }
+        if (!cache_buf_pool::make_shared_static(read_bytes)) {
+            SRV_ERR("[mem-static] cannot make the group-read region of %zu MiB (or it was made before)\n", read_bytes >> 20);
+            return false;
+        }
+        // the direct-write buffers: the record writer, the pack appends and the restores' bounces share them
+        constexpr size_t n_direct = 6;
+        if (!cache_direct_buf_make_static(n_direct)) {
+            SRV_ERR("%s", "[mem-static] cannot make the direct-write buffers\n");
+            return false;
+        }
+        if (!params_base.warmup) {
+            SRV_WRN("%s", "[mem-static] --no-warmup: the device pools grow under the first long prompt\n");
+        }
+        params_base.warmup_ubatch = true;
+        SRV_INF("[mem-static] state arena %lld MiB (exact runs, strict), group-read region %zu MiB, direct-write "
+                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", (long long) arena_mib,
+                read_bytes >> 20, n_direct, CACHE_DIRECT_BUF_CAP >> 20, (ggml_time_us() - t0) / 1000.0);
+        return true;
+    }
+
+    // [mem-plan] what the server makes after the context, at its cap: the plan reserves it before sizing the pool. The
+    // state arena and the group-read region are made already and are in MemAvailable
+    void mem_plan_server_fixed(const mtmd_memory_usage * mm) {
+        constexpr double MiB = 1024.0 * 1024.0;
+        const bool    cache    = params_base.cache_ram_mib != 0 || !params_base.slot_save_path.empty() ||
+                                 !params_base.cache_dirs.empty() || params_base.cache_disk_mib != 0;
+        const int64_t prefetch = cache ? (int64_t) params_base.restore_prefetch_mib << 20 : 0;
+        const int64_t http     = ((int64_t) params_base.http_admit_mib + params_base.http_wait_mib) << 20;
+        int64_t media = 0;
+        bool    media_est = false;
+        int64_t mm_host = 0, mm_dev = 0;
+        if (mm != nullptr) {
+            if (params_base.media_store_chunks > 0) {
+                media_est = params_base.media_store_mib <= 0;
+                media = media_est ? (int64_t) params_base.media_store_chunks * (32 << 20)
+                                  : (int64_t) params_base.media_store_mib << 20;
+            }
+            for (const auto & [dev, size] : mm->backend_mem_usage) {
+                (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ? mm_host : mm_dev) += (int64_t) size;
+            }
+        }
+        params_base.mem_plan_host_fixed = prefetch + http + media + mm_host;
+        params_base.mem_plan_dev_fixed  = mm_dev;
+        SRV_INF("[mem-plan] server buffers at their caps: row prefetch %.1f MiB, http bodies %.1f MiB (admitted %d + "
+                "waiting %d), media store %.1f MiB%s, mmproj %.1f MiB host + %.1f MiB device\n",
+                prefetch / MiB, http / MiB, params_base.http_admit_mib, params_base.http_wait_mib, media / MiB,
+                media_est ? " (32 MiB a chunk, --media-store-mib sets it)" : "", mm_host / MiB, mm_dev / MiB);
+    }
+
+    // [mem-static] the graphs kept by shape and the device graphs captured for them are made at load, at the speculative
+    // widths: a verify of 1 .. n_max + 1 tokens with every output, then prompt tails (one output) until the cap. The
+    // tails go first, so the verify widths are the most recent when the cache evicts
+    void mem_static_warm_graphs() {
+        constexpr double MiB = 1024.0 * 1024.0;
+        const int32_t n_verify = 1 + std::max(0, common_speculative_n_max(&params_base.speculative));
+        std::vector<ggml_backend_dev_t> devs;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                devs.push_back(d);
+            }
+        }
+        const auto dev_used = [&]() {
+            int64_t used = 0;
+            for (auto * d : devs) {
+                size_t fr = 0, tot = 0;
+                ggml_backend_dev_memory(d, &fr, &tot);
+                used += (int64_t) tot - (int64_t) fr;
+            }
+            return used;
+        };
+        // device graphs are captured on a shape's third call; a CPU build captures none
+        const int32_t reps = devs.empty() ? 1 : 3;
+
+        const int64_t t0    = ggml_time_us();
+        const int64_t host0 = (int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10;
+        const int64_t dev0  = dev_used();
+        int32_t n_shapes = 0, n_kept = 0, n_new = 0, n_fail = 0;
+        for (llama_context * c : { ctx_tgt, ctx_dft }) {
+            if (c == nullptr) {
+                continue;
+            }
+            const llama_graph_keep_info info = llama_get_graph_keep_info(c);
+            const bool    tgt     = c == ctx_tgt;
+            const int32_t out_max = tgt && params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : 1;
+            std::vector<std::pair<int32_t, int32_t>> verify, tails;
+            for (int32_t w = n_verify; w >= 1; w--) {
+                verify.push_back({ w, std::min(tgt ? w : 1, out_max) });
+            }
+            for (int32_t t = (int32_t) info.width_max; t >= 2; t--) {
+                const std::pair<int32_t, int32_t> sh = { t, 1 };
+                if (std::find(verify.begin(), verify.end(), sh) == verify.end()) {
+                    tails.push_back(sh);
+                }
+            }
+            const size_t room = info.n_keep_max > verify.size() ? info.n_keep_max - verify.size() : 0;
+            if (tails.size() > room) {
+                tails.erase(tails.begin(), tails.begin() + (tails.size() - room));
+            }
+            tails.insert(tails.end(), verify.begin(), verify.end());
+            const uint32_t kept0 = info.n_kept;
+            n_fail   += common_warm_graphs(c, 0, tails, reps, c == ctx_tgt ? ctx_dft : ctx_tgt);
+            n_shapes += (int32_t) tails.size();
+            const uint32_t kept1 = llama_get_graph_keep_info(c).n_kept;
+            n_kept   += (int32_t) kept1;
+            n_new    += (int32_t) kept1 - (int32_t) kept0;
+        }
+        const double  ms    = (ggml_time_us() - t0) / 1000.0;
+        const int64_t host  = ((int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10) - host0;
+        const int64_t dev   = dev_used() - dev0;
+        SRV_INF("[mem-plan] warmed %d graphs: host %.1f MiB, device %.1f MiB in %.1f ms (%d kept by shape, %d of them new, "
+                "%d failed)\n", n_shapes, host / MiB, dev / MiB, ms, n_kept, n_new, n_fail);
+        const std::string planned_kept = params_base.mem_plan_kept_graph > 0
+            ? string_format("%.1f MiB planned", params_base.mem_plan_kept_graph / MiB) : std::string("not planned");
+        const std::string planned_map = params_base.mem_plan_graph_map > 0
+            ? string_format("%.1f MiB planned", params_base.mem_plan_graph_map / MiB) : std::string("not planned");
+        SRV_INF("[mem-plan] per kept graph: host %.1f MiB measured, %s; per device graph: %.1f MiB measured, %s\n",
+                n_new > 0 ? host / MiB / n_new : 0.0, planned_kept.c_str(),
+                !devs.empty() && n_shapes > 0 ? dev / MiB / n_shapes : 0.0, planned_map.c_str());
     }
 
     // unlike load_model(), this is only called once during initialization
@@ -5108,8 +5280,10 @@ private:
         }
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
+            // the valve needs somewhere to put a sequence, not a RAM tier: with --cache-ram 0 and a disk tier the
+            // save writes the sequence from its seat, and the cells come back to the pool all the same
+            if (!prompt_cache) {
+                SRV_WRN("%s", "--cache-idle-slots requires a prompt cache (--cache-ram or a disk tier), disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {
@@ -5214,6 +5388,11 @@ private:
                     SRV_WRN("%s", "chat template does NOT support preserving reasoning, --reasoning-preserve has no effect\n");
                 }
             }
+        }
+
+        // [mem-static] last, so no reserve after it drops the graphs it keeps
+        if (params_base.mem_static && params_base.warmup) {
+            mem_static_warm_graphs();
         }
 
         return true;
@@ -10671,13 +10850,16 @@ private:
         const int64_t  spare   = (int64_t) avail_min - (int64_t) margin;
         // whole 4096-cell steps, toward zero: a plan rounds against itself
         const int64_t  d_cells = (int64_t) (spare / plan_cell_bytes) / 4096 * 4096;
+        // the floor the plan predicted, after every named line; the margin when no plan ran
+        const double floor_pred = params_base.mem_plan_floor > 0 ? (double) params_base.mem_plan_floor : (double) margin;
         SRV_INF("[mem-plan] device: weights %.2f, state %.2f (%.2f KiB per cell over %u cells), compute %.2f GiB | "
                 "host buffers %.2f GiB | MemAvailable now %.2f, lowest %.2f GiB %lld s ago (rss %.2f then) | "
-                "at a %d MiB margin: %+lld cells, -c %lld\n",
+                "at a %d MiB margin: %+lld cells, -c %lld | floor predicted %.2f, lowest %.2f GiB (%+.2f)\n",
                 plan_dev_model / GiB, plan_dev_ctx / GiB, plan_cell_bytes / 1024.0, n_cells, plan_dev_compute / GiB,
                 plan_host / GiB, server_mem_available() / GiB, avail_min / GiB,
                 (long long) ((ggml_time_ms() - t_avail_min_ms) / 1000), rss_at_avail_min / GiB,
-                params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells);
+                params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells,
+                floor_pred / GiB, avail_min / GiB, (avail_min - floor_pred) / GiB);
     }
 
     void cache_idle_slots(int32_t id_slot_keep = -1, bool for_cells = false) {
@@ -16944,7 +17126,7 @@ private:
 
         // [mem-plan] the lowest MemAvailable is what -c can be raised against: sampled each second, because a
         // restore or a seat raise dips it for seconds and the minute line would miss the dip
-        if (params_base.mem_plan_margin_mib > 0) {
+        if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
             const int64_t now = ggml_time_ms();
             if (now - t_last_avail_ms >= 1000) {
                 t_last_avail_ms = now;
@@ -17128,12 +17310,16 @@ private:
                     if (ar_size > 0) {
                         size_t ar_need = 0, ar_peak_used = 0, ar_peak_need = 0;
                         common_state_buf_arena_peaks(ar_need, ar_peak_used, ar_peak_need);
+                        size_t ar_largest = 0;
+                        bool   ar_exact   = false;
+                        common_state_buf_arena_frag(ar_largest, ar_exact);
                         SRV_INF("[mem] state arena: %zu of %zu MiB in use, %zu request(s) it could not place | "
-                                "asked %zu MiB, peak %zu MiB in use, %zu MiB asked\n",
-                                ar_used >> 20, ar_size >> 20, ar_fb, ar_need >> 20, ar_peak_used >> 20, ar_peak_need >> 20);
+                                "asked %zu MiB, peak %zu MiB in use, %zu MiB asked | largest free %zu MiB (%s)\n",
+                                ar_used >> 20, ar_size >> 20, ar_fb, ar_need >> 20, ar_peak_used >> 20, ar_peak_need >> 20,
+                                ar_largest >> 20, ar_exact ? "exact" : "buddy");
                     }
                 }
-                if (params_base.mem_plan_margin_mib > 0) {
+                if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
                     mem_plan_log();
                 }
                 {

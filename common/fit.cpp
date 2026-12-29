@@ -94,6 +94,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     for (llama_device_memory_data & dmd : ret) {
         dmd.compute_shareable = llama_get_compute_shareable(ctx);
     }
+    ret.back().graph_keep = llama_get_graph_keep_info(ctx);
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
@@ -274,6 +275,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
         ret[i].moe_borrow = impl[i].moe_borrow;
         ret[i].compute_shareable = impl[i].compute_shareable;
+        ret[i].graph_keep_n      = impl[i].graph_keep.n_keep_max;
+        ret[i].graph_keep_capped = impl[i].graph_keep.capped;
+        ret[i].graph_meta        = impl[i].graph_keep.meta_bytes;
+        ret[i].graph_nodes       = impl[i].graph_keep.n_nodes;
     }
     return ret;
 }

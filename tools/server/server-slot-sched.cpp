@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +29,10 @@
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #if defined(_WIN32)
 #include <process.h>
@@ -1648,12 +1653,12 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 class l2_durable_writer : public std::streambuf {
 public:
     static constexpr size_t BLOCK = 4096;
-    static constexpr size_t CAP   = 8u << 20;
+    static constexpr size_t CAP   = CACHE_DIRECT_BUF_CAP;
 
-    bool open(const std::string & path, bool want_direct) {
+    bool open(const char * path, bool want_direct) {
 #if defined(__linux__) && defined(O_DIRECT)
         if (want_direct) {
-            fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0666);
+            fd_ = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0666);
             if (fd_ >= 0) {
                 direct_ = true;
             } else {
@@ -1664,7 +1669,7 @@ public:
         (void) want_direct;
 #endif
         if (fd_ < 0) {
-            fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            fd_ = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
         }
         if (fd_ < 0) {
             return false;
@@ -1672,13 +1677,12 @@ public:
         if (direct_) {
             note_mode(true, path, "");
         }
-        void * p = nullptr;
-        if (posix_memalign(&p, BLOCK, CAP) != 0) {
+        buf_ = reinterpret_cast<char *>(cache_direct_buf_take());
+        if (buf_ == nullptr) {
             ::close(fd_);
             fd_ = -1;
             return false;
         }
-        buf_ = static_cast<char *>(p);
         return true;
     }
 
@@ -1715,7 +1719,7 @@ public:
         if (fd_ >= 0) {
             ::close(fd_);
         }
-        free(buf_);
+        cache_direct_buf_give(reinterpret_cast<uint8_t *>(buf_));
     }
 
 protected:
@@ -1774,15 +1778,15 @@ private:
         return true;
     }
 
-    static void note_mode(bool direct, const std::string & path, const char * why) {
+    static void note_mode(bool direct, const char * path, const char * why) {
         static std::atomic<int> said{-1};
         const int want = direct ? 1 : 0;
         if (said.exchange(want) != want) {
             if (direct) {
-                SRV_INF(" - L2: records are written with O_DIRECT (%s)\n", path.c_str());
+                SRV_INF(" - L2: records are written with O_DIRECT (%s)\n", path);
             } else {
                 SRV_WRN(" - L2: O_DIRECT refused (%s%s%s), records are written buffered and dropped from the page "
-                        "cache after their sync\n", why, path.empty() ? "" : ": ", path.c_str());
+                        "cache after their sync\n", why, *path == '\0' ? "" : ": ", path);
             }
         }
     }
@@ -1795,10 +1799,17 @@ private:
     uint64_t off_    = 0;
 };
 
-static void l2_fsync_dir(const std::string & path) {
+static void l2_fsync_dir(const char * path) {
 #if defined(__linux__)
-    const std::string dir = std::filesystem::path(path).parent_path().string();
-    const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char dir[PATH_MAX];
+    const char * slash = strrchr(path, '/');
+    const size_t n = slash == nullptr ? 0 : (slash == path ? 1 : (size_t) (slash - path));
+    if (n >= sizeof(dir)) {
+        return;
+    }
+    memcpy(dir, path, n);
+    dir[n] = '\0';
+    const int fd = ::open(n == 0 ? "." : dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
         fsync(fd);
         ::close(fd);
@@ -1808,10 +1819,17 @@ static void l2_fsync_dir(const std::string & path) {
 #endif
 }
 
-// `body` writes the record; true when `path` names all of it durably. On false nothing is left under either name
-static bool l2_write_durable(const std::string & path, bool direct, std::string & err,
-                             const std::function<bool(std::ostream &)> & body) {
-    const std::string tmp = path + ".tmp";
+// `body` writes the record; true when `path` names all of it durably. On false nothing is left under either name.
+// The names live on the stack and the buffer comes from the direct-write pool: a write allocates nothing
+bool l2_write_durable(const std::string & path, bool direct, std::string & err,
+                      const std::function<bool(std::ostream &)> & body) {
+    char tmp[PATH_MAX];
+    if (path.size() + 5 > sizeof(tmp)) {
+        err = "path too long";
+        return false;
+    }
+    memcpy(tmp, path.c_str(), path.size());
+    memcpy(tmp + path.size(), ".tmp", 5);
     bool ok = false;
     {
         l2_durable_writer out;
@@ -1825,18 +1843,16 @@ static bool l2_write_durable(const std::string & path, bool direct, std::string 
             err = "write failed";
         }
     }
-    std::error_code ec;
     if (!ok) {
-        std::filesystem::remove(tmp, ec);
+        ::unlink(tmp);
         return false;
     }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        err = "the finished record could not be given its name: " + ec.message();
-        std::filesystem::remove(tmp, ec);
+    if (::rename(tmp, path.c_str()) != 0) {
+        err = std::string("the finished record could not be given its name: ") + strerror(errno);
+        ::unlink(tmp);
         return false;
     }
-    l2_fsync_dir(path);
+    l2_fsync_dir(path.c_str());
     return true;
 }
 
@@ -1847,6 +1863,13 @@ static void l2_write_vec(std::ostream & f, const V & v) {
     if (n > 0) {
         f.write(reinterpret_cast<const char *>(v.data()), n);
     }
+}
+
+template <typename V>
+static void l2_write_vec(l2_record_pieces & f, const V & v) {
+    const uint64_t n = v.size();
+    f.write(reinterpret_cast<const char *>(&n), sizeof(n));
+    f.ref(v.data(), n);
 }
 
 // read a payload in units: each one is handed to `run`, which is where the caller yields to the task queue, so a
@@ -1916,12 +1939,22 @@ static const l2_section_ref * l2_find_section(const std::vector<l2_section_ref> 
 // lays sections down at the current position - {u64 len, bytes, u64 crc} - and keeps the offsets the manifest has
 // to name. The offset is carried rather than asked for, because the caller knows where the payload starts and an
 // ostream that has to seek to tell you is a writer that can get out of step with itself
-struct l2_section_writer {
-    std::ostream &              f;
+// a section's payload: copied into an ostream, referenced in place by a piece list
+static void l2_put_payload(std::ostream & f, const void * p, size_t n) {
+    f.write(static_cast<const char *>(p), (std::streamsize) n);
+}
+
+static void l2_put_payload(l2_record_pieces & f, const void * p, size_t n) {
+    f.ref(p, n);
+}
+
+template <typename Out>
+struct l2_section_writer_t {
+    Out &                       f;
     uint64_t                    offset;
     std::vector<l2_section_ref> refs;
 
-    l2_section_writer(std::ostream & f_, uint64_t offset_) : f(f_), offset(offset_) {}
+    l2_section_writer_t(Out & f_, uint64_t offset_) : f(f_), offset(offset_) {}
 
     template <typename V>
     void put(uint32_t id, const V & v) {
@@ -1930,7 +1963,7 @@ struct l2_section_writer {
 
         f.write(reinterpret_cast<const char *>(&n), sizeof(n));
         if (n > 0) {
-            f.write(reinterpret_cast<const char *>(v.data()), (std::streamsize) n);
+            l2_put_payload(f, v.data(), n);
         }
         f.write(reinterpret_cast<const char *>(&crc), sizeof(crc));
 
@@ -1938,6 +1971,40 @@ struct l2_section_writer {
         offset += sizeof(uint64_t) + n + sizeof(uint64_t);
     }
 };
+
+using l2_section_writer = l2_section_writer_t<std::ostream>;
+
+void l2_record_pieces::write(const char * p, std::streamsize n) {
+    if (n <= 0) {
+        return;
+    }
+    if (!list.empty() && list.back().ext == nullptr && list.back().off + list.back().n == frame.size()) {
+        list.back().n += (size_t) n;
+    } else {
+        list.push_back({ nullptr, frame.size(), (size_t) n });
+    }
+    frame.append(p, (size_t) n);
+    bytes += (size_t) n;
+}
+
+void l2_record_pieces::ref(const void * p, size_t n) {
+    if (n > 0) {
+        list.push_back({ p, 0, n });
+        bytes += n;
+    }
+}
+
+void l2_record_pieces::gather(std::vector<std::pair<const void *, size_t>> & out) const {
+    for (const auto & pc : list) {
+        out.emplace_back(pc.ext != nullptr ? pc.ext : frame.data() + pc.off, pc.n);
+    }
+}
+
+void l2_record_pieces::clear() {
+    frame.clear();
+    list.clear();
+    bytes = 0;
+}
 
 // the manifest: what sections the file holds, where they are, how long the record is. Built in memory so its own
 // checksum covers everything in it, and its length is what the trailer carries - which is how a reader finds it
@@ -2320,7 +2387,7 @@ static bool l2_salvage_tmp(const std::string & tmp_path, const std::string & dir
 
 // the aligned scratch a direct read of a record's payload comes through: a section is then a handful of reads, and
 // the bounce is not a second copy of the conversation
-static const size_t L2_SPILL_BOUNCE_BYTES = 8ull << 20;
+static constexpr size_t L2_SPILL_BOUNCE_BYTES = 8ull << 20;
 
 // a record read with a direct descriptor alongside the buffered stream: the framing - the length prefixes, the
 // checksums, the manifest - is a few hundred bytes and stays on the stream, while the payload blocks, which are
@@ -2331,14 +2398,23 @@ struct l2_direct_read {
     uint8_t *         bounce   = nullptr;
     size_t            bounce_n = 0;
     uint64_t          size     = 0;
-    cache_group_bytes buf; // the aligned scratch the blocks land in, for a payload that is not on the block grid
+    // the aligned scratch the blocks land in, for a payload that is not on the block grid: borrowed from the
+    // direct-write pool, so a restore allocates no bounce of its own
+    uint8_t *         borrowed = nullptr;
 
     l2_direct_read() = default;
+
+    bool take_bounce() {
+        static_assert(L2_SPILL_BOUNCE_BYTES == CACHE_DIRECT_BUF_CAP, "the bounce is one direct-write buffer");
+        borrowed = cache_direct_buf_take();
+        return borrowed != nullptr;
+    }
 
     ~l2_direct_read() {
         if (fd >= 0) {
             cache_close_read(fd);
         }
+        cache_direct_buf_give(borrowed);
     }
 
     l2_direct_read(const l2_direct_read &) = delete;
@@ -6638,13 +6714,14 @@ void server_prompt_cache::stop_mover() {
 
 // the record's payload behind its header: sections, manifest and trailer (v7+), or the blocks back to back. One body
 // for the file and for a record forwarded to its owner
-static void l2_write_record_body(std::ostream & f, server_prompt_cache::l2_write_job & job_ref) {
+template <typename Out>
+static void l2_write_record_body(Out & f, server_prompt_cache::l2_write_job & job_ref) {
     auto * job = &job_ref;
     if (job->version >= L2_SPILL_VERSION_SECTIONS) {
         // the payload as sections, then the manifest that says where they are and how long the file
         // is, then the fixed trailer that says where the manifest is. Last, so that a write which did
         // not finish has no manifest to be believed by
-        l2_section_writer sec(f, (uint64_t) job->header.size());
+        l2_section_writer_t<Out> sec(f, (uint64_t) job->header.size());
 
         sec.put(L2_SECTION_MAIN, job->main);
         sec.put(L2_SECTION_DRFT, job->drft);
@@ -7961,10 +8038,10 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         std::error_code  ec;
         const uint64_t   size        = fd >= 0 ? std::filesystem::file_size(meta.spill_path, ec) : 0;
 
-        if (fd >= 0 && gave_direct && !ec && direct.buf.reserve(L2_SPILL_BOUNCE_BYTES)) {
+        if (fd >= 0 && gave_direct && !ec && direct.take_bounce()) {
             direct.fd       = fd;
-            direct.bounce   = direct.buf.data();
-            direct.bounce_n = direct.buf.capacity();
+            direct.bounce   = direct.borrowed;
+            direct.bounce_n = CACHE_DIRECT_BUF_CAP;
             direct.size     = size;
         } else if (fd >= 0) {
             cache_close_read(fd);
@@ -14057,6 +14134,15 @@ struct l2_fwd_body {
         bytes += n;
     }
 
+    // one frame whose data is the record's pieces, in order
+    void add_pieces(uint32_t type, const void * meta, uint32_t meta_len, const l2_record_pieces & rec) {
+        add(type, meta, meta_len, nullptr, 0);
+        const l2_fwd_frame_hdr fh = { type, meta_len, (uint64_t) rec.bytes };
+        std::memcpy(owned.back().data(), &fh, sizeof(fh));
+        rec.gather(pieces);
+        bytes += rec.bytes;
+    }
+
     template <typename B>
     void add_group(uint32_t type, const cache_group_id & id, const B & data) {
         const l2_fwd_id m = { id.key.pos_lo, id.key.n_window, id.hash_hi, id.hash_lo };
@@ -14193,6 +14279,8 @@ void server_prompt_cache::l2_forward_rows(l2_write_job & job) {
     job.new_groups.clear();
 }
 
+void l2_forward_record_pieces(server_prompt_cache::l2_write_job & job, bool zero_copy, l2_record_pieces & out);
+
 void server_prompt_cache::l2_forward_record(l2_write_job & job) {
     const std::string rname = std::filesystem::path(job.path).filename().string();
     {
@@ -14215,12 +14303,10 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
         }), job.new_ckpt_states.end());
     }
 
-    std::ostringstream rec;
-    rec.write(job.header.data(), (std::streamsize) job.header.size());
-    l2_write_record_body(rec, job);
+    l2_record_pieces rec;
+    l2_forward_record_pieces(job, fwd_zero_copy, rec);
 
-    const std::string bytes = rec.str();
-    const std::string name  = std::filesystem::path(job.path).filename().string();
+    const std::string name = std::filesystem::path(job.path).filename().string();
 
     l2_fwd_body body;
     body.owned.reserve(job.new_ckpt_states.size() + 1);
@@ -14259,7 +14345,7 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
         }
     }
 
-    body.add(L2_FWD_RECORD, name.data(), (uint32_t) name.size(), bytes.data(), bytes.size());
+    body.add_pieces(L2_FWD_RECORD, name.data(), (uint32_t) name.size(), rec);
     body.bytes += sent_ahead;
 
     if (!l2_forward_send(job.forward, body, err)) {
@@ -14286,8 +14372,52 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
     job.status = 1;
 
     SRV_INF(" - L2: forwarded %d tokens to their owner %s (%.3f MiB: record %.1f, checkpoint states %.1f)\n",
-            job.n_tokens, job.forward.c_str(), body.bytes / (1024.0 * 1024.0), bytes.size() / (1024.0 * 1024.0),
-            (body.bytes - bytes.size()) / (1024.0 * 1024.0));
+            job.n_tokens, job.forward.c_str(), body.bytes / (1024.0 * 1024.0), rec.bytes / (1024.0 * 1024.0),
+            (body.bytes - rec.bytes) / (1024.0 * 1024.0));
+}
+
+void l2_forward_record_pieces(server_prompt_cache::l2_write_job & job, bool zero_copy, l2_record_pieces & out) {
+    out.clear();
+    if (zero_copy) {
+        // [mem-static] the framing is copied, the sections are the job's own buffers, alive until the send returns
+        out.write(job.header.data(), (std::streamsize) job.header.size());
+        l2_write_record_body(out, job);
+        return;
+    }
+    std::ostringstream rec;
+    rec.write(job.header.data(), (std::streamsize) job.header.size());
+    l2_write_record_body(rec, job);
+    const std::string bytes = rec.str();
+    out.write(bytes.data(), (std::streamsize) bytes.size());
+}
+
+void l2_forward_record_test(const std::string & header, const std::vector<char> & main, const std::vector<char> & ckpt,
+                            bool zero_copy, const std::function<void()> & before, const std::function<void()> & after,
+                            std::string & sent, std::string & file) {
+    server_prompt_cache::l2_write_job job;
+    job.version = L2_SPILL_VERSION;
+    job.header  = header;
+    job.main.resize(main.size());
+    std::memcpy(job.main.data(), main.data(), main.size());
+    job.ckpt = ckpt;
+
+    l2_record_pieces rec;
+    rec.frame.reserve(4096);
+    rec.list.reserve(64);
+    before();
+    l2_forward_record_pieces(job, zero_copy, rec);
+    after();
+
+    std::vector<std::pair<const void *, size_t>> pieces;
+    rec.gather(pieces);
+    sent.clear();
+    for (const auto & [p, n] : pieces) {
+        sent.append(static_cast<const char *>(p), n);
+    }
+    std::ostringstream f;
+    f.write(job.header.data(), (std::streamsize) job.header.size());
+    l2_write_record_body(f, job);
+    file = f.str();
 }
 
 // the owner's side, on the --cache-tier-serve thread. The groups go to the stores (deduped), the record lands beside this

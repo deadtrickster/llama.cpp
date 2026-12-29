@@ -50,6 +50,7 @@ def _mk(log_path: str, selftest: str = SELFTEST) -> ServerProcess:
     sp.n_predict = None
     sp.temperature = 0.0
     sp.cache_ram = 0
+    sp.no_cache_idle_slots = True  # the scenario keeps a finished conversation seated; the idle valve would save and clear it
     sp.spec_type = "none"
     sp.server_slots = True
     sp.pool_admit = "wait"

@@ -863,6 +863,20 @@ struct common_params {
     int32_t restore_peer_wait_ms = 0; // [peer-wait] 0 = a peer that stops answering rolls the restore back
     int32_t restore_prefetch_mib = 0; // [row-prefetch] 0 = rows are read after the cells are granted
     int32_t mem_plan_margin_mib  = 0; // [mem-plan] MemAvailable to keep; > 0 logs the cells the pool could hold at it
+    // [mem-static] every speed buffer is made once at load at its cap, prefaulted and locked; full is "not now"
+    bool    mem_static           = false;
+    int32_t state_arena_mib      = -1; // [mem-static] the state arena; -1 = LLAMA_STATE_BUF_ARENA_MIB
+    int32_t read_buf_mib         = -1; // [mem-static] the shared group-read buffers; -1 = the readers' cap (rings x ring)
+    // [mem-plan] -c from MemAvailable after the load and the fixed buffers, less the margin; -c given is a ceiling
+    bool    mem_plan             = false;
+    int32_t mem_plan_pools_mib   = -1; // [mem-plan] device pools grown by the first ubatches; -1 = 1280 with a GPU, else 0
+    int64_t mem_plan_host_fixed  = 0;  // [mem-plan] bytes the server makes after the context, set by the server
+    int64_t mem_plan_dev_fixed   = 0;  // [mem-plan] device bytes the server makes after the context (mmproj)
+    int32_t mem_plan_kept_graph_mib = -1; // [mem-plan] host per kept graph; -1 = the meta buffer + 512 B per node
+    int32_t mem_plan_graph_map_mib  = -1; // [mem-plan] per captured target graph in the device graph map; -1 = 11
+    int64_t mem_plan_floor          = 0;  // [mem-plan] the MemAvailable the plan leaves, set by the plan
+    int64_t mem_plan_kept_graph     = 0;  // [mem-plan] host bytes the plan counted per kept target graph
+    int64_t mem_plan_graph_map      = 0;  // [mem-plan] bytes the plan counted per captured target graph
     int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
@@ -1461,6 +1475,12 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+// [mem-static] decode each {n_tokens, n_outputs} shape reps times on seq_id and remove the sequence again (from
+// ctx_also's memory too), so the graphs kept by shape and the device graphs captured for them are made now.
+// Returns the shapes whose decode failed
+int32_t common_warm_graphs(llama_context * ctx, llama_seq_id seq_id, const std::vector<std::pair<int32_t, int32_t>> & shapes,
+                           int32_t reps, llama_context * ctx_also = nullptr);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 void                        common_build_tp_devices       (      common_params & params); // fills tp_devices from tp_groups
 struct llama_context_params common_context_params_to_llama(const common_params & params);
@@ -1837,6 +1857,12 @@ void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
 // the arena's requested bytes now, and the peaks of its blocks and of its requests since start
 void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & peak_need);
+// [mem-static] make the state arena now at `bytes` (2 MiB granules), not at first use from LLAMA_STATE_BUF_ARENA_MIB.
+// exact: a block is the run of granules a request needs, best fit, instead of a power-of-two block. strict: a request
+// it cannot place is refused (common_state_buf_full), never mapped on its own. False when it already exists or failed
+bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict);
+// the largest block the arena could place now, and whether it runs exact
+void common_state_buf_arena_frag(size_t & largest_free, bool & exact);
 // whether `p` lies inside the state arena's mapping (false with no arena)
 bool common_state_buf_in_arena(const void * p);
 

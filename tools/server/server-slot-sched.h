@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <iosfwd>
 #include <filesystem>
 #include <list>
 #include <map>
@@ -387,6 +388,11 @@ std::vector<l2_near_superseded_dir> l2_report_near_superseded(const std::vector<
 // Where neither exists the trimmed names are compared, which is all that can be said
 bool l2_same_directory(const std::string & a, const std::string & b);
 
+// a record written to <path>.tmp, synced and renamed to `path`: after a power loss the name holds all of it or does
+// not exist. Allocates nothing: the names live on the stack, the buffer comes from the direct-write pool
+bool l2_write_durable(const std::string & path, bool direct, std::string & err,
+                      const std::function<bool(std::ostream &)> & body);
+
 // whether an entry is a candidate for a request that shares `lcp` tokens with it: the keep floor (an entry that
 // holds less than a quarter of itself back is not a match) with the recurrent exception a launch makes - a model
 // that resumes at a state, not at a prefix, takes a long entry carrying a usable one near its head. One
@@ -511,6 +517,29 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 
 // [tip-resume] every record keeps one state below its tip, so a request ending at the tip resumes (default on)
 void server_prompt_cache_set_tip_resume(bool on);
+
+// [mem-static] a record as the pieces of its bytes: framing copied into `frame`, the sections referenced in place
+struct l2_record_pieces {
+    struct piece {
+        const void * ext; // nullptr: frame[off, off + n)
+        size_t       off;
+        size_t       n;
+    };
+    std::string        frame;
+    std::vector<piece> list;
+    size_t             bytes = 0;
+
+    void write(const char * p, std::streamsize n);
+    void ref(const void * p, size_t n);
+    void gather(std::vector<std::pair<const void *, size_t>> & out) const;
+    void clear();
+};
+
+// test hook: a record of these sections as the forward sends it (sent) and as the disk writer writes it (file);
+// before and after bracket the forward's build
+void l2_forward_record_test(const std::string & header, const std::vector<char> & main, const std::vector<char> & ckpt,
+                            bool zero_copy, const std::function<void()> & before, const std::function<void()> & after,
+                            std::string & sent, std::string & file);
 
 struct server_prompt_cache {
     // out of line with the destructor: `install_live` holds unique_ptrs to a job type that is only complete in
@@ -1048,6 +1077,8 @@ struct server_prompt_cache {
     bool        peer_fallback = false;
     // [shard] --cache-tier-peer-forward-batch-mib: the most a forwarded body carries besides its record (0 = no cap)
     size_t      fwd_batch_bytes = 0;
+    // [mem-static] a forwarded record goes out as pieces of the job's own buffers, never copied whole
+    bool        fwd_zero_copy = false;
     // [shard] this box's first --cache-tier-serve URL: what X-Cache-Owner-Now names
     std::string serve_url;
 

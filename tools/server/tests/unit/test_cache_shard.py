@@ -183,6 +183,54 @@ def test_reader_forwards_its_records_to_the_owner(tmp_path):
     assert again["timings"]["cache_n"] > n_before, f"the forwarded record did not restore: {again['timings']}"
 
 
+def test_reader_forwards_under_mem_static(tmp_path):
+    """[mem-static] the reader sends a record as pieces of its job's buffers: the owner takes it and restores it.
+    Every server has the static pool's geometry, which the record key names"""
+    geo = ["--kv-unified", "--seq-max", "2", "--pool-static"]
+    owner_dir = str(tmp_path / "owner")
+    reader_dir = str(tmp_path / "reader")
+    write_record(owner_dir, str(tmp_path / "w.log"), geo)
+    n_before = max(int(os.path.basename(r).split("-")[-2]) for r in records(owner_dir))
+
+    port = free_port()
+    owner = make_server(owner_dir, str(tmp_path / "owner.log"),
+                        geo + ["--cache-tier-serve", f"127.0.0.1:{port}", "--cache-tier-serve-ingest"])
+    owner.start()
+    try:
+        reader = make_server(reader_dir, str(tmp_path / "reader.log"),
+                             geo + ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward",
+                                    "--mem-static", "--state-arena-mib", "64", "--read-buf-mib", "16"])
+        reader.start()
+        try:
+            complete(reader, PROMPT)
+            complete(reader, PROMPT + MORE, n_predict=8)
+        finally:
+            reader.stop()
+        deadline = time.time() + 20
+        n_after = n_before
+        while time.time() < deadline:
+            n_after = max(int(os.path.basename(r).split("-")[-2]) for r in records(owner_dir))
+            if n_after > n_before:
+                break
+            time.sleep(0.2)
+    finally:
+        owner.stop()
+
+    reader_log = log_text(str(tmp_path / "reader.log"))
+    assert "[mem-static] state arena 64 MiB" in reader_log
+    assert " - L2: forwarded " in reader_log, "the reader forwarded nothing"
+    assert n_after > n_before, f"no longer record reached the owner: {records(owner_dir)}"
+    assert disk_bytes(reader_dir) == 0, f"the reader wrote {payload_files(reader_dir)}"
+
+    owner = make_server(owner_dir, str(tmp_path / "owner2.log"), geo)
+    owner.start()
+    try:
+        again = complete(owner, PROMPT + MORE, n_predict=8)
+    finally:
+        owner.stop()
+    assert again["timings"]["cache_n"] > n_before, f"the forwarded record did not restore: {again['timings']}"
+
+
 def test_content_key_reads_a_copy_and_the_path_key(tmp_path):
     d = str(tmp_path / "cache")
     write_record(d, str(tmp_path / "w.log"))

@@ -4524,6 +4524,21 @@ void llama_context::output_reorder() {
 // graph
 //
 
+llama_graph_keep_info llama_context::graph_keep_info() const {
+    llama_graph_keep_info info;
+    info.width_max = gf_res_width_max;
+    if (gf_res_width_max > 0) {
+        info.capped     = gf_res_width_cap > 0;
+        info.n_keep_max = info.capped ? (uint32_t) gf_res_width_cap : gf_res_width_max * (gf_res_width_max + 3) / 2;
+    }
+    info.n_kept = (uint32_t) gf_res_width.size();
+    // the same size llm_graph_result::reset gives its meta buffer
+    const size_t max_nodes = graph_max_nodes();
+    info.meta_bytes = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+    info.n_nodes    = graph_nodes_max;
+    return info;
+}
+
 uint32_t llama_context::graph_max_nodes() const {
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
     for (const auto & lora : model.loras) {
@@ -4657,6 +4672,9 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+    if (gf) {
+        graph_nodes_max = std::max<uint32_t>(graph_nodes_max, (uint32_t) ggml_graph_n_nodes(gf));
+    }
 
     // the build pointed the bound samplers' inputs at this graph, which is never allocated: no kept graph (the
     // layer-yield lane survives a reserve) may set its sampling inputs again before a rebuild
@@ -7729,6 +7747,10 @@ size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_ba
 
 bool llama_get_compute_shareable(const struct llama_context * ctx) {
     return ctx->sched_shareable();
+}
+
+llama_graph_keep_info llama_get_graph_keep_info(const struct llama_context * ctx) {
+    return ctx->graph_keep_info();
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
