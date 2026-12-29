@@ -5675,6 +5675,9 @@ private:
                 if (saved) {
                     prompt_cache->update();
                 }
+                if (!saved && !prompt_cache->contains(prompt)) {
+                    seq_take_ownership(s, why);
+                }
                 if (saved || prompt_cache->contains(prompt)) {
                     SRV_WRN("purging %s %d with %zu tokens (saved to the prompt cache, %s)\n", where, which, nt, why);
                 } else if (!force) {
@@ -5682,14 +5685,16 @@ private:
                     // written in pieces on the passes that follow, so a later eviction finds it on disk
                     s.pieces_owed = s.pieces_owed || seq_drain_possible(s);
                     return false;
-                } else if (!wait_pieces && !s.release_free && seq_drain_possible(s)) {
-                    // not now: the drain writes it in pieces, and its landing asks the deferred tasks again
+                } else if (!s.release_free && seq_drain_possible(s)) {
+                    // not now: the drain writes it in pieces, and its landing asks the deferred tasks again. A forced
+                    // eviction on an idle server waited for its pieces and was still refused (a full permit, the
+                    // arena): it waits for the drain too rather than dropping the only copy
                     if (!s.release_owed) {
                         s.release_owed        = true;
                         s.t_release_moved_ms = ggml_time_ms();
                         n_release_not_now++;
-                        SRV_INF("%s %d: %zu tokens are not on disk yet and a seat is busy: written in pieces, the "
-                                "eviction waits for them\n", where, which, nt);
+                        SRV_INF("%s %d: %zu tokens are not on disk yet and %s: written in pieces, the eviction waits "
+                                "for them\n", where, which, nt, wait_pieces ? "the write was refused" : "a seat is busy");
                     }
                     return false;
                 } else {
@@ -11109,6 +11114,7 @@ private:
                 const bool saved = slot.prompt_save(*prompt_cache, /*must_save*/ true);
                 if (!saved && slot.seq != nullptr && !prompt_cache->contains(slot.prompt)) {
                     slot.seq->t_save_refused_ms = ggml_time_ms();
+                    seq_take_ownership(*slot.seq, "a launch wants its cells");
                 }
                 if (!saved && !prompt_cache->contains(slot.prompt) &&
                         !prompt_cache->keep_refused_save && slot.seq != nullptr && !slot.seq->release_free &&
@@ -14689,6 +14695,35 @@ private:
         }
 
         return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - l2_list_windows(groups));
+    }
+
+    // [delta-c] a forwarded conversation cannot be drained here and waited on. When its cells are wanted and its save
+    // is refused, this box takes it over and writes it here, as the fallback and the move to disk do
+    bool seq_take_ownership(server_sequence & s, const char * why) {
+        if (!prompt_cache || s.offloaded()) {
+            return false;
+        }
+        auto & prompt = const_cast<server_prompt &>(seq_prompt(s));
+        if (prompt_cache->forward_of(prompt).empty()) {
+            return false;
+        }
+        const std::string was = prompt.owner;
+        prompt_cache->note_owner_now(prompt.tokens, was);
+        prompt.owner.clear();
+        if (s.slot != nullptr) {
+            s.slot->wt_groups.clear();
+            s.slot->wt_draft_groups.clear();
+            s.slot->wt_n_tokens   = 0;
+            s.slot->wt_n_recorded = 0;
+        } else {
+            s.wt_groups.clear();
+            s.wt_draft_groups.clear();
+            s.wt_n_tokens   = 0;
+            s.wt_n_recorded = 0;
+        }
+        SRV_WRN("sequence %d (%d tokens) was owned by %s and its save was refused (%s): this box writes it from now on\n",
+                s.seq_id, prompt.n_tokens(), was.c_str(), why);
+        return true;
     }
 
     // [release] whether a sequence's record can be written here at all: with no disk tier, or for a conversation this
