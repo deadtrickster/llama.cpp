@@ -278,6 +278,9 @@ struct server_task {
     // the handler that saw the body, not from the token list: the no-projector fallback counts media parts as
     // placeholders and carries no media map to read it back from
     bool cache_probe_media = false;
+    // [lora-id] probe under this adapter config instead of the one params.lora names
+    bool           cache_probe_lora_set = false;
+    server_lora_id cache_probe_lora;
 
     // [delta] SERVER_TASK_TYPE_CACHE_PROBE: find the record of this response id in every tier instead of probing
     std::string delta_lookup_id;
@@ -953,6 +956,9 @@ struct server_task_result_cache_probe : server_task_result {
     std::shared_ptr<server_delta_record> delta;
     // [delta-peer] the measured prompt rate, tokens/s (0: none yet): what a full resend would cost
     double pp_tps = 0.0;
+    // [lora-id] the adapter config of the state that carries the record, and the one the asking request runs under
+    server_lora_id delta_lora;
+    server_lora_id req_lora;
 
     virtual json to_json() override;
 };
