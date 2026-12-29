@@ -541,6 +541,12 @@ void l2_forward_record_test(const std::string & header, const std::vector<char> 
                             bool zero_copy, const std::function<void()> & before, const std::function<void()> & after,
                             std::string & sent, std::string & file);
 
+// test hook: a v7+ record of these sections written to `path_staged` from the job's buffers and to `path_streamed`
+// from producers that hand the same bytes over in direct-buffer pieces; before and after bracket the streamed write
+bool l2_stream_record_test(const std::string & header, const std::vector<char> & main, const std::vector<char> & tail,
+                           const std::string & path_staged, const std::string & path_streamed,
+                           const std::function<void()> & before, const std::function<void()> & after);
+
 struct server_prompt_cache {
     // out of line with the destructor: `install_live` holds unique_ptrs to a job type that is only complete in
     // server-slot-sched.cpp, and an inline body here would need its deleter
@@ -696,6 +702,12 @@ struct server_prompt_cache {
     bool l2_split(l2_write_job & job);
     bool l2_split_inner(l2_write_job & job);
     void l2_append_rows(l2_write_job & job);
+    // the checkpoint states a job carries go to their store; a failure fails the job
+    void l2_append_ckpt(l2_write_job & job);
+    // [stream] a job written on the server thread: pinned as l2_enqueue pins one, handed to poll_writes as landed
+    void l2_land_now(std::shared_ptr<l2_write_job> job);
+    // [stream] nothing queued, being written or pending beside the jobs: a write on this thread lands in order
+    bool l2_writer_idle() const;
 
     // [shard] the writer thread's sends for a job whose conversation another box owns
     void l2_forward_rows(l2_write_job & job);
@@ -1079,6 +1091,11 @@ struct server_prompt_cache {
     size_t      fwd_batch_bytes = 0;
     // [mem-static] a forwarded record goes out as pieces of the job's own buffers, never copied whole
     bool        fwd_zero_copy = false;
+    // [stream] grouped write-throughs the strict state arena could not stage, written from the sequence to the disk
+    // through the direct-write buffers instead; and the ones told not now because the writer still had work
+    uint64_t    n_wt_streamed     = 0;
+    uint64_t    bytes_wt_streamed = 0;
+    uint64_t    n_wt_stream_busy  = 0;
     // [shard] this box's first --cache-tier-serve URL: what X-Cache-Owner-Now names
     std::string serve_url;
 

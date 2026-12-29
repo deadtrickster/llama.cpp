@@ -28,6 +28,7 @@
 #include <sstream>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 
 #ifndef PATH_MAX
@@ -910,6 +911,17 @@ struct l2_bytes {
     size_t size() const { return n; }
 };
 
+// [stream] one section's bytes as a producer hands them over: `produce` calls `put` for every piece, in order, and
+// says whether exactly `n` came out
+using l2_stream_put = std::function<bool(const void * p, size_t n)>;
+struct l2_stream_src {
+    size_t                                        n = 0;
+    std::function<bool(const l2_stream_put & put)> produce;
+};
+struct l2_stream_sources {
+    l2_stream_src main, drft, tail, drft_tail;
+};
+
 // one write to disk: the header bytes built on the server thread, and the entry's buffers
 struct server_prompt_cache::l2_write_job {
     uint64_t    uid = 0;
@@ -1000,6 +1012,19 @@ struct server_prompt_cache::l2_write_job {
     // [shard] a takeover's or a fallback's tip record: the seat's release adopts it
     bool tip_adoptable = false;
 
+    // [stream] the sections read from the sequence as the record is written, on the server thread: their producers
+    // while the write runs, their sizes after it. A staged job's sizes are its buffers'
+    const l2_stream_sources * src = nullptr;
+    bool   streamed      = false;
+    size_t s_main        = 0;
+    size_t s_drft        = 0;
+    size_t s_tail        = 0;
+    size_t s_drft_tail   = 0;
+    size_t n_main()      const { return streamed ? s_main : main.size(); }
+    size_t n_drft()      const { return streamed ? s_drft : drft.size(); }
+    size_t n_tail()      const { return streamed ? s_tail : tail.size(); }
+    size_t n_drft_tail() const { return streamed ? s_drft_tail : drft_tail.size(); }
+
     std::shared_ptr<llama_state_blob> split_tgt;
     std::shared_ptr<llama_state_blob> split_dft;
     common_state_buf                  split_src_main;
@@ -1009,6 +1034,9 @@ struct server_prompt_cache::l2_write_job {
     int                               split_window = 0;
     bool                              split_media  = false;
 };
+
+template <typename Out>
+static void l2_write_record_body(Out & f, server_prompt_cache::l2_write_job & job_ref);
 
 // [mover] one record being read for a restore, on the mover thread. It carries everything the read needs,
 // copied off the entry: the loop owns the entry and the ladder may erase it while the read is in flight. The
@@ -1969,6 +1997,35 @@ struct l2_section_writer_t {
 
         refs.push_back({ id, offset, n, crc });
         offset += sizeof(uint64_t) + n + sizeof(uint64_t);
+    }
+
+    // [stream] the same framing over a producer's pieces: the checksum is taken as they pass. False when the
+    // producer failed or its bytes were not the `n` the length promised; the file is then not finished
+    bool put_src(uint32_t id, const l2_stream_src & src) {
+        const uint64_t n = src.n;
+        f.write(reinterpret_cast<const char *>(&n), sizeof(n));
+
+        XXH64_state_t st;
+        XXH64_reset(&st, 0);
+        uint64_t got = 0;
+        const bool ok = n == 0 || (src.produce && src.produce([&](const void * p, size_t k) {
+            if (got + k > n) {
+                return false;
+            }
+            XXH64_update(&st, p, k);
+            l2_put_payload(f, p, k);
+            got += k;
+            return true;
+        }));
+        if (!ok || got != n) {
+            return false;
+        }
+        const uint64_t crc = n > 0 ? XXH64_digest(&st) : l2_crc(nullptr, 0);
+        f.write(reinterpret_cast<const char *>(&crc), sizeof(crc));
+
+        refs.push_back({ id, offset, n, crc });
+        offset += sizeof(uint64_t) + n + sizeof(uint64_t);
+        return true;
     }
 };
 
@@ -5712,6 +5769,93 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         return 0;
     }
 
+    // the runs are copied a slab at a time: one walk of the cells and one locked buffer per slab, which the
+    // staged groups share until the writer is done with them
+    static constexpr size_t WT_SLAB_BYTES = 256ull * 1024 * 1024;
+
+    struct wt_slab {
+        int              u0 = 0;
+        int              u1 = 0;
+        size_t           bytes = 0;
+        common_state_buf buf;
+    };
+    std::vector<wt_slab> slabs;
+    for (int u0 = 0; u0 < n_runs;) {
+        wt_slab sl;
+        sl.u0 = u0;
+        sl.u1 = u0;
+        while (sl.u1 < n_runs && (sl.u1 == u0 || sl.bytes + sz_tgt[sl.u1] + sz_dft[sl.u1] <= WT_SLAB_BYTES)) {
+            sl.bytes += sz_tgt[sl.u1] + sz_dft[sl.u1];
+            sl.u1++;
+        }
+        u0 = sl.u1;
+        slabs.push_back(std::move(sl));
+    }
+
+    // everything this pass stages, placed before anything is named or copied. A strict arena that cannot place it
+    // is the state the stream below exists for: the arena full of checkpoint states that only a landed record lets
+    // go, so a write that waits for room would wait forever
+    common_state_buf st_main, st_drft, st_drft_tail, st_tail;
+    bool             stream = false;
+    // test hook: every write that could be streamed is, so a test can compare its files with the staged ones
+    static const bool stream_always = [] {
+        const char * e = std::getenv("LLAMA_SERVER_L2_WT_STREAM");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    try {
+        wt_prof::lap lp(prof, prof.alloc);
+        if (stream_always && forward.empty()) {
+            throw common_state_buf_full(bytes_all);
+        }
+        for (auto & sl : slabs) {
+            sl.buf.resize(sl.bytes, /*pin=*/ true);
+        }
+        if (!chunk) {
+            st_main.resize(bytes_part);
+            st_drft.resize(bytes_drft);
+            st_drft_tail.resize(bytes_drft_tail);
+            st_tail.resize(bytes_tail);
+        }
+    } catch (const std::exception & err) {
+        slabs.clear();
+        st_main = st_drft = st_drft_tail = st_tail = common_state_buf();
+
+        const bool full = dynamic_cast<const common_state_buf_full *>(&err) != nullptr;
+        // [stream] the rows, the checkpoint states and the record go to the disk from here, in order, through the
+        // direct-write buffers. Only with nothing queued ahead: a record must land after the rows it names
+        const bool can_stream = full && forward.empty() && packs && packs_ckpt && version >= L2_SPILL_VERSION_SECTIONS;
+        if (can_stream && !l2_writer_idle()) {
+            n_wt_stream_busy++;
+            groups_out.clear();
+            draft_out.clear();
+            return 0;
+        }
+        if (!can_stream) {
+            SRV_WRN(" - L2: cannot stage %.3f MiB for grouped write-through (%s), skipping\n", bytes_all / (1024.0 * 1024.0), err.what());
+            groups_out.clear();
+            draft_out.clear();
+            return 0;
+        }
+        stream = true;
+    }
+
+    // [stream] the bounce the rows are hashed through and the record's sections are read through
+    uint8_t * sbuf = nullptr;
+    struct sbuf_guard {
+        uint8_t *& b;
+        ~sbuf_guard() { cache_direct_buf_give(b); }
+    } sbuf_give{sbuf};
+    if (stream) {
+        sbuf = cache_direct_buf_take();
+        if (sbuf == nullptr) {
+            n_wt_stream_busy++;
+            groups_out.clear();
+            draft_out.clear();
+            return 0;
+        }
+    }
+    const int64_t t_stream0 = ggml_time_us();
+
     auto job = std::make_shared<l2_write_job>();
     job->through = true;
     job->batch   = prompt.batch;
@@ -5789,32 +5933,115 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         }
     };
 
-    // the runs are copied a slab at a time: one walk of the cells and one locked buffer per slab, which the
-    // staged groups share until the writer is done with them
-    static constexpr size_t WT_SLAB_BYTES = 256ull * 1024 * 1024;
+    // [stream] each run read from the sequence twice through one buffer: once to name it, and once more into its pack
+    // when the store lacks it. Nothing is staged, so a full arena cannot stop it
+    size_t bytes_rows_new = 0;
+    if (stream) {
+        static const llama_state_push_fn hash_push = [](void * ud, const uint8_t * p, size_t n) {
+            XXH3_128bits_update(static_cast<XXH3_state_t *>(ud), p, n);
+            return true;
+        };
+        static const llama_state_push_fn put_push = [](void * ud, const uint8_t * p, size_t n) {
+            return (*static_cast<const cache_pack_store::stream_put *>(ud))(p, n);
+        };
 
-    for (int u0 = 0; u0 < n_runs;) {
-        int    u1   = u0;
-        size_t slab_bytes = 0;
+        std::vector<cache_group_id> one(1);
+        const auto stream_run = [&](llama_context * ctx, const llama_state_span_rows & run, size_t sz,
+                                    std::vector<cache_group_id> & list, bool is_draft) -> bool {
+            cache_group_id id;
+            id.key.pos_lo   = run.p0;
+            id.key.n_window = group_tokens;
 
-        while (u1 < n_runs && (u1 == u0 || slab_bytes + sz_tgt[u1] + sz_dft[u1] <= WT_SLAB_BYTES)) {
-            slab_bytes += sz_tgt[u1] + sz_dft[u1];
-            u1++;
+            prof.n_win++;
+
+            if (sz == 0) {
+                list.push_back(id);
+                return true;
+            }
+
+            XXH3_state_t st;
+            XXH3_128bits_reset(&st);
+            if (llama_state_seq_get_span_rows_push(ctx, sbuf, CACHE_DIRECT_BUF_CAP, hash_push, &st, seq_id, &run) != sz) {
+                SRV_WRN(" - L2: row group [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
+                        run.p0, run.p1, seq_id);
+                return false;
+            }
+            const XXH128_hash_t h = XXH3_128bits_digest(&st);
+            id.hash_lo = h.low64;
+            id.hash_hi = h.high64;
+
+            list.push_back(id);
+
+            if (packs->exists_and_pin(id)) {
+                held.push_back(id);
+                return true;
+            }
+
+            // promised before it is written, as a staged job's groups are
+            one[0] = id;
+            packs->pin(one);
+            held.push_back(id);
+
+            bool        dedup = false;
+            bool        busy  = false;
+            std::string err;
+            const bool  ok = packs->append_stream(id, sz, [&](uint8_t * buf, size_t cap, const cache_pack_store::stream_put & put) {
+                return llama_state_seq_get_span_rows_push(ctx, buf, cap, put_push, const_cast<cache_pack_store::stream_put *>(&put),
+                                                          seq_id, &run) == sz;
+            }, dedup, busy, err);
+            if (!ok) {
+                SRV_WRN(" - L2: row group [%d, %d) of sequence %d did not land (%s), skipping the snapshot\n",
+                        run.p0, run.p1, seq_id, err.c_str());
+                return false;
+            }
+            if (!dedup) {
+                job->wrote.push_back(id);
+                bytes_rows_new += sz;
+                if (is_draft) {
+                    job->n_draft_new++;
+                    job->bytes_draft_written += sz;
+                } else {
+                    job->n_groups_new++;
+                    job->bytes_groups_written += sz;
+                }
+            }
+            return true;
+        };
+
+        bool ok = true;
+        {
+            wt_prof::lap lp(prof, prof.wdata);
+            for (int u = 0; ok && u < n_runs; ++u) {
+                ok = stream_run(ctx_tgt, runs[u], sz_tgt[u], groups_out, false);
+                if (ok && draft_rows) {
+                    ok = stream_run(ctx_dft, runs[u], sz_dft[u], draft_out, true);
+                }
+            }
         }
 
-        const int n_run = u1 - u0;
+        const bool batch_prev = l2_wear_batch;
+        l2_wear_batch = job->batch;
+        wear_add(chunk ? L2_WEAR_CHUNK_ROWS : L2_WEAR_ROWS, job->trigger, job->bytes_groups_written);
+        wear_add(L2_WEAR_DRAFT_ROWS, job->trigger, job->bytes_draft_written);
+        l2_wear_batch = batch_prev;
 
-        common_state_buf slab;
-
-        try {
-            wt_prof::lap lp(prof, prof.alloc);
-            slab.resize(slab_bytes, /*pin=*/ true);
-        } catch (const std::exception & err) {
-            SRV_WRN(" - L2: cannot stage %.3f MiB of row groups (%s), skipping\n", slab_bytes / (1024.0 * 1024.0), err.what());
+        if (!ok) {
+            packs->orphan(job->wrote);
             groups_out.clear();
             draft_out.clear();
             return 0;
         }
+    }
+
+    for (auto & sl : slabs) {
+        const int u0 = sl.u0;
+        const int u1 = sl.u1;
+        const size_t slab_bytes = sl.bytes;
+
+        const int n_run = u1 - u0;
+
+        // the slab goes with this pass unless a staged group shares it
+        common_state_buf slab = std::move(sl.buf);
 
         // target runs first, then the draft's, back to back in the slab
         std::vector<size_t>    off_tgt(n_run), off_dft(n_run);
@@ -5902,13 +6129,35 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             }
         }
 
-        u0 = u1;
     }
+    slabs.clear();
 
     // [rows] a list with a window in several ids is a layout only a v12 reader takes id by id
     if (!chunk && l2_list_split(groups_out)) {
         version      = std::max(version, L2_SPILL_VERSION_ROWS);
         job->version = version;
+    }
+
+    if (chunk && stream) {
+        // the rows are in the store already: the job is handed over landed, so poll_writes settles it as any chunk
+        job->groups       = groups_out;
+        job->draft_groups = draft_rows ? draft_out : std::vector<cache_group_id>();
+        job->bytes        = 0;
+        job->streamed     = true;
+        job->status       = 1;
+        job->t_start      = t_stream0;
+
+        n_wt_streamed++;
+        bytes_wt_streamed += bytes_rows_new;
+        SRV_INF(" - L2: [stream] no room in the state arena for %.3f MiB of row groups: %zu of %zu written from the "
+                "sequence through the direct-write buffers (%.3f MiB) in %.1f ms\n", bytes_span / (1024.0 * 1024.0),
+                (size_t) (job->n_groups_new + job->n_draft_new), groups_out.size() + draft_out.size(),
+                bytes_rows_new / (1024.0 * 1024.0), (ggml_time_us() - t_stream0) / 1000.0);
+
+        l2_land_now(std::move(job));
+        prof.print(bytes_all);
+
+        return bytes_all;
     }
 
     if (chunk) {
@@ -5945,15 +6194,88 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     job->ckpt_meta  = l2_ckpt_meta_of(prefix);
     job->ckpt_sizes = ckpt_bytes;
 
-    try {
-        job->main.resize(bytes_part);
-        job->drft.resize(bytes_drft);
-        job->drft_tail.resize(bytes_drft_tail);
-    } catch (const std::bad_alloc & err) {
-        SRV_WRN(" - L2: cannot stage %.3f MiB for grouped write-through (%s), skipping\n", bytes_all / (1024.0 * 1024.0), err.what());
-        groups_out.clear();
-        return 0;
-    }
+    const int64_t t_tail0 = prof.on ? ggml_time_us() : 0;
+
+    if (stream) {
+        // [stream] the checkpoint states, then the record, read from the sequence section by section into the file.
+        // The bytes are the ones a staged job writes; the record lands before this returns
+        static const llama_state_push_fn put_push = [](void * ud, const uint8_t * p, size_t n) {
+            return (*static_cast<const l2_stream_put *>(ud))(p, n);
+        };
+        const auto state_src = [&](llama_context * ctx, size_t n, llama_state_seq_flags flags) {
+            l2_stream_src src;
+            src.n = n;
+            if (n > 0) {
+                src.produce = [=, &sbuf](const l2_stream_put & put) {
+                    return llama_state_seq_get_data_push(ctx, sbuf, CACHE_DIRECT_BUF_CAP, put_push,
+                                                         const_cast<l2_stream_put *>(&put), seq_id, flags) == n;
+                };
+            }
+            return src;
+        };
+        const auto span_src = [&](llama_context * ctx, size_t n) {
+            l2_stream_src src;
+            src.n = n;
+            if (n > 0) {
+                src.produce = [=, &sbuf](const l2_stream_put & put) {
+                    return llama_state_seq_get_data_span_push(ctx, sbuf, CACHE_DIRECT_BUF_CAP, put_push,
+                                                              const_cast<l2_stream_put *>(&put), seq_id, p_tail0,
+                                                              (llama_pos) n_pos) == n;
+                };
+            }
+            return src;
+        };
+
+        l2_stream_sources srcs;
+        srcs.main      = state_src(ctx_tgt, bytes_part, state_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        srcs.drft      = state_src(ctx_dft, bytes_drft, state_flags(draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE));
+        srcs.tail      = span_src(ctx_tgt, bytes_tail);
+        srcs.drft_tail = span_src(ctx_dft, bytes_drft_tail);
+
+        job->streamed        = true;
+        job->s_main          = bytes_part;
+        job->s_drft          = bytes_drft;
+        job->s_tail          = bytes_tail;
+        job->s_drft_tail     = bytes_drft_tail;
+        job->has_tail        = bytes_tail > 0;
+        job->bytes_drft_tail = bytes_drft_tail;
+        job->groups          = groups_out;
+
+        const bool batch_prev = l2_wear_batch;
+        l2_wear_batch = job->batch;
+        l2_append_ckpt(*job);
+        l2_wear_batch = batch_prev;
+
+        bool landed = false;
+        if (job->status == 0) {
+            wt_prof::lap lp(prof, prof.part);
+            job->src = &srcs;
+            landed = l2_write_durable(job->path, disk_direct, job->err, [&](std::ostream & f) {
+                f.write(job->header.data(), (std::streamsize) job->header.size());
+                l2_write_record_body(f, *job);
+                return f.good();
+            });
+            job->src = nullptr;
+        }
+
+        if (!landed) {
+            SRV_WRN(" - L2: [stream] the write-through record of %d tokens did not land (%s), the seat keeps its state\n",
+                    n_snap, job->err.empty() ? "write failed" : job->err.c_str());
+            packs->orphan(job->wrote);
+            packs_ckpt->orphan(job->wrote_ckpt);
+            groups_out.clear();
+            draft_out.clear();
+            return 0;
+        }
+
+        job->status = 1;
+        spill_cost_saw_write(job->n_main() + job->n_drft() + job->n_tail() + job->n_drft_tail() + bytes_rows_new +
+                             job->bytes_ckpt_written, (ggml_time_us() - t_stream0) / 1000.0);
+    } else {
+
+    job->main      = std::move(st_main);
+    job->drft      = std::move(st_drft);
+    job->drft_tail = std::move(st_drft_tail);
 
     {
         wt_prof::lap lp(prof, prof.part);
@@ -5963,8 +6285,6 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
                                          state_flags(draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE));
         }
     }
-
-    const int64_t t_tail0 = prof.on ? ggml_time_us() : 0;
 
     if (bytes_drft_tail > 0) {
         const size_t got = llama_state_seq_get_data_span(ctx_dft,
@@ -5982,13 +6302,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     }
 
     if (bytes_tail > 0) {
-        try {
-            job->tail.resize(bytes_tail);
-        } catch (const std::bad_alloc &) {
-            SRV_WRN(" - L2: no room for %.3f MiB of tail rows, the write-through waits for the next pass\n", bytes_tail / (1024.0 * 1024.0));
-            groups_out.clear();
-            return 0;
-        }
+        job->tail = std::move(st_tail);
 
         const size_t got = llama_state_seq_get_data_span(ctx_tgt,
                 reinterpret_cast<uint8_t *>(job->tail.data()), bytes_tail, seq_id, p_tail0, (llama_pos) n_pos);
@@ -6002,6 +6316,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         }
 
         job->has_tail = true;
+    }
+
     }
 
     job->groups = groups_out;
@@ -6039,8 +6355,25 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // charged what was staged: a checkpoint state the store already holds copied nothing
     const size_t bytes_staged = bytes_part + bytes_drft + bytes_drft_tail + job->ckpt.size() + job->bytes_ckpt + bytes_span + bytes_tail;
 
-    wt_staged_bytes += bytes_staged;
-    l2_enqueue(std::move(job));
+    if (stream) {
+        n_wt_streamed++;
+        bytes_wt_streamed += job->bytes + bytes_rows_new + job->bytes_ckpt_written;
+        SRV_INF(" - L2: [stream] no room in the state arena for %.3f MiB of a grouped write-through: %d tokens written "
+                "from the sequence through the direct-write buffers (record %.3f MiB, %zu of %zu row groups %.3f MiB, "
+                "%zu checkpoint states %.3f MiB) in %.1f ms\n", bytes_staged / (1024.0 * 1024.0), n_snap,
+                job->bytes / (1024.0 * 1024.0), (size_t) (job->n_groups_new + job->n_draft_new),
+                job->groups.size() + job->draft_groups.size(), bytes_rows_new / (1024.0 * 1024.0), job->n_ckpt_new,
+                job->bytes_ckpt_written / (1024.0 * 1024.0), (ggml_time_us() - t_stream0) / 1000.0);
+        job->bytes_groups = 0;
+        if (!job->release.owner.empty()) {
+            // [shard] the old owner is told on its retry path: nothing on this thread waits on the network
+            release_retry_add(job->release.owner, std::filesystem::path(job->release.record).filename().string());
+        }
+        l2_land_now(std::move(job));
+    } else {
+        wt_staged_bytes += bytes_staged;
+        l2_enqueue(std::move(job));
+    }
 
     make_room(0);
 
@@ -6723,16 +7056,32 @@ static void l2_write_record_body(Out & f, server_prompt_cache::l2_write_job & jo
         // not finish has no manifest to be believed by
         l2_section_writer_t<Out> sec(f, (uint64_t) job->header.size());
 
-        sec.put(L2_SECTION_MAIN, job->main);
-        sec.put(L2_SECTION_DRFT, job->drft);
+        // [stream] a section a producer reads from the sequence: a short one leaves the stream bad, so the file
+        // is not finished and its .tmp goes
+        const auto put = [&](uint32_t id, const common_state_buf & buf, const l2_stream_src * src) {
+            if constexpr (std::is_same_v<Out, std::ostream>) {
+                if (src != nullptr) {
+                    if (!sec.put_src(id, *src)) {
+                        f.setstate(std::ios::badbit);
+                    }
+                    return;
+                }
+            } else {
+                GGML_ASSERT(src == nullptr && "a streamed record is only written to a file");
+            }
+            sec.put(id, buf);
+        };
+
+        put(L2_SECTION_MAIN, job->main, job->src ? &job->src->main : nullptr);
+        put(L2_SECTION_DRFT, job->drft, job->src ? &job->src->drft : nullptr);
         sec.put(L2_SECTION_CKPT, job->ckpt);
 
         if (job->has_tail) {
-            sec.put(L2_SECTION_TAIL, job->tail);
+            put(L2_SECTION_TAIL, job->tail, job->src ? &job->src->tail : nullptr);
         }
 
         if (job->bytes_drft_tail > 0) {
-            sec.put(L2_SECTION_DRFT_TAIL, job->drft_tail);
+            put(L2_SECTION_DRFT_TAIL, job->drft_tail, job->src ? &job->src->drft_tail : nullptr);
         }
 
         const std::string manifest = l2_make_manifest(job->version, sec.refs, sec.offset);
@@ -6747,6 +7096,7 @@ static void l2_write_record_body(Out & f, server_prompt_cache::l2_write_job & jo
         // and the part no restore ever reads; the header that precedes them is counted with the job
         job->bytes_meta = manifest.size() + sizeof(uint64_t) + sizeof(uint32_t);
     } else {
+        GGML_ASSERT(job->src == nullptr && "a streamed record is written as sections");
         l2_write_vec(f, job->main);
         l2_write_vec(f, job->drft);
         l2_write_vec(f, job->ckpt); // the carried checkpoint states, empty when none were picked
@@ -6802,48 +7152,7 @@ void server_prompt_cache::l2_worker() {
 
         // the checkpoint states go the same way, and for the same reason: a record must not name a state the
         // store does not hold. One that cannot land fails the record like a row group does
-        if (packs_ckpt && !job->new_ckpt_states.empty() && job->forward.empty()) {
-            std::vector<cache_pack_store::group_write> batch;
-
-            batch.reserve(job->new_ckpt_states.size());
-
-            for (const auto & cs : job->new_ckpt_states) {
-                batch.push_back(cache_pack_store::group_write { cs.first, cs.second.data(), cs.second.size() });
-            }
-
-            std::vector<char> deduped;
-            std::vector<char> written;
-            std::string       err;
-
-            // a checkpoint state is the big write of a pass, and it goes to the device placement gave it; the
-            // states of one record go to both devices at once
-            const size_t n_dev = packs_ckpt->append_groups(batch, deduped, written, err);
-
-            for (size_t i = 0; i < batch.size(); ++i) {
-                if (!written[i]) {
-                    job->status = -1;
-                    job->err    = err.empty() ? "a checkpoint state did not land" : err;
-                    break;
-                }
-
-                if (!deduped[i]) {
-                    job->n_ckpt_new++;
-                    job->bytes_ckpt_written += batch[i].n;
-                    job->wrote_ckpt.push_back(batch[i].id);
-                }
-            }
-
-            if (job->status == 0 && !batch.empty()) {
-                SRV_INF(" - L2:   %zu checkpoint state%s went in through %zu device%s at once\n", batch.size(),
-                        batch.size() == 1 ? "" : "s", n_dev, n_dev == 1 ? "" : "s");
-            }
-
-            // [l2-wear] the same rule as the rows: a state is in the store whatever becomes of the record that
-            // meant to name it, and a pass the tier superseded wrote these bytes all the same
-            wear_add(L2_WEAR_CHECKPOINTS, job->trigger, job->bytes_ckpt_written);
-
-            job->new_ckpt_states.clear();
-        }
+        l2_append_ckpt(*job);
 
         if (job->groups_only && job->status == 0) {
             job->status = 1; // the groups above are the whole job: there is no record behind them
@@ -7000,6 +7309,53 @@ std::string server_prompt_cache::wire_line() const {
     }
 
     return out;
+}
+
+void server_prompt_cache::l2_append_ckpt(l2_write_job & job) {
+    if (!packs_ckpt || job.new_ckpt_states.empty() || !job.forward.empty()) {
+        return;
+    }
+
+    std::vector<cache_pack_store::group_write> batch;
+
+    batch.reserve(job.new_ckpt_states.size());
+
+    for (const auto & cs : job.new_ckpt_states) {
+        batch.push_back(cache_pack_store::group_write { cs.first, cs.second.data(), cs.second.size() });
+    }
+
+    std::vector<char> deduped;
+    std::vector<char> written;
+    std::string       err;
+
+    // a checkpoint state is the big write of a pass, and it goes to the device placement gave it; the
+    // states of one record go to both devices at once
+    const size_t n_dev = packs_ckpt->append_groups(batch, deduped, written, err);
+
+    for (size_t i = 0; i < batch.size(); ++i) {
+        if (!written[i]) {
+            job.status = -1;
+            job.err    = err.empty() ? "a checkpoint state did not land" : err;
+            break;
+        }
+
+        if (!deduped[i]) {
+            job.n_ckpt_new++;
+            job.bytes_ckpt_written += batch[i].n;
+            job.wrote_ckpt.push_back(batch[i].id);
+        }
+    }
+
+    if (job.status == 0 && !batch.empty()) {
+        SRV_INF(" - L2:   %zu checkpoint state%s went in through %zu device%s at once\n", batch.size(),
+                batch.size() == 1 ? "" : "s", n_dev, n_dev == 1 ? "" : "s");
+    }
+
+    // [l2-wear] the same rule as the rows: a state is in the store whatever becomes of the record that
+    // meant to name it, and a pass the tier superseded wrote these bytes all the same
+    wear_add(L2_WEAR_CHECKPOINTS, job.trigger, job.bytes_ckpt_written);
+
+    job.new_ckpt_states.clear();
 }
 
 // the rows a job staged go to the packs; a failure fails the job. A split job calls it once per batch
@@ -7256,6 +7612,30 @@ bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
     return ok;
 }
 
+bool server_prompt_cache::l2_writer_idle() const {
+    std::lock_guard<std::mutex> lk(l2_mtx);
+    return l2_in_flight == 0 && l2_queue.empty() && !side_pending();
+}
+
+void server_prompt_cache::l2_land_now(std::shared_ptr<l2_write_job> job) {
+    // the pins l2_enqueue takes, which poll_writes lets go of as it applies the result
+    if (packs && job->forward.empty()) {
+        packs->pin(job->groups);
+        packs->pin(job->draft_groups);
+    }
+    if (packs_ckpt && job->forward.empty()) {
+        packs_ckpt->pin(job->ckpt_named);
+    }
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        l2_done.push_back(std::move(job));
+    }
+    l2_cv.notify_all();
+    if (write_wake) {
+        write_wake();
+    }
+}
+
 void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
     // pin what this job is on its way to name. The references a record gives are taken when it LANDS, in
     // poll_writes(); between the bytes reaching a pack and that moment an id an earlier record already named sits
@@ -7294,7 +7674,7 @@ void server_prompt_cache::poll_writes() {
     // a write-through job's staged bytes die with the job, whatever its result: this is where the permit is
     // given back, on the server thread, so the charge and the release are in one place
     for (const auto & job : done) {
-        if (job->through) {
+        if (job->through && !job->streamed) {
             // the checkpoint states were staged too, so they are given back too - and so were the row groups
             // of a grouped snapshot, whose payload sat in RAM until the writer thread ran
             wt_staged_bytes -= std::min(wt_staged_bytes,
@@ -7428,8 +7808,8 @@ void server_prompt_cache::poll_writes() {
         SRV_INF(" - L2: %s %7d tokens (%.3f MiB: main %.1f, draft %.1f, checkpoints %.1f in %zu, tail %.1f) in %.0f ms (%.2f GB/s) to %s\n",
                 job->through ? "wrote through" : state.write_release ? "spilled" : "mirrored",
                 job->n_tokens, written / (1024.0 * 1024.0),
-                job->main.size() / (1024.0 * 1024.0), job->drft.size() / (1024.0 * 1024.0),
-                job->ckpt.size() / (1024.0 * 1024.0), job->n_ckpt_states, job->tail.size() / (1024.0 * 1024.0),
+                job->n_main() / (1024.0 * 1024.0), job->n_drft() / (1024.0 * 1024.0),
+                job->ckpt.size() / (1024.0 * 1024.0), job->n_ckpt_states, job->n_tail() / (1024.0 * 1024.0),
                 t_ms, (written / 1e9) / (t_ms / 1000.0), job->path.c_str());
 
         // [l2-wear] what this record's bytes are, by kind and by what made the write happen. Its payload sections
@@ -7439,9 +7819,9 @@ void server_prompt_cache::poll_writes() {
             const int trig = job->trigger;
             l2_wear_batch = job->batch;
             wear_add(L2_WEAR_HEADER,      trig, job->header.size() + job->bytes_meta);
-            wear_add(L2_WEAR_MAIN,        trig, job->main.size());
-            wear_add(L2_WEAR_DRAFT,       trig, job->drft.size() + job->drft_tail.size());
-            wear_add(L2_WEAR_TAIL,        trig, job->tail.size());
+            wear_add(L2_WEAR_MAIN,        trig, job->n_main());
+            wear_add(L2_WEAR_DRAFT,       trig, job->n_drft() + job->n_drft_tail());
+            wear_add(L2_WEAR_TAIL,        trig, job->n_tail());
             wear_add(L2_WEAR_CHECKPOINTS, trig, job->ckpt.size());
             l2_wear_batch = false;
             wear_records++;
@@ -14389,6 +14769,70 @@ void l2_forward_record_pieces(server_prompt_cache::l2_write_job & job, bool zero
     l2_write_record_body(rec, job);
     const std::string bytes = rec.str();
     out.write(bytes.data(), (std::streamsize) bytes.size());
+}
+
+bool l2_stream_record_test(const std::string & header, const std::vector<char> & main, const std::vector<char> & tail,
+                           const std::string & path_staged, const std::string & path_streamed,
+                           const std::function<void()> & before, const std::function<void()> & after) {
+    server_prompt_cache::l2_write_job job;
+    job.version = L2_SPILL_VERSION_SECTIONS;
+    job.header  = header;
+    job.main.resize(main.size());
+    std::memcpy(job.main.data(), main.data(), main.size());
+    job.tail.resize(tail.size());
+    std::memcpy(job.tail.data(), tail.data(), tail.size());
+    job.has_tail = !tail.empty();
+
+    std::string err;
+    const auto body = [&](std::ostream & f) {
+        f.write(job.header.data(), (std::streamsize) job.header.size());
+        l2_write_record_body(f, job);
+        return f.good();
+    };
+    if (!l2_write_durable(path_staged, true, err, body)) {
+        return false;
+    }
+
+    // the producers hand the bytes over as the sequence reader does: through one bounce, a piece at a time
+    uint8_t * bounce = cache_direct_buf_take();
+    if (bounce == nullptr) {
+        return false;
+    }
+    const auto from = [&](const std::vector<char> & v) {
+        l2_stream_src src;
+        src.n = v.size();
+        src.produce = [&v, bounce](const l2_stream_put & put) {
+            for (size_t at = 0; at < v.size(); at += CACHE_DIRECT_BUF_CAP) {
+                const size_t k = std::min(CACHE_DIRECT_BUF_CAP, v.size() - at);
+                std::memcpy(bounce, v.data() + at, k);
+                if (!put(bounce, k)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        return src;
+    };
+    l2_stream_sources srcs;
+    srcs.main = from(main);
+    srcs.tail = from(tail);
+
+    server_prompt_cache::l2_write_job sj;
+    sj.version         = L2_SPILL_VERSION_SECTIONS;
+    sj.header          = header;
+    sj.has_tail        = !tail.empty();
+    sj.streamed        = true;
+    sj.src             = &srcs;
+    const std::function<bool(std::ostream &)> sbody = [&](std::ostream & f) {
+        f.write(sj.header.data(), (std::streamsize) sj.header.size());
+        l2_write_record_body(f, sj);
+        return f.good();
+    };
+    before();
+    const bool ok = l2_write_durable(path_streamed, true, err, sbody);
+    after();
+    cache_direct_buf_give(bounce);
+    return ok;
 }
 
 void l2_forward_record_test(const std::string & header, const std::vector<char> & main, const std::vector<char> & ckpt,

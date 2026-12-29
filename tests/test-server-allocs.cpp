@@ -2,6 +2,7 @@
 // with output byte-identical to what the path wrote before.
 #include "../tools/server/server-slot-sched.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -14,6 +15,9 @@
 #include <string>
 #include <vector>
 
+#include <filesystem>
+
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
@@ -151,6 +155,95 @@ static void test_l2_forward_record() {
     }
 }
 
+// [stream] a write-through the state arena cannot stage: the record's sections from producers that hand them over in
+// direct-buffer pieces, and a row group appended to its pack the same way. The files are the staged path's, and no
+// allocation is anywhere near the record's size
+static void test_l2_stream(const std::string & dir) {
+    std::vector<char> main(3 * CACHE_DIRECT_BUF_CAP + 4321), tail(CACHE_DIRECT_BUF_CAP / 3);
+    for (size_t i = 0; i < main.size(); ++i) {
+        main[i] = (char) (i * 2654435761u >> 11);
+    }
+    for (size_t i = 0; i < tail.size(); ++i) {
+        tail[i] = (char) (i * 40503u >> 7);
+    }
+    const std::string header(300, 'h');
+    const std::string a = dir + "/staged.spill", b = dir + "/streamed.spill";
+    size_t            largest = 0;
+    check(l2_stream_record_test(header, main, tail, a, b, [] { max_alloc = 0; }, [&] { largest = max_alloc; }),
+          "streamed record: both writes land");
+    const std::string fa = slurp(a), fb = slurp(b);
+    printf("      staged %zu bytes, streamed %zu bytes\n", fa.size(), fb.size());
+    check(!fa.empty() && fa == fb, "streamed record: the staged record's bytes");
+#ifdef TEST_COUNT_ALLOCS
+    printf("      largest allocation while streaming the record: %zu bytes of a %zu byte record\n", largest, fb.size());
+    check(largest < (64u << 10), "streamed record: no allocation of record size");
+#endif
+    unlink(a.c_str());
+    unlink(b.c_str());
+
+    // a row group of three and a bit buffers, into two stores: one appended whole, one streamed
+    std::vector<uint8_t> rows(3 * CACHE_DIRECT_BUF_CAP + 777);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        rows[i] = (uint8_t) (i * 2246822519u >> 9);
+    }
+    cache_group_id id;
+    id.key.pos_lo   = 0;
+    id.key.n_window = 32;
+    cache_pack_store::hash128(rows.data(), rows.size(), id.hash_hi, id.hash_lo);
+
+    const std::string da = dir + "/packs-a", db = dir + "/packs-b";
+    mkdir(da.c_str(), 0755);
+    mkdir(db.c_str(), 0755);
+    std::string err;
+    {
+        cache_pack_store sa(da, "m", 32), sb(db, "m", 32);
+        check(sa.open(err) && sb.open(err), "stores open");
+        std::vector<char> deduped, written;
+        sa.append_groups({ { id, rows.data(), rows.size() } }, deduped, written, err);
+        check(written.size() == 1 && written[0], "whole append lands");
+
+        bool dedup = false, busy = false;
+        const cache_pack_store::stream_fill fill = [&](uint8_t * buf, size_t cap, const cache_pack_store::stream_put & put) {
+            for (size_t at = 0; at < rows.size(); at += cap) {
+                const size_t k = std::min(cap, rows.size() - at);
+                memcpy(buf, rows.data() + at, k);
+                if (!put(buf, k)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        max_alloc = 0;
+        const bool ok = sb.append_stream(id, rows.size(), fill, dedup, busy, err);
+        largest = max_alloc;
+        check(ok && !dedup && !busy, "streamed append lands");
+#ifdef TEST_COUNT_ALLOCS
+        printf("      largest allocation while streaming the group: %zu bytes of a %zu byte group\n", largest, rows.size());
+        check(largest < (64u << 10), "streamed group: no allocation of group size");
+#endif
+        std::vector<uint8_t> back;
+        check(sb.read(id, back, true, err) && back == rows, "streamed group reads back whole and verified");
+        bool again = false;
+        check(sb.append_stream(id, rows.size(), fill, again, busy, err) && again, "a held group is not written twice");
+    }
+    const auto pack_of = [&](const std::string & d) {
+        std::vector<std::string> names;
+        for (const auto & e : std::filesystem::directory_iterator(d)) {
+            names.push_back(e.path().filename().string());
+        }
+        std::sort(names.begin(), names.end());
+        std::string out;
+        for (const auto & n : names) {
+            out += n + ":" + slurp(d + "/" + n) + "|";
+        }
+        return out;
+    };
+    const std::string pa = pack_of(da), pb = pack_of(db);
+    check(!pa.empty() && pa == pb, "streamed group: the pack and its journal are the whole append's bytes");
+    std::filesystem::remove_all(da);
+    std::filesystem::remove_all(db);
+}
+
 int main(int argc, char ** argv) {
     std::string dir = argc > 1 ? argv[1] : "";
     if (dir.empty()) {
@@ -160,6 +253,7 @@ int main(int argc, char ** argv) {
     test_direct_bufs();
     test_l2_write_durable(dir);
     test_l2_forward_record();
+    test_l2_stream(dir);
     if (argc <= 1) {
         rmdir(dir.c_str());
     }
