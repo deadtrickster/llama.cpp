@@ -92,10 +92,10 @@ def _prompt_of(sp: ServerProcess, sentence: str, n_tokens: int) -> str:
     return text
 
 
-def _gen(sp: ServerProcess, prompt: str, n_predict: int) -> dict:
+def _gen(sp: ServerProcess, prompt: str, n_predict: int, cache: bool = True) -> dict:
     r = sp.make_request("POST", "/completion", data={
         "prompt": prompt, "n_predict": n_predict, "temperature": 0.0, "seed": 42,
-        "cache_prompt": True, "ignore_eos": True}, timeout=120)
+        "cache_prompt": cache, "ignore_eos": True}, timeout=120)
     assert r.status_code == 200, r.body
     return r.body
 
@@ -158,7 +158,7 @@ def _p_is_mid_prefill(slot: dict) -> bool:
     return bool(slot.get("is_processing")) and 350 <= done <= 550
 
 
-def _scenario(sp: ServerProcess) -> tuple:
+def _scenario(sp: ServerProcess, before_return=None, out: dict | None = None) -> tuple:
     """A is served and stays resident; B arrives and the pool evicts A to seat it (A's record goes to
     disk); A's next turn (the record plus a short new turn) arrives while B is still generating: the
     pool is short of the restore. Returns (A's conversation length, A's second-turn timings)."""
@@ -182,9 +182,15 @@ def _scenario(sp: ServerProcess) -> tuple:
             f"{state.get('missed', 'the blocker never arrived')}, "
             f"last slots (id, proc, prompt, processed, decoded): {state.get('seen')}")
 
-    r2 = _gen(sp, prompt_a + reply_a + " And what happened next? ", 8)
+    if before_return is not None:
+        before_return()
+    turn2 = prompt_a + reply_a + " And what happened next? "
+    r2 = _gen(sp, turn2, 8)
     tb.join()
     assert res["b"].get("tokens_predicted", 0) > 0, "B never finished: the cells never came free"
+    if out is not None:
+        out["turn2"] = turn2
+        out["content"] = r2["content"]
     return n_a, r2["timings"]
 
 
@@ -234,22 +240,53 @@ def test_a_restore_refused_at_the_pool_wall_restores_when_the_cells_come_free(tm
         sp.stop()
 
 
-def test_a_restore_wait_that_never_gets_its_cells_falls_back_to_the_prefill(tmp_path):
-    # the bound: a wait longer than the prefill it replaces is pointless. The bound (1 ms) passes while
-    # the blocker still holds the cells, the retry still finds the pool short, and the prompt is
-    # prefilled exactly as it was without the flag
+def test_a_restore_wait_past_its_bound_keeps_the_state_and_pauses_for_its_cells(tmp_path):
+    # [zero-reprefill] the bound (1 ms) passes while the blocker still holds the cells. The saved state is not
+    # given up for a prefill: the head turns overdue, takes the priced pause of the blocker, and the record is
+    # restored. The answer is the one a cold prefill of the same prompt gives
+    cache_dir = str(tmp_path)
+    sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=1)
+    sp.slot_save_path = cache_dir
+    sp.extra_args = (sp.extra_args or []) + ["--sched-priced-pause"]
+    sp.env.update({"LLAMA_SERVER_PRICED_PAUSE_MIN_GEN": "1", "LLAMA_SERVER_PRICED_PAUSE_MIN_SEATED_MS": "0",
+                   "LLAMA_SERVER_RESTORE_OVERDUE_RECHECK_MS": "50"})
+    sp.start()
+    try:
+        out: dict = {}
+        n_a, timings = _scenario(sp, out=out)
+        _assert_wall(sp)
+        text = _log(sp.log_path)
+        assert "__TEST_TAG_POOL_RESTORE_WAIT__" in text, "the restore never entered its wait"
+        assert "__TEST_TAG_POOL_RESTORE_OVERDUE__" in text, "the bound passed but the wait was not kept"
+        assert "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in text, "a timer prefilled the saved state"
+        assert "is overdue" in text and "paused task" in text, "the overdue head did not take the pause"
+        assert timings.get("cache_n", 0) >= 0.8 * n_a, (
+            f"the saved state was prefilled, cache_n={timings.get('cache_n')} of {n_a}")
+        cold = _gen(sp, out["turn2"], 8, cache=False)
+        assert out["content"] == cold["content"], "the restored answer differs from the cold prefill's"
+    finally:
+        sp.stop()
+
+
+def test_a_record_that_is_gone_is_prefilled(tmp_path):
+    # the one case a prefill is right: the record is not waiting for cells, it is not there (deleted under the
+    # index). The turn is served by a prefill, with the cold path's answer
     cache_dir = str(tmp_path)
     sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=1)
     sp.slot_save_path = cache_dir
     sp.start()
     try:
-        n_a, timings = _scenario(sp)
-        _assert_wall(sp)
-        text = _log(sp.log_path)
-        assert "__TEST_TAG_POOL_RESTORE_WAIT__" in text, "the restore never entered its wait"
-        assert "restore refused" in text, "the bound passed but the refusal line never printed"
+        def delete_records():
+            for f in os.listdir(cache_dir):
+                if f.startswith("l2p-") or f.startswith("pkp-"):
+                    os.remove(os.path.join(cache_dir, f))
+
+        out: dict = {}
+        n_a, timings = _scenario(sp, before_return=delete_records, out=out)
         assert timings.get("cache_n", 0) < 0.25 * n_a, (
-            f"expected a prefill after the bound, cache_n={timings.get('cache_n')} of {n_a}")
+            f"a record that is gone was restored? cache_n={timings.get('cache_n')} of {n_a}")
+        cold = _gen(sp, out["turn2"], 8, cache=False)
+        assert out["content"] == cold["content"], "the prefilled answer differs from the cold path's"
     finally:
         sp.stop()
 
@@ -371,7 +408,7 @@ def _mk_priced(log_path: str, cache_dir: str, paced: bool) -> ServerProcess:
     return sp
 
 
-def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path):
+def test_a_restore_wait_is_priced_at_the_prefill_it_replaces_not_at_the_cap(tmp_path):
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir, exist_ok=True)
 
@@ -419,7 +456,7 @@ def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path)
         ta = threading.Thread(target=a_turn, daemon=True)
         ta.start()
         deadline = time.time() + 120
-        while time.time() < deadline and "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in _log(sp.log_path):
+        while time.time() < deadline and "__TEST_TAG_POOL_RESTORE_OVERDUE__" not in _log(sp.log_path):
             time.sleep(0.05)
         _assert_wall(sp)
         text = _log(sp.log_path)
@@ -436,11 +473,13 @@ def test_a_restore_wait_ends_at_the_prefill_it_replaces_not_at_the_cap(tmp_path)
         assert "__TEST_TAG_POOL_RESTORE_PRICED_HELD__" not in text, (
             "the wait was held past its price: the precondition that A's prefill fits beside B failed")
 
-        # the wait ended on the price, not on the clock's own cap
+        # the wait's bound passed on the price, not on the clock's own cap; [zero-reprefill] there the state
+        # stays and the head turns overdue instead of prefilling
+        assert "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" not in text, "a timer prefilled the saved state"
         lines = text.splitlines()
         i_wait = next(i for i, l in enumerate(lines) if "__TEST_TAG_POOL_RESTORE_WAIT__" in l)
         i_over = next((i for i in range(i_wait, len(lines))
-                       if "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__" in lines[i]), None)
+                       if "__TEST_TAG_POOL_RESTORE_OVERDUE__" in lines[i]), None)
         assert i_over is not None, (
             f"the wait did not end at its priced bound ({bound_ms} ms) while B held the cells")
         t_wait, t_over = _stamp_of(lines[i_wait]), _stamp_of(lines[i_over])
