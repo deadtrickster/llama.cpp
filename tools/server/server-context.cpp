@@ -15881,6 +15881,22 @@ private:
         return params_base.slot_save_path.empty() ? std::string() : params_base.slot_save_path + "/eta-rates.txt";
     }
 
+    // what the rates were measured on: the model file, the ubatch, the draft length, the pool and its seat cap, and
+    // the file's own schema. Rates measured on any other shape do not price this one
+    std::string eta_rates_key() const {
+        char k[96];
+        snprintf(k, sizeof(k), "eta-rates-v1 ub=%d nmax=%d ctx=%u seats=%u model=", (int) llama_n_ubatch(ctx_tgt),
+                 common_speculative_n_max(&params_base.speculative), (unsigned) llama_n_ctx(ctx_tgt),
+                 (unsigned) seat_cap());
+        std::string key = k;
+        const std::string & m = params_base.model.path;
+        key += m.substr(m.find_last_of('/') == std::string::npos ? 0 : m.find_last_of('/') + 1);
+        for (auto & c : key) {
+            c = c == '\n' ? ' ' : c;
+        }
+        return key;
+    }
+
     void eta_rates_io(int64_t now) {
         static const int64_t every_ms = [] {
             const char * v = std::getenv("LLAMA_SERVER_ETA_SAVE_MS");   // tests
@@ -15902,9 +15918,22 @@ private:
             if (f == nullptr) {
                 return;
             }
+            char line[512];
+            const bool  got  = fgets(line, sizeof(line), f) != nullptr;
+            const std::string want = eta_rates_key();
+            std::string have = got ? std::string(line) : std::string();
+            while (!have.empty() && (have.back() == '\n' || have.back() == '\r')) {
+                have.pop_back();
+            }
             double v[8] = {};
-            const int n = fscanf(f, "%lf %lf %lf %lf %lf %lf %lf %lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+            const int n = have == want
+                ? fscanf(f, "%lf %lf %lf %lf %lf %lf %lf %lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) : 0;
             fclose(f);
+            if (have != want) {
+                SRV_INF("[eta] rates in %s are for another shape (%s), not this one (%s): not used\n", path.c_str(),
+                        have.c_str(), want.c_str());
+                return;
+            }
             if (n != 8) {
                 return;
             }
@@ -15937,6 +15966,7 @@ private:
         if (f == nullptr) {
             return;
         }
+        fprintf(f, "%s\n", eta_rates_key().c_str());
         for (const auto * r : rs) {
             fprintf(f, "%.6f ", r->set ? r->value : 0.0);
         }

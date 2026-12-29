@@ -241,3 +241,10 @@ def test_measured_rates_survive_a_restart():
     server.start()
     body = eta(n=1000)
     assert body["known"] is True and body["prefill_tps"] > 0, body
+
+    # another shape (here the ubatch) does not take them
+    server.stop()
+    server.n_ubatch = 16
+    server.start()
+    assert eta(n=1000)["known"] is False
+    assert "for another shape" in open(server.log_path).read()
