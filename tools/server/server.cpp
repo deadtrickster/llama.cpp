@@ -4,6 +4,7 @@
 #include "server-ingest.h"
 #include "server-slot-sched.h"
 #include "server-sched-observe.h"
+#include "server-sched-eta.h"
 #include "server-models.h"
 #include "server-service.h"
 #include "server-cors-proxy.h"
@@ -280,6 +281,32 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
             return res;
         }
         res->data = o->explain_json(f);
+        return res;
+    }));
+    // [eta] time to first token for a request of n prompt tokens whose deepest saved state is d tokens at src
+    // (none, ram, disk/local, peer, vram), placed behind the line as the loop last published it. Always on.
+    // An optional key (the conversation's X-Session-Id) found in memory here overrides d and src
+    ctx_http.get ("/sched/eta",                ex_wrapper([](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        const auto num = [&](const char * key) -> size_t {
+            const std::string v = req.get_param(key);
+            return v.empty() ? 0 : (size_t) std::max(0LL, std::atoll(v.c_str()));
+        };
+        const size_t n   = num("n");
+        const size_t d   = std::min(num("d"), n);
+        std::string  sv  = req.get_param("src");
+        eta_src      src = sv.empty() ? (d > 0 ? ETA_SRC_DISK : ETA_SRC_NONE) : eta_src_parse(sv.data(), sv.size());
+        // key: X-Session-Id of the conversation; a box still holding it in memory prices it from there
+        const std::string key = req.get_param("key");
+        eta_meta     m;
+        size_t       d_used   = 0;
+        eta_src      src_used = src;
+        const eta_parts p = eta_board_get().probe(n, src == ETA_SRC_NONE ? 0 : d, src, ggml_time_ms(), &m,
+                                                  key.empty() ? 0 : eta_key_hash(key.data(), key.size()), &d_used,
+                                                  &src_used);
+        char buf[1024];
+        const int len = eta_format_json(buf, sizeof(buf), p, m, n, d_used, src_used);
+        res->data.assign(buf, (size_t) len);
         return res;
     }));
     ctx_http.get ("/sched/stats",              ex_wrapper([](const server_http_req &) {

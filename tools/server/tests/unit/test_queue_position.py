@@ -109,7 +109,7 @@ class Stream:
     def queued(self) -> list[tuple[int, int]]:
         out = []
         for l in self.lines:
-            m = re.match(r"^: queued (\d+)/(\d+)$", l)
+            m = re.match(r"^: queued (\d+)/(\d+)( eta_ms=-?\d+)?$", l)
             if m:
                 out.append((int(m.group(1)), int(m.group(2))))
         return out

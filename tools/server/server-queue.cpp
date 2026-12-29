@@ -785,6 +785,39 @@ void server_queue::queue_position(const std::unordered_set<int> & ids, int & pos
     ahead(queue_tasks_unhandled);
 }
 
+int server_queue::eta_waiters(eta_waiter_in * out, int cap, int & n_total) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    int n = 0;
+    n_total = 0;
+    for (const auto * q : { &queue_tasks_deferred, &queue_tasks, &queue_tasks_unhandled }) {
+        for (const auto & t : *q) {
+            if (t.defer_seq < 0) {
+                continue;
+            }
+            n_total++;
+            if (n >= cap) {
+                continue;
+            }
+            eta_waiter_in w;
+            w.task       = t.id;
+            w.arrival    = t.arrival_key();
+            w.holds_seat = task_holds_seat(t);
+            w.n_tokens   = (size_t) std::max(0, t.n_tokens());
+            w.cached     = (size_t) std::max(0, t.eta_cached);
+            w.src        = t.eta_src;
+            // in line: a seat holder first, then arrival order
+            int i = n++;
+            while (i > 0 && (out[i - 1].holds_seat < w.holds_seat ||
+                             (out[i - 1].holds_seat == w.holds_seat && w.arrival < out[i - 1].arrival))) {
+                out[i] = out[i - 1];
+                --i;
+            }
+            out[i] = w;
+        }
+    }
+    return n;
+}
+
 int server_queue::n_waiting() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     int n = 0;
