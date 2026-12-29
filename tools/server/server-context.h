@@ -81,6 +81,13 @@ struct server_context {
     void begin_shutdown();
     void terminate();
 
+    // [drain] LLAMA_ARG_DRAIN_MODE live: the stop lets the requests in flight finish. Call once, from the thread the
+    // stop runs on. True: the loop ends the stop itself and new work must be refused from here on. False: the caller
+    // stops the server as before
+    bool drain_begin(int64_t bound_ms);
+    // [drain] the flush of a stop that drained is over: its last log line
+    void drain_flushed(int64_t flush_ms, int n_refused);
+
     // [l2-spill] flush the prompt cache to disk NOW, while the llama_context and
     // the backend are still alive. Idempotent and safe to call when there is no
     // cache. Call this before tearing anything else down: the only other path to
@@ -189,6 +196,12 @@ private:
     bool delta_check(const server_http_req & req, const json & body, bool touch, std::shared_ptr<server_delta_record> & prev,
                      std::string & reason, std::string & message, json & extra, delta_lora_info * lora = nullptr) const;
     std::string delta_backend; // [delta] this backend's identity in its response ids: host and port
+    // [delta-stub] the id's record with its tokens, written at the turn's end beside the disk tier, and read back
+    // from this box's or a peer's directory when no tier holds the id
+    void delta_stub_write(const std::shared_ptr<server_delta_record> & rec, const std::string & session) const;
+    // a released session's ids stay released: its stubs in this box's directories go with it
+    int  delta_stub_drop_session(const std::string & session) const;
+    std::shared_ptr<server_delta_record> delta_from_stub(const std::string & id) const;
 
   public:
     // [delta] the delta refusals a body earns before it waits at the admission gate, see server_http_context::post_ingest

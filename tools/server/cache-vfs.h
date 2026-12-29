@@ -9,6 +9,11 @@
 #include <utility>
 #include <vector>
 
+// [idle-progress] process-wide: units of a record read back, and bytes received from peers. A read still moving is
+// progress, and the server's idle watchdog must not force a release under it
+extern std::atomic<uint64_t> g_cache_read_units;
+extern std::atomic<uint64_t> g_cache_peer_bytes_in;
+
 //
 // [shard] the files of the disk tier, wherever they are. A local path is the directory it always was; a path
 // that starts with http:// names a directory another box serves read-only (--cache-tier-serve), and its bytes come
@@ -92,6 +97,14 @@ struct cache_vfs_deadline {
 };
 // end the down windows that have run out, so the epoch says the peer may be asked again
 void cache_vfs_expire_down();
+
+// [delta-409] a request thread that waits on the answer anyway asks a peer in its down window once: the window keeps
+// the decode loop off a hung peer, and a sidecar whose model server just died is marked down with it
+struct cache_vfs_try_down {
+    cache_vfs_try_down();
+    ~cache_vfs_try_down();
+    bool prev;
+};
 
 // [wire] byte-shuffle + zstd-1 on fetches, negotiated per request: a reader that has it on asks, a server that has
 // it on answers compressed. Disk formats do not change. False when the build has no zstd

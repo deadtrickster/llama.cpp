@@ -1,0 +1,98 @@
+import os
+import random
+import re
+
+import pytest
+from utils import *
+
+# [qsa-bd] a prompt graph scores each sequence's tokens against that sequence's pools only. The compute buffer then
+# holds one sequence's score, whatever the sequence count, and the picks, and the output, are the dense score's.
+
+MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+SCORE = re.compile(r"\[size-dump\] indexer_score\s+LIGHTNING_INDEXER\s+x\d+\s+max\s+([0-9.]+) MiB")
+
+
+def _mk(tmp_path, name: str, seqs: int, per_slot: int, env: dict, n_ctx: int = 0) -> ServerProcess:
+    if not os.path.exists(MODEL):
+        pytest.skip(f"test model not available: {MODEL}")
+    sp = ServerProcess()
+    sp.model_file = MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.n_slots = seqs
+    sp.seq_max = seqs
+    sp.kv_unified = True
+    sp.n_ctx = n_ctx or seqs * per_slot
+    sp.n_batch = 512
+    sp.n_ubatch = 512
+    sp.fa = "on"
+    sp.temperature = 0.0
+    sp.spec_type = "none"
+    sp.cache_ram = 0
+    # a top-k well below the depth, so the selection decides the output
+    sp.override_kv = "qwen4exp.context_length=int:65536,qwen4exp.attention.indexer.top_k=int:256"
+    sp.extra_args = ["--kv-unified-per-slot", str(per_slot), "--pool-static"]
+    sp.log_path = str(tmp_path / f"{name}.log")
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", **env}
+    sp.debug = True
+    return sp
+
+
+def _score_mib(log: str) -> float:
+    m = SCORE.findall(open(log, errors="replace").read())
+    assert m, "no indexer score in the size dump"
+    return max(float(x) for x in m)
+
+
+def test_reserve_flat_in_sequences(tmp_path):
+    """two more sequences at a 16384-cell cap in the same pool: the dense reserve scores 512 rows against 4096 more
+    pools per sequence. The model's recurrent state grows with the sequences too, so the indexer score is read alone"""
+    mib = {}
+    for seqs in (2, 4):
+        sp = _mk(tmp_path, f"s{seqs}", seqs, 16384, {"LLAMA_GRAPH_SIZE_DUMP": "40"}, n_ctx=65536)
+        sp.start(timeout_seconds=120)
+        sp.stop()
+        mib[seqs] = _score_mib(sp.log_path)
+    assert mib[4] == mib[2], f"the indexer score grows with the sequences: {mib}"
+
+
+def _run_concurrent(sp: ServerProcess, depth: int) -> list:
+    rng = random.Random(1234 + depth)
+    # different lengths, so the short prompts decode while the long ones still prefill
+    lens = [depth, depth * 3 // 4, depth // 2, depth // 4 + 37]
+    prompts = [[rng.randrange(3, 128) for _ in range(n)] for n in lens]
+
+    def one(i):
+        return sp.make_request("POST", "/completion", data={
+            "prompt": prompts[i], "n_predict": 24, "temperature": 0.0, "top_k": 1, "cache_prompt": False,
+            "n_probs": 8, "id_slot": i, "ignore_eos": True}, timeout=600)
+
+    res = parallel_function_calls([(one, (i,)) for i in range(len(prompts))])
+    out = []
+    for r in res:
+        assert r.status_code == 200, r.body
+        out.append([(c["id"], [(t["id"], t["logprob"]) for t in c["top_logprobs"]])
+                    for c in r.body["completion_probabilities"]])
+    return out
+
+
+@pytest.mark.parametrize("depth", [2048, 8192])
+def test_block_diag_same_output(tmp_path, depth):
+    """four sequences, prefill mixed with decode: block-diagonal and dense scoring give the same tokens and logprobs"""
+    outs = {}
+    for name, on in (("dense", "0"), ("bd", "1")):
+        sp = _mk(tmp_path, name, 4, depth + 512, {"LLAMA_QSA_BLOCK_DIAG": on})
+        sp.start(timeout_seconds=120)
+        try:
+            outs[name] = _run_concurrent(sp, depth)
+        finally:
+            sp.stop()
+        log = open(sp.log_path, errors="replace").read()
+        assert ("[qsa-bd]" in log) == (on == "1"), "block-diagonal scoring did not follow LLAMA_QSA_BLOCK_DIAG"
+    assert outs["bd"] == outs["dense"]

@@ -3220,6 +3220,88 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_MARGIN_MIB"));
     add_opt(common_arg(
+        {"--mem-static"},
+        "[mem-static] make every speed buffer once at load, at its cap, prefaulted and locked: the state arena "
+        "(exact runs, strict), the shared group-read buffers, the row prefetch arena, and the device pools through a "
+        "full-ubatch warmup. A full buffer is \"not now\" (a skipped checkpoint, a waiting restore, a deferred read), "
+        "never an allocation. Needs --pool-static and --seq-max: the cells and the sequence ids are paid for at load "
+        "(default: off)",
+        [](common_params & params) {
+            params.mem_static = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_STATIC"));
+    add_opt(common_arg(
+        {"--state-arena-mib"}, "N",
+        "[mem-static] the state arena in MiB (checkpoints, cache entries, write staging, restore states). "
+        "-1 = LLAMA_STATE_BUF_ARENA_MIB (default: -1)",
+        [](common_params & params, int value) {
+            params.state_arena_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_STATE_ARENA_MIB"));
+    add_opt(common_arg(
+        {"--read-buf-mib"}, "N",
+        "[mem-static] the shared group-read buffers in MiB, one region. -1 = the readers' cap, LLAMA_SERVER_L2_RINGS x "
+        "LLAMA_SERVER_L2_RING_MIB (default: -1)",
+        [](common_params & params, int value) {
+            params.read_buf_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_READ_BUF_MIB"));
+    add_opt(common_arg(
+        {"--mem-plan"},
+        "[mem-plan] size the KV pool from memory: after the weights are in and the fixed buffers are made, -c is "
+        "MemAvailable less --mem-plan-margin-mib, the context's fixed cost and the server's capped buffers, divided by "
+        "the bytes per cell, in steps of 4096 and capped by the device's free memory. A -c given is a ceiling. The "
+        "plan is logged as one block; a start whose plan does not hold the fixed seats (--parallel) at the per-slot "
+        "cap is refused. Implies --mem-static (default: off)",
+        [](common_params & params) {
+            params.mem_plan   = true;
+            params.mem_static = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN"));
+    add_opt(common_arg(
+        {"--mem-plan-pools-mib"}, "N",
+        "[mem-plan] device pools the first ubatches grow (scratch, MoE f16, BLAS workspace), which a dry run does not "
+        "see. -1 = 1280 with a GPU, 0 without (default: -1)",
+        [](common_params & params, int value) {
+            params.mem_plan_pools_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_POOLS_MIB"));
+    add_opt(common_arg(
+        {"--mem-plan-kept-graph-mib"}, "N",
+        "[mem-plan] host memory per graph a context keeps by batch shape (LLAMA_GRAPH_WIDTH_CACHE), counted at the "
+        "cap for the target and the draft context. -1 = the graph's meta buffer plus 512 B per node for its "
+        "scheduler (default: -1)",
+        [](common_params & params, int value) {
+            params.mem_plan_kept_graph_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_KEPT_GRAPH_MIB"));
+    add_opt(common_arg(
+        {"--mem-plan-graph-map-mib"}, "N",
+        "[mem-plan] memory per captured target graph in the device graph map, counted at GGML_CUDA_GRAPH_MAX per "
+        "context; a draft context's graphs are scaled by their node count. -1 = 11 (default: -1)",
+        [](common_params & params, int value) {
+            params.mem_plan_graph_map_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_GRAPH_MAP_MIB"));
+    add_opt(common_arg(
+        {"--mem-plan-measured"}, "PATH",
+        "[mem-plan] the file the load-time warm-up's measurements are kept in for the next start of the same shape "
+        "(touched host pages per kept graph, device pools): the plan runs before the context exists and reads it "
+        "instead of estimating. Empty = mem-plan-measured.txt under --slot-save-path, and without that nothing is kept",
+        [](common_params & params, const std::string & value) {
+            params.mem_plan_measured = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_MEASURED"));
+    add_opt(common_arg(
+        {"--mem-plan-heap-mib"}, "N",
+        "[mem-plan] host memory the request path grows into after the load: the glibc arenas of the HTTP and worker "
+        "threads, their stacks and the per-request buffers no cap names. The audit line's lowest MemAvailable less the "
+        "predicted floor is this figure measured. 0 = not counted (default: 512)",
+        [](common_params & params, int value) {
+            params.mem_plan_heap_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_HEAP_MIB"));
+    add_opt(common_arg(
         {"--restore-peer-wait-ms"}, "N",
         "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
         "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "
@@ -5587,6 +5669,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THREADS_HTTP"));
     add_opt(common_arg(
+        {"--malloc-arena-max"}, "N",
+        "[malloc-arena-max] glibc gives a thread that mallocs while every arena is busy an arena of its own, and an "
+        "arena keeps its high-water mark for the life of the process: the HTTP and worker threads of a server under "
+        "load hold one each. N bounds the count (mallopt M_ARENA_MAX, before any thread exists); -1 = 8 under "
+        "--mem-static, glibc's own (8 x the cores) otherwise, 0 = glibc's own",
+        [](common_params & params, int value) {
+            params.malloc_arena_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MALLOC_ARENA_MAX"));
+    add_opt(common_arg(
         {"--http-admit"}, "N",
         string_format("[admit] POSTs of 64 KiB or more are parsed, rendered and tokenized only once admitted against "
             "--http-admit-mib; the rest wait holding their raw body. A request leaves the count once its work is posted. "
@@ -6041,6 +6133,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sleep_on_ram_pressure = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--drain-mode"}, "MODE",
+        string_format(
+            "[drain] what SIGTERM does while requests run. 'off': stop now, the answers in flight are cut after the flush. "
+            "'shadow' (default): the same stop, and one [drain-shadow] line per request saying what a drain would have done. "
+            "'live': refuse new work (503, /health says draining) and let the requests already running finish, for at most "
+            "--drain-ms, then flush and exit. A router's child always stops now: the router kills it after its own stop timeout (default: %s)",
+            params.drain_mode == COMMON_DRAIN_OFF ? "off" : params.drain_mode == COMMON_DRAIN_LIVE ? "live" : "shadow"),
+        [](common_params & params, const std::string & value) {
+            if (value == "off") {
+                params.drain_mode = COMMON_DRAIN_OFF;
+            } else if (value == "shadow") {
+                params.drain_mode = COMMON_DRAIN_SHADOW;
+            } else if (value == "live") {
+                params.drain_mode = COMMON_DRAIN_LIVE;
+            } else {
+                throw std::invalid_argument("error: --drain-mode must be 'off', 'shadow' or 'live'\n");
+            }
+        }
+    ).set_env("LLAMA_ARG_DRAIN_MODE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--drain-ms"}, "N",
+        string_format(
+            "[drain] how long --drain-mode live lets the running requests finish before they are cut and the cache is "
+            "flushed, and the bound the shadow lines predict against. A service's stop timeout needs this plus the flush "
+            "(default: %d)", params.drain_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--drain-ms must be >= 0");
+            }
+            params.drain_ms = value;
+        }
+    ).set_env("LLAMA_ARG_DRAIN_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",

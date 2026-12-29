@@ -8,6 +8,7 @@
 #include "../src/llama-ext.h"
 
 #include "fit.h"
+#include "granule-arena.h"
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"
@@ -1801,6 +1802,490 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+// a /proc/meminfo field in bytes, 0 when absent
+static size_t common_meminfo_bytes(const char * field) {
+    size_t kib = 0;
+    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+        const size_t n = strlen(field);
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (strncmp(line, field, n) == 0 && line[n] == ':') {
+                std::sscanf(line + n + 1, "%zu", &kib);
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    return kib << 10;
+}
+
+size_t common_mem_cma_free() {
+    return common_meminfo_bytes("CmaFree");
+}
+
+// [mem-plan] the memory in use on every device but the CPU (total less free, per device), in bytes
+int64_t common_mem_device_used() {
+    int64_t used = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        size_t fr = 0, tot = 0;
+        ggml_backend_dev_memory(d, &fr, &tot);
+        used += (int64_t) tot - (int64_t) fr;
+    }
+    return used;
+}
+
+// [mem-plan] MemAvailable less CmaFree in bytes now, 0 when it cannot be read: MemAvailable counts free CMA pages,
+// which only movable allocations can take
+size_t common_mem_available() {
+    const size_t avail = common_meminfo_bytes("MemAvailable");
+    const size_t cma   = common_mem_cma_free();
+    return avail > cma ? avail - cma : 0;
+}
+
+// [mem-plan] the warm-up's measurements, kept beside the checkpoints (--slot-save-path) or under --mem-plan-measured for
+// the next plan of the same shape: the plan runs before the context exists and cannot measure touched pages or device
+// pools itself
+std::string common_mem_plan_measured_path(const common_params & params) {
+    if (!params.mem_plan_measured.empty()) {
+        return params.mem_plan_measured;
+    }
+    return params.slot_save_path.empty() ? std::string() : params.slot_save_path + "/mem-plan-measured.txt";
+}
+
+static std::string common_mem_plan_key(const common_params & params) {
+    const char * gw = getenv("LLAMA_GRAPH_WIDTH_CACHE_MAX");
+    const char * gm = getenv("GGML_CUDA_GRAPH_MAX");
+    std::string devs;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            devs += std::string(ggml_backend_dev_description(d)) + ";";
+        }
+    }
+    return string_format("model=%s ub=%d b=%d seqs=%d per_slot=%d n_max=%d ngl=%d graphs=%s map=%s devs=%s",
+        params.model.path.c_str(), params.n_ubatch, params.n_batch, params.n_seq_max_eff(), params.kv_unified_per_slot,
+        common_speculative_n_max(&params.speculative), params.n_gpu_layers, gw ? gw : "-", gm ? gm : "-", devs.c_str());
+}
+
+static bool common_mem_plan_measured_read(const common_params & params, common_mem_plan_measured & out, bool quiet) {
+    const std::string path = common_mem_plan_measured_path(params);
+    if (path.empty()) {
+        return false;
+    }
+    std::ifstream f(path);
+    std::string line, key;
+    common_mem_plan_measured m;
+    while (std::getline(f, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        try {
+            if (k == "key") {
+                key = v;
+            } else if (k == "kept_graph_host") {
+                m.kept_graph_host = std::stoll(v);
+            } else if (k == "dev_warm") {
+                m.dev_warm = std::stoll(v);
+            } else if (k == "dev_pools") {
+                m.dev_pools = std::stoll(v);
+            } else if (k == "dev_graphs") {
+                m.dev_graphs = std::stoi(v);
+            }
+        } catch (const std::exception &) {
+            if (!quiet) {
+                COM_WRN("[mem-plan] %s has a bad %s line, not used\n", path.c_str(), k.c_str());
+            }
+            return false;
+        }
+    }
+    if (key.empty()) {
+        return false;
+    }
+    if (key != common_mem_plan_key(params)) {
+        if (!quiet) {
+            COM_INF("[mem-plan] %s was measured for another shape, not used\n", path.c_str());
+        }
+        return false;
+    }
+    out = m;
+    return true;
+}
+
+bool common_mem_plan_measured_read(const common_params & params, common_mem_plan_measured & out) {
+    return common_mem_plan_measured_read(params, out, false);
+}
+
+void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m) {
+    const std::string path = common_mem_plan_measured_path(params);
+    if (path.empty()) {
+        return;
+    }
+    // what this warm-up could not measure stays what the last one did: a start whose host pages were trimmed
+    // while it warmed must not erase a good figure
+    common_mem_plan_measured keep, out = m;
+    if (common_mem_plan_measured_read(params, keep, true)) {
+        if (out.kept_graph_host <= 0) {
+            out.kept_graph_host = keep.kept_graph_host;
+        }
+        if (out.dev_pools < 0) {
+            out.dev_pools = keep.dev_pools;
+        }
+        if (out.dev_warm < 0) {
+            out.dev_warm = keep.dev_warm;
+        }
+    }
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        f << "key=" << common_mem_plan_key(params) << "\n";
+        f << "kept_graph_host=" << out.kept_graph_host << "\n";
+        f << "dev_warm=" << out.dev_warm << "\n";
+        f << "dev_pools=" << out.dev_pools << "\n";
+        f << "dev_graphs=" << out.dev_graphs << "\n";
+        if (!f) {
+            COM_WRN("[mem-plan] cannot write %s\n", tmp.c_str());
+            return;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        COM_WRN("[mem-plan] cannot write %s: %s\n", path.c_str(), ec.message().c_str());
+    }
+}
+
+// [mem-plan] what a context of n_ctx cells costs beside the weights, measured without allocating: context and compute
+// buffers per device and on the host, the MTP or draft context included. A draft model's weights load after the
+// context, so they are reported apart as `dft_model`
+struct common_mem_plan_cost {
+    std::vector<ggml_backend_dev_t> devs;
+    std::vector<int64_t>            dev;      // per device: context + compute
+    int64_t                         host = 0; // context + compute in host buffers
+    int64_t                         dft_model = 0;
+    int64_t                         host_struct = 0; // the memory modules' own heap (the cells' bookkeeping), target and draft
+    // the graphs each context keeps by shape: the target first, then the draft or MTP context
+    struct graphs {
+        const char * name;
+        uint32_t     keep_n;
+        bool         capped;
+        size_t       meta;
+        uint32_t     nodes;
+    };
+    std::vector<graphs> ctx_graphs;
+};
+
+static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, common_mem_plan_cost & out) {
+    const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    try {
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+        cparams.n_ctx = n_ctx;
+        uint32_t n_gpu_layers = 0, n_skip = 0, n_ctx_train = 0, n_expert = 0;
+        common_fit_loaded loaded_main;
+        common_fit_loaded * keep_main = (has_draft || spec_mtp) && params.speculative.draft.ctx_paired ? &loaded_main : nullptr;
+        const auto mem = common_get_device_memory_data(params.model.get_paths(), &mparams, &cparams, out.devs,
+            n_gpu_layers, n_skip, n_ctx_train, n_expert, keep_main, log_level);
+        out.dev.assign(out.devs.size(), 0);
+        std::vector<int64_t> compute(out.devs.size(), 0);
+        for (size_t i = 0; i < out.devs.size(); i++) {
+            out.dev[i] = (int64_t) mem[i].context;
+            compute[i] = (int64_t) mem[i].compute;
+        }
+        out.host = (int64_t) (mem.back().context + mem.back().compute);
+        out.host_struct = (int64_t) mem.back().host_struct;
+        out.ctx_graphs.push_back({ "target", mem.back().graph_keep_n, mem.back().graph_keep_capped,
+                                   mem.back().graph_meta, mem.back().graph_nodes });
+        if (has_draft || spec_mtp) {
+            common_params params_dft = common_base_params_to_speculative(params);
+            auto mparams_dft = common_model_params_to_llama(params_dft);
+            auto cparams_dft = common_context_params_to_llama(params_dft);
+            if (spec_mtp) {
+                cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            }
+            cparams_dft.n_rs_seq  = 0;
+            cparams_dft.n_ctx     = n_ctx;
+            cparams_dft.ctx_other = loaded_main.ctx.get();
+            std::vector<ggml_backend_dev_t> devs_dft;
+            uint32_t n_expert_dft = 0;
+            const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft,
+                devs_dft, n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+            const bool shared = params.speculative.draft.ctx_paired && devs_dft == out.devs &&
+                mem.back().compute_shareable && mem_dft.back().compute_shareable;
+            for (size_t j = 0; j < devs_dft.size(); j++) {
+                for (size_t i = 0; i < out.devs.size(); i++) {
+                    if (devs_dft[j] == out.devs[i]) {
+                        out.dev[i] += (int64_t) mem_dft[j].context;
+                        compute[i]  = shared ? std::max(compute[i], (int64_t) mem_dft[j].compute)
+                                             : compute[i] + (int64_t) mem_dft[j].compute;
+                        out.dft_model += has_draft ? (int64_t) mem_dft[j].model : 0;
+                    }
+                }
+            }
+            out.host      += (int64_t) (mem_dft.back().context + mem_dft.back().compute);
+            out.host_struct += (int64_t) mem_dft.back().host_struct;
+            out.ctx_graphs.push_back({ spec_mtp ? "mtp" : "draft", mem_dft.back().graph_keep_n,
+                                       mem_dft.back().graph_keep_capped, mem_dft.back().graph_meta,
+                                       mem_dft.back().graph_nodes });
+            out.dft_model += has_draft ? (int64_t) (mem_dft.back().model - mem_dft.back().model_lazy) : 0;
+        }
+        for (size_t i = 0; i < out.devs.size(); i++) {
+            out.dev[i] += compute[i];
+        }
+    } catch (const std::exception & e) {
+        COM_ERR("[mem-plan] the dry run at %u cells failed: %s\n", n_ctx, e.what());
+        return false;
+    }
+    return true;
+}
+
+static int64_t common_mem_plan_env(const char * name, int64_t def) {
+    const char * v = getenv(name);
+    return v ? (int64_t) strtoll(v, nullptr, 10) : def;
+}
+
+// the devices whose backend captures graphs into a per-context map (GGML_CUDA_GRAPH_MAX)
+static bool common_mem_plan_graph_map_dev(ggml_backend_dev_t dev) {
+    const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    return getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr && reg != nullptr &&
+        (!strcmp(reg, "CUDA") || !strcmp(reg, "ROCm") || !strcmp(reg, "MUSA") || !strcmp(reg, "HGGC"));
+}
+
+// [mem-plan] -c from memory, after the weights are in: what is available less the margin, the context's fixed cost and
+// the server's capped buffers, divided by what one cell costs, measured by two dry runs. On an integrated GPU the device
+// buffers are RAM too. False refuses the start: the plan does not hold the fixed seats at the per-slot cap
+static bool common_mem_plan_apply(common_params & params, llama_context_params & cparams, const llama_model * model) {
+    constexpr double MiB  = 1024.0 * 1024.0;
+    constexpr int64_t STEP = 4096;
+    const int64_t avail   = (int64_t) common_mem_available();
+    const int64_t cma     = (int64_t) common_mem_cma_free();
+    if (params.fit_params) {
+        COM_WRN("%s", "[mem-plan] --fit is on: it runs against the -c ceiling before the plan and can move weights to "
+                "the host; use --fit off with --mem-plan\n");
+    }
+    common_mem_plan_measured meas;
+    const bool have_meas = common_mem_plan_measured_read(params, meas);
+    if (!have_meas) {
+        const std::string where = common_mem_plan_measured_path(params);
+        if (where.empty()) {
+            COM_WRN("%s", "[mem-plan] nowhere to keep a warm-up's measurements (--slot-save-path or --mem-plan-measured): "
+                    "the kept graphs and the device pools are estimated at every start\n");
+        } else {
+            COM_INF("[mem-plan] no measurements from a warm-up yet (%s): the kept graphs and the device pools are estimated\n",
+                    where.c_str());
+        }
+    }
+    const int64_t margin  = (int64_t) params.mem_plan_margin_mib << 20;
+    if (margin == 0) {
+        COM_WRN("%s", "[mem-plan] no margin: the pool takes everything available after the fixed buffers\n");
+    }
+    const uint32_t per_slot = cparams.n_ctx_seq_max;
+    const uint32_t c1 = (uint32_t) GGML_PAD(std::max<uint32_t>(per_slot, 16384), STEP);
+    const uint32_t c2 = c1 + 65536;
+
+    common_mem_plan_cost m1, m2;
+    if (!common_mem_plan_measure(params, c1, m1) || !common_mem_plan_measure(params, c2, m2)) {
+        return false;
+    }
+    const size_t nd = m1.devs.size();
+    std::vector<double> dev_pc(nd), dev_fx(nd);
+    for (size_t i = 0; i < nd; i++) {
+        dev_pc[i] = (double) (m2.dev[i] - m1.dev[i]) / (c2 - c1);
+        dev_fx[i] = m1.dev[i] - dev_pc[i] * c1;
+    }
+    const double host_pc = (double) (m2.host - m1.host) / (c2 - c1);
+    const double host_fx = m1.host - host_pc * c1;
+    // the cells' bookkeeping on the host (a few hundred bytes per cell): the dry runs made the memory modules with
+    // the cells they were given, so their heap is measured like the buffers, and only a positive slope is a cell's cost
+    const double struct_pc = (double) (m2.host_struct - m1.host_struct) / (c2 - c1);
+    const double struct_fx = (double) m1.host_struct - struct_pc * c1;
+    // the device memory the warm-up grew (pools and the graphs it captured) when measured, else 1280 MiB
+    const bool pools_meas = params.mem_plan_pools_mib < 0 && nd > 0 && have_meas && meas.dev_warm >= 0;
+    const int64_t pools  = params.mem_plan_pools_mib >= 0 ? (int64_t) params.mem_plan_pools_mib << 20
+                         : pools_meas ? meas.dev_warm : (nd > 0 ? (int64_t) 1280 << 20 : 0);
+    const int64_t srv_host = params.mem_plan_host_fixed;
+    const int64_t srv_dev  = params.mem_plan_dev_fixed;
+
+    // the graphs each context keeps by shape, at the cap: a meta buffer and a scheduler each, on the host. Their
+    // device compute is the shared compute buffers, which the dry runs count
+    constexpr int64_t KEPT_SCHED_PER_NODE = 512;
+    int64_t kept_host = 0;
+    std::string kept_desc;
+    for (const auto & g : m1.ctx_graphs) {
+        if (g.keep_n == 0) {
+            continue;
+        }
+        // the warm-up measures the touched pages of the target's kept graphs; the others scale by their nodes
+        const uint32_t tgt_nodes_k = m1.ctx_graphs.front().nodes;
+        const bool meas_k = params.mem_plan_kept_graph_mib < 0 && have_meas && meas.kept_graph_host > 0;
+        const int64_t per = params.mem_plan_kept_graph_mib >= 0 ? (int64_t) params.mem_plan_kept_graph_mib << 20
+                          : meas_k ? (int64_t) (meas.kept_graph_host * std::min(1.0, tgt_nodes_k > 0 ? (double) g.nodes / tgt_nodes_k : 1.0))
+                          : (int64_t) g.meta + KEPT_SCHED_PER_NODE * g.nodes;
+        kept_host += per * g.keep_n;
+        kept_desc += string_format("%s%s %u x %.1f MiB%s%s", kept_desc.empty() ? "" : ", ", g.name, g.keep_n,
+            per / MiB, meas_k ? " measured" : "", g.capped ? "" : " (uncapped: every key of one sequence set)");
+        if (&g == &m1.ctx_graphs.front()) {
+            params.mem_plan_kept_graph = per;
+        }
+    }
+
+    // the device graph map: GGML_CUDA_GRAPH_MAX captured graphs per context and device, each priced per target
+    // graph and scaled by its context's nodes; and the node property spares each map keeps on the host
+    const int64_t map_max   = common_mem_plan_env("GGML_CUDA_GRAPH_MAX", 64);
+    const int64_t map_spare = common_mem_plan_env("GGML_CUDA_GRAPH_SPARE_MB", 64) << 20;
+    const int64_t map_per   = (int64_t) (params.mem_plan_graph_map_mib >= 0 ? params.mem_plan_graph_map_mib : 11) << 20;
+    const uint32_t tgt_nodes = m1.ctx_graphs.empty() ? 0 : m1.ctx_graphs.front().nodes;
+    std::vector<int64_t> map_dev(nd, 0);
+    int64_t map_host = 0;
+    std::string map_desc;
+    for (size_t i = 0; i < nd; i++) {
+        if (!common_mem_plan_graph_map_dev(m1.devs[i])) {
+            continue;
+        }
+        const bool first = map_desc.empty();
+        // the graphs the warm-up captured are in the measured pools line
+        const int64_t map_left = std::max<int64_t>(map_max - (pools_meas ? meas.dev_graphs : 0), 0);
+        for (const auto & g : m1.ctx_graphs) {
+            const double scale = tgt_nodes > 0 ? (double) g.nodes / tgt_nodes : 1.0;
+            const int64_t per = (int64_t) (map_per * std::min(1.0, scale));
+            map_dev[i] += per * map_left;
+            map_host   += map_spare;
+            if (first) {
+                map_desc += string_format("%s%s %lld x %.1f MiB", map_desc.empty() ? "" : ", ", g.name,
+                    (long long) map_max, per / MiB);
+            }
+        }
+    }
+    params.mem_plan_graph_map = map_desc.empty() ? 0 : map_per;
+    if (map_max <= 0 && !map_desc.empty()) {
+        COM_WRN("%s", "[mem-plan] GGML_CUDA_GRAPH_MAX=0 leaves the device graph map uncapped: it is not counted\n");
+    }
+
+    // the PLE row prefetch: queued jobs and spares, each up to one announce of n_batch + 16 positions
+    const int64_t ple = model != nullptr ? (int64_t) llama_model_ple_prefetch_bytes_max(model, params.n_batch + 16) : 0;
+    // what the request path grows into after the load: the glibc arenas of the HTTP and worker threads (each keeps its
+    // high-water mark), their stacks, and the per-request buffers no cap names. The audit line's (lowest - floor) is
+    // this figure measured; --mem-plan-heap-mib sets it
+    const int64_t heap = (int64_t) std::max(0, params.mem_plan_heap_mib) << 20;
+
+    // the RAM: every host buffer, and on an integrated GPU every device buffer too
+    double ram_pc = host_pc + std::max(0.0, struct_pc);
+    double ram_fx = host_fx + std::max(0.0, struct_fx) + srv_host + m1.dft_model + kept_host + map_host + ple + heap;
+    for (size_t i = 0; i < nd; i++) {
+        if (ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            ram_pc += dev_pc[i];
+            ram_fx += dev_fx[i] + pools + srv_dev + map_dev[i];
+        }
+    }
+    if (nd == 0) {
+        ram_fx += srv_dev;
+    }
+    int64_t cells = ram_pc > 0 ? (int64_t) ((avail - margin - ram_fx) / ram_pc) : INT64_MAX;
+    const char * bound = "memory available";
+
+    // each device: its free memory (GTT on an integrated GPU) less 1 GiB
+    std::vector<int64_t> dev_free(nd), dev_total(nd), dev_cells(nd, INT64_MAX);
+    for (size_t i = 0; i < nd; i++) {
+        size_t fr = 0, tot = 0;
+        ggml_backend_dev_memory(m1.devs[i], &fr, &tot);
+        dev_free[i]  = (int64_t) fr;
+        dev_total[i] = (int64_t) tot;
+        if (dev_pc[i] > 0 && fr > 0) {
+            dev_cells[i] = (int64_t) ((dev_free[i] - (1ll << 30) - dev_fx[i] - pools - srv_dev - map_dev[i]) / dev_pc[i]);
+            if (dev_cells[i] < cells) {
+                cells = dev_cells[i];
+                bound = "device memory";
+            }
+        }
+    }
+    if (params.n_ctx > 0 && cells > (int64_t) params.n_ctx) {
+        cells = params.n_ctx;
+        bound = "-c (a ceiling)";
+    }
+    cells = std::max<int64_t>(0, cells) / STEP * STEP;
+    // every fixed seat holds a conversation at the per-slot cap
+    const int64_t floor_cells = std::max<int64_t>((int64_t) per_slot * std::max(1, params.n_parallel), STEP);
+    const bool ok = cells >= floor_cells;
+
+    std::string b;
+    b += string_format("[mem-plan] MemAvailable after the weights and the fixed buffers: %10.1f MiB (CmaFree %.1f MiB "
+        "left out)\n", avail / MiB, cma / MiB);
+    b += string_format("[mem-plan]  - margin (--mem-plan-margin-mib)                  %10.1f MiB\n", margin / MiB);
+    b += string_format("[mem-plan]  - context, fixed, host (compute, outputs)         %10.1f MiB\n", host_fx / MiB);
+    if (std::max(0.0, struct_fx) + std::max(0.0, struct_pc) * cells > 0) {
+        b += string_format("[mem-plan]  - KV cells' bookkeeping, host                   %10.1f MiB (%.0f B per cell, %.0f fixed)\n",
+            (std::max(0.0, struct_fx) + std::max(0.0, struct_pc) * cells) / MiB, std::max(0.0, struct_pc), std::max(0.0, struct_fx) / MiB);
+    }
+    for (size_t i = 0; i < nd; i++) {
+        b += string_format("[mem-plan]  - context, fixed, %-8s (%s) %10.1f MiB%s\n", ggml_backend_dev_name(m1.devs[i]),
+            ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "RAM " : "own ", dev_fx[i] / MiB,
+            ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "" : " (not RAM)");
+    }
+    b += string_format("[mem-plan]  - device pools the first ubatches grow           %10.1f MiB%s\n", pools / MiB,
+        pools_meas ? string_format(" (measured at the last warm-up: pools %.1f MiB and %d graphs captured)",
+                                   meas.dev_pools > 0 ? meas.dev_pools / MiB : 0.0, meas.dev_graphs).c_str() : "");
+    b += string_format("[mem-plan]  - server buffers made after the context (host)  %10.1f MiB\n", srv_host / MiB);
+    b += string_format("[mem-plan]  - server buffers made after the context (device)%10.1f MiB\n", srv_dev / MiB);
+    if (m1.dft_model > 0) {
+        b += string_format("[mem-plan]  - draft model weights                          %10.1f MiB\n", m1.dft_model / MiB);
+    }
+    b += string_format("[mem-plan]  - kept graphs, host                            %10.1f MiB%s%s%s\n", kept_host / MiB,
+        kept_desc.empty() ? " (none kept: LLAMA_GRAPH_WIDTH_CACHE off)" : " (", kept_desc.c_str(),
+        kept_desc.empty() ? "" : ", --mem-plan-kept-graph-mib)");
+    for (size_t i = 0; i < nd; i++) {
+        if (map_dev[i] > 0) {
+            b += string_format("[mem-plan]  - device graph map, %-8s (%s)          %10.1f MiB (%s, GGML_CUDA_GRAPH_MAX, "
+                "--mem-plan-graph-map-mib)\n", ggml_backend_dev_name(m1.devs[i]),
+                ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "RAM " : "own ", map_dev[i] / MiB,
+                map_desc.c_str());
+        }
+    }
+    if (map_host > 0) {
+        b += string_format("[mem-plan]  - device graph map, host spares                %10.1f MiB (GGML_CUDA_GRAPH_SPARE_MB per map)\n",
+            map_host / MiB);
+    }
+    if (ple > 0) {
+        b += string_format("[mem-plan]  - PLE row prefetch                             %10.1f MiB (8 jobs and 2 spares of %d positions)\n",
+            ple / MiB, params.n_batch + 16);
+    }
+    if (heap > 0) {
+        b += string_format("[mem-plan]  - request path growth (arenas, stacks)      %10.1f MiB (--mem-plan-heap-mib; the audit's "
+            "lowest less the floor, measured)\n", heap / MiB);
+    }
+    b += string_format("[mem-plan] per cell: %.0f B host", host_pc);
+    for (size_t i = 0; i < nd; i++) {
+        b += string_format(" + %.0f B %s", dev_pc[i], ggml_backend_dev_name(m1.devs[i]));
+    }
+    b += string_format(" = %.0f B of RAM, %.0f cells per GiB (dry runs at %u and %u cells)\n", ram_pc,
+        ram_pc > 0 ? (1024.0 * MiB) / ram_pc : 0.0, c1, c2);
+    for (size_t i = 0; i < nd; i++) {
+        b += string_format("[mem-plan] %s: %.1f of %.1f MiB free, room for %lld cells\n", ggml_backend_dev_name(m1.devs[i]),
+            dev_free[i] / MiB, dev_total[i] / MiB, (long long) dev_cells[i]);
+    }
+    b += string_format("[mem-plan] -c %lld (%s bound, steps of %lld), floor %lld (the fixed seats at the per-slot cap): %s\n",
+        (long long) cells, bound, (long long) STEP, (long long) floor_cells, ok ? "fits" : "REFUSED");
+    if (ok) {
+        COM_INF("%s", b.c_str());
+    } else {
+        COM_ERR("%s", b.c_str());
+        return false;
+    }
+    params.n_ctx  = (int32_t) cells;
+    cparams.n_ctx = (uint32_t) cells;
+    params.mem_plan_floor = (int64_t) (avail - ram_fx - ram_pc * (double) cells);
+    COM_INF("[mem-plan] predicted MemAvailable floor: %.1f MiB (the margin, and what the steps and the bound leave)\n",
+        params.mem_plan_floor / MiB);
+    return true;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     common_moe_cache_fit(params);
@@ -1917,6 +2402,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (params.sampling.backend_sampling) {
         cparams.samplers   = pimpl->samplers_seq_config.data();
         cparams.n_samplers = pimpl->samplers_seq_config.size();
+    }
+
+    if (params.mem_plan && !common_mem_plan_apply(params, cparams, model)) {
+        COM_ERR("%s", "[mem-plan] the plan does not fit: refusing to start\n");
+        return;
     }
 
     llama_context * lctx = llama_init_from_model(model, cparams);
@@ -2043,6 +2533,10 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     if (params.warmup) {
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 
+        // [mem-plan] what the warm-up makes the devices allocate is the pools (scratch, work spaces), which the dry
+        // runs cannot see: measured here for the warm-up's file, since it grows before the graph warm-up starts
+        const int64_t dev0 = params.mem_plan ? common_mem_device_used() : 0;
+
         std::vector<llama_token> tmp;
         llama_token bos = llama_vocab_bos(vocab);
         llama_token eos = llama_vocab_eos(vocab);
@@ -2095,9 +2589,48 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
         // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();
+
+        if (params.mem_plan) {
+            params.mem_plan_dev_pools = std::max<int64_t>(common_mem_device_used() - dev0, 0);
+            COM_INF("[mem-plan] the load-time warmup grew device memory by %.1f MiB\n", params.mem_plan_dev_pools / (1024.0 * 1024.0));
+        }
     }
 
     return res;
+}
+
+int32_t common_warm_graphs(llama_context * ctx, llama_seq_id seq_id, const std::vector<std::pair<int32_t, int32_t>> & shapes,
+                           int32_t reps, llama_context * ctx_also) {
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const llama_token   bos   = llama_vocab_bos(vocab);
+    const llama_token   tok   = bos != LLAMA_TOKEN_NULL ? bos : 0;
+    const auto rm = [&](llama_context * c) {
+        if (c != nullptr && llama_get_memory(c) != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(c), seq_id, -1, -1);
+        }
+    };
+    int32_t n_fail = 0;
+    std::vector<float> zeros;
+    for (const auto & [n_tokens, n_outputs] : shapes) {
+        for (int32_t r = 0; r < std::max(1, reps); r++) {
+            common_batch batch(ctx);
+            for (int32_t i = 0; i < n_tokens; i++) {
+                batch.add(tok, i, seq_id, i >= n_tokens - n_outputs);
+            }
+            common_batch_set_zero_state(batch, model, zeros);
+            const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            llama_synchronize(ctx);
+            rm(ctx);
+            rm(ctx_also);
+            if (ret != 0) {
+                n_fail++;
+                break;
+            }
+        }
+    }
+    llama_perf_context_reset(ctx);
+    return n_fail;
 }
 
 common_init_result::~common_init_result() = default;
@@ -3278,6 +3811,9 @@ struct state_buf_pool {
         static constexpr size_t G = 2ull << 20;   // granule
         uint8_t * base = nullptr;
         size_t    n_g  = 0;                       // granules
+        // [mem-static] exact: a request takes the run of granules it needs, best fit, instead of a power-of-two block
+        bool          exact = false;
+        granule_arena ga;
         std::vector<int32_t> next, prev;          // free-list links per granule index, -1 = none
         std::vector<int8_t>  free_order;          // order of a free block starting here, -1 = not a free head
         std::vector<int8_t>  used_order;          // order of an allocated block starting here, -1 = none
@@ -3309,11 +3845,12 @@ struct state_buf_pool {
             free_order[i] = -1;
         }
 
-        bool init(size_t bytes) {
+        bool init(size_t bytes, bool exact_runs) {
             n_g = bytes / G;
             if (n_g == 0) {
                 return false;
             }
+            exact = exact_runs;
             void * m = mmap(nullptr, n_g * G, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
             if (m == MAP_FAILED) {
                 n_g = 0;
@@ -3321,6 +3858,11 @@ struct state_buf_pool {
             }
             base = (uint8_t *) m;
             mlock(base, n_g * G);
+            need_at.assign(n_g, 0);
+            if (exact) {
+                ga.init((uint32_t) n_g);
+                return true;
+            }
             next.assign(n_g, -1); prev.assign(n_g, -1);
             free_order.assign(n_g, -1); used_order.assign(n_g, -1);
             need_at.assign(n_g, 0);
@@ -3340,6 +3882,15 @@ struct state_buf_pool {
 
         uint8_t * take(size_t need, size_t & cap) {
             const size_t ng = (need + G - 1) / G;
+            if (exact) {
+                const int64_t i = ga.take((uint32_t) ng);
+                if (i < 0) {
+                    return nullptr;
+                }
+                cap = ng * G;
+                note_take((size_t) i, cap, need);
+                return base + (size_t) i * G;
+            }
             int k = 0;
             while (((size_t) 1 << k) < ng) { k++; }
             int j = k;
@@ -3355,16 +3906,62 @@ struct state_buf_pool {
             }
             used_order[i] = (int8_t) k;
             cap = ((size_t) 1 << k) * G;
+            note_take((size_t) i, cap, need);
+            return base + (size_t) i * G;
+        }
+
+        void note_take(size_t i, size_t cap, size_t need) {
             used += cap;
             need_at[i] = need;
             need_total += need;
             peak_used = std::max(peak_used, used);
             peak_need = std::max(peak_need, need_total);
-            return base + (size_t) i * G;
+        }
+
+        // exact runs only: extend the block at p in place to hold `need`; false leaves it as it was
+        bool grow(uint8_t * p, size_t need, size_t & cap) {
+            if (!exact) {
+                return false;
+            }
+            const uint32_t i  = (uint32_t) ((p - base) / G);
+            const uint32_t l  = ga.len(i);
+            const size_t   ng = (need + G - 1) / G;
+            if (!ga.grow(i, (uint32_t) ng)) {
+                return false;
+            }
+            used += (ng - l) * G;
+            need_total += need - need_at[i];
+            need_at[i] = need;
+            peak_used = std::max(peak_used, used);
+            peak_need = std::max(peak_need, need_total);
+            cap = ng * G;
+            return true;
+        }
+
+        size_t largest_free() const {
+            if (base == nullptr) {
+                return 0;
+            }
+            if (exact) {
+                return (size_t) ga.largest_free() * G;
+            }
+            for (int k = (int) head.size() - 1; k >= 0; --k) {
+                if (head[k] >= 0) {
+                    return ((size_t) 1 << k) * G;
+                }
+            }
+            return 0;
         }
 
         size_t give(uint8_t * p) {
             int32_t i = (int32_t) ((p - base) / G);
+            if (exact) {
+                const size_t cap = (size_t) ga.give((uint32_t) i) * G;
+                used -= cap;
+                need_total -= need_at[i];
+                need_at[i] = 0;
+                return cap;
+            }
             int k = used_order[i];
             used_order[i] = -1;
             const size_t cap = ((size_t) 1 << k) * G;
@@ -3389,16 +3986,27 @@ struct state_buf_pool {
     std::once_flag arena_once;
     // LLAMA_STATE_BUF_ARENA_STRICT=1: a request the arena cannot place is refused (common_state_buf_full) instead
     // of mapped; the server turns it into "not now" (a skipped checkpoint, a deferred write or restore)
-    const bool arena_strict = [] {
+    bool arena_strict = [] {
         const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_STRICT");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    // LLAMA_STATE_BUF_ARENA_EXACT=1: runs of granules, best fit, instead of the buddy blocks
+    bool arena_exact = [] {
+        const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_EXACT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    size_t arena_bytes_cfg = SIZE_MAX;   // set by common_state_buf_arena_init, else the environment's
+    bool   arena_made      = false;
 
     void arena_init() {
         std::call_once(arena_once, [this] {
-            const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_MIB");
-            const size_t mib = v != nullptr ? (size_t) std::strtoull(v, nullptr, 10) : 0;
-            if (mib > 0 && arena.init(mib << 20)) {
+            arena_made = true;
+            size_t bytes = arena_bytes_cfg;
+            if (bytes == SIZE_MAX) {
+                const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_MIB");
+                bytes = (v != nullptr ? (size_t) std::strtoull(v, nullptr, 10) : 0) << 20;
+            }
+            if (bytes > 0 && arena.init(bytes, arena_exact)) {
                 locked_total += arena.n_g * arena_t::G;
                 n_fresh++;
                 b_fresh += arena.n_g * arena_t::G;
@@ -3413,6 +4021,20 @@ struct state_buf_pool {
         });
     }
     bool arena_pinned = false;
+
+    // grow an arena block in place: no second block, no copy, while the neighbour after it is free
+    bool grow(uint8_t * p, size_t need, size_t & cap) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!arena.contains(p)) {
+            return false;
+        }
+        const size_t before = arena.used;
+        if (!arena.grow(p, need, cap)) {
+            return false;
+        }
+        live_total += arena.used - before;
+        return true;
+    }
 
     // Best fit, and never a slab much bigger than the request: a small blob in a big slab sits resident behind a
     // small size() for its whole life. The slack is an eighth of the request over a floor of 2 MiB, and a deep
@@ -3660,6 +4282,29 @@ void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & pe
     peak_need = p.arena.peak_need;
 }
 
+bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict) {
+    auto & p = pool();
+    {
+        std::lock_guard<std::mutex> lk(p.mtx);
+        if (p.arena_made) {
+            return false;
+        }
+        p.arena_bytes_cfg = bytes;
+        p.arena_exact     = exact;
+        p.arena_strict    = strict;
+    }
+    p.arena_init();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    return p.arena.base != nullptr;
+}
+
+void common_state_buf_arena_frag(size_t & largest_free, bool & exact) {
+    auto & p = pool();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    largest_free = p.arena.largest_free();
+    exact        = p.arena.exact;
+}
+
 bool common_state_buf_in_arena(const void * p) {
     auto & pl = pool();
     std::lock_guard<std::mutex> lk(pl.mtx);
@@ -3712,6 +4357,12 @@ void common_state_buf::resize(size_t n, bool pin) {
         if (pin && !buf_->pinned) {
             buf_->pinned = pool().try_pin(buf_->ptr, buf_->cap);
         }
+        return;
+    }
+
+    // an exact arena block grows into the free run after it, so a buffer re-saved a little larger needs no second block
+    if (buf_ && buf_.use_count() == 1 && pool().grow(buf_->ptr, n, buf_->cap)) {
+        size_ = n;
         return;
     }
 

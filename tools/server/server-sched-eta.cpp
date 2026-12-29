@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <limits>
 
 static constexpr double ETA_INF = std::numeric_limits<double>::infinity();
@@ -364,4 +365,98 @@ int eta_format_json(char * buf, size_t n, const eta_parts & p, const eta_meta & 
         m.n_gate, (long long) m.cells_free, m.prefill_tps, m.restore_tps, eta_ms_or_neg(m.turn_s),
         (long long) m.age_ms);
     return r < 0 ? 0 : std::min(r, (int) n - 1);
+}
+
+void eta_board::copy(eta_snapshot & out) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    out = snap_;
+}
+
+bool eta_board_copy(eta_snapshot & out) {
+    eta_board_get().copy(out);
+    return out.valid;
+}
+
+eta_dataset & eta_dataset::get() {
+    static eta_dataset d;
+    return d;
+}
+
+void eta_dataset::start(const std::string & dir) {
+    if (started_ || dir.empty()) {
+        return;
+    }
+    dir_ = dir;
+    buf_.assign(SLOT * SLOTS, 0);
+    started_ = true;
+    th_      = std::thread([this] { run(); });
+}
+
+eta_dataset::~eta_dataset() {
+    if (started_) {
+        {
+            std::lock_guard<std::mutex> lk(wmtx_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        th_.join();
+    }
+}
+
+void eta_dataset::push(const char * s, size_t n) {
+    if (!started_ || n == 0) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(wmtx_);
+        if (head_ - tail_ >= SLOTS || n + 1 > SLOT) {
+            dropped_++;
+            return;
+        }
+        const size_t i = head_ % SLOTS;
+        std::memcpy(buf_.data() + i * SLOT, s, n);
+        buf_[i * SLOT + n] = '\n';
+        len_[i] = n + 1;
+        head_++;
+    }
+    cv_.notify_one();
+}
+
+void eta_dataset::run() {
+    FILE * f = nullptr;
+    char   day[16] = "";
+    for (;;) {
+        size_t i = 0, n = 0;
+        {
+            std::unique_lock<std::mutex> lk(wmtx_);
+            cv_.wait(lk, [this] { return stop_ || head_ != tail_; });
+            if (head_ == tail_ && stop_) {
+                break;
+            }
+            i = tail_ % SLOTS;
+            n = len_[i];
+        }
+        const std::time_t now = std::time(nullptr);
+        std::tm tmv;
+        localtime_r(&now, &tmv);
+        char d[16];
+        std::strftime(d, sizeof(d), "%Y%m%d", &tmv);
+        if (f == nullptr || std::strcmp(d, day) != 0) {
+            if (f != nullptr) {
+                std::fclose(f);
+            }
+            std::strcpy(day, d);
+            const std::string path = dir_ + "/eta-" + day + ".jsonl";
+            f = std::fopen(path.c_str(), "a");
+        }
+        if (f != nullptr) {
+            std::fwrite(buf_.data() + i * SLOT, 1, n, f);
+            std::fflush(f);
+        }
+        std::lock_guard<std::mutex> lk(wmtx_);
+        tail_++;
+    }
+    if (f != nullptr) {
+        std::fclose(f);
+    }
 }

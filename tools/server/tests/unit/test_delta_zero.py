@@ -351,6 +351,8 @@ def test_a_retry_after_an_answer_cut_by_a_graceful_stop_hits_elsewhere(tmp_path)
         b2r, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1)
         st = state_of(post_body(pool.srv("y"), b2r))
         assert st["reused"] > st["prefilled"], st
+        # a stopping owner is waited for: its flush lands the whole state, not a stub and a gap
+        assert st["hit"] != "partial", st
         stopper.join(timeout=120)
     finally:
         pool.stop()

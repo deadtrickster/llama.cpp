@@ -104,6 +104,21 @@ server_delta_record_ptr server_delta_deserialize(const char * data, size_t n);
 // those tokens are no longer the ones the record was written with
 server_delta_record_ptr server_delta_resolve(const server_delta_record_ptr & rec, const server_tokens & entry_tokens);
 
+// [delta-stub] a response id's record with all its tokens and no KV, written at the turn's end so the id resolves
+// after its server dies: the stub file's bytes, and the window and render params it names by hash (stored once,
+// beside it). Empty for a record with media
+struct server_delta_stub {
+    std::string bytes;
+    std::string window;
+    std::string window_hash;
+};
+// `session`: the X-Session-Id of the request, so a session release drops its stubs
+server_delta_stub       server_delta_stub_encode(const server_delta_record & rec, const std::string & session);
+// the window hash a stub names, "" when it is not a stub; the session it was written for
+std::string             server_delta_stub_window_hash(const std::string & bytes);
+std::string             server_delta_stub_session(const std::string & bytes);
+server_delta_record_ptr server_delta_stub_decode(const std::string & bytes, const std::string & window);
+
 // [delta] response ids carry where they were made: 6 chars of this backend (host and port), 6 of this process, 20
 // random, after "chatcmpl-". An unknown id is then told apart: another backend's, an earlier process's, or ours
 std::string server_delta_new_id(const std::string & backend);
@@ -124,7 +139,9 @@ size_t server_delta_array_end(std::string_view body, const char * key = "message
 std::string server_delta_body_hash(std::string_view body);
 
 // the render inputs other than the messages, as one comparable string
-std::string server_delta_params_key(const common_chat_templates_inputs & in);
+// JSON inside it (tool parameters, json_schema, template kwargs) is canonical: key order and 1.0 vs 1 do not count.
+// legacy: the key as builds before that computed it, which records already on disk carry
+std::string server_delta_params_key(const common_chat_templates_inputs & in, bool legacy = false);
 
 // whether any message carries content other than text (media goes through mtmd, which the delta path does not)
 bool server_delta_has_media(const json & messages);
@@ -204,4 +221,8 @@ struct server_delta_req {
     std::shared_ptr<server_delta_link> link = std::make_shared<server_delta_link>();
     // runs with the final result, before it is sent: a cancelled request has none
     std::shared_ptr<std::function<void()>> on_final = std::make_shared<std::function<void()>>();
+    // the tier the delta ran from; "partial": the deepest state is below the floor and `gap` tokens are prefilled
+    std::string hit;
+    int32_t     depth = -1;
+    int32_t     gap   = -1;
 };

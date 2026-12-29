@@ -2,6 +2,7 @@
 #include <deque>
 #include <list>
 #include <map>
+#include <optional>
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -585,8 +586,9 @@ static size_t server_proc_field_kib(const char * path, const char * key) {
     return (size_t) std::strtoull(p, nullptr, 10);
 }
 
+// MemAvailable less CmaFree: free CMA pages are counted there, but only movable allocations can take them
 static size_t server_mem_available() {
-    return server_proc_field_kib("/proc/meminfo", "MemAvailable:") << 10;
+    return common_mem_available();
 }
 
 static size_t server_rss_bytes() {
@@ -2852,8 +2854,36 @@ struct spill_conv_seen {
     }
 };
 
+
+// [eta-data] appends printf-formatted text into a fixed buffer; past its end nothing more is written
+struct eta_jb {
+    char * p;
+    size_t cap;
+    size_t n = 0;
+    bool   full = false;
+    void   f(const char * fmt, ...) {
+        if (full) {
+            return;
+        }
+        va_list ap;
+        va_start(ap, fmt);
+        const int k = vsnprintf(p + n, cap - n, fmt, ap);
+        va_end(ap);
+        if (k < 0 || (size_t) k >= cap - n) {
+            full = true;
+            return;
+        }
+        n += (size_t) k;
+    }
+};
+
+static double eta_num(double x) {
+    return std::isfinite(x) ? x : -1.0;
+}
+
 struct server_context_impl {
     friend struct server_context;
+    friend struct server_routes;   // [delta-stub] the disk tier's directories and model key
 
 public:
     // only use these pointers outside of this class:
@@ -3187,6 +3217,7 @@ private:
     int64_t  pp_recheck_ms = 0;   // a wait decision's bound: when the head asks again on its own
     uint64_t n_pp_verdict[5] = {};   // per pause_verdict
     uint64_t n_pp_resumed = 0, n_pp_kept = 0;
+    uint64_t n_pp_released_stuck = 0;   // [cells-source] reservations released: the victim could not come back, nothing ran
     // [eta] measured from what requests saw at their first token, and the schedule rebuilt in place every publish
     backfill_rate eta_prefill_tps;   // prompt tokens per second of one request's own prefill
     backfill_rate eta_fill_s;        // seat to first token
@@ -3199,6 +3230,22 @@ private:
     server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
     int64_t       eta_built_ms = 0;
     bool          eta_dirty    = true;   // a seat, the line or a rate changed since the last publish
+    // [eta-data] what happened between an estimate and the first token: launches (backfill or not), releases,
+    // pauses and resumes, in a fixed ring the first-token record reads its window from
+    struct eta_ev {
+        int64_t t_ms;
+        int32_t task;
+        int32_t cells;
+        uint8_t kind;   // 1 launch, 2 launch as a backfill, 3 release, 4 paused, 5 resumed
+    };
+    static constexpr size_t ETA_EVS = 1024;
+    eta_ev   eta_evs[ETA_EVS] = {};
+    uint64_t eta_ev_n = 0;
+    char     eta_line[eta_dataset::SLOT];
+    eta_snapshot eta_seen;   // the snapshot an estimate read, copied for its record
+    void eta_note_ev(uint8_t kind, int32_t task, int32_t cells) {
+        eta_evs[eta_ev_n++ % ETA_EVS] = { ggml_time_ms(), task, cells, kind };
+    }
     int64_t       eta_saved_ms = 0;      // the measured rates last written to --slot-save-path, 0 not yet loaded
 
     // reserved once, so a decision allocates nothing
@@ -3778,7 +3825,10 @@ private:
             for (const auto & k : keys) {
                 if ((name.rfind("l2p-" + k + "-", 0) == 0 && ends(".spill")) ||
                     ((name.rfind("pkp-" + k + "-", 0) == 0 || name.rfind("pkc-" + k + "-", 0) == 0) &&
-                     (ends(".pack") || ends(".log") || ends(".holes")))) {
+                     (ends(".pack") || ends(".log") || ends(".holes"))) ||
+                    // [delta-stub] read by name; the listing leaves them out
+                    (name.rfind("dls-" + k + "-", 0) == 0 && ends(".bin")) ||
+                    (name.rfind("dlw-" + k + "-", 0) == 0 && ends(".json"))) {
                     return true;
                 }
             }
@@ -3788,6 +3838,18 @@ private:
         cache_vfs_server::ingest_fn ingest;
         if (params_base.cache_serve_ingest) {
             ingest = [this](const cache_vfs_server::body_reader & read, std::string & reply) {
+                // [test] LLAMA_SERVER_TEST_INGEST_REFUSE_MS=N: every forward is read, held N ms and refused as an
+                // owner that lacks groups the record names
+                static const int64_t refuse_ms = [] {
+                    const char * e = getenv("LLAMA_SERVER_TEST_INGEST_REFUSE_MS");
+                    return e != nullptr ? (int64_t) atoll(e) : (int64_t) -1;
+                }();
+                if (refuse_ms >= 0) {
+                    read([](const char *, size_t) { return true; });
+                    std::this_thread::sleep_for(std::chrono::milliseconds(refuse_ms));
+                    reply = "missing 2 group(s) the record names (test)";
+                    return 409;
+                }
                 return prompt_cache->ingest(read, reply);
             };
         }
@@ -4110,6 +4172,14 @@ private:
         {
             params_base.load_progress_callback = load_progress_callback;
             params_base.load_progress_callback_user_data = &load_progress_text;
+        }
+
+        // [mem-static] the speed buffers are made now, before the weights, once and at their caps
+        if (params_base.mem_static && !is_resume && !mem_static_make()) {
+            return false;
+        }
+        if (params_base.mem_plan) {
+            mem_plan_server_fixed(has_mmproj ? &mmproj_usage : nullptr);
         }
 
         llama_init = common_init_from_params(params_base);
@@ -4769,6 +4839,7 @@ private:
             prompt_cache->peer_whole          = params_base.cache_peer_whole;
             prompt_cache->peer_fallback       = params_base.cache_peer_fallback;
             prompt_cache->fwd_batch_bytes     = (size_t) params_base.cache_peer_forward_batch_mib << 20;
+            prompt_cache->fwd_zero_copy       = params_base.mem_static;
             if (!params_base.cache_serve.empty()) {
                 prompt_cache->serve_url = "http://" + params_base.cache_serve[0];
             }
@@ -4820,6 +4891,19 @@ private:
                         params_base.cache_tip_idle_s);
             }
             prompt_cache->peer_refresh_ms = params_base.cache_peer_refresh_ms;
+            // [eta-data] the estimate's training set beside the cache: off with LLAMA_SERVER_ETA_DATASET=0
+            {
+                const char * e = std::getenv("LLAMA_SERVER_ETA_DATASET");
+                if (!params_base.slot_save_path.empty() && (e == nullptr || std::atoi(e) != 0)) {
+                    const std::string dir = params_base.slot_save_path + "/eta-dataset";
+                    std::error_code ec;
+                    std::filesystem::create_directories(dir, ec);
+                    if (!ec) {
+                        eta_dataset::get().start(dir);
+                        SRV_INF("[eta-data] the estimate's records go to %s/eta-YYYYMMDD.jsonl\n", dir.c_str());
+                    }
+                }
+            }
             prompt_cache->record_tokens = params_base.cache_record_tokens;
             // the shape of the snapshot an eviction, a shutdown or the end of a turn writes
             prompt_cache->record_grouped = params_base.cache_record_grouped;
@@ -4953,6 +5037,17 @@ private:
             prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
             prompt_cache->restore_peer_wait_ms = params_base.restore_peer_wait_ms;
             prompt_cache->restore_prefetch_bytes = (size_t) params_base.restore_prefetch_mib << 20;
+            // [mem-static] the row prefetch arena is one region made now, not buffers made at the first prefetch
+            if (params_base.mem_static && prompt_cache->restore_prefetch_bytes > 0) {
+                prompt_cache->prefetch_pool = std::make_unique<cache_buf_pool>(cache_buf_pool::region_t{},
+                                                                               prompt_cache->restore_prefetch_bytes);
+                if (prompt_cache->prefetch_pool->region_bytes() == 0) {
+                    SRV_ERR("[mem-static] cannot map the row prefetch arena of %d MiB\n", params_base.restore_prefetch_mib);
+                    return false;
+                }
+                SRV_INF("[mem-static] row prefetch arena: %d MiB, one region, prefaulted and locked\n",
+                        params_base.restore_prefetch_mib);
+            }
             prompt_cache->install_share_pct = params_base.restore_install_share;
             // [restore-priced-exit] a sliced install is given the price of the prefill it replaces too: cut at that
             // price, the groups that landed stay in the sequence and the seat prefills only the rest
@@ -5043,11 +5138,181 @@ private:
             return init();
         }
 
+        if (params_base.mem_static && params_base.warmup) {
+            mem_static_warm_graphs();
+        }
+
         if (callback_state) {
             callback_state(SERVER_STATE_READY, {});
         }
 
         return true;
+    }
+
+    // [mem-static] the state arena (exact runs, strict) and the shared group-read region, made once before the weights,
+    // prefaulted and locked; the device pools grow in a full-ubatch warmup. What fills up is "not now" from here on
+    bool mem_static_make() {
+        // the cells and the sequence ids are paid for at load: a ceiling that moved would re-reserve the compute
+        // buffers and reallocate the recurrent state while serving
+        if (!params_base.pool_static || params_base.n_seq_max <= 0) {
+            SRV_ERR("%s", "[mem-static] needs --pool-static and --seq-max N\n");
+            return false;
+        }
+        const char *  env       = std::getenv("LLAMA_STATE_BUF_ARENA_MIB");
+        const int64_t arena_mib = params_base.state_arena_mib >= 0 ? params_base.state_arena_mib
+                                : (env != nullptr ? std::atoll(env) : 0);
+        if (arena_mib <= 0) {
+            SRV_ERR("%s", "[mem-static] needs a state arena: --state-arena-mib N (or LLAMA_STATE_BUF_ARENA_MIB)\n");
+            return false;
+        }
+        const size_t read_bytes = params_base.read_buf_mib >= 0 ? (size_t) params_base.read_buf_mib << 20
+                                                                : cache_buf_pool::readers_cap();
+        if (read_bytes == 0) {
+            SRV_ERR("%s", "[mem-static] --read-buf-mib 0 leaves no buffer for a group read\n");
+            return false;
+        }
+        const int64_t t0 = ggml_time_us();
+        if (!common_state_buf_arena_init((size_t) arena_mib << 20, /*exact*/ true, /*strict*/ true)) {
+            SRV_ERR("[mem-static] cannot make the state arena of %lld MiB (or it was made before)\n", (long long) arena_mib);
+            return false;
+        }
+        if (!cache_buf_pool::make_shared_static(read_bytes)) {
+            SRV_ERR("[mem-static] cannot make the group-read region of %zu MiB (or it was made before)\n", read_bytes >> 20);
+            return false;
+        }
+        // the direct-write buffers: the record writer, the pack appends and the restores' bounces share them
+        constexpr size_t n_direct = 6;
+        if (!cache_direct_buf_make_static(n_direct)) {
+            SRV_ERR("%s", "[mem-static] cannot make the direct-write buffers\n");
+            return false;
+        }
+        if (!params_base.warmup) {
+            SRV_WRN("%s", "[mem-static] --no-warmup: the device pools grow under the first long prompt\n");
+        }
+        params_base.warmup_ubatch = true;
+        SRV_INF("[mem-static] state arena %lld MiB (exact runs, strict), group-read region %zu MiB, direct-write "
+                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", (long long) arena_mib,
+                read_bytes >> 20, n_direct, CACHE_DIRECT_BUF_CAP >> 20, (ggml_time_us() - t0) / 1000.0);
+        return true;
+    }
+
+    // [mem-plan] what the server makes after the context, at its cap: the plan reserves it before sizing the pool. The
+    // state arena and the group-read region are made already and are in MemAvailable
+    void mem_plan_server_fixed(const mtmd_memory_usage * mm) {
+        constexpr double MiB = 1024.0 * 1024.0;
+        const bool    cache    = params_base.cache_ram_mib != 0 || !params_base.slot_save_path.empty() ||
+                                 !params_base.cache_dirs.empty() || params_base.cache_disk_mib != 0;
+        const int64_t prefetch = cache ? (int64_t) params_base.restore_prefetch_mib << 20 : 0;
+        const int64_t http     = ((int64_t) params_base.http_admit_mib + params_base.http_wait_mib) << 20;
+        int64_t media = 0;
+        bool    media_est = false;
+        int64_t mm_host = 0, mm_dev = 0;
+        if (mm != nullptr) {
+            if (params_base.media_store_chunks > 0) {
+                media_est = params_base.media_store_mib <= 0;
+                media = media_est ? (int64_t) params_base.media_store_chunks * (32 << 20)
+                                  : (int64_t) params_base.media_store_mib << 20;
+            }
+            for (const auto & [dev, size] : mm->backend_mem_usage) {
+                (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ? mm_host : mm_dev) += (int64_t) size;
+            }
+        }
+        params_base.mem_plan_host_fixed = prefetch + http + media + mm_host;
+        params_base.mem_plan_dev_fixed  = mm_dev;
+        SRV_INF("[mem-plan] server buffers at their caps: row prefetch %.1f MiB, http bodies %.1f MiB (admitted %d + "
+                "waiting %d), media store %.1f MiB%s, mmproj %.1f MiB host + %.1f MiB device\n",
+                prefetch / MiB, http / MiB, params_base.http_admit_mib, params_base.http_wait_mib, media / MiB,
+                media_est ? " (32 MiB a chunk, --media-store-mib sets it)" : "", mm_host / MiB, mm_dev / MiB);
+    }
+
+    // [mem-static] the graphs kept by shape and the device graphs captured for them are made at load, at the speculative
+    // widths: a verify of 1 .. n_max + 1 tokens with every output, then prompt tails (one output) until the cap. The
+    // tails go first, so the verify widths are the most recent when the cache evicts
+    void mem_static_warm_graphs() {
+        constexpr double MiB = 1024.0 * 1024.0;
+        const int32_t n_verify = 1 + std::max(0, common_speculative_n_max(&params_base.speculative));
+        std::vector<ggml_backend_dev_t> devs;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                devs.push_back(d);
+            }
+        }
+        const auto dev_used = [&]() {
+            int64_t used = 0;
+            for (auto * d : devs) {
+                size_t fr = 0, tot = 0;
+                ggml_backend_dev_memory(d, &fr, &tot);
+                used += (int64_t) tot - (int64_t) fr;
+            }
+            return used;
+        };
+        // device graphs are captured on a shape's third call; a CPU build captures none
+        const int32_t reps = devs.empty() ? 1 : 3;
+
+        const int64_t t0    = ggml_time_us();
+        const int64_t host0 = (int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10;
+        const int64_t dev0  = dev_used();
+        int32_t n_shapes = 0, n_kept = 0, n_new = 0, n_fail = 0;
+        for (llama_context * c : { ctx_tgt, ctx_dft }) {
+            if (c == nullptr) {
+                continue;
+            }
+            const llama_graph_keep_info info = llama_get_graph_keep_info(c);
+            const bool    tgt     = c == ctx_tgt;
+            const int32_t out_max = tgt && params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : 1;
+            std::vector<std::pair<int32_t, int32_t>> verify, tails;
+            for (int32_t w = n_verify; w >= 1; w--) {
+                verify.push_back({ w, std::min(tgt ? w : 1, out_max) });
+            }
+            for (int32_t t = (int32_t) info.width_max; t >= 2; t--) {
+                const std::pair<int32_t, int32_t> sh = { t, 1 };
+                if (std::find(verify.begin(), verify.end(), sh) == verify.end()) {
+                    tails.push_back(sh);
+                }
+            }
+            const size_t room = info.n_keep_max > verify.size() ? info.n_keep_max - verify.size() : 0;
+            if (tails.size() > room) {
+                tails.erase(tails.begin(), tails.begin() + (tails.size() - room));
+            }
+            tails.insert(tails.end(), verify.begin(), verify.end());
+            const uint32_t kept0 = info.n_kept;
+            n_fail   += common_warm_graphs(c, 0, tails, reps, c == ctx_tgt ? ctx_dft : ctx_tgt);
+            n_shapes += (int32_t) tails.size();
+            const uint32_t kept1 = llama_get_graph_keep_info(c).n_kept;
+            n_kept   += (int32_t) kept1;
+            n_new    += (int32_t) kept1 - (int32_t) kept0;
+        }
+        const double  ms    = (ggml_time_us() - t0) / 1000.0;
+        const int64_t host  = ((int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10) - host0;
+        const int64_t dev   = dev_used() - dev0;
+        SRV_INF("[mem-plan] warmed %d graphs: host %.1f MiB, device %.1f MiB in %.1f ms (%d kept by shape, %d of them new, "
+                "%d failed)\n", n_shapes, host / MiB, dev / MiB, ms, n_kept, n_new, n_fail);
+        const std::string planned_kept = params_base.mem_plan_kept_graph > 0
+            ? string_format("%.1f MiB planned", params_base.mem_plan_kept_graph / MiB) : std::string("not planned");
+        const std::string planned_map = params_base.mem_plan_graph_map > 0
+            ? string_format("%.1f MiB planned", params_base.mem_plan_graph_map / MiB) : std::string("not planned");
+        SRV_INF("[mem-plan] per kept graph: host %.1f MiB measured, %s; per device graph: %.1f MiB measured, %s\n",
+                n_new > 0 ? host / MiB / n_new : 0.0, planned_kept.c_str(),
+                !devs.empty() && n_shapes > 0 ? dev / MiB / n_shapes : 0.0, planned_map.c_str());
+        // the next plan of this shape prices these lines from here. The device line is what the load-time warmup grew
+        // (the pools, measured before this one started) plus what this one grew: the graphs it captured and any pool the
+        // verify and tail shapes needed beyond the full ubatch. A shape that failed leaves the count short, never the
+        // bytes: the writer keeps the last good figure for a line this warm-up could not measure
+        {
+            const int64_t pools = std::max<int64_t>(params_base.mem_plan_dev_pools, 0);
+            common_mem_plan_measured m;
+            m.kept_graph_host = n_new > 0 ? std::max<int64_t>(host / n_new, 0) : -1;
+            m.dev_pools       = devs.empty() || params_base.mem_plan_dev_pools < 0 ? -1 : params_base.mem_plan_dev_pools;
+            m.dev_warm        = devs.empty() ? -1 : std::max<int64_t>(dev, 0) + pools;
+            m.dev_graphs      = devs.empty() ? 0 : n_shapes - n_fail;
+            common_mem_plan_measured_write(params_base, m);
+            const std::string kept_to = common_mem_plan_measured_path(params_base);
+            SRV_INF("[mem-plan] for the next start: kept graph %.1f MiB%s, device pools and graphs %.1f MiB%s, kept in %s\n",
+                    n_new > 0 ? host / MiB / n_new : 0.0, n_new > 0 ? "" : " (not measured)",
+                    devs.empty() ? 0.0 : (std::max<int64_t>(dev, 0) + pools) / MiB, devs.empty() ? " (not measured)" : "",
+                    kept_to.empty() ? "nowhere: no --slot-save-path and no --mem-plan-measured" : kept_to.c_str());
+        }
     }
 
     // unlike load_model(), this is only called once during initialization
@@ -5066,6 +5331,10 @@ private:
         // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
         queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
         queue_tasks.wait_ready  = [this](const server_task & t) { return wait_changed(t); };
+        // [drain] the queue's hooks, all on the loop thread
+        queue_tasks.on_drain_begin = [this]() { drain_begin_pass(); };
+        queue_tasks.on_drain_poll  = [this]() { return drain_work_left(); };
+        queue_tasks.on_stopped     = [this]() { on_loop_stopped(); };
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
@@ -5108,8 +5377,10 @@ private:
         }
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
+            // the valve needs somewhere to put a sequence, not a RAM tier: with --cache-ram 0 and a disk tier the
+            // save writes the sequence from its seat, and the cells come back to the pool all the same
+            if (!prompt_cache) {
+                SRV_WRN("%s", "--cache-idle-slots requires a prompt cache (--cache-ram or a disk tier), disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {
@@ -5214,6 +5485,11 @@ private:
                     SRV_WRN("%s", "chat template does NOT support preserving reasoning, --reasoning-preserve has no effect\n");
                 }
             }
+        }
+
+        // [mem-static] last, so no reserve after it drops the graphs it keeps
+        if (params_base.mem_static && params_base.warmup) {
+            mem_static_warm_graphs();
         }
 
         return true;
@@ -5718,6 +5994,258 @@ private:
         return false;
     }
 
+    // [drain] LLAMA_ARG_DRAIN_MODE: the stop that lets the requests in flight finish. The loop thread owns all of
+    // it but the request flag
+    std::atomic<bool> drain_report_requested{false}; // the stop was asked for: say what a drain would have done
+    bool drain_started = false;                     // the drain began: drain_runners is what may still run
+    std::unordered_set<int> drain_runners;          // the tasks in flight when the drain began, children included
+    int     n_drain_cut     = 0;
+    int64_t t_drain_begin_ms = 0;
+    int64_t t_drain_end_ms   = 0;
+    std::vector<int> drain_queued, drain_deferred; // the tasks that waited for a seat when the stop was asked for
+
+    // [drain] what a request in flight still needs and when it would end at the rate it runs at. ms < 0: its end is not known
+    struct drain_forecast {
+        bool    decoding = false; // false: it is still processing its prompt
+        int64_t n_left   = 0;     // tokens it still needs, -1: no token limit
+        int64_t n_prompt = 0;     // prefilling: the prompt tokens among them
+        int32_t n_gen    = 0;     // prefilling: the tokens it generates after the prompt
+        double  tps      = 0.0;   // tok/s: its decode rate, or its prefill rate while it prefills
+        double  tps_gen  = 0.0;   // prefilling: the decode rate its generation is priced at
+        double  ms       = -1.0;
+    };
+
+    drain_forecast drain_forecast_of(const server_slot & slot) const {
+        drain_forecast f;
+        f.decoding = slot.state == SLOT_STATE_GENERATING;
+        const double tps_gen = metrics.predict.n_per_second();
+        if (f.decoding) {
+            f.n_left = slot.n_remaining();
+            f.tps    = slot.stats.n_gen_tps();
+            if (f.tps <= 0.0) {
+                f.tps = tps_gen;
+            }
+            if (f.n_left >= 0 && f.tps > 0.0) {
+                f.ms = f.n_left * 1000.0 / f.tps;
+            }
+            return f;
+        }
+        const int32_t n_total = (int32_t) slot.task->n_tokens();
+        f.n_prompt = std::max(0, n_total - (int32_t) slot.prompt.tokens.size());
+        f.n_gen    = std::max(0, slot.n_predict_max);
+        f.n_left   = slot.n_predict_max < 0 ? -1 : f.n_prompt + f.n_gen;
+        f.tps      = slot.stats.n_prompt_tps();
+        if (f.tps <= 0.0) {
+            f.tps = metrics.prompt.n_per_second();
+        }
+        f.tps_gen = tps_gen;
+        if (f.n_left >= 0 && f.tps > 0.0 && f.tps_gen > 0.0) {
+            f.ms = f.n_prompt * 1000.0 / f.tps + f.n_gen * 1000.0 / f.tps_gen;
+        }
+        return f;
+    }
+
+    static void drain_log_slot(const char * tag, const server_slot & slot, const drain_forecast & f, int64_t bound_ms) {
+        const char * verdict = f.ms < 0.0 ? "end not known" : f.ms <= bound_ms ? "within the bound" : "past the bound";
+        const long long ms = (long long) (f.ms + 0.5);
+        if (!f.decoding) {
+            SRV_INF("%s slot %d task %d: prefilling, %lld of %d prompt tokens left at %.1f tok/s, then %d tokens at %.1f tok/s, about %lld ms, %s\n",
+                    tag, slot.id, slot.task->id, (long long) f.n_prompt, (int) slot.task->n_tokens(), f.tps, f.n_gen, f.tps_gen, ms, verdict);
+        } else if (f.n_left < 0) {
+            SRV_INF("%s slot %d task %d: decoding, no token limit at %.1f tok/s, %llu generated: %s\n",
+                    tag, slot.id, slot.task->id, f.tps, (unsigned long long) slot.stats.n_gen, verdict);
+        } else {
+            SRV_INF("%s slot %d task %d: decoding, %lld of %d tokens left at %.1f tok/s, about %lld ms, %s\n",
+                    tag, slot.id, slot.task->id, (long long) f.n_left, slot.n_predict_max, f.tps, ms, verdict);
+        }
+    }
+
+    static std::string drain_waiting_line(const std::vector<int> & queued, const std::vector<int> & deferred) {
+        constexpr size_t cap = 32;
+        std::string out;
+        const auto add = [&out](const char * where, const std::vector<int> & ids) {
+            for (size_t i = 0; i < ids.size() && i < cap; i++) {
+                out += out.empty() ? "" : ", ";
+                out += string_format("%s task %d", where, ids[i]);
+            }
+            if (ids.size() > cap) {
+                out += string_format(", ... %zu more", ids.size() - cap);
+            }
+        };
+        add("queued", queued);
+        add("deferred", deferred);
+        return out.empty() ? "nothing waits" : out;
+    }
+
+    // [drain] one line per request in flight, what waits, and the summary of a drain to the bound
+    void drain_report(bool live) {
+        const char * tag = live ? "[drain]" : "[drain-shadow]";
+        int n_seats = 0, n_suspended = 0, n_within = 0;
+        double longest_ms = -1.0;
+        for (const auto & slot : slots) {
+            // a realtime seat waiting for audio has no work in flight, as the loop's own idle test reads it
+            if (!slot.is_processing() || slot.audio_wait || !slot.task) {
+                continue;
+            }
+            n_seats++;
+            const drain_forecast f = drain_forecast_of(slot);
+            drain_log_slot(tag, slot, f, params_base.drain_ms);
+            if (f.ms >= 0.0) {
+                longest_ms = std::max(longest_ms, f.ms);
+                n_within += f.ms <= params_base.drain_ms ? 1 : 0;
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && !s.seated()) {
+                n_suspended++;
+            }
+        }
+        const int n_running = n_seats + n_suspended;
+        const int n_waiting = (int) (drain_queued.size() + drain_deferred.size());
+
+        SRV_INF("%s %s: running %d, waiting %d, bound %d ms%s\n", tag, live ? "draining" : "stopping now", n_running, n_waiting,
+                params_base.drain_ms,
+                n_suspended > 0 ? string_format(", %d of them off their seat", n_suspended).c_str() : "");
+        SRV_INF("%s %s 503: %s\n", tag, live ? "answers" : "would answer", drain_waiting_line(drain_queued, drain_deferred).c_str());
+        if (!live) {
+            SRV_INF("%s would finish %d of %d within %d ms, cut %d, reject %d (%s)\n", tag, n_within, n_running, params_base.drain_ms,
+                    n_running - n_within, n_waiting,
+                    longest_ms >= 0.0 ? string_format("longest predicted %lld ms", (long long) (longest_ms + 0.5)).c_str() : "no end predicted");
+        }
+    }
+
+    // [drain] a draining server starts no work that was not in flight when the drain began: the tasks on the seats
+    // and the ones off them that wait to resume
+    void drain_begin_pass() {
+        // the queue's wait and a task's arrival both lead here: the first one counts
+        if (drain_started) {
+            return;
+        }
+        drain_started    = true;
+        t_drain_begin_ms = ggml_time_ms();
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.task) {
+                drain_note_runner(*slot.task, drain_runners);
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && s.task) {
+                drain_note_runner(*s.task, drain_runners);
+            }
+        }
+        // back in line now, to be refused at once rather than when a seat would have freed
+        queue_tasks.pop_all_deferred();
+        drain_report(/*live*/ true);
+    }
+
+    static void drain_note_runner(const server_task & task, std::unordered_set<int> & ids) {
+        ids.insert(task.id);
+        for (const auto & child : task.child_tasks) {
+            ids.insert(child.id);
+        }
+    }
+
+    bool drain_admits(const server_task & task) {
+        if (!queue_tasks.is_draining() || !task.is_work()) {
+            return true;
+        }
+        if (!drain_started) {
+            drain_begin_pass();
+        }
+        return drain_runners.count(task.id) != 0;
+    }
+
+    // [drain] the answer of a task a draining server does not start: the reader gets the error the stop gives
+    void refuse_task(const server_task & task) {
+        SRV_INF("[drain] task %d: 503 server is shutting down\n", task.id);
+        server_req_task_released(task);
+        for (const auto & child : task.child_tasks) {
+            server_req_task_released(child);
+        }
+        auto res       = std::make_unique<server_task_result_error>();
+        res->id       = task.id;
+        res->err_type = ERROR_TYPE_UNAVAILABLE;
+        res->err_msg  = "server is shutting down";
+        queue_results.send(std::move(res));
+    }
+
+    // [drain] is a request the drain began with still in flight? The loop thread asks, it owns the seats
+    bool drain_work_left() const {
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !slot.audio_wait) {
+                return true;
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && !s.seated()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // [drain] the stop was asked for: true when the loop ends it itself. Any thread
+    bool drain_begin(int64_t bound_ms) {
+        if (params_base.drain_mode == COMMON_DRAIN_OFF) {
+            return false;
+        }
+        // the stop wakes the handlers of the waiting tasks and they cancel them: what waits is read before that
+        queue_tasks.waiting_work(drain_queued, drain_deferred);
+        if (params_base.drain_mode != COMMON_DRAIN_LIVE || !queue_tasks.begin_drain(bound_ms)) {
+            // the stop is the old one: the loop says what a drain would have done when it ends
+            drain_report_requested.store(true);
+            return false;
+        }
+        return true;
+    }
+
+    // [drain] the loop ends by terminate(), the stop without a drain: count a drain that ran, else the shadow report
+    void on_loop_stopped() {
+        if (params_base.drain_mode == COMMON_DRAIN_OFF) {
+            return;
+        }
+        if (!drain_started) {
+            if (drain_report_requested.exchange(false)) {
+                drain_report(/*live*/ false);
+            }
+            return;
+        }
+        t_drain_end_ms = ggml_time_ms();
+        std::unordered_set<int> left;
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.task) {
+                drain_note_runner(*slot.task, left);
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && s.task) {
+                drain_note_runner(*s.task, left);
+            }
+        }
+        n_drain_cut = 0;
+        for (const int id : drain_runners) {
+            n_drain_cut += left.count(id) != 0 ? 1 : 0;
+        }
+        // what the bound cut is answered now, as the stop without a drain answers it
+        queue_results.terminate();
+    }
+
+    // [drain] the end line, once the flush that follows the drain is over
+    void drain_flushed(int64_t flush_ms, int n_refused) {
+        if (!drain_started) {
+            return;
+        }
+        std::string how = "all running work ended";
+        if (n_drain_cut > 0) {
+            how = t_drain_end_ms >= queue_tasks.drain_deadline()
+                ? string_format("bound of %d ms reached", params_base.drain_ms)
+                : "stopped with work in flight";
+        }
+        SRV_INF("[drain] done: finished %d, cut %d, %s after %lld ms, flush %lld ms, %d new requests refused\n",
+                (int) drain_runners.size() - n_drain_cut, n_drain_cut, how.c_str(),
+                (long long) (t_drain_end_ms - t_drain_begin_ms), (long long) flush_ms, n_refused);
+    }
+
     // [seq] a finished conversation leaves the KV: into the prompt cache when there is one and it takes it,
     // then its cells go and the record with them. A refused save (state over the cache limit) keeps the
     // sequence unless `force` - the caller decided losing it beats the alternative. No cache at all means
@@ -5797,6 +6325,9 @@ private:
                                 "for them\n", where, which, nt, wait_pieces ? "the write was refused" : "a seat is busy");
                     }
                     return false;
+                } else if (seq_gate_refused(s)) {
+                    SRV_INF("purging %s %d with %zu tokens (cheaper to re-prefill than to write, %s)\n", where, which,
+                            nt, why);
                 } else {
                     SRV_WRN("purging %s %d with %zu tokens (the prompt cache refused it, conversation lost, %s)\n", where, which, nt, why);
                 }
@@ -7972,6 +8503,9 @@ private:
             }
             // [priced-pause] what a turn generates, for requests that name no budget, and its wall-clock rate
             eta_dirty = true;
+            if (slot.task) {
+                eta_note_ev(3, slot.task->id, slot.prompt.n_tokens());
+            }
             if (slot.stats.n_gen > 0 && slot.task && !slot.task->is_child()) {
                 eta_turn_hist.add((double) slot.stats.n_gen);
                 if (slot.stats.t_prompt_last > 0 && slot.stats.n_gen >= 16) {
@@ -8876,6 +9410,148 @@ private:
         return true;
     }
 
+    // [cells-source] a seat is running: the only thing that frees cells or ids on its own
+    bool pool_has_runner() const {
+        for (const auto & sl : slots) {
+            if (sl.is_processing()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // [idle-watch] nothing runs and work waits: every waiter must have something that will wake it. A seat release or
+    // freed cells cannot come with nothing running, so a waiter that has only those waits on nothing - the 17:34
+    // stall's shape. Each second of it one line names every waiter's wake source; a waiter with none is a bug, and it
+    // is asked again now (the deferred line popped, a paused victim's reservation released) and counted
+    int64_t  idle_watch_ms       = 0;
+    uint64_t n_idle_unwakeable   = 0;
+    // [idle-progress] a claimed wake source is not proof: lu2 19:47 named one for every waiter, every second, and
+    // nothing launched for 40 s+. Launches and resumes are counted; nothing running, work waiting and none of either
+    // for LLAMA_SERVER_IDLE_STUCK_MS (3000) is a stall whatever the sources say, and the release path is forced
+    uint64_t n_progress          = 0;   // seats launched or resumed
+    uint64_t idle_progress_seen  = 0;
+    // seats launched or resumed, record units read, peer bytes received, groups installed and bytes written: an install or a read that is
+    // still moving bytes is progress, and the watchdog fires only when none of it moved
+    uint64_t idle_progress_now() const {
+        uint64_t p = n_progress + g_cache_read_units.load(std::memory_order_relaxed) +
+                     g_cache_peer_bytes_in.load(std::memory_order_relaxed);
+        if (prompt_cache) {
+            p += prompt_cache->n_groups_installed.load() + prompt_cache->written_total();
+        }
+        return p;
+    }
+    int64_t  idle_stuck_since_ms = 0;
+    uint64_t n_idle_forced       = 0;
+    static int64_t idle_stuck_ms() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SERVER_IDLE_STUCK_MS");
+            return e != nullptr ? std::max<int64_t>(100, std::atoll(e)) : (int64_t) 3000;
+        }();
+        return v;
+    }
+    void idle_force_release(int n_waiting) {
+        n_idle_forced++;
+        size_t n_ev = 0;
+        while (n_ev < 64 && pool_evict_resident(/*force*/ true, "nothing runs and nothing launched (the idle watchdog)")) {
+            n_ev++;
+        }
+        const bool had_pp = pp.active;
+        pp.active = false;
+        for (auto & sq : seqs) {
+            if (sq.mid_flight() && !sq.seated()) {
+                sq.t_next_resume_ms = 0;
+                sq.move_mark        = pool_wait_mark{};   // unset reads as changed: it asks again now
+            }
+        }
+        queue_tasks.pop_all_deferred();
+        SRV_WRN("[sched] nothing ran, launched, read or installed for %lld ms with %d waiting: %zu idle resident(s) evicted%s, "
+                "the line asked again\n", (long long) idle_stuck_ms(), n_waiting, n_ev,
+                had_pp ? ", the paused victim's reservation released" : "");
+        SRV_DBG("%s", "__TEST_TAG_IDLE_FORCED__\n");
+    }
+    void idle_watch() {
+        const int64_t now = ggml_time_ms();
+        if (now - idle_watch_ms < 1000) {
+            return;
+        }
+        idle_watch_ms = now;
+        if (pool_has_runner()) {
+            idle_stuck_since_ms = 0;
+            return;
+        }
+        int n = 0, n_none = 0;
+        std::string list;
+        const auto add = [&](const char * what, int id, const char * src) {
+            n++;
+            if (src == nullptr) {
+                n_none++;
+                src = "NONE";
+            }
+            if (list.size() < 900) {
+                list += string_format("%s%s %d: %s", list.empty() ? "" : "; ", what, id, src);
+            }
+        };
+        queue_tasks.for_each_waiting([&](const server_task & t) {
+            const char * src = nullptr;
+            if (t.fetch_key != 0) {
+                src = "its read or install";
+            } else if (t.restore_wait_deadline_ms != 0) {
+                src = "its restore wait's timer";
+            } else if (t.pause_recheck_ms != 0) {
+                src = "its pause recheck timer";
+            } else if (t.wait_events & (WAIT_EV_WRITE | WAIT_EV_ARENA | WAIT_EV_PEER | WAIT_EV_RELEASE_DONE | WAIT_EV_FETCH)) {
+                src = "a write, arena, peer or drain event";
+            } else if (t.wait_events == 0 && !t.wait_armed) {
+                src = "the next pass";
+            }
+            add("task", t.id, src);
+        });
+        for (const auto & sq : seqs) {
+            if (!sq.mid_flight() || sq.seated() || !sq.task) {
+                continue;
+            }
+            add("suspended task", sq.task->id, sq.t_next_resume_ms > 0 || !anti_churn_enabled() ? "its resume timer"
+                                               : "its resume (nothing gates it with no seat running)");
+        }
+        if (n == 0) {
+            idle_stuck_since_ms = 0;
+            return;
+        }
+        SRV_WRN("[sched] idle with %d waiting: %s\n", n, list.c_str());
+        const uint64_t progress = idle_progress_now();
+        if (progress != idle_progress_seen || idle_stuck_since_ms == 0) {
+            idle_progress_seen  = progress;
+            idle_stuck_since_ms = now;
+        } else if (now - idle_stuck_since_ms >= idle_stuck_ms()) {
+            idle_force_release(n);
+            idle_stuck_since_ms = now;
+        }
+        if (n_none > 0) {
+            n_idle_unwakeable += n_none;
+            SRV_WRN("[sched] %d waiter(s) had no wake source with nothing running: the line is asked again%s\n", n_none,
+                    pp.active ? " and the paused victim's reservation is released" : "");
+            SRV_DBG("%s", "__TEST_TAG_IDLE_UNWAKEABLE__\n");
+            pp.active = false;
+            queue_tasks.pop_all_deferred();
+        }
+    }
+
+    // [cells-source] a paused victim holds the next reservation, and work behind it waits for it. When it cannot come
+    // back and nothing runs that could make room, the reservation waits on nothing: it is released, the work behind
+    // it runs (and frees what it frees), and the victim asks again as any suspended generation does
+    void pp_release_if_stuck(const server_sequence & s, bool runner, const char * why) {
+        if (runner || !pp.active || s.task == nullptr || s.task->id != pp.victim_task) {
+            return;
+        }
+        pp.active = false;
+        n_pp_released_stuck++;
+        SRV_WRN("[priced-pause] task %d cannot come back now (%s) and no seat is running: its reservation is released, "
+                "the work behind it runs and it asks again\n", s.task->id, why);
+        SRV_DBG("%s", "__TEST_TAG_PRICED_PAUSE_RELEASED_STUCK__\n");
+        queue_tasks.pop_all_deferred();
+    }
+
     // [priced-pause] the victim does not resume into the cells it gave up before the head it gave them to is in
     bool pp_blocks_resume(const server_sequence & sq) const {
         if (!pp.active || !pp.for_pending || sq.task == nullptr || sq.task->id != pp.victim_task) {
@@ -9211,6 +9887,7 @@ private:
             pp.t_ms        = ggml_time_ms();
             SRV_WRN("[priced-pause] paused task %d (slot %d) for task %d; it holds the next reservation\n", pp_task,
                     victim->id, restore_asker_id);
+            eta_note_ev(4, pp_task, 0);
             SRV_DBG("%s", "__TEST_TAG_PRICED_PAUSE_PAUSED__\n");
         };
 
@@ -10671,13 +11348,17 @@ private:
         const int64_t  spare   = (int64_t) avail_min - (int64_t) margin;
         // whole 4096-cell steps, toward zero: a plan rounds against itself
         const int64_t  d_cells = (int64_t) (spare / plan_cell_bytes) / 4096 * 4096;
+        // the floor the plan predicted, after every named line; the margin when no plan ran
+        const double floor_pred = params_base.mem_plan_floor > 0 ? (double) params_base.mem_plan_floor : (double) margin;
         SRV_INF("[mem-plan] device: weights %.2f, state %.2f (%.2f KiB per cell over %u cells), compute %.2f GiB | "
                 "host buffers %.2f GiB | MemAvailable now %.2f, lowest %.2f GiB %lld s ago (rss %.2f then) | "
-                "at a %d MiB margin: %+lld cells, -c %lld\n",
+                "at a %d MiB margin: %+lld cells, -c %lld | floor predicted %.2f, lowest %.2f GiB (%+.2f) | "
+                "CmaFree %.2f GiB, left out of MemAvailable\n",
                 plan_dev_model / GiB, plan_dev_ctx / GiB, plan_cell_bytes / 1024.0, n_cells, plan_dev_compute / GiB,
                 plan_host / GiB, server_mem_available() / GiB, avail_min / GiB,
                 (long long) ((ggml_time_ms() - t_avail_min_ms) / 1000), rss_at_avail_min / GiB,
-                params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells);
+                params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells,
+                floor_pred / GiB, avail_min / GiB, (avail_min - floor_pred) / GiB, common_mem_cma_free() / GiB);
     }
 
     void cache_idle_slots(int32_t id_slot_keep = -1, bool for_cells = false) {
@@ -11238,12 +11919,27 @@ private:
         // [rewrite-loop] a resident sequence put back on its seat is what it was when it left it, and a record of it
         // at this depth, its checkpoints carried, is on disk: the save would write the same bytes again. A restore
         // waiting for cells re-seated and saved its neighbour on every pass, 489 writes of one record on lu3
-        if (do_save && io.reseated && slot.prompt.n_tokens() > 0 && prompt_cache->record_holds(slot.prompt, /*count_writing*/ true)) {
-            prompt_cache->wear_rewrites_skipped++;
-            SLT_DBG(slot, "%d tokens of the re-seated sequence are on disk as they are: the save writes nothing\n",
-                    slot.prompt.n_tokens());
-            SRV_DBG("%s", "__TEST_TAG_REWRITE_SKIPPED__\n");
-            do_save = false;
+        // A write of these tokens still on its way is not such a record: it may read these very cells, and a forward
+        // to the owner may yet be refused (lu1 18:50). The launch waits for it to land instead of taking the cells
+        if (do_save && io.reseated && slot.prompt.n_tokens() > 0) {
+            if (prompt_cache->record_holds(slot.prompt, /*count_writing*/ false)) {
+                prompt_cache->wear_rewrites_skipped++;
+                SLT_DBG(slot, "%d tokens of the re-seated sequence are on disk as they are: the save writes nothing\n",
+                        slot.prompt.n_tokens());
+                SRV_DBG("%s", "__TEST_TAG_REWRITE_SKIPPED__\n");
+                do_save = false;
+            } else if (slot.seq != nullptr && prompt_cache->record_holds(slot.prompt, /*count_writing*/ true)) {
+                server_sequence & owed = *slot.seq;
+                if (!owed.release_owed) {
+                    owed.release_owed       = true;
+                    owed.t_release_moved_ms = ggml_time_ms();
+                    n_release_waits++;
+                    SLT_INF(slot, "sequence %d (%d tokens): its record is on its way, the launch waits for it to land\n",
+                            owed.seq_id, slot.prompt.n_tokens());
+                }
+                task.wait_events = WAIT_EV_WRITE | WAIT_EV_RELEASE_DONE;
+                return false;
+            }
         }
         // a request that asked for no caching prefills from the top: a restore would be read and then dropped
         const bool do_load = cache_usable && task.params.cache_prompt;
@@ -11956,7 +12652,9 @@ private:
             send_partial_response(slot, {}, false, true);
         }
         slot.t_seated_us = ggml_time_us();
+        n_progress++;
         eta_dirty = true;
+        eta_note_ev(slot.backfill_head >= 0 ? 2 : 1, slot.task->id, slot.task->n_tokens());
 
         // [queue-pos] the wait ends here: the timings carry it, the histogram counts it, the stream says so
         slot.stats.t_gate_us = slot.task->t_gate_us;
@@ -13641,6 +14339,11 @@ private:
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
+        }
+        // [drain] a draining server starts no work that was not in flight when the drain began
+        if (!drain_admits(task)) {
+            refuse_task(task);
+            return true;
         }
 
         struct actx_guard {
@@ -15338,7 +16041,25 @@ private:
         if (prompt.tokens.empty() || prompt.lora != prompt_cache->disk_lora) {
             return false;
         }
+        if (seq_gate_refused(s)) {
+            return false;
+        }
         return prompt_cache->released.empty() || !prompt_cache->is_released(prompt);
+    }
+
+    // [spill-cost] the gates refuse every write of this sequence: its re-prefill costs less than a write is worth
+    // (lu2 19:02, 273 tokens held its id for minutes). No drain will land, so its cells may go; a delta on its id
+    // re-prefills it from the id's stub
+    bool seq_gate_refused(const server_sequence & s) const {
+        if (!prompt_cache->spill_cost) {
+            return false;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (walk_refusal_holds(s, k)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // the tokens the sequence's cells hold, which is what a record of it can cover
@@ -16344,6 +17065,8 @@ private:
         eta_lookup(task, cached, src);
         task.eta_t_us      = ggml_time_us();
         task.eta_lookup_us = (int32_t) std::min<int64_t>(INT32_MAX, task.eta_t_us - t0);
+        // the record below reads the same snapshot the probe did (the board changes only after this pass)
+        const bool eta_rec = eta_dataset::get().on() && eta_board_copy(eta_seen);
         task.eta_cached    = (int32_t) cached;
         task.eta_src    = (uint8_t) src;
         const eta_parts p = eta_board_get().probe((size_t) std::max(0, task.n_tokens()), cached, src,
@@ -16356,8 +17079,92 @@ private:
         task.eta_prefill_ms = (float) (p.prefill_s * 1000.0);
         task.eta_fixed_ms   = (float) (p.fixed_s * 1000.0);
         task.eta_ahead      = p.ahead;
+        if (eta_rec) {
+            eta_record_estimate(task, p);
+        }
         SRV_DBG("[eta] task %d first seen: %zu of %d tokens cached (%s), lookup %lld us, estimate %.0f ms\n", task.id,
                 cached, task.n_tokens(), eta_src_str(src), (long long) (task.eta_t_us - t0), task.eta_ms);
+    }
+
+    // [eta-data] the estimate's inputs, as it read them: the published schedule (rates, seats, cells, the holders'
+    // predicted ends, the line), the running seats as they are, and the parts it came to
+    void eta_record_estimate(const server_task & task, const eta_parts & p) {
+        const eta_snapshot & s = eta_seen;
+        eta_jb j{ eta_line, sizeof(eta_line) };
+        const int64_t now = ggml_time_ms();
+        j.f("{\"ev\":\"est\",\"w\":%lld,\"build\":\"%s\",\"task\":%d,\"req\":\"%s\",\"arr_us\":%lld,\"t_ms\":%lld,"
+            "\"n\":%d,\"d\":%d,\"src\":\"%s\",\"lookup_us\":%d,\"lane\":%d,\"budget\":%d,",
+            (long long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+            llama_commit(), task.id, task.router_req.c_str(), (long long) task.t_arrive_us, (long long) now,
+            task.n_tokens(), task.eta_cached, eta_src_str((eta_src) task.eta_src), task.eta_lookup_us, task.lane,
+            task.params.n_predict);
+        j.f("\"parts\":{\"known\":%d,\"total\":%.3f,\"start\":%.3f,\"seat\":%.3f,\"restore\":%.3f,\"prefill\":%.3f,"
+            "\"fixed\":%.3f,\"ahead\":%d,\"backfill\":%d},", p.known ? 1 : 0, eta_num(p.total_s), eta_num(p.start_s),
+            eta_num(p.seat_s), eta_num(p.restore_s), eta_num(p.prefill_s), eta_num(p.fixed_s), p.ahead, p.backfill ? 1 : 0);
+        const eta_rates & r = s.rates;
+        j.f("\"rates\":{\"prefill\":%.2f,\"busy\":%d,\"by_busy\":[%.2f,%.2f,%.2f,%.2f,%.2f],\"restore_disk\":%.1f,"
+            "\"restore_peer\":%.1f,\"turn_s\":%.3f,\"turn_tokens\":%.1f,\"fixed_s\":%.3f},", r.prefill_tps, r.busy,
+            r.prefill_tps_busy[0], r.prefill_tps_busy[1], r.prefill_tps_busy[2], r.prefill_tps_busy[3], r.prefill_tps_busy[4],
+            r.restore_tps[ETA_SRC_DISK], r.restore_tps[ETA_SRC_PEER], r.turn_s, r.turn_tokens, r.fixed_s);
+        const eta_state & t = s.tail;
+        j.f("\"sched\":{\"age_ms\":%lld,\"seats\":%d,\"seats_now\":%d,\"spare_now\":%lld,\"head_s\":%.3f,\"head_cells\":%zu,"
+            "\"cells_free\":%lld,\"t_floor\":%.3f,\"pool\":%zu,\"running\":%d,\"waiting\":%d,\"gate\":%d,\"jobs\":[",
+            (long long) (now - s.t_ms), t.seats, t.seats_now, (long long) t.spare_now, eta_num(t.head_s), t.head_cells,
+            (long long) t.cells_free, eta_num(t.t_floor), t.pool_cells, s.n_running, s.n_waiting, s.n_gate);
+        for (int i = 0; i < t.n_jobs; ++i) {
+            j.f("%s[%.3f,%zu]", i ? "," : "", eta_num(t.jobs[i].end_s), t.jobs[i].cells);
+        }
+        j.f("],\"line\":[");
+        for (int i = 0; i < s.n_listed; ++i) {
+            j.f("%s[%d,%d,%.3f,%.3f]", i ? "," : "", s.listed[i].task, s.listed[i].pos, s.listed[i].eta_s, s.listed[i].start_s);
+        }
+        j.f("]},\"seats\":[");
+        bool first = true;
+        for (const auto & sl : slots) {
+            if (!sl.is_processing() || !sl.task) {
+                continue;
+            }
+            const int32_t rem = sl.n_remaining();
+            j.f("%s{\"task\":%d,\"state\":%d,\"cells\":%d,\"n_gen\":%lld,\"rem\":%d,\"tps\":%.2f,\"left\":%.1f,"
+                "\"finish_s\":%.3f,\"backfill\":%d}", first ? "" : ",", sl.task->id, (int) sl.state, sl.prompt.n_tokens(),
+                (long long) sl.stats.n_gen, rem, pp_seq_tps(&sl), eta_num(pp_tokens_left(sl)), eta_num(eta_finish_s(sl)),
+                sl.backfill_head >= 0 ? 1 : 0);
+            first = false;
+        }
+        j.f("]}");
+        if (!j.full) {
+            eta_dataset::get().push(eta_line, j.n);
+        }
+    }
+
+    // [eta-data] what happened: the actual parts, and every launch, release, pause and resume between the arrival
+    // and the seat
+    void eta_record_actual(const server_slot & slot, double act_ms, double wait_ms, double fill_ms, double pms, int busy) {
+        const server_task & tk = *slot.task;
+        const auto &        st = slot.stats;
+        eta_jb j{ eta_line, sizeof(eta_line) };
+        j.f("{\"ev\":\"act\",\"w\":%lld,\"build\":\"%s\",\"task\":%d,\"req\":\"%s\",\"ttft_ms\":%.1f,\"wait_ms\":%.1f,"
+            "\"fill_ms\":%.1f,\"prompt_ms\":%.1f,\"n\":%d,\"cached\":%llu,\"prefilled\":%llu,\"restored\":%lld,"
+            "\"peer\":%d,\"busy\":%d,\"est_ms\":%.1f,\"events\":[",
+            (long long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+            llama_commit(), tk.id, tk.router_req.c_str(), act_ms, wait_ms, fill_ms, pms, tk.n_tokens(),
+            (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed, (long long) slot.tr_restored,
+            slot.tr_peer ? 1 : 0, busy, tk.eta_ms);
+        const int64_t t_arr = tk.t_arrive_us / 1000, t_seat = slot.t_seated_us / 1000;
+        const uint64_t lo = eta_ev_n > ETA_EVS ? eta_ev_n - ETA_EVS : 0;
+        bool first = true;
+        for (uint64_t k = lo; k < eta_ev_n; ++k) {
+            const eta_ev & e = eta_evs[k % ETA_EVS];
+            if (e.t_ms < t_arr || e.t_ms > t_seat || e.task == tk.id) {
+                continue;
+            }
+            j.f("%s[%lld,%d,%d,%d]", first ? "" : ",", (long long) (e.t_ms - t_arr), e.task, (int) e.kind, e.cells);
+            first = false;
+        }
+        j.f("]}");
+        if (!j.full) {
+            eta_dataset::get().push(eta_line, j.n);
+        }
     }
 
     // [eta] the estimate against the first token: one line per request, and the rates the next estimates use
@@ -16395,17 +17202,22 @@ private:
         } else {
             snprintf(est, sizeof(est), "unknown");
         }
+        if (eta_dataset::get().on()) {
+            eta_record_actual(slot, act_ms, wait_ms, fill_ms, pms, busy);
+        }
         SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
                 "prefill %.0f, fixed %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
-                "prefilled %llu, restored %lld%s; lookup %d us; busy %d\n",
+                "prefilled %llu, restored %lld%s; lookup %d us; busy %d; delta %s depth %d gap %d\n",
                 tk.id, act_ms, est, tk.eta_start_ms, tk.eta_seat_ms, tk.eta_restore_ms, eta_src_str((eta_src) tk.eta_src),
                 tk.eta_cached, tk.eta_prefill_ms, tk.eta_fixed_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
                 (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed,
-                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us, busy);
+                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us, busy,
+                tk.delta_hit.empty() ? "-" : tk.delta_hit.c_str(), tk.delta_depth, tk.delta_gap);
     }
 
     void publish_live() {
         eta_publish();
+        idle_watch();
         {
             int n_proc = 0;
             int n_run  = 0;
@@ -16944,7 +17756,7 @@ private:
 
         // [mem-plan] the lowest MemAvailable is what -c can be raised against: sampled each second, because a
         // restore or a seat raise dips it for seconds and the minute line would miss the dip
-        if (params_base.mem_plan_margin_mib > 0) {
+        if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
             const int64_t now = ggml_time_ms();
             if (now - t_last_avail_ms >= 1000) {
                 t_last_avail_ms = now;
@@ -17106,11 +17918,13 @@ private:
                         (unsigned long long) n_hol_waits, (unsigned long long) n_bf_parked);
                 if (params_base.sched_priced_pause) {
                     SRV_INF("[mem] priced pause: %llu taken (%llu kept their seat, %llu resumed), held: %llu waiting the "
-                            "bound, %llu reservation near, %llu no victim, %llu not priced\n",
+                            "bound, %llu reservation near, %llu no victim, %llu not priced; released stuck %llu, idle "
+                            "waiters with no wake %llu, idle stalls forced %llu\n",
                             (unsigned long long) n_pp_verdict[PAUSE_TAKE], (unsigned long long) n_pp_kept,
                             (unsigned long long) n_pp_resumed, (unsigned long long) n_pp_verdict[PAUSE_WAIT],
                             (unsigned long long) n_pp_verdict[PAUSE_NEAR], (unsigned long long) n_pp_verdict[PAUSE_NO_VICTIM],
-                            (unsigned long long) n_pp_verdict[PAUSE_COLD]);
+                            (unsigned long long) n_pp_verdict[PAUSE_COLD], (unsigned long long) n_pp_released_stuck,
+                            (unsigned long long) n_idle_unwakeable, (unsigned long long) n_idle_forced);
                 }
                 {
                     size_t n_fr = 0, b_fr = 0;
@@ -17128,12 +17942,16 @@ private:
                     if (ar_size > 0) {
                         size_t ar_need = 0, ar_peak_used = 0, ar_peak_need = 0;
                         common_state_buf_arena_peaks(ar_need, ar_peak_used, ar_peak_need);
+                        size_t ar_largest = 0;
+                        bool   ar_exact   = false;
+                        common_state_buf_arena_frag(ar_largest, ar_exact);
                         SRV_INF("[mem] state arena: %zu of %zu MiB in use, %zu request(s) it could not place | "
-                                "asked %zu MiB, peak %zu MiB in use, %zu MiB asked\n",
-                                ar_used >> 20, ar_size >> 20, ar_fb, ar_need >> 20, ar_peak_used >> 20, ar_peak_need >> 20);
+                                "asked %zu MiB, peak %zu MiB in use, %zu MiB asked | largest free %zu MiB (%s)\n",
+                                ar_used >> 20, ar_size >> 20, ar_fb, ar_need >> 20, ar_peak_used >> 20, ar_peak_need >> 20,
+                                ar_largest >> 20, ar_exact ? "exact" : "buddy");
                     }
                 }
-                if (params_base.mem_plan_margin_mib > 0) {
+                if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
                     mem_plan_log();
                 }
                 {
@@ -17264,8 +18082,11 @@ private:
                 }
 
                 // [anti-churn] a moved sequence resumes only after a release or more free cells since it moved:
-                // a timer is not a change, and a resume into the same pool is parked again in the same second
-                if (anti_churn_enabled() && !pool_changed_since(s.move_mark)) {
+                // a timer is not a change, and a resume into the same pool is parked again in the same second.
+                // [cells-source] with nothing running no change can come: waiting on one is waiting on nothing (lu3
+                // 17:34, a paused victim and the work behind it held 40 s+ with every seat idle)
+                const bool runner = pool_has_runner();
+                if (anti_churn_enabled() && !pool_changed_since(s.move_mark) && runner) {
                     continue;
                 }
 
@@ -17275,6 +18096,17 @@ private:
                 }
                 // [priced-pause] and then it holds the reservation: work waiting behind it does not keep it off a seat
                 const bool pp_reserved = pp.active && s.task && s.task->id == pp.victim_task;
+                // test only: a reserved victim that cannot come back by a path no rule names, as the head of lu2 19:47
+                // could not, every waiter behind it claiming a wake source
+                {
+                    static const bool stall = [] {
+                        const char * e = std::getenv("LLAMA_SERVER_TEST_RESERVED_VICTIM_STALLS");
+                        return e != nullptr && std::atoi(e) != 0;
+                    }();
+                    if (stall && pp_reserved) {
+                        continue;
+                    }
+                }
 
                 // [anti-churn] aging is retired there, so new work that holds an idle seat back has to be work the
                 // seat would serve now. A launch waiting for cells keeps its order through bf_head above
@@ -17294,7 +18126,12 @@ private:
                                       slots.size() < seat_cap() ||
                                       force;
                 if (!can_seat) {
-                    // oldest suspension first: if this one cannot be seated, the younger ones cannot either
+                    // oldest suspension first: if this one cannot be seated, the younger ones cannot either. Except a
+                    // paused victim: new work does not hold it back, so it is still asked (lu3 19:52, an older parked
+                    // sequence ended every pass before the victim and the work behind the victim waited on it)
+                    if (pp.active && !pp_reserved) {
+                        continue;
+                    }
                     break;
                 }
 
@@ -17310,7 +18147,7 @@ private:
                 if (s.offloaded() && !force && s.t_next_resume_ms > ggml_time_ms()) {
                     // [pool-drop] a dropped sequence waits for cells to free, not for a clock. [priced-pause] So does a
                     // paused victim: it holds the next reservation, and a backoff would let it sleep through the release
-                    if (!(s.dropped || pp_reserved) || !pool_changed_since(s.move_mark)) {
+                    if (!(s.dropped || pp_reserved) || !runner || !pool_changed_since(s.move_mark)) {
                         continue;
                     }
                 }
@@ -17336,6 +18173,7 @@ private:
                         const size_t held = pool_cells_held();
                         if (need > pool_cells_free() + evictable ||
                                 (held > evictable ? held - evictable : 0) + need > (size_t) llama_n_ctx(ctx_tgt)) {
+                            pp_release_if_stuck(s, runner, "its cells cannot be had beside what is resident");
                             continue;
                         }
                     }
@@ -17343,6 +18181,19 @@ private:
                     // first) - never another yielded generation's, that would only move the problem along. Past the
                     // deadline, a running generation's (RULE 1).
                     llama_seq_id id = seq_id_acquire(/*allow_offload*/ false, "resuming a suspended generation", /*urgent*/ force);
+                    // test only: the victim's first resumes with no seat running find no id, as a save told "not
+                    // now" left them on lu3 (the write of the release that freed the id still in flight)
+                    {
+                        static int fail_left = [] {
+                            const char * e = std::getenv("LLAMA_SERVER_TEST_RESUME_ID_FAIL_IDLE");
+                            return e != nullptr ? std::atoi(e) : 0;
+                        }();
+                        if (fail_left > 0 && pp_reserved && !runner && id >= 0) {
+                            fail_left--;
+                            // an id is only taken when a sequence is bound to it: dropping it gives it back
+                            id = -1;
+                        }
+                    }
                     if (id < 0 && force) {
                         taken = pool_preempt_running(/*offload*/ true, s, "is past its suspension deadline and needs an id");
                         if (taken != nullptr) {
@@ -17358,6 +18209,7 @@ private:
                             if (pp_reserved) {
                                 s.move_mark = pool_mark_now(SIZE_MAX);
                             }
+                            pp_release_if_stuck(s, runner, "it could not get a sequence id");
                             s.t_next_resume_ms = ggml_time_ms() + std::min<int64_t>(
                                     200LL << std::min(s.n_resume_failures, 7), 30000);
                             if (aged && queue_tasks.n_deferred() > 0) {
@@ -17451,10 +18303,12 @@ private:
                     slot->seat_release(); // its idle sequence stays resident
                 }
                 slot->seat_acquire(s);
+                n_progress++;
                 if (pp_reserved) {
                     n_pp_resumed++;
                     SLT_INF(*slot, "[priced-pause] task %d resumed %.1f s after it was paused for task %d\n",
                             pp.victim_task, (ggml_time_ms() - pp.t_ms) / 1000.0, pp.for_task);
+                    eta_note_ev(5, pp.victim_task, 0);
                     SRV_DBG("%s", "__TEST_TAG_PRICED_PAUSE_RESUMED__\n");
                     pp.active = false;
                     // the reservation ahead of the waiters is gone: each asks again
@@ -22057,6 +22911,14 @@ void server_context::begin_shutdown() {
     impl->queue_tasks.begin_shutdown();
 }
 
+bool server_context::drain_begin(int64_t bound_ms) {
+    return impl->drain_begin(bound_ms);
+}
+
+void server_context::drain_flushed(int64_t flush_ms, int n_refused) {
+    impl->drain_flushed(flush_ms, n_refused);
+}
+
 void server_context::terminate() {
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
@@ -22457,6 +23319,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     task.trace_key  = server_rt_trace::session_key(h.second);
                     task.session_id = h.second;
                 }
+                if (k == "x-llama-req-id") {
+                    task.router_req = h.second.substr(0, 64);
+                }
                 if (k == "x-cache-owner") {
                     task.cache_owner = h.second;
                 }
@@ -22482,7 +23347,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             // after the children: only the parent's response is the one the id names
             if (delta != nullptr && i == 0) {
-                task.delta_link = delta->link;
+                task.delta_link  = delta->link;
+                task.delta_hit   = delta->hit;
+                task.delta_depth = delta->depth;
+                task.delta_gap   = delta->gap;
             }
 
             tasks.push_back(std::move(task));
@@ -22995,6 +23863,13 @@ void server_routes::init_routes() {
     this->get_health = [this](const server_http_req &) {
         // error and loading states are handled by middleware
         auto res = create_response(true);
+
+        // [drain] a draining server is not where work is placed: 503 until the listener stops
+        if (queue_tasks.is_draining()) {
+            res->status = 503;
+            res->data   = safe_json_to_str({{"status", "draining"}});
+            return res;
+        }
 
         // this endpoint can be accessed during sleeping
         // the next LOC is to avoid someone accidentally use ctx_server
@@ -24882,6 +25757,14 @@ json server_routes::ingest_chat(const server_http_req & req, std::vector<raw_buf
 
 // [delta] the depth each tier holds of a prompt: the cache probe, run on the loop like a request
 json server_routes::delta_probe(const server_http_req & req, server_tokens tokens, const server_lora_id * lora) {
+    // [test] LLAMA_SERVER_TEST_DELTA_PROBE_FAIL=N: the first N probes go unanswered
+    static std::atomic<int> probe_fail{ [] {
+        const char * e = getenv("LLAMA_SERVER_TEST_DELTA_PROBE_FAIL");
+        return e != nullptr ? atoi(e) : 0;
+    }() };
+    if (probe_fail.load() > 0 && probe_fail.fetch_sub(1) > 0) {
+        return json();
+    }
     auto res = create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id     = res->rd.get_new_id();
@@ -24927,11 +25810,202 @@ std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_ht
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
     const auto * probe = dynamic_cast<const server_task_result_cache_probe *>(result.get());
-    if (probe != nullptr && probe->delta && lora != nullptr) {
-        lora->rec = probe->delta_lora;
+    if (probe != nullptr && lora != nullptr) {
         lora->req = probe->req_lora;
+        if (probe->delta) {
+            lora->rec = probe->delta_lora;
+        }
     }
     return probe != nullptr ? probe->delta : nullptr;
+}
+
+static bool delta_stub_id_ok(const std::string & id) {
+    return !id.empty() && id.size() <= 128 &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
+}
+
+static uint64_t delta_stub_cap_bytes() {
+    static const uint64_t v = [] {
+        const char * e = getenv("LLAMA_DELTA_STUB_MIB");
+        return (uint64_t) (e != nullptr ? std::max(0LL, atoll(e)) : 1024LL) << 20;
+    }();
+    return v;
+}
+
+static bool delta_stub_put(const std::string & path, const std::string & bytes) {
+    const std::string tmp = path + ".w";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f || !f.write(bytes.data(), (std::streamsize) bytes.size())) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    return !ec;
+}
+
+// the oldest stubs and windows go first once they hold more than the cap; a window is touched whenever a stub names
+// it, so it outlives the stubs that need it
+static void delta_stub_trim(const std::string & dir, const std::string & key) {
+    struct f { std::filesystem::file_time_type t; uint64_t n; std::filesystem::path p; };
+    std::vector<f> all;
+    uint64_t total = 0;
+    std::error_code ec;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind("dls-" + key + "-", 0) != 0 && fn.rfind("dlw-" + key + "-", 0) != 0) {
+            continue;
+        }
+        std::error_code ec2;
+        const uint64_t n = e.file_size(ec2);
+        const auto     t = e.last_write_time(ec2);
+        if (!ec2) {
+            all.push_back({ t, n, e.path() });
+            total += n;
+        }
+    }
+    if (total <= delta_stub_cap_bytes()) {
+        return;
+    }
+    std::sort(all.begin(), all.end(), [](const f & a, const f & b) { return a.t < b.t; });
+    size_t removed = 0;
+    for (const auto & x : all) {
+        if (total <= delta_stub_cap_bytes() / 10 * 8) {
+            break;
+        }
+        std::error_code ec2;
+        if (std::filesystem::remove(x.p, ec2)) {
+            total -= x.n;
+            removed++;
+        }
+    }
+    SRV_INF("[delta-stub] trimmed %zu files, %.1f MiB left\n", removed, total / 1048576.0);
+}
+
+void server_routes::delta_stub_write(const std::shared_ptr<server_delta_record> & rec, const std::string & session) const {
+    static std::atomic<uint64_t> n_written{0}, bytes_written{0};
+    if (!rec || !ctx_server.prompt_cache || !delta_stub_id_ok(rec->id)) {
+        return;
+    }
+    // the disk tier's first directory: the one its sidecar serves as d0
+    const std::string dir = ctx_server.prompt_cache->own_dirs().front();
+    if (dir.empty()) {
+        return;
+    }
+    const std::string & key = ctx_server.prompt_cache->model_key;
+    const server_delta_stub stub = server_delta_stub_encode(*rec, session);
+    if (stub.bytes.empty()) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    const std::string wpath = dir + "/dlw-" + key + "-" + stub.window_hash + ".json";
+    size_t wnew = 0;
+    std::error_code ec;
+    if (std::filesystem::exists(wpath, ec)) {
+        std::filesystem::last_write_time(wpath, std::filesystem::file_time_type::clock::now(), ec);
+    } else if (delta_stub_put(wpath, stub.window)) {
+        wnew = stub.window.size();
+    } else {
+        SRV_WRN("[delta-stub] %s: the window could not be written to %s\n", rec->id.c_str(), dir.c_str());
+        return;
+    }
+    if (!delta_stub_put(dir + "/dls-" + key + "-" + rec->id + ".bin", stub.bytes)) {
+        SRV_WRN("[delta-stub] %s: the stub could not be written to %s\n", rec->id.c_str(), dir.c_str());
+        return;
+    }
+    const uint64_t n   = ++n_written;
+    const uint64_t tot = bytes_written += stub.bytes.size() + wnew;
+    SRV_INF("[delta-stub] %s: %zu tokens, %zu bytes, window %zu bytes%s, %.1f ms; %llu stubs, %.1f MiB written\n",
+            rec->id.c_str(), rec->tokens->size(), stub.bytes.size(), stub.window.size(), wnew ? " (new)" : "",
+            (ggml_time_us() - t0) / 1000.0, (unsigned long long) n, tot / 1048576.0);
+    if (n % 64 == 1) {
+        delta_stub_trim(dir, key);
+    }
+}
+
+int server_routes::delta_stub_drop_session(const std::string & session) const {
+    if (!ctx_server.prompt_cache || session.empty()) {
+        return 0;
+    }
+    const std::string lead = "dls-" + ctx_server.prompt_cache->model_key + "-";
+    int dropped = 0;
+    for (const auto & dir : ctx_server.prompt_cache->own_dirs()) {
+        std::error_code ec;
+        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fn = e.path().filename().string();
+            if (fn.rfind(lead, 0) != 0 || fn.size() < 4 || fn.compare(fn.size() - 4, 4, ".bin") != 0) {
+                continue;
+            }
+            // the header only: magic, window hash, session
+            std::string head(37 + 255, '\0');
+            std::ifstream f(e.path(), std::ios::binary);
+            f.read(head.data(), (std::streamsize) head.size());
+            head.resize((size_t) f.gcount());
+            if (server_delta_stub_session(head) == session) {
+                std::error_code ec2;
+                dropped += std::filesystem::remove(e.path(), ec2) ? 1 : 0;
+            }
+        }
+    }
+    if (dropped > 0) {
+        SRV_INF("[delta-stub] session %s released: %d stubs dropped\n", session.c_str(), dropped);
+    }
+    return dropped;
+}
+
+std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::string & id) const {
+    if (!ctx_server.prompt_cache || !delta_stub_id_ok(id)) {
+        return nullptr;
+    }
+    const std::string & key = ctx_server.prompt_cache->model_key;
+    const auto read = [](const std::string & path, std::string & out) {
+        uint64_t size = 0;
+        std::string err;
+        if (!cache_vfs_stat(path, size) || size == 0 || size > (256u << 20)) {
+            return false;
+        }
+        out.resize(size);
+        return cache_vfs_pread(path, 0, size, out.data(), err);
+    };
+    cache_vfs_try_down try_down;
+    cache_vfs_deadline bound(10000);
+    std::vector<std::string> dirs = ctx_server.prompt_cache->own_dirs();
+    for (const auto & u : params.cache_peer_url) {
+        std::string base = u;
+        while (!base.empty() && base.back() == '/') {
+            base.pop_back();
+        }
+        std::string err;
+        // d0 is always asked: a peer that cannot say how many it serves may still serve the first
+        const int n = std::max(1, cache_vfs_dirs(base, err));
+        for (int d = 0; d < n; ++d) {
+            dirs.push_back(base + "/d" + std::to_string(d));
+        }
+    }
+    const int64_t t0 = ggml_time_ms();
+    for (const auto & dir : dirs) {
+        std::string bytes, window;
+        if (!read(dir + "/dls-" + key + "-" + id + ".bin", bytes)) {
+            continue;
+        }
+        const std::string wh = server_delta_stub_window_hash(bytes);
+        if (wh.empty() || !read(dir + "/dlw-" + key + "-" + wh + ".json", window)) {
+            SRV_WRN("[delta-stub] %s: the stub in %s has no window\n", id.c_str(), dir.c_str());
+            continue;
+        }
+        if (auto rec = server_delta_stub_decode(bytes, window)) {
+            SRV_INF("[delta-stub] %s: resolved from %s, %zu tokens, %lld ms\n", id.c_str(), dir.c_str(),
+                    rec->tokens->size(), (long long) (ggml_time_ms() - t0));
+            return rec;
+        }
+        SRV_WRN("[delta-stub] %s: the stub in %s does not parse\n", id.c_str(), dir.c_str());
+    }
+    SRV_INF("[delta-stub] %s: no stub in %zu directories, %lld ms\n", id.c_str(), dirs.size(),
+            (long long) (ggml_time_ms() - t0));
+    return nullptr;
 }
 
 // [delta-peer] an id made on a peer whose record is not here yet: every peer is asked to write what it holds, and the
@@ -24975,20 +26049,19 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         for (auto & p : peers) {
             threads.emplace_back([&p, &id, left_ms]() {
                 cache_vfs_deadline bound(left_ms);
+                cache_vfs_try_down try_down;
                 std::string reply, err;
                 const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
                 p.state = "unreachable";
                 if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err)) {
-                    if (p.seen) {
-                        p.state = "stopping";   // it answered a moment ago: it is going down, its stop is landing
-                    }
-                    return;   // the box is down: what it wrote is in its listing, if it is listed at all
+                    return;   // the box is down or hung: what it wrote is in its listing, if it is listed at all
                 }
                 p.seen = true;
                 if (p.status != 200 && p.status != 404) {
-                    // the sidecar answers for a model server that is not up: stopping (its flush is landing) or
-                    // restarting. Its listing gets the records the stop writes
-                    p.state = "stopping";
+                    // the sidecar could not reach its model server (refused or timed out): crashed or hung, nothing
+                    // is coming and the id's stub is read at once. Any other refusal is a server that says it is
+                    // stopping: its flush is landing and is waited for
+                    p.state = reply.find("no answer from") != std::string::npos ? "down" : "stopping";
                     return;
                 }
                 try {
@@ -25062,9 +26135,9 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
     return nullptr;
 }
 
-// tier name and depth of the deepest state a probe found; "gone" below `need`
-static std::pair<std::string, int> delta_best_tier(const json & probe, int need) {
-    std::string tier = "gone";
+// tier name and depth of the deepest state a probe found; "gone" below `need`, "partial" below `floor`
+static std::pair<std::string, int> delta_best_tier(const json & probe, int need, int floor) {
+    std::string tier = "partial";
     int best = 0;
     if (probe.is_object() && probe.contains("per_tier")) {
         for (const auto & t : probe.at("per_tier")) {
@@ -25078,25 +26151,40 @@ static std::pair<std::string, int> delta_best_tier(const json & probe, int need)
     if (tier == "vram") {
         tier = "seat";
     }
-    if (best < need || best == 0) {
+    if (best < need) {
         tier = "gone";
+    } else if (best < floor || best == 0) {
+        tier = "partial";
     }
     return { tier, best };
 }
 
+// LLAMA_DELTA_MIN_REUSE, opt-in: below this share of the previous prompt a delta answers 409 gone. Unset, a
+// resolved record always runs: its tokens are known, so the deepest state is restored and the gap prefilled, which
+// is what the client's full resend would cost
 static float delta_min_reuse() {
     static const float v = [] {
         const char * e = getenv("LLAMA_DELTA_MIN_REUSE");
-        return e != nullptr ? (float) atof(e) : 0.9f;
+        return e != nullptr ? (float) atof(e) : -1.0f;
     }();
     return v;
 }
 
-// the depth a state must reach to be this conversation's: past its first user turn (a shared system prompt and
+// the depth a state must reach to be this conversation's own: past its first user turn (a shared system prompt and
 // tools are any conversation's), and a share of the previous prompt
-static int delta_need(const server_delta_record & rec) {
-    const int floor_share = (int) ((float) rec.tokens->size() * delta_min_reuse());
+static int delta_floor(const server_delta_record & rec, float share) {
+    const int floor_share = (int) ((float) rec.tokens->size() * share);
     return std::max(floor_share, rec.spans.first_user_message_pos() + 1);
+}
+
+// below this a delta is refused (opt-in only)
+static int delta_need(const server_delta_record & rec) {
+    return delta_min_reuse() >= 0.0f ? delta_floor(rec, delta_min_reuse()) : 0;
+}
+
+// below this a delta runs as "partial"
+static int delta_partial_floor(const server_delta_record & rec) {
+    return delta_floor(rec, 0.9f);
 }
 
 static bool delta_verify() {
@@ -25124,8 +26212,22 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
         li.req_scales = parse_lora_request(body.at("lora"));
     }
     prev = delta_lookup(req, prev_id, false, &li);
+    // one bound for the peer wait and the stub read: a frozen peer must not get --delta-peer-wait-ms twice
+    std::optional<cache_vfs_deadline> delta_bound;
+    if (params.delta_peer_wait_ms > 0) {
+        delta_bound.emplace(params.delta_peer_wait_ms);
+    }
     if (!prev) {
         prev = delta_from_peers(req, prev_id, extra, &li);
+    }
+    if (!prev) {
+        // [delta-stub] the server that made the id died before a record carried it: its tokens are in the stub, and
+        // the state is what any tier holds below them. The restore is keyed by this request's adapters
+        prev = delta_from_stub(prev_id);
+        if (prev) {
+            li.rec = li.req;
+            extra["stub"] = true;
+        }
     }
     if (!prev) {
         reason  = "unknown_id";
@@ -25247,6 +26349,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 
     auto miss = [&](const std::string & reason, const std::string & message, const json & extra = json::object()) {
         auto res = create_response();
+        // a server going down mid-request answers what it is: the client goes to another box, no resend
+        if (queue_tasks.is_shutting_down()) {
+            SRV_INF("[delta] 503 instead of 409 %s while stopping: %s\n", reason.c_str(), message.c_str());
+            res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
         res->status = 409;
         res->headers["x-llama-delta-hit"] = "gone";
         json err = {
@@ -25278,6 +26386,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     server_delta_req dreq;
     dreq.cmpl_id = server_delta_new_id(delta_backend);
     dreq.state   = std::make_shared<json>(json::object());
+    // [delta-stub] with the final chunk, before the client has the id
+    {
+        std::string session;
+        for (const auto & [k, v] : req.headers) {
+            if (k.size() == 12 && strcasecmp(k.c_str(), "x-session-id") == 0) {
+                session = v;
+            }
+        }
+        *dreq.on_final = [this, link = dreq.link, session]() {
+            delta_stub_write(link->get(), session);
+        };
+    }
 
     const bool is_delta = maybe_delta && body.contains("previous_response_id") && !body.at("previous_response_id").is_null();
     const auto * vocab  = ctx_server.vocab;
@@ -25449,7 +26569,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         // a record with media keeps its window with marker parts the server made, never ones from the request
         llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session,
                                                    /* allow_media_marker_parts */ prev->media != nullptr, /* message_spans */ false);
-        if (server_delta_params_key(session.templates_inputs()) != prev->params_key) {
+        const auto & tin = session.templates_inputs();
+        if (server_delta_params_key(tin) != prev->params_key && server_delta_params_key(tin, true) != prev->params_key) {
             return miss("params_changed", "tools, template kwargs or reasoning settings differ from the previous request");
         }
         auto comp = server_delta_compose_prompt(vocab, *prev, session, tail);
@@ -25528,16 +26649,24 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
         const int need = delta_need(*prev);
         // an unanswered probe (client gone, probe error) has no tiers: "gone, deepest 0" would read as a lost state
+        // nothing is known about the state, so nothing says it is gone: 503 sends the turn to another box as it is,
+        // where a 409 would make the client resend the whole conversation
         if (!probe.is_object() || !probe.contains("per_tier")) {
-            return miss("gone", string_format("the probe for the state of %s was not answered (client gone or probe "
-                                              "error)", prev_id.c_str()));
+            SRV_WRN("[delta] %s: the probe was not answered (client gone, probe error or a stop starting): 503\n",
+                    prev_id.c_str());
+            auto res = create_response();
+            res->error(format_error_response("the state probe was not answered, try another server",
+                                             ERROR_TYPE_UNAVAILABLE));
+            return res;
         }
-        const auto [tier, depth] = delta_best_tier(probe, need);
+        const auto [tier, depth] = delta_best_tier(probe, need, delta_partial_floor(*prev));
         if (tier == "gone") {
             return miss("gone", string_format("the state of %s is gone from every tier (deepest %d of %d tokens, %d needed)",
                                               prev_id.c_str(), depth, prev->n_stable, need));
         }
         hit = tier;
+        dreq.depth = depth;
+        dreq.gap   = std::max(0, (int) comp.tokens.size() - depth);
         prev->t_used_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
 
@@ -25549,14 +26678,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (!next) {
             next_why = "no_record";
         }
-        SRV_INF("[delta] %s -> %s: hit %s depth %d, prompt %zu tokens (%d from the record, %zu new), render %.1f ms, "
-                "tokenize %.1f ms, probe %.1f ms\n", prev_id.c_str(), dreq.cmpl_id.c_str(), hit.c_str(), depth,
+        SRV_INF("[delta] %s -> %s: hit %s depth %d gap %d, prompt %zu tokens (%d from the record, %zu new), render %.1f ms, "
+                "tokenize %.1f ms, probe %.1f ms\n", prev_id.c_str(), dreq.cmpl_id.c_str(), hit.c_str(), depth, dreq.gap,
                 comp.tokens.size(), comp.n_prefix, comp.tokens.size() - comp.n_prefix, t_render_ms, t_tokenize_ms, t_probe_ms);
     }
 
     const double host_ms = (ggml_time_us() - t_start) / 1000.0;
     (*dreq.state)["hit"]     = hit;
     (*dreq.state)["host_ms"] = host_ms;
+    dreq.hit = hit;
+    if (hit == "partial") {
+        (*dreq.state)["depth"] = dreq.depth;
+        (*dreq.state)["gap"]   = dreq.gap;
+    }
     if (!deferred) {
         finish(next, next_why);
     }
@@ -25615,6 +26749,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_session_release(cons
         }
     }
 
+    if (!id.empty() && id != "*") {
+        delta_stub_drop_session(id);
+    }
     out.lineage += lineage;
     res->ok(out.to_json());
     return res;
@@ -25631,7 +26768,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const se
         return res;
     }
     const json probe = delta_probe(req, delta_record_tokens(*rec, ctx_server.mctx != nullptr), &dlora.rec);
-    const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec));
+    const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec), delta_partial_floor(*rec));
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     res->ok({

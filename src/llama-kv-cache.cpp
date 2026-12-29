@@ -946,6 +946,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     return ret;
 }
 
+size_t llama_kv_cache::memory_host_bytes() const {
+    size_t ret = 0;
+    for (const auto & c : v_cells) {
+        ret += c.bytes();
+    }
+    return ret;
+}
+
 llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,

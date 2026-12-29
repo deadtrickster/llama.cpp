@@ -155,6 +155,13 @@ enum common_conversation_mode {
     COMMON_CONVERSATION_MODE_AUTO     = 2,
 };
 
+// what the server does on SIGTERM while requests run, see --drain-mode
+enum common_drain_mode {
+    COMMON_DRAIN_OFF    = 0,  // stop at once
+    COMMON_DRAIN_SHADOW = 1,  // the same stop, with a log of what a drain would have done
+    COMMON_DRAIN_LIVE   = 2,  // refuse new work and let the running requests finish
+};
+
 enum common_grammar_trigger_type {
     COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN,
     COMMON_GRAMMAR_TRIGGER_TYPE_WORD,
@@ -762,6 +769,7 @@ struct common_params {
     int32_t timeout_write       = timeout_read;  // http write timeout in seconds
     int32_t sse_ping_interval   = 30;            // SSE ping interval in seconds
     int32_t n_threads_http      = -1;    // number of threads to process HTTP requests (TODO: support threadpool)
+    int32_t malloc_arena_max    = -1;    // glibc arenas at most N (mallopt M_ARENA_MAX); -1 = 8 under --mem-static, else glibc's own
     int32_t http_admit          = -1;    // [admit] -1 = gate by bytes only, N > 0 = also N requests, 0 = no gate
     int32_t http_admit_mib      = 256;   // [admit] raw bytes of the admitted requests at once
     int32_t http_wait_mib       = 512;   // [admit] raw bytes the waiting requests may hold; over it a 503
@@ -863,6 +871,23 @@ struct common_params {
     int32_t restore_peer_wait_ms = 0; // [peer-wait] 0 = a peer that stops answering rolls the restore back
     int32_t restore_prefetch_mib = 0; // [row-prefetch] 0 = rows are read after the cells are granted
     int32_t mem_plan_margin_mib  = 0; // [mem-plan] MemAvailable to keep; > 0 logs the cells the pool could hold at it
+    // [mem-static] every speed buffer is made once at load at its cap, prefaulted and locked; full is "not now"
+    bool    mem_static           = false;
+    int32_t state_arena_mib      = -1; // [mem-static] the state arena; -1 = LLAMA_STATE_BUF_ARENA_MIB
+    int32_t read_buf_mib         = -1; // [mem-static] the shared group-read buffers; -1 = the readers' cap (rings x ring)
+    // [mem-plan] -c from MemAvailable after the load and the fixed buffers, less the margin; -c given is a ceiling
+    bool    mem_plan             = false;
+    int32_t mem_plan_pools_mib   = -1; // [mem-plan] device pools grown by the first ubatches; -1 = 1280 with a GPU, else 0
+    int64_t mem_plan_host_fixed  = 0;  // [mem-plan] bytes the server makes after the context, set by the server
+    int64_t mem_plan_dev_fixed   = 0;  // [mem-plan] device bytes the server makes after the context (mmproj)
+    int32_t mem_plan_kept_graph_mib = -1; // [mem-plan] host per kept graph; -1 = the meta buffer + 512 B per node
+    int32_t mem_plan_graph_map_mib  = -1; // [mem-plan] per captured target graph in the device graph map; -1 = 11
+    int64_t mem_plan_floor          = 0;  // [mem-plan] the MemAvailable the plan leaves, set by the plan
+    int64_t mem_plan_kept_graph     = 0;  // [mem-plan] host bytes the plan counted per kept target graph
+    int64_t mem_plan_graph_map      = 0;  // [mem-plan] bytes the plan counted per captured target graph
+    int64_t mem_plan_dev_pools      = -1; // [mem-plan] device bytes the load-time warmup grew (the pools), -1 = not measured
+    std::string mem_plan_measured;        // [mem-plan] the file of the last warm-up's measurements; empty = under --slot-save-path
+    int32_t mem_plan_heap_mib       = 512; // [mem-plan] host memory the request path grows into (glibc arenas, stacks, per-request buffers); 0 = not counted
     int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
@@ -1080,6 +1105,8 @@ struct common_params {
     bool tool_none_strip   = false; // [tool-none-strip] tool_choice=none drops tool-call blocks from the reply; see --tool-none-strip
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
     bool sleep_on_ram_pressure = false; // the idle sleep is also gated on the prompt cache being near --cache-ram
+    common_drain_mode drain_mode = COMMON_DRAIN_SHADOW; // [drain] what SIGTERM does while requests run, see --drain-mode
+    int32_t drain_ms = 120000;     // [drain] how long a draining server waits for its running requests, see --drain-ms
 
     std::vector<std::string> api_keys;
 
@@ -1461,6 +1488,12 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+// [mem-static] decode each {n_tokens, n_outputs} shape reps times on seq_id and remove the sequence again (from
+// ctx_also's memory too), so the graphs kept by shape and the device graphs captured for them are made now.
+// Returns the shapes whose decode failed
+int32_t common_warm_graphs(llama_context * ctx, llama_seq_id seq_id, const std::vector<std::pair<int32_t, int32_t>> & shapes,
+                           int32_t reps, llama_context * ctx_also = nullptr);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 void                        common_build_tp_devices       (      common_params & params); // fills tp_devices from tp_groups
 struct llama_context_params common_context_params_to_llama(const common_params & params);
@@ -1837,6 +1870,31 @@ void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
 // the arena's requested bytes now, and the peaks of its blocks and of its requests since start
 void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & peak_need);
+// [mem-plan] MemAvailable less CmaFree, and CmaFree alone, in bytes
+size_t common_mem_available();
+size_t common_mem_cma_free();
+// [mem-plan] the memory in use on every device but the CPU, in bytes
+int64_t common_mem_device_used();
+
+// [mem-plan] what the last warm-up of the same shape measured, under --slot-save-path or --mem-plan-measured; -1 = not measured
+struct common_mem_plan_measured {
+    int64_t kept_graph_host = -1; // host bytes per kept target graph, touched pages
+    int64_t dev_warm        = -1; // device bytes the load-time and the graph warm-ups grew: pools and the graphs captured
+    int64_t dev_pools       = -1; // the part of dev_warm the load-time warmup grew (the pools)
+    int32_t dev_graphs      = 0;  // device graphs the graph warm-up captured
+};
+// read: false when there is no file or it was measured for another shape.
+// write: a field the warm-up could not measure (kept_graph_host <= 0, dev_warm < 0) keeps the file's own value
+bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
+void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
+std::string common_mem_plan_measured_path(const common_params & params);
+
+// [mem-static] make the state arena now at `bytes` (2 MiB granules), not at first use from LLAMA_STATE_BUF_ARENA_MIB.
+// exact: a block is the run of granules a request needs, best fit, instead of a power-of-two block. strict: a request
+// it cannot place is refused (common_state_buf_full), never mapped on its own. False when it already exists or failed
+bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict);
+// the largest block the arena could place now, and whether it runs exact
+void common_state_buf_arena_frag(size_t & largest_free, bool & exact);
 // whether `p` lies inside the state arena's mapping (false with no arena)
 bool common_state_buf_in_arena(const void * p);
 

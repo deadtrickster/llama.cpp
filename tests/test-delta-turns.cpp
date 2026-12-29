@@ -183,7 +183,27 @@ static step_result delta_step(path_ctx & pc, const json & base, const json & tai
     return r;
 }
 
+// [delta] the params key reads JSON by value: key order and 1.0 vs 1 do not change it, a changed value does
+static void test_params_key_is_canonical() {
+    common_chat_templates_inputs a, b, c;
+    a.tools.push_back({ "read_file", "read a file",
+        R"({"type":"object","properties":{"path":{"type":"string","maxLength":10}},"required":["path"]})" });
+    b.tools.push_back({ "read_file", "read a file",
+        R"({"required":["path"],"properties":{"path":{"maxLength":10.0,"type":"string"}},"type":"object"})" });
+    c.tools.push_back({ "read_file", "read a file",
+        R"({"type":"object","properties":{"path":{"type":"string","maxLength":11}},"required":["path"]})" });
+    a.chat_template_kwargs["opts"] = R"({"x":1,"y":[2,{"b":1,"a":2}]})";
+    b.chat_template_kwargs["opts"] = R"({"y":[2,{"a":2,"b":1}],"x":1.0})";
+    c.chat_template_kwargs["opts"] = a.chat_template_kwargs["opts"];
+    GGML_ASSERT(server_delta_params_key(a) == server_delta_params_key(b));
+    GGML_ASSERT(server_delta_params_key(a) != server_delta_params_key(c));
+    // the legacy key is the bytes as sent, which records written before carry
+    GGML_ASSERT(server_delta_params_key(a, true) != server_delta_params_key(b, true));
+    fprintf(stderr, "params key: canonical ok\n");
+}
+
 int main(int argc, char ** argv) {
+    test_params_key_is_canonical();
     if (argc < 3) {
         fprintf(stderr, "usage: %s <vocab.gguf> <template.jinja> [--body f] [--turns N] [--seed S] [--time a,b,c] "
                 "[--kwargs json] [--no-tools] [--no-reasoning]\n", argv[0]);

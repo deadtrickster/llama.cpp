@@ -420,3 +420,180 @@ def test_a_victim_that_cannot_move_is_not_chosen(tmp_path):
         assert run.out["a"]["timings"].get("predicted_n", 0) == A_REPLY
     finally:
         sp.stop()
+
+
+def test_a_paused_victim_never_waits_on_nothing(tmp_path):
+    # [cells-source] lu3 17:34: the head a victim was paused for finished, no seat was running, and the victim's
+    # first try to come back found no sequence id (a save told "not now"). It then waited for a pool change that
+    # nothing running could make, holding its reservation, and the work behind it waited on it: /health 503,
+    # "no decode", 40 s+. With no seat running the victim asks again on its own, and if it still cannot come back
+    # its reservation is released so the work behind it runs
+    log = os.path.join(str(tmp_path), "server.log")
+    # one generation in a pool that cannot hold it beside A's return: it is the victim, and once A's short turn
+    # ends nothing runs
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152,
+             env={"LLAMA_SERVER_TEST_RESUME_ID_FAIL_IDLE": "1", "LLAMA_SERVER_ANTI_CHURN": "1"})
+    sp.start()
+    try:
+        pg1 = _prompt_of(sp, SENT_G1, N_G)
+        pg2 = _prompt_of(sp, SENT_G2, N_G)
+        pa = _prompt_of(sp, SENT_A, N_A)
+        first = _gen(sp, pa, A_REPLY, cache=True)
+        follow = pa + first["content"] + " And what happened next? "
+        run = Run()
+
+        def go(tag, prompt, n, cache):
+            run.sent[tag] = time.time()
+            run.out[tag] = _gen(sp, prompt, n, cache)
+            run.done[tag] = time.time()
+
+        threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False))]
+        for t in threads:
+            t.start()
+        _wait_decoded(sp, 1, TRIGGER)
+        ta = threading.Thread(target=go, args=("a", follow, A_REPLY, True))
+        ta.start()
+        threads.append(ta)
+        for t in threads:
+            t.join(timeout=180)
+        text = _log(log)
+    finally:
+        sp.stop()
+    assert _paused(log), "precondition: nothing was paused:\n" + _lines(log, "[priced-pause]")
+    for tag in ("g1", "a"):
+        assert tag in run.out, f"{tag} never finished: the victim or the work behind it waited on nothing\n" + \
+            _lines(log, "[priced-pause]", "resum")
+    assert "__TEST_TAG_PRICED_PAUSE_RESUMED__" in text or "__TEST_TAG_PRICED_PAUSE_RELEASED_STUCK__" in text
+
+
+def test_idle_residents_give_their_cells_to_a_waiting_restore(tmp_path):
+    # [cells-source] nothing runs, the pool is held by finished conversations, and a saved one comes back short of
+    # cells: the finished residents are what frees them. They are evicted (their state is saved first) and the
+    # return is restored, not left waiting for a seat to free cells that no seat holds
+    log = os.path.join(str(tmp_path), "server.log")
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152, env={"LLAMA_SERVER_ANTI_CHURN": "1"})
+    sp.start()
+    try:
+        pa = _prompt_of(sp, SENT_A, N_A)
+        first = _gen(sp, pa, A_REPLY, cache=True)
+        follow = pa + first["content"] + " And what happened next? "
+        # finished conversations fill the pool: A's state goes to disk under them
+        fills = [_prompt_of(sp, sent, 300) for sent in (SENT_G1, SENT_G2, SENT_C)]
+        ts = [threading.Thread(target=_gen, args=(sp, p, 16, True)) for p in fills]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=120)
+        t0 = time.time()
+        out = _gen(sp, follow, 8, cache=True)
+        took = time.time() - t0
+        text = _log(log)
+    finally:
+        sp.stop()
+    assert "purging slot" in text or "evicting sequence" in text, \
+        "precondition: A's state never left the pool, nothing is proven"
+    assert out["timings"].get("cache_n", 0) >= 0.8 * N_A, f"the return was not restored: {out['timings']}"
+    assert took < 30, f"the return waited {took:.1f} s with nothing running"
+    assert "idle with" not in text or "NONE" not in text, "a waiter had no wake source"
+
+
+def test_nothing_running_and_nothing_launching_is_forced_whatever_the_waiters_claim(tmp_path):
+    # [idle-progress] lu2 19:47: nothing ran, nine waited, the idle watch named a wake source for every one of them each
+    # second, and nothing launched for 40 s+. The shape: a paused victim holds the next reservation and cannot come back
+    # (here by a test knob), and the work behind it waits on it. With no launch and no resume for the stuck bound, the
+    # release path is forced: idle residents evicted, the reservation released, the line asked again
+    log = os.path.join(str(tmp_path), "server.log")
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152,
+             env={"LLAMA_SERVER_ANTI_CHURN": "1", "LLAMA_SERVER_TEST_RESERVED_VICTIM_STALLS": "1",
+                  "LLAMA_SERVER_IDLE_STUCK_MS": "2000"})
+    sp.start()
+    try:
+        pg1 = _prompt_of(sp, SENT_G1, N_G)
+        pa = _prompt_of(sp, SENT_A, N_A)
+        first = _gen(sp, pa, A_REPLY, cache=True)
+        follow = pa + first["content"] + " And what happened next? "
+        behind = [_prompt_of(sp, SENT_C + f" Part {i}. ", 400) for i in range(2)]
+        run = Run()
+
+        def go(tag, prompt, n, cache):
+            run.sent[tag] = time.time()
+            run.out[tag] = _gen(sp, prompt, n, cache)
+            run.done[tag] = time.time()
+
+        threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False))]
+        threads[0].start()
+        _wait_decoded(sp, 1, TRIGGER)
+        ta = threading.Thread(target=go, args=("a", follow, A_REPLY, True))
+        ta.start()
+        threads.append(ta)
+        ta.join(timeout=120)
+        # the work that arrives behind the paused victim's reservation
+        for i, p in enumerate(behind):
+            t = threading.Thread(target=go, args=(f"b{i}", p, 8, True))
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join(timeout=120)
+        text = _log(log)
+    finally:
+        sp.stop()
+    assert _paused(log), "precondition: nothing was paused:\n" + _lines(log, "[priced-pause]")
+    for tag in ("a", "b0", "b1", "g1"):
+        assert tag in run.out, f"{tag} never finished: nothing ran and nothing launched\n" + _lines(log, "[sched]")
+    assert "__TEST_TAG_IDLE_FORCED__" in text, "the release path was never forced"
+
+
+def test_an_older_suspended_sequence_does_not_keep_the_paused_victim_off_a_seat(tmp_path):
+    # [idle-progress] lu3 19:52: a paused victim held the next reservation, the head it was paused for finished, and
+    # nothing ran. An older suspended sequence came first in the resume order; it could not take a seat while new
+    # work was deferred, and its "the younger ones cannot either" ended the pass before the victim was asked. The work
+    # behind the victim waited on the victim. Here a parked prefill is the older one: A's return parks P and is still
+    # short, so G1 is paused for it. The watchdog is off
+    log = os.path.join(str(tmp_path), "server.log")
+    # three seats and no more, as production's six: a seat for a new one is only an idle one
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152, n_slots=3,
+             env={"LLAMA_SERVER_ANTI_CHURN": "1", "LLAMA_SERVER_IDLE_STUCK_MS": "600000"})
+    sp.parallel_max = 3
+    sp.start()
+    try:
+        pg1 = _prompt_of(sp, SENT_G1, N_G)
+        pp_ = _prompt_of(sp, SENT_G2, 600)
+        pa = _prompt_of(sp, SENT_A, 900)
+        first = _gen(sp, pa, A_REPLY, cache=True)
+        follow = pa + first["content"] + " And what happened next? "
+        # too big to backfill beside A: deferred for cells, they are the new work that holds P off an idle seat
+        behind = [_prompt_of(sp, SENT_C + f" Part {i}. ", 700) for i in range(2)]
+        run = Run()
+
+        def go(tag, prompt, n, cache):
+            run.sent[tag] = time.time()
+            run.out[tag] = _gen(sp, prompt, n, cache)
+            run.done[tag] = time.time()
+
+        threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False))]
+        threads[0].start()
+        _wait_decoded(sp, 1, TRIGGER)
+        for tag, prompt, n, cache in (("p", pp_, 8, False), ("a", follow, 64, True)):
+            t = threading.Thread(target=go, args=(tag, prompt, n, cache))
+            t.start()
+            threads.append(t)
+            time.sleep(0.1)
+        deadline = time.time() + 60
+        while not _paused(log) and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        for i, p in enumerate(behind):
+            t = threading.Thread(target=go, args=(f"b{i}", p, 8, True))
+            t.start()
+            threads.append(t)
+        deadline = time.time() + 90
+        for t in threads:
+            t.join(timeout=max(0.1, deadline - time.time()))
+        text = _log(log)
+    finally:
+        sp.stop()
+    assert _paused(log), "precondition: nothing was paused:\n" + _lines(log, "[priced-pause]")
+    assert "parking the largest prefill" in text, \
+        "precondition: no older sequence was suspended:\n" + _lines(log, "[pool]", "park")
+    for tag in ("g1", "p", "a", "b0", "b1"):
+        assert tag in run.out, f"{tag} never finished: the victim was never asked\n" + _lines(log, "[sched]", "[priced-pause]")

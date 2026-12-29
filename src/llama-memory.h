@@ -278,6 +278,10 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // [mem-plan] the heap the module holds beside its buffers, per cell (the cells' bookkeeping): a plan that sizes
+    // a pool from memory counts it as the cells' host cost
+    virtual size_t memory_host_bytes() const { return 0; }
+
     // number of layers whose K/V are in the --kv-offload-dir file
     virtual uint32_t n_layers_in_file() const { return 0; }
 

@@ -333,6 +333,10 @@ struct server_task {
     int32_t eta_ahead     = 0;
     int32_t eta_cached    = 0;       // tokens it restores
     int32_t eta_lookup_us = 0;       // what finding them cost the loop
+    // [delta] the tier a delta turn ran from, and for "partial" the depth restored and the gap prefilled
+    std::string delta_hit;
+    int32_t     delta_depth = -1;
+    int32_t     delta_gap   = -1;
     uint8_t eta_src       = 0;       // eta_src
 
     // [pool-restore-wait] absolute ms until which a launch refused pool cells waits for them (0 = not waiting).
@@ -416,6 +420,8 @@ struct server_task {
     // [shard] X-Cache-Owner: the base URL of the box the router says holds this conversation. A local miss lists
     // that peer at once instead of waiting out --cache-tier-peer-refresh-ms
     std::string cache_owner;
+    // [eta-data] X-Llama-Req-Id: the router's id of this request, the dataset's join key with requests.jsonl
+    std::string router_req;
     // [shard] X-Cache-Takeover: 1 - become the writer of the conversation restored from that owner
     bool cache_takeover = false;
 
@@ -589,6 +595,23 @@ struct server_task {
     // embedding and rerank tasks always process their whole prompt, their state is never reused
     bool is_stateless() const {
         return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK;
+    }
+
+    // [drain] a task the model computes for, the kinds process_single_task() seats: everything else only reads or steers
+    bool is_work() const {
+        switch (type) {
+            case SERVER_TASK_TYPE_COMPLETION:
+            case SERVER_TASK_TYPE_EMBEDDING:
+            case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_DECISION:
+            case SERVER_TASK_TYPE_INFILL:
+            case SERVER_TASK_TYPE_TRANSCRIBE_RT:
+            case SERVER_TASK_TYPE_REALTIME:
+            case SERVER_TASK_TYPE_TTS:
+                return true;
+            default:
+                return false;
+        }
     }
 };
 

@@ -304,6 +304,27 @@ void shuffle(const char * src, char * dst, size_t n, size_t w) {
 
 } // namespace
 
+bool cache_serve_stub_name(const char * s, size_t n, const std::vector<std::string> & keys) {
+    const auto one = [&](const char * key, size_t kn) {
+        const auto lead = [&](const char * kind, const char * suf) {
+            if (!starts(s, n, kind) || !ends(s, n, suf) || n < 4 + kn + 1 + strlen(suf) + 1) {
+                return false;
+            }
+            return kn == 0 || (memcmp(s + 4, key, kn) == 0 && s[4 + kn] == '-');
+        };
+        return lead("dls-", ".bin") || lead("dlw-", ".json");
+    };
+    if (keys.empty()) {
+        return one("", 0);
+    }
+    for (const auto & k : keys) {
+        if (one(k.data(), k.size())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool cache_serve_tier_name(const char * s, size_t n, const std::vector<std::string> & keys) {
     const auto any = [&](const char * key, size_t kn) {
         const auto lead = [&](const char * kind) {
@@ -1227,7 +1248,7 @@ struct cache_serve_uring::impl {
         }
     }
 
-    bool name_ok(const char * s, size_t n) const {
+    bool name_ok(const char * s, size_t n, bool listing = false) const {
         if (n == 0 || n > 200 || s[0] == '.') {
             return false;
         }
@@ -1238,7 +1259,7 @@ struct cache_serve_uring::impl {
                 return false;
             }
         }
-        return cache_serve_tier_name(s, n, cfg.keys);
+        return cache_serve_tier_name(s, n, cfg.keys) || (!listing && cache_serve_stub_name(s, n, cfg.keys));
     }
 
     bool dir_ok(const conn & c) const { return c.d < cfg.dirs.size(); }
@@ -1875,7 +1896,7 @@ struct cache_serve_uring::impl {
             struct stat  s {};
 
             if (c.pass == 0) {
-                if (!name_ok(fn, fnn) || ::fstatat(c.dir_fd, fn, &s, 0) != 0 || !S_ISREG(s.st_mode)) {
+                if (!name_ok(fn, fnn, /*listing*/ true) || ::fstatat(c.dir_fd, fn, &s, 0) != 0 || !S_ISREG(s.st_mode)) {
                     continue;
                 }
                 n += (size_t) snprintf(o + n, cap - n, "%s\t%llu\t%lld\n", fn, (unsigned long long) s.st_size,

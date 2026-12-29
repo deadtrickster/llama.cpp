@@ -363,6 +363,16 @@ Endpoints created with `create_response(true)` (`/health`, `/props`, `/models`, 
 
 IMPORTANT: any handler that touches the model or contexts (`ctx_server.mctx`, `ctx_server.vocab`, etc.) must call `create_response()` before that access, and keep the returned object alive until it is done with them. While sleeping, these pointers are freed, so using them before waking up leads to a crash. The returned object also holds an inflight count (released in its destructor) that prevents the server from going back to sleep. This applies to every route type, not only HTTP routes: for example, the `/v1/realtime` websocket handler calls `create_response()` first and holds it for the whole session.
 
+### Stop and drain
+
+`--drain-mode` (LLAMA_ARG_DRAIN_MODE) says what SIGTERM does while requests run:
+
+- `off`: the loop ends after the pass in progress, the answers in flight are cut, `clean_up()` flushes and the process exits.
+- `shadow` (default): the same stop. Once the loop ends, the loop thread logs `[drain-shadow]` lines: per request in flight the tokens it still needs and when it would end at its own decode rate, the tasks that waited for a seat and would get a 503, then one summary line.
+- `live`: `server_context::drain_begin()` makes `server_queue::begin_drain()` set `draining`. Every POST is answered 503 before its body is read (`server_http_context::draining`, the control route of a running request excepted) and `/health` answers 503 `{"status":"draining"}`. The loop thread records the tasks in flight (`drain_runners`), refuses every other work task (`process_single_task` --> `refuse_task`) and keeps decoding. `server_queue::drain_check()`, on each pass and each idle wait, ends the loop by `terminate()` when no runner is in flight or `--drain-ms` passed. From there the stop is the old one: `on_loop_stopped()` answers what the bound cut, `clean_up()` flushes, `drain_flushed()` logs `[drain] done: finished N, cut K, ..., flush F ms`.
+
+A router child never drains: the router kills it after its own stop timeout. A service's stop timeout needs `--drain-ms` plus the flush. A second SIGTERM exits at once, without a flush.
+
 ### Notable Related PRs
 
 - Initial server implementation: https://github.com/ggml-org/llama.cpp/pull/1443

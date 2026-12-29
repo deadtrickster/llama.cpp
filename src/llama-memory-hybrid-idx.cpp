@@ -361,6 +361,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+size_t llama_memory_hybrid_idx::memory_host_bytes() const {
+    size_t n = llama_memory_hybrid::memory_host_bytes();
+    if (mem_idx) {
+        n += mem_idx->memory_host_bytes();
+    }
+    return n;
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
@@ -547,8 +555,15 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t pad         = 64; // the pool count is padded to a multiple of this, see kpool_pad
     uint32_t n_pool_cap  = 0;  // the reserved pool count, which a size of LLAMA_DECODE_PAD_GEOM never exceeds; 0 = none
 
+    // [qsa-bd] the widest sequence's pools, padded and capped like the pool count
+    uint32_t n_pool_seq     = 0;
+    uint32_t pad_seq        = 64;
+    uint32_t n_pool_seq_cap = 0;
+    std::vector<llama_memory_hybrid_idx_context::kpool_run> runs;
+
     // the pool count of the graph: padded, and never past the count the reserve sized
     uint32_t n_pool_graph() const;
+    uint32_t n_pool_seq_graph() const;
 };
 
 namespace {
@@ -571,6 +586,11 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 uint32_t llama_memory_hybrid_idx_context::kpool_state::n_pool_graph() const {
     const uint32_t n = kpool_pad(n_pool_ub, pad);
     return n_pool_cap > 0 ? std::min(n, n_pool_cap) : n;
+}
+
+uint32_t llama_memory_hybrid_idx_context::kpool_state::n_pool_seq_graph() const {
+    const uint32_t n = kpool_pad(n_pool_seq, pad_seq);
+    return n_pool_seq_cap > 0 ? std::min(n, n_pool_seq_cap) : n;
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
@@ -785,6 +805,8 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         st.n_new_g = std::max(st.n_new, 1u);
         // the widest pad a ubatch can take, so no runtime pool count pads past the reserve
         st.pad = std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, mem->get_kpool()));
+        st.n_pool_seq = mem->get_n_seq_pools_max();
+        st.pad_seq    = st.pad;
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
@@ -1014,6 +1036,41 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         st.n_pool_cap = kpool_pad(n_res, std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, kpool)));
     }
 
+    // [qsa-bd] runs of one sequence's tokens, and where each sequence's pools start in the pool list: the list holds
+    // the pools of the ubatch's sequences in sequence order, see set_input_kpool
+    {
+        std::array<uint32_t, LLAMA_MAX_SEQ> lead;
+        std::array<bool, LLAMA_MAX_SEQ> in_ub{};
+        for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
+            in_ub[ubatch.seq_id_unq[i]] = true;
+        }
+        uint32_t acc = 0;
+        st.n_pool_seq = 0;
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            lead[s] = acc;
+            if (in_ub[s]) {
+                const uint32_t n = (uint32_t) lay.seqs[s].pools.size();
+                acc += n;
+                st.n_pool_seq = std::max(st.n_pool_seq, n);
+            }
+        }
+        st.runs.clear();
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const llama_seq_id s = ubatch.seq_id[i][0];
+            if (st.runs.empty() || ubatch.seq_id[i - 1][0] != s) {
+                st.runs.push_back({ i, 0, lead[s] });
+            }
+            st.runs.back().nt++;
+        }
+        const uint32_t n_seq_cells = (st.n_pool_seq + (llama_kv_pad_geom().empty() ? 0 : 1))*kpool;
+        st.pad_seq = std::max<uint32_t>(64u, llama_kv_pad_cells(ubatch.n_tokens, n_seq_cells) / std::max<uint32_t>(1u, kpool));
+        st.n_pool_seq_cap = 0;
+        if (!llama_kv_pad_geom().empty()) {
+            st.n_pool_seq_cap = kpool_pad(mem->get_n_seq_pools_max(),
+                    std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, kpool)));
+        }
+    }
+
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
     const bool by_order = mem->get_kpool_by_order();
     const auto *   sinfo = by_order ? &sinfos_kpool[i_cur] : nullptr;
@@ -1065,9 +1122,17 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }
 
+uint32_t llama_memory_hybrid_idx_context::get_n_kpool_seq() const {
+    return kpool_cur().n_pool_seq_graph();
+}
+
+const std::vector<llama_memory_hybrid_idx_context::kpool_run> & llama_memory_hybrid_idx_context::get_kpool_runs() const {
+    return kpool_cur().runs;
+}
+
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_cells_seq, ggml_tensor * pool_lead) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     // a graph that only writes the cache (LLAMA_QWEN4EXP_MTP_KV_ONLY) leaves the selection inputs unallocated
     const bool sel_inputs = pool_cells->buffer != nullptr;
@@ -1092,9 +1157,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
+    // [qsa-bd] the mask is over the token's own run, n_pool_seq wide
+    const bool     bd       = pool_cells_seq != nullptr;
+    const uint32_t n_mask   = bd ? (uint32_t) pool_cells_seq->ne[0] : n_pool;
+
     GGML_ASSERT(n_pool == st.n_pool_graph());
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_mask && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(!bd || (pool_lead != nullptr && pool_lead->ne[0] == (int64_t) n_tokens &&
+                        pool_cells_seq->ne[1] == (int64_t) st.runs.size() && n_mask == st.n_pool_seq_graph()));
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -1315,14 +1386,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const llama_seq_id s = ubatch->seq_id[i][0];
             const llama_pos    p = ubatch->pos[i];
 
-            T * row = data + (size_t) i*n_pool;
-            std::fill(row, row + n_pool, drop);
+            T * row = data + (size_t) i*n_mask;
+            std::fill(row, row + n_mask, drop);
 
             const uint32_t p0 = seq_pool_start[s];
             const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
             const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
                 (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
-            std::fill(row + p0, row + p0 + nv, keep);
+            const uint32_t m0 = bd ? 0 : p0;
+            std::fill(row + m0, row + m0 + nv, keep);
 
             // Finite visible pools occupy the first min(nv, n_top) ranked slots.
             if (gm != nullptr) {
@@ -1340,6 +1412,22 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         fill_mask((ggml_fp16_t *) pool_mask->data);
     } else {
         fill_mask((float *) pool_mask->data);
+    }
+
+    if (bd) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells_seq->buffer) && ggml_backend_buffer_is_host(pool_lead->buffer));
+        int32_t * pcs  = (int32_t *) pool_cells_seq->data;
+        int32_t * lead = (int32_t *) pool_lead->data;
+        for (size_t r = 0; r < st.runs.size(); ++r) {
+            const auto & run = st.runs[r];
+            const llama_seq_id s = ubatch->seq_id[run.t0][0];
+            const uint32_t n_s = (uint32_t) lay.seqs[s].pools.size();
+            GGML_ASSERT(run.lead == seq_pool_start[s] && n_s < n_mask);
+            int32_t * dst = pcs + r*n_mask;
+            std::copy(pcell + run.lead, pcell + run.lead + n_s, dst);
+            std::fill(dst + n_s, dst + n_mask, (int32_t) dummy_cell);
+            std::fill(lead + run.t0, lead + run.t0 + run.nt, (int32_t) run.lead);
+        }
     }
 
     int32_t * tidx = (int32_t *) tail_idxs->data;

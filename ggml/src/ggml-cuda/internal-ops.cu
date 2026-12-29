@@ -3,6 +3,7 @@
 #include "internal-ops.cuh"
 #include "lm-head.cuh"
 #include "top-k-mask.cuh"
+#include "top-k.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -1317,6 +1318,58 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+// see ggml_compute_forward_top_k_lead: the top_k of a run's score [n_loc, nt], picks moved to the row's lead in the
+// pool list, -1 for a -inf pick. Ties fall as the device top_k breaks them, within the run's columns
+static bool ggml_cuda_internal_top_k_lead_supported(const ggml_tensor * op) {
+    const ggml_tensor * score = op->src[0];
+    const ggml_tensor * lead  = op->src[1];
+    return score != nullptr && lead != nullptr && score->type == GGML_TYPE_F32 && ggml_is_contiguous(score) &&
+        lead->type == GGML_TYPE_I32 && ggml_is_contiguous(lead) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+        score->ne[2] == 1 && score->ne[3] == 1;
+}
+
+static __global__ void top_k_lead_fix(const int * picks, int k_loc, const float * score, int n_loc,
+        const int * lead, int * dst, int k) {
+    const int row = blockIdx.x;
+    for (int j = threadIdx.x; j < k; j += blockDim.x) {
+        int v = -1;
+        if (j < k_loc) {
+            const int p = picks[(size_t) row*k_loc + j];
+            if (p >= 0 && p < n_loc && score[(size_t) row*n_loc + p] > -INFINITY) {
+                v = p + lead[row];
+            }
+        }
+        dst[(size_t) row*k + j] = v;
+    }
+}
+
+static void ggml_cuda_op_top_k_lead(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * score = dst->src[0];
+    const ggml_tensor * lead  = dst->src[1];
+    const int64_t n_loc = score->ne[0];
+    const int64_t nrows = score->ne[1];
+    const int64_t k     = dst->ne[0];
+    const int64_t k_loc = std::min(k, n_loc);
+
+    ggml_cuda_pool_alloc<int> picks(ctx.pool(), (size_t) k_loc*nrows);
+
+    // the device top_k on the run's columns alone, written through a stand-in dst
+    ggml_tensor tmp = *dst;
+    tmp.op     = GGML_OP_TOP_K;
+    tmp.src[0] = const_cast<ggml_tensor *>(score);
+    tmp.src[1] = nullptr;
+    tmp.ne[0]  = k_loc;
+    tmp.nb[1]  = k_loc*sizeof(int);
+    tmp.nb[2]  = tmp.nb[1]*tmp.ne[1];
+    tmp.nb[3]  = tmp.nb[2]*tmp.ne[2];
+    tmp.data   = picks.get();
+    ggml_cuda_op_top_k(ctx, &tmp);
+
+    top_k_lead_fix<<<(unsigned) nrows, 256, 0, ctx.stream()>>>(picks.get(), (int) k_loc, (const float *) score->data,
+            (int) n_loc, (const int *) lead->data, (int *) dst->data, (int) k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -1326,6 +1379,7 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_top_k_lead",   ggml_cuda_internal_top_k_lead_supported,   ggml_cuda_op_top_k_lead         },
     { "ggml_internal_lm_head_blocks", ggml_cuda_lm_head_blocks_supported,     ggml_cuda_op_lm_head_blocks     },
     { "ggml_internal_lm_head_rows",   ggml_cuda_lm_head_rows_supported,       ggml_cuda_op_lm_head_rows       },
     { "ggml_internal_lm_head_check",  ggml_cuda_lm_head_check_supported,      ggml_cuda_op_lm_head_check      },

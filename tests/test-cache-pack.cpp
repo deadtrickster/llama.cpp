@@ -1889,6 +1889,39 @@ static void test_ring_bytes(const std::string & dir) {
         CHECK(pool.stats().bytes_out == 0, "a failed stream holds %zu bytes", pool.stats().bytes_out);
     }
 
+    // [mem-static] a region pool: every group is read through the one mapping made at construction, nothing is
+    // allocated after it, asks are exact, a full region is not-now, and a release coalesces
+    {
+        cache_buf_pool region(cache_buf_pool::region_t{}, c_big + 2 * c_group);
+
+        size_t      n_out = 0;
+        std::string why;
+
+        drain_into(store, ids, expect, 8, &region, false, region.max_idle_bytes(), n_out, why);
+
+        const auto st = region.stats();
+        CHECK(why.empty() && n_out == N, "a region handed out %zu of %zu: %s", n_out, N, why.c_str());
+        CHECK(st.n_alloc == 0 && st.bytes_out == 0 && st.bytes_idle == region.region_bytes(),
+              "a region allocated %llu buffers or kept %zu bytes out", (unsigned long long) st.n_alloc, st.bytes_out);
+        CHECK(st.peak_out <= region.region_bytes(), "a region handed out %zu of %zu bytes", st.peak_out,
+              region.region_bytes());
+
+        const size_t R  = region.region_bytes();
+        size_t       g1 = 0, g2 = 0;
+        bool         nn = false;
+        uint8_t *    a  = region.acquire(R - 5000, g1, &nn);
+        CHECK(a != nullptr && g1 == R - 4096 && (uintptr_t) a % cache_pack_store::ALIGN == 0,
+              "an ask of %zu took %zu", R - 5000, g1);
+        uint8_t * b2 = region.acquire(8192, g2, &nn);
+        CHECK(b2 == nullptr && nn, "a full region did not say not-now");
+        region.give_back(a, g1);
+        uint8_t * c = region.acquire(R, g2, &nn);
+        CHECK(c != nullptr && g2 == R, "the whole region did not come back as one run");
+        region.give_back(c, g2);
+        nn = true;
+        CHECK(region.acquire(R + 1, g2, &nn) == nullptr && !nn, "an ask larger than the region was not-now, not a failure");
+    }
+
     // the reserve: one buffer made up front, nothing allocated later, one group at a time
     {
         std::vector<cache_group_id>       small_ids(ids.begin(), ids.begin() + N / 2);
@@ -2323,6 +2356,32 @@ static void test_dir_room(const std::string & dir_a, const std::string & dir_b) 
     printf("\n");
 }
 
+// [mem-static] the direct-write buffers made at load are all there is: a take with none free waits, then answers
+// nullptr (the caller writes or reads buffered), and a buffer given back is the next one taken
+static void test_direct_bufs_static() {
+    SECTION("fixed direct-write buffers");
+
+    uint8_t * held = cache_direct_buf_take();   // made before the pool is fixed: it joins the pool on give
+    cache_direct_buf_give(held);
+    CHECK(cache_direct_buf_make_static(2), "the direct-write buffers were not made");
+    CHECK(!cache_direct_buf_make_static(2), "a second make_static made more");
+
+    uint8_t * a = cache_direct_buf_take();
+    uint8_t * b = cache_direct_buf_take();
+    CHECK(a != nullptr && b != nullptr && a != b, "two buffers were not handed out");
+    const int64_t t0 = test_now_us();
+    uint8_t * c = cache_direct_buf_take();
+    const int64_t waited = test_now_us() - t0;
+    CHECK(c == nullptr && waited >= 1000000, "a third take allocated (%p) or did not wait (%lld us)", (void *) c,
+          (long long) waited);
+    cache_direct_buf_give(a);
+    CHECK(cache_direct_buf_take() == a, "the buffer given back was not the next one taken");
+    cache_direct_buf_give(a);
+    cache_direct_buf_give(b);
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -2346,6 +2405,8 @@ int main(void) {
     { test_dir d("peerlist"); test_peer_listing_behind_its_journal(d.str()); }
     { test_vfs_capped_path(); }
     { test_dir d("holes");   test_holes_reach_a_reader(d.str()); }
+    // last: it makes the process's direct-write buffers fixed
+    { test_direct_bufs_static(); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
 

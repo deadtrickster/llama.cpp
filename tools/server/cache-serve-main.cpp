@@ -79,7 +79,7 @@ void usage(const char * argv0) {
 // server's accept() names its one model key because it computed it; this process has no model, and the reader
 // opens only the records of the key it reads, so the key in the name decides and --key only narrows it
 bool tier_name(const std::string & name, const std::vector<std::string> & keys) {
-    return cache_serve_tier_name(name.data(), name.size(), keys);
+    return cache_serve_tier_name(name.data(), name.size(), keys) || cache_serve_stub_name(name.data(), name.size(), keys);
 }
 
 // bytes in flight between the peer that sends a record and the server that appends it

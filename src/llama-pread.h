@@ -76,6 +76,12 @@ struct llama_pread_prefetch {
     // drop jobs of seq that end at or before pos_end
     void release(int32_t seq, int32_t pos_end);
 
+    // host bytes held at most when an announce covers up to n_pos positions: 8 queued jobs and spares of twice
+    // the largest job
+    size_t bytes_max(int64_t n_pos) const {
+        return 10 * (size_t) n_pos * (size_t) n_per_pos * ((size_t) ne0 * sizeof(float) + sizeof(int32_t));
+    }
+
 private:
     struct job {
         int32_t seq = 0, p0 = 0, p1 = 0;

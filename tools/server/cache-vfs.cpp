@@ -29,6 +29,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+std::atomic<uint64_t> g_cache_read_units{0};
+std::atomic<uint64_t> g_cache_peer_bytes_in{0};
+
 #if !defined(_WIN32)
 #  include <fcntl.h>
 #  include <sys/resource.h>
@@ -172,6 +175,16 @@ uint64_t cache_vfs_peer_epoch() {
     return g_peer_epoch.load(std::memory_order_relaxed);
 }
 
+static thread_local bool t_try_down = false;
+
+cache_vfs_try_down::cache_vfs_try_down() : prev(t_try_down) {
+    t_try_down = true;
+}
+
+cache_vfs_try_down::~cache_vfs_try_down() {
+    t_try_down = prev;
+}
+
 static bool vfs_is_down(const std::string & base) {
     std::lock_guard<std::mutex> lk(g_down_mtx);
     const auto it = g_down_until.find(base);
@@ -179,7 +192,7 @@ static bool vfs_is_down(const std::string & base) {
         return false;
     }
     if (vfs_now_us() < it->second) {
-        return true;
+        return !t_try_down;
     }
     g_down_until.erase(it);
     g_peer_epoch++;
@@ -971,6 +984,7 @@ static bool vfs_pread_any(const std::string & base, const std::string & route_ba
                     return r.status == 200;
                 },
                 [&](const char * data, size_t len) {
+                    g_cache_peer_bytes_in.fetch_add(len, std::memory_order_relaxed);
                     if (z) {
                         return unz.feed(data, len);
                     }
@@ -1431,7 +1445,8 @@ struct cache_vfs_server::impl {
             std::string body;
 
             for (const auto & e : all) {
-                if (!name_ok(e.name)) {
+                // [delta-stub] id stubs are read by name only
+                if (!name_ok(e.name) || e.name.rfind("dls-", 0) == 0 || e.name.rfind("dlw-", 0) == 0) {
                     continue;
                 }
                 body += e.name + "\t" + std::to_string(e.size) + "\t" + std::to_string(e.mtime) + "\n";

@@ -352,6 +352,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
     return mb;
 }
 
+size_t llama_memory_hybrid::memory_host_bytes() const {
+    size_t n = mem_attn->memory_host_bytes() + mem_recr->memory_host_bytes();
+    if (mem_idx) {
+        n += mem_idx->memory_host_bytes();
+    }
+    return n;
+}
+
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     // indexer keys are not recomputable; skipping them here misselects on restore
