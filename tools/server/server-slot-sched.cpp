@@ -9277,12 +9277,11 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
 // nothing above them - a checkpoint past the cut is a state of positions the seat does not have, and a pin or a
 // turn boundary there would keep or name one
 static void l2_prompt_trim_to(server_prompt & p, int covered) {
-    const llama_tokens & all      = p.tokens.get_tokens();
-    const bool           has_mtmd = p.tokens.has_mtmd;
-    llama_tokens         head(all.begin(), all.begin() + std::min<size_t>((size_t) covered, all.size()));
-
-    p.tokens = server_tokens(head, false);
-    p.tokens.has_mtmd = has_mtmd;
+    // keep_first, not get_tokens(): a server with a projector marks every prompt has_mtmd, and get_tokens()
+    // asserts on that even for a text-only prompt (lu2 12-29 05:40:10, the first rung-4 cut with --mmproj)
+    if ((size_t) std::max(covered, 0) < p.tokens.size()) {
+        p.tokens.keep_first((size_t) std::max(covered, 0));
+    }
 
     // the list is deepest first
     while (!p.checkpoints.empty() && p.checkpoints.front()->n_tokens > covered) {
