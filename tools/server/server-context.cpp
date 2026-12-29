@@ -9156,6 +9156,15 @@ private:
     // for LLAMA_SERVER_IDLE_STUCK_MS (3000) is a stall whatever the sources say, and the release path is forced
     uint64_t n_progress          = 0;   // seats launched or resumed
     uint64_t idle_progress_seen  = 0;
+    // seats launched or resumed, record units read, groups installed and bytes written: an install or a read that is
+    // still moving bytes is progress, and the watchdog fires only when none of it moved
+    uint64_t idle_progress_now() const {
+        uint64_t p = n_progress + g_cache_read_units.load(std::memory_order_relaxed);
+        if (prompt_cache) {
+            p += prompt_cache->n_groups_installed.load() + prompt_cache->written_total();
+        }
+        return p;
+    }
     int64_t  idle_stuck_since_ms = 0;
     uint64_t n_idle_forced       = 0;
     static int64_t idle_stuck_ms() {
@@ -9180,7 +9189,7 @@ private:
             }
         }
         queue_tasks.pop_all_deferred();
-        SRV_WRN("[sched] nothing ran and nothing launched for %lld ms with %d waiting: %zu idle resident(s) evicted%s, "
+        SRV_WRN("[sched] nothing ran, launched, read or installed for %lld ms with %d waiting: %zu idle resident(s) evicted%s, "
                 "the line asked again\n", (long long) idle_stuck_ms(), n_waiting, n_ev,
                 had_pp ? ", the paused victim's reservation released" : "");
         SRV_DBG("%s", "__TEST_TAG_IDLE_FORCED__\n");
@@ -9234,8 +9243,9 @@ private:
             return;
         }
         SRV_WRN("[sched] idle with %d waiting: %s\n", n, list.c_str());
-        if (n_progress != idle_progress_seen || idle_stuck_since_ms == 0) {
-            idle_progress_seen  = n_progress;
+        const uint64_t progress = idle_progress_now();
+        if (progress != idle_progress_seen || idle_stuck_since_ms == 0) {
+            idle_progress_seen  = progress;
             idle_stuck_since_ms = now;
         } else if (now - idle_stuck_since_ms >= idle_stuck_ms()) {
             idle_force_release(n);

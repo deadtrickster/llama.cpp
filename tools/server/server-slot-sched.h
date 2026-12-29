@@ -541,6 +541,9 @@ void l2_forward_record_test(const std::string & header, const std::vector<char> 
                             bool zero_copy, const std::function<void()> & before, const std::function<void()> & after,
                             std::string & sent, std::string & file);
 
+// [idle-progress] units of a record read back so far, process-wide: a read in flight is progress the idle watch must see
+extern std::atomic<uint64_t> g_cache_read_units;
+
 struct server_prompt_cache {
     // out of line with the destructor: `install_live` holds unique_ptrs to a job type that is only complete in
     // server-slot-sched.cpp, and an inline body here would need its deleter

@@ -50,6 +50,8 @@
 #include <iterator>
 #include <regex>
 
+std::atomic<uint64_t> g_cache_read_units{0};
+
 //
 // server_prompt
 //
@@ -8125,6 +8127,7 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
     const auto run = [&](const std::function<void()> & work) {
         const auto read_unit = [&] {
             work();
+            g_cache_read_units.fetch_add(1, std::memory_order_relaxed);
             if (delay_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
             }
