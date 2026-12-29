@@ -3780,6 +3780,8 @@ private:
                 const int64_t deadline = t0 + 4000;
                 auto result = rd.next([&]() { return ggml_time_ms() > deadline; }, 50);
                 if (!result || result->is_error()) {
+                    // the loop is busy or stopping: a stopping server's flush writes its seats, so this is no "none"
+                    out = { { "state", "writing" }, { "n_tokens", 0 } };
                     break;
                 }
                 out = result->to_json();
@@ -12125,7 +12127,8 @@ private:
     };
     std::vector<delta_held_final> delta_held_finals;
 
-    // a record carrying the id landed: on our disk, or forwarded to its owner and taken
+    // a record carrying the id landed (on our disk, or forwarded to its owner and taken) and it holds the whole prompt
+    // the id names: a window-aligned record below the tip carries the id without the state a delta resumes from
     bool delta_durable(const std::string & id) const {
         if (!prompt_cache) {
             return false;
@@ -12135,20 +12138,21 @@ private:
                 continue;
             }
             const auto rec = st.prompt.delta->get();
-            if (rec && rec->id == id) {
+            if (rec && rec->id == id && (!rec->tokens || st.prompt.tokens.size() >= rec->tokens->size())) {
                 return true;
             }
         }
         return false;
     }
 
-    void delta_flush_add(llama_seq_id seq_id, const std::string & id) {
+    bool delta_flush_add(llama_seq_id seq_id, const std::string & id) {
         for (const auto & e : delta_flush_seqs) {
             if (e.first == seq_id && e.second == id) {
-                return;
+                return false;
             }
         }
         delta_flush_seqs.emplace_back(seq_id, id);
+        return true;
     }
 
     static bool delta_link_is(const std::shared_ptr<server_delta_link> & link, const std::string & id) {
@@ -12194,9 +12198,10 @@ private:
             if (seq_running(s) || s.mid_flight() || seq_installing(s)) {
                 return answer("busy", prompt.tokens.size());
             }
-            SRV_INF("[delta-peer] a peer asks for %s: writing sequence %d (%zu tokens) at its tip\n", id.c_str(),
-                    s.seq_id, prompt.tokens.size());
-            delta_flush_add(s.seq_id, id);
+            if (delta_flush_add(s.seq_id, id)) {
+                SRV_INF("[delta-peer] a peer asks for %s: writing sequence %d (%zu tokens) at its tip\n", id.c_str(),
+                        s.seq_id, prompt.tokens.size());
+            }
             prompt_delta_flush();
             return answer("writing", prompt.tokens.size());
         }
@@ -12251,6 +12256,13 @@ private:
                 }
                 const int covered = prompt_cache->covered_by(seq_prompt(*s)).covered;
                 recorded = covered >= seq_kv_tokens(*s) ? 0 : std::min(was, covered);
+                // nothing a tip record can take (shorter than a window, write-through off): the whole state goes into
+                // an entry, and delta_make_durable writes that entry down
+                if (!prompt_cache->contains(seq_prompt(*s))) {
+                    prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s->seq_id, seq_prompt(*s), seq_wt_written(*s),
+                                      seq_wt_groups(*s), seq_wt_draft_groups(*s), /*must_save*/ true,
+                                      prompt_cache->ckpt_tokens, 0, /*wait_pieces*/ false);
+                }
                 ++it;
                 continue;
             }
@@ -24237,8 +24249,9 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
                 std::string reply, err;
                 const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
                 p.state = "unreachable";
-                if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err)) {
-                    return;
+                if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err) ||
+                        (p.status != 200 && p.status != 404)) {
+                    return;   // down, or a sidecar whose model server is not up: what it wrote is in its listing
                 }
                 try {
                     p.state = json_value(json::parse(reply), "state", std::string("none"));
