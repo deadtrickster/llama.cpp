@@ -2852,6 +2852,33 @@ struct spill_conv_seen {
     }
 };
 
+
+// [eta-data] appends printf-formatted text into a fixed buffer; past its end nothing more is written
+struct eta_jb {
+    char * p;
+    size_t cap;
+    size_t n = 0;
+    bool   full = false;
+    void   f(const char * fmt, ...) {
+        if (full) {
+            return;
+        }
+        va_list ap;
+        va_start(ap, fmt);
+        const int k = vsnprintf(p + n, cap - n, fmt, ap);
+        va_end(ap);
+        if (k < 0 || (size_t) k >= cap - n) {
+            full = true;
+            return;
+        }
+        n += (size_t) k;
+    }
+};
+
+static double eta_num(double x) {
+    return std::isfinite(x) ? x : -1.0;
+}
+
 struct server_context_impl {
     friend struct server_context;
 
@@ -3199,6 +3226,22 @@ private:
     server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
     int64_t       eta_built_ms = 0;
     bool          eta_dirty    = true;   // a seat, the line or a rate changed since the last publish
+    // [eta-data] what happened between an estimate and the first token: launches (backfill or not), releases,
+    // pauses and resumes, in a fixed ring the first-token record reads its window from
+    struct eta_ev {
+        int64_t t_ms;
+        int32_t task;
+        int32_t cells;
+        uint8_t kind;   // 1 launch, 2 launch as a backfill, 3 release, 4 paused, 5 resumed
+    };
+    static constexpr size_t ETA_EVS = 1024;
+    eta_ev   eta_evs[ETA_EVS] = {};
+    uint64_t eta_ev_n = 0;
+    char     eta_line[eta_dataset::SLOT];
+    eta_snapshot eta_seen;   // the snapshot an estimate read, copied for its record
+    void eta_note_ev(uint8_t kind, int32_t task, int32_t cells) {
+        eta_evs[eta_ev_n++ % ETA_EVS] = { ggml_time_ms(), task, cells, kind };
+    }
     int64_t       eta_saved_ms = 0;      // the measured rates last written to --slot-save-path, 0 not yet loaded
 
     // reserved once, so a decision allocates nothing
@@ -4829,6 +4872,19 @@ private:
                         params_base.cache_tip_idle_s);
             }
             prompt_cache->peer_refresh_ms = params_base.cache_peer_refresh_ms;
+            // [eta-data] the estimate's training set beside the cache: off with LLAMA_SERVER_ETA_DATASET=0
+            {
+                const char * e = std::getenv("LLAMA_SERVER_ETA_DATASET");
+                if (!params_base.slot_save_path.empty() && (e == nullptr || std::atoi(e) != 0)) {
+                    const std::string dir = params_base.slot_save_path + "/eta-dataset";
+                    std::error_code ec;
+                    std::filesystem::create_directories(dir, ec);
+                    if (!ec) {
+                        eta_dataset::get().start(dir);
+                        SRV_INF("[eta-data] the estimate's records go to %s/eta-YYYYMMDD.jsonl\n", dir.c_str());
+                    }
+                }
+            }
             prompt_cache->record_tokens = params_base.cache_record_tokens;
             // the shape of the snapshot an eviction, a shutdown or the end of a turn writes
             prompt_cache->record_grouped = params_base.cache_record_grouped;
@@ -8151,6 +8207,9 @@ private:
             }
             // [priced-pause] what a turn generates, for requests that name no budget, and its wall-clock rate
             eta_dirty = true;
+            if (slot.task) {
+                eta_note_ev(3, slot.task->id, slot.prompt.n_tokens());
+            }
             if (slot.stats.n_gen > 0 && slot.task && !slot.task->is_child()) {
                 eta_turn_hist.add((double) slot.stats.n_gen);
                 if (slot.stats.t_prompt_last > 0 && slot.stats.n_gen >= 16) {
@@ -9390,6 +9449,7 @@ private:
             pp.t_ms        = ggml_time_ms();
             SRV_WRN("[priced-pause] paused task %d (slot %d) for task %d; it holds the next reservation\n", pp_task,
                     victim->id, restore_asker_id);
+            eta_note_ev(4, pp_task, 0);
             SRV_DBG("%s", "__TEST_TAG_PRICED_PAUSE_PAUSED__\n");
         };
 
@@ -12139,6 +12199,7 @@ private:
         }
         slot.t_seated_us = ggml_time_us();
         eta_dirty = true;
+        eta_note_ev(slot.backfill_head >= 0 ? 2 : 1, slot.task->id, slot.task->n_tokens());
 
         // [queue-pos] the wait ends here: the timings carry it, the histogram counts it, the stream says so
         slot.stats.t_gate_us = slot.task->t_gate_us;
@@ -16526,6 +16587,8 @@ private:
         eta_lookup(task, cached, src);
         task.eta_t_us      = ggml_time_us();
         task.eta_lookup_us = (int32_t) std::min<int64_t>(INT32_MAX, task.eta_t_us - t0);
+        // the record below reads the same snapshot the probe did (the board changes only after this pass)
+        const bool eta_rec = eta_dataset::get().on() && eta_board_copy(eta_seen);
         task.eta_cached    = (int32_t) cached;
         task.eta_src    = (uint8_t) src;
         const eta_parts p = eta_board_get().probe((size_t) std::max(0, task.n_tokens()), cached, src,
@@ -16538,8 +16601,92 @@ private:
         task.eta_prefill_ms = (float) (p.prefill_s * 1000.0);
         task.eta_fixed_ms   = (float) (p.fixed_s * 1000.0);
         task.eta_ahead      = p.ahead;
+        if (eta_rec) {
+            eta_record_estimate(task, p);
+        }
         SRV_DBG("[eta] task %d first seen: %zu of %d tokens cached (%s), lookup %lld us, estimate %.0f ms\n", task.id,
                 cached, task.n_tokens(), eta_src_str(src), (long long) (task.eta_t_us - t0), task.eta_ms);
+    }
+
+    // [eta-data] the estimate's inputs, as it read them: the published schedule (rates, seats, cells, the holders'
+    // predicted ends, the line), the running seats as they are, and the parts it came to
+    void eta_record_estimate(const server_task & task, const eta_parts & p) {
+        const eta_snapshot & s = eta_seen;
+        eta_jb j{ eta_line, sizeof(eta_line) };
+        const int64_t now = ggml_time_ms();
+        j.f("{\"ev\":\"est\",\"w\":%lld,\"build\":\"%s\",\"task\":%d,\"req\":\"%s\",\"arr_us\":%lld,\"t_ms\":%lld,"
+            "\"n\":%d,\"d\":%d,\"src\":\"%s\",\"lookup_us\":%d,\"lane\":%d,\"budget\":%d,",
+            (long long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+            llama_commit(), task.id, task.router_req.c_str(), (long long) task.t_arrive_us, (long long) now,
+            task.n_tokens(), task.eta_cached, eta_src_str((eta_src) task.eta_src), task.eta_lookup_us, task.lane,
+            task.params.n_predict);
+        j.f("\"parts\":{\"known\":%d,\"total\":%.3f,\"start\":%.3f,\"seat\":%.3f,\"restore\":%.3f,\"prefill\":%.3f,"
+            "\"fixed\":%.3f,\"ahead\":%d,\"backfill\":%d},", p.known ? 1 : 0, eta_num(p.total_s), eta_num(p.start_s),
+            eta_num(p.seat_s), eta_num(p.restore_s), eta_num(p.prefill_s), eta_num(p.fixed_s), p.ahead, p.backfill ? 1 : 0);
+        const eta_rates & r = s.rates;
+        j.f("\"rates\":{\"prefill\":%.2f,\"busy\":%d,\"by_busy\":[%.2f,%.2f,%.2f,%.2f,%.2f],\"restore_disk\":%.1f,"
+            "\"restore_peer\":%.1f,\"turn_s\":%.3f,\"turn_tokens\":%.1f,\"fixed_s\":%.3f},", r.prefill_tps, r.busy,
+            r.prefill_tps_busy[0], r.prefill_tps_busy[1], r.prefill_tps_busy[2], r.prefill_tps_busy[3], r.prefill_tps_busy[4],
+            r.restore_tps[ETA_SRC_DISK], r.restore_tps[ETA_SRC_PEER], r.turn_s, r.turn_tokens, r.fixed_s);
+        const eta_state & t = s.tail;
+        j.f("\"sched\":{\"age_ms\":%lld,\"seats\":%d,\"seats_now\":%d,\"spare_now\":%lld,\"head_s\":%.3f,\"head_cells\":%zu,"
+            "\"cells_free\":%lld,\"t_floor\":%.3f,\"pool\":%zu,\"running\":%d,\"waiting\":%d,\"gate\":%d,\"jobs\":[",
+            (long long) (now - s.t_ms), t.seats, t.seats_now, (long long) t.spare_now, eta_num(t.head_s), t.head_cells,
+            (long long) t.cells_free, eta_num(t.t_floor), t.pool_cells, s.n_running, s.n_waiting, s.n_gate);
+        for (int i = 0; i < t.n_jobs; ++i) {
+            j.f("%s[%.3f,%zu]", i ? "," : "", eta_num(t.jobs[i].end_s), t.jobs[i].cells);
+        }
+        j.f("],\"line\":[");
+        for (int i = 0; i < s.n_listed; ++i) {
+            j.f("%s[%d,%d,%.3f,%.3f]", i ? "," : "", s.listed[i].task, s.listed[i].pos, s.listed[i].eta_s, s.listed[i].start_s);
+        }
+        j.f("]},\"seats\":[");
+        bool first = true;
+        for (const auto & sl : slots) {
+            if (!sl.is_processing() || !sl.task) {
+                continue;
+            }
+            const int32_t rem = sl.n_remaining();
+            j.f("%s{\"task\":%d,\"state\":%d,\"cells\":%d,\"n_gen\":%lld,\"rem\":%d,\"tps\":%.2f,\"left\":%.1f,"
+                "\"finish_s\":%.3f,\"backfill\":%d}", first ? "" : ",", sl.task->id, (int) sl.state, sl.prompt.n_tokens(),
+                (long long) sl.stats.n_gen, rem, pp_seq_tps(&sl), eta_num(pp_tokens_left(sl)), eta_num(eta_finish_s(sl)),
+                sl.backfill_head >= 0 ? 1 : 0);
+            first = false;
+        }
+        j.f("]}");
+        if (!j.full) {
+            eta_dataset::get().push(eta_line, j.n);
+        }
+    }
+
+    // [eta-data] what happened: the actual parts, and every launch, release, pause and resume between the arrival
+    // and the seat
+    void eta_record_actual(const server_slot & slot, double act_ms, double wait_ms, double fill_ms, double pms, int busy) {
+        const server_task & tk = *slot.task;
+        const auto &        st = slot.stats;
+        eta_jb j{ eta_line, sizeof(eta_line) };
+        j.f("{\"ev\":\"act\",\"w\":%lld,\"build\":\"%s\",\"task\":%d,\"req\":\"%s\",\"ttft_ms\":%.1f,\"wait_ms\":%.1f,"
+            "\"fill_ms\":%.1f,\"prompt_ms\":%.1f,\"n\":%d,\"cached\":%llu,\"prefilled\":%llu,\"restored\":%lld,"
+            "\"peer\":%d,\"busy\":%d,\"est_ms\":%.1f,\"events\":[",
+            (long long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+            llama_commit(), tk.id, tk.router_req.c_str(), act_ms, wait_ms, fill_ms, pms, tk.n_tokens(),
+            (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed, (long long) slot.tr_restored,
+            slot.tr_peer ? 1 : 0, busy, tk.eta_ms);
+        const int64_t t_arr = tk.t_arrive_us / 1000, t_seat = slot.t_seated_us / 1000;
+        const uint64_t lo = eta_ev_n > ETA_EVS ? eta_ev_n - ETA_EVS : 0;
+        bool first = true;
+        for (uint64_t k = lo; k < eta_ev_n; ++k) {
+            const eta_ev & e = eta_evs[k % ETA_EVS];
+            if (e.t_ms < t_arr || e.t_ms > t_seat || e.task == tk.id) {
+                continue;
+            }
+            j.f("%s[%lld,%d,%d,%d]", first ? "" : ",", (long long) (e.t_ms - t_arr), e.task, (int) e.kind, e.cells);
+            first = false;
+        }
+        j.f("]}");
+        if (!j.full) {
+            eta_dataset::get().push(eta_line, j.n);
+        }
     }
 
     // [eta] the estimate against the first token: one line per request, and the rates the next estimates use
@@ -16576,6 +16723,9 @@ private:
             snprintf(est, sizeof(est), "%.0f ms, error %+.0f ms", tk.eta_ms, tk.eta_ms - act_ms);
         } else {
             snprintf(est, sizeof(est), "unknown");
+        }
+        if (eta_dataset::get().on()) {
+            eta_record_actual(slot, act_ms, wait_ms, fill_ms, pms, busy);
         }
         SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
                 "prefill %.0f, fixed %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
@@ -17641,6 +17791,7 @@ private:
                     n_pp_resumed++;
                     SLT_INF(*slot, "[priced-pause] task %d resumed %.1f s after it was paused for task %d\n",
                             pp.victim_task, (ggml_time_ms() - pp.t_ms) / 1000.0, pp.for_task);
+                    eta_note_ev(5, pp.victim_task, 0);
                     SRV_DBG("%s", "__TEST_TAG_PRICED_PAUSE_RESUMED__\n");
                     pp.active = false;
                     // the reservation ahead of the waiters is gone: each asks again
@@ -22642,6 +22793,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (k == "x-session-id") {
                     task.trace_key  = server_rt_trace::session_key(h.second);
                     task.session_id = h.second;
+                }
+                if (k == "x-llama-req-id") {
+                    task.router_req = h.second.substr(0, 64);
                 }
                 if (k == "x-cache-owner") {
                     task.cache_owner = h.second;

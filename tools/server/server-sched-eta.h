@@ -7,7 +7,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 constexpr int ETA_MAX_WAITERS = 64;    // listed one by one; more are placed as typical requests
 constexpr int ETA_MAX_JOBS    = 160;   // seats with work, and everything the line ahead starts
@@ -170,6 +175,7 @@ public:
                     uint64_t key = 0, size_t * cached_out = nullptr, eta_src * src_out = nullptr) const;
     // ms to `task`'s first token as of now_ms, -1 when not known
     int64_t eta_ms(int32_t task, int64_t now_ms) const;
+    void    copy(eta_snapshot & out) const;
 
 private:
     mutable std::mutex mtx_;
@@ -181,3 +187,35 @@ eta_board & eta_board_get();
 // the endpoint's answer, into buf; returns its length
 int eta_format_json(char * buf, size_t n, const eta_parts & p, const eta_meta & m, size_t n_tokens, size_t cached,
                     eta_src src);
+
+// [eta-data] the training set of the estimate: one jsonl record per request when the estimate is made (every input it
+// read) and one at its first token (what happened), joined by task id and the router's request id. The loop formats a
+// line into a slot of a fixed ring and a writer thread appends it to <dir>/eta-YYYYMMDD.jsonl; a full ring drops the
+// line and counts it. Nothing is allocated after start()
+class eta_dataset {
+public:
+    static constexpr size_t SLOT  = 16384;
+    static constexpr size_t SLOTS = 512;
+
+    static eta_dataset & get();
+    void start(const std::string & dir);
+    bool on() const { return started_; }
+    void push(const char * s, size_t n);
+    uint64_t dropped() const { return dropped_.load(); }
+    ~eta_dataset();
+
+private:
+    void run();
+    std::string             dir_;
+    std::vector<char>       buf_;
+    size_t                  len_[SLOTS] = {};
+    size_t                  head_ = 0, tail_ = 0;   // under mtx_
+    std::mutex              wmtx_;
+    std::condition_variable cv_;
+    std::thread             th_;
+    bool                    started_ = false, stop_ = false;
+    std::atomic<uint64_t>   dropped_{0};
+};
+
+// a copy of the published snapshot, for the dataset's record of what an estimate read
+bool eta_board_copy(eta_snapshot & out);
