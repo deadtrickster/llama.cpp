@@ -15830,8 +15830,9 @@ private:
         size_t  cached = 0;
         eta_src src    = ETA_SRC_NONE;
         eta_lookup(task, cached, src);
-        task.eta_t_us   = ggml_time_us();
-        task.eta_cached = (int32_t) cached;
+        task.eta_t_us      = ggml_time_us();
+        task.eta_lookup_us = (int32_t) std::min<int64_t>(INT32_MAX, task.eta_t_us - t0);
+        task.eta_cached    = (int32_t) cached;
         task.eta_src    = (uint8_t) src;
         const eta_parts p = eta_board_get().probe((size_t) std::max(0, task.n_tokens()), cached, src,
                                                    ggml_time_ms(), nullptr);
@@ -15872,11 +15873,11 @@ private:
         }
         SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
                 "prefill %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
-                "prefilled %llu, restored %lld%s\n",
+                "prefilled %llu, restored %lld%s; lookup %d us\n",
                 tk.id, act_ms, est, tk.eta_start_ms, tk.eta_seat_ms, tk.eta_restore_ms, eta_src_str((eta_src) tk.eta_src),
                 tk.eta_cached, tk.eta_prefill_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
                 (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed,
-                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "");
+                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us);
     }
 
     void publish_live() {

@@ -328,6 +328,7 @@ struct server_task {
     float   eta_prefill_ms = 0.0f;
     int32_t eta_ahead     = 0;
     int32_t eta_cached    = 0;       // tokens it restores
+    int32_t eta_lookup_us = 0;       // what finding them cost the loop
     uint8_t eta_src       = 0;       // eta_src
 
     // [pool-restore-wait] absolute ms until which a launch refused pool cells waits for them (0 = not waiting).
