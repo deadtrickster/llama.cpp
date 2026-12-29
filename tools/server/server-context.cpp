@@ -9151,6 +9151,40 @@ private:
     // is asked again now (the deferred line popped, a paused victim's reservation released) and counted
     int64_t  idle_watch_ms       = 0;
     uint64_t n_idle_unwakeable   = 0;
+    // [idle-progress] a claimed wake source is not proof: lu2 19:47 named one for every waiter, every second, and
+    // nothing launched for 40 s+. Launches and resumes are counted; nothing running, work waiting and none of either
+    // for LLAMA_SERVER_IDLE_STUCK_MS (3000) is a stall whatever the sources say, and the release path is forced
+    uint64_t n_progress          = 0;   // seats launched or resumed
+    uint64_t idle_progress_seen  = 0;
+    int64_t  idle_stuck_since_ms = 0;
+    uint64_t n_idle_forced       = 0;
+    static int64_t idle_stuck_ms() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SERVER_IDLE_STUCK_MS");
+            return e != nullptr ? std::max<int64_t>(100, std::atoll(e)) : (int64_t) 3000;
+        }();
+        return v;
+    }
+    void idle_force_release(int n_waiting) {
+        n_idle_forced++;
+        size_t n_ev = 0;
+        while (n_ev < 64 && pool_evict_resident(/*force*/ true, "nothing runs and nothing launched (the idle watchdog)")) {
+            n_ev++;
+        }
+        const bool had_pp = pp.active;
+        pp.active = false;
+        for (auto & sq : seqs) {
+            if (sq.mid_flight() && !sq.seated()) {
+                sq.t_next_resume_ms = 0;
+                sq.move_mark        = pool_wait_mark{};   // unset reads as changed: it asks again now
+            }
+        }
+        queue_tasks.pop_all_deferred();
+        SRV_WRN("[sched] nothing ran and nothing launched for %lld ms with %d waiting: %zu idle resident(s) evicted%s, "
+                "the line asked again\n", (long long) idle_stuck_ms(), n_waiting, n_ev,
+                had_pp ? ", the paused victim's reservation released" : "");
+        SRV_DBG("%s", "__TEST_TAG_IDLE_FORCED__\n");
+    }
     void idle_watch() {
         const int64_t now = ggml_time_ms();
         if (now - idle_watch_ms < 1000) {
@@ -9158,6 +9192,7 @@ private:
         }
         idle_watch_ms = now;
         if (pool_has_runner()) {
+            idle_stuck_since_ms = 0;
             return;
         }
         int n = 0, n_none = 0;
@@ -9195,9 +9230,17 @@ private:
                                                : "its resume (nothing gates it with no seat running)");
         }
         if (n == 0) {
+            idle_stuck_since_ms = 0;
             return;
         }
         SRV_WRN("[sched] idle with %d waiting: %s\n", n, list.c_str());
+        if (n_progress != idle_progress_seen || idle_stuck_since_ms == 0) {
+            idle_progress_seen  = n_progress;
+            idle_stuck_since_ms = now;
+        } else if (now - idle_stuck_since_ms >= idle_stuck_ms()) {
+            idle_force_release(n);
+            idle_stuck_since_ms = now;
+        }
         if (n_none > 0) {
             n_idle_unwakeable += n_none;
             SRV_WRN("[sched] %d waiter(s) had no wake source with nothing running: the line is asked again%s\n", n_none,
@@ -12322,6 +12365,7 @@ private:
             send_partial_response(slot, {}, false, true);
         }
         slot.t_seated_us = ggml_time_us();
+        n_progress++;
         eta_dirty = true;
         eta_note_ev(slot.backfill_head >= 0 ? 2 : 1, slot.task->id, slot.task->n_tokens());
 
@@ -17583,12 +17627,12 @@ private:
                 if (params_base.sched_priced_pause) {
                     SRV_INF("[mem] priced pause: %llu taken (%llu kept their seat, %llu resumed), held: %llu waiting the "
                             "bound, %llu reservation near, %llu no victim, %llu not priced; released stuck %llu, idle "
-                            "waiters with no wake %llu\n",
+                            "waiters with no wake %llu, idle stalls forced %llu\n",
                             (unsigned long long) n_pp_verdict[PAUSE_TAKE], (unsigned long long) n_pp_kept,
                             (unsigned long long) n_pp_resumed, (unsigned long long) n_pp_verdict[PAUSE_WAIT],
                             (unsigned long long) n_pp_verdict[PAUSE_NEAR], (unsigned long long) n_pp_verdict[PAUSE_NO_VICTIM],
                             (unsigned long long) n_pp_verdict[PAUSE_COLD], (unsigned long long) n_pp_released_stuck,
-                            (unsigned long long) n_idle_unwakeable);
+                            (unsigned long long) n_idle_unwakeable, (unsigned long long) n_idle_forced);
                 }
                 {
                     size_t n_fr = 0, b_fr = 0;
@@ -17962,6 +18006,7 @@ private:
                     slot->seat_release(); // its idle sequence stays resident
                 }
                 slot->seat_acquire(s);
+                n_progress++;
                 if (pp_reserved) {
                     n_pp_resumed++;
                     SLT_INF(*slot, "[priced-pause] task %d resumed %.1f s after it was paused for task %d\n",
