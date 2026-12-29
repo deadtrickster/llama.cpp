@@ -8,6 +8,7 @@
 #include "ggml-backend.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <set>
@@ -101,6 +102,32 @@ static bool llama_kv_memfd_on() {
     return on;
 }
 
+#if defined(__linux__)
+// MemAvailable in bytes, or -1 when it cannot be read
+static long long llama_kv_memfd_mem_available() {
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f == nullptr) {
+        return -1;
+    }
+    char line[256];
+    long long kib = -1;
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1) {
+            break;
+        }
+    }
+    fclose(f);
+    return kib < 0 ? -1 : kib * 1024;
+}
+
+// the box keeps this much after the mapping is populated; pinned pages cannot be reclaimed, so a box without swap
+// thrashes on file pages instead of OOM-killing. LLAMA_KV_MEMFD_MARGIN_MIB, default 8192
+static long long llama_kv_memfd_margin() {
+    const char * e = std::getenv("LLAMA_KV_MEMFD_MARGIN_MIB");
+    return (e != nullptr ? std::atoll(e) : 8192LL) * 1048576LL;
+}
+#endif
+
 static ggml_backend_buffer_t llama_kv_memfd_alloc(ggml_context * ctx, ggml_backend_buffer_type_t buft, const char * name) {
 #if defined(__linux__)
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
@@ -122,6 +149,13 @@ static ggml_backend_buffer_t llama_kv_memfd_alloc(ggml_context * ctx, ggml_backe
     const size_t page = (size_t) sysconf(_SC_PAGESIZE);
     size = GGML_PAD(size, page);
 
+    const long long avail0 = llama_kv_memfd_mem_available();
+    if (avail0 < 0 || avail0 < (long long) size + llama_kv_memfd_margin()) {
+        LLAMA_LOG_WARN("%s: %s: %.2f MiB would leave less than the margin of %.0f MiB (MemAvailable %.0f MiB)\n",
+                       __func__, name, size / 1048576.0, llama_kv_memfd_margin() / 1048576.0, avail0 / 1048576.0);
+        return nullptr;
+    }
+
     const int fd = memfd_create(name, MFD_CLOEXEC);
     if (fd < 0) {
         LLAMA_LOG_WARN("%s: %s: memfd_create failed: %s\n", __func__, name, strerror(errno));
@@ -140,6 +174,12 @@ static ggml_backend_buffer_t llama_kv_memfd_alloc(ggml_context * ctx, ggml_backe
     }
     ggml_backend_buffer_t buf = ggml_backend_dev_get_props_has_host_ptr(dev) ?
         ggml_backend_dev_buffer_from_host_ptr(dev, ptr, size, size) : nullptr;
+    if (buf != nullptr && llama_kv_memfd_mem_available() < llama_kv_memfd_margin()) {
+        LLAMA_LOG_WARN("%s: %s: MemAvailable fell below the margin after wrapping %.2f MiB, releasing it\n", __func__,
+                       name, size / 1048576.0);
+        ggml_backend_buffer_free(buf);
+        buf = nullptr;
+    }
     if (buf == nullptr) {
         LLAMA_LOG_WARN("%s: %s: %s cannot wrap host memory\n", __func__, name, ggml_backend_dev_name(dev));
         munmap(ptr, size);
@@ -163,8 +203,9 @@ static ggml_backend_buffer_t llama_kv_memfd_alloc(ggml_context * ctx, ggml_backe
         }
     }
     // the mapping lives as long as the process; the fd stays open so a holder can be handed it
-    LLAMA_LOG_INFO("%s: %s: %.2f MiB of %s in memfd %d (LLAMA_KV_MEMFD)\n", __func__, name, size / 1048576.0,
-                   ggml_backend_buft_name(buft), fd);
+    LLAMA_LOG_INFO("%s: %s: %.2f MiB of %s in memfd %d (LLAMA_KV_MEMFD), MemAvailable %.0f -> %.0f MiB\n", __func__,
+                   name, size / 1048576.0, ggml_backend_buft_name(buft), fd, avail0 / 1048576.0,
+                   llama_kv_memfd_mem_available() / 1048576.0);
     return buf;
 #else
     GGML_UNUSED(ctx);

@@ -12,7 +12,7 @@ MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
 
 
-def run(tmp_path, memfd: bool) -> tuple[list, str]:
+def run(tmp_path, memfd: bool, env: dict | None = None) -> tuple[list, str]:
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
     sp = ServerProcess()
@@ -32,7 +32,7 @@ def run(tmp_path, memfd: bool) -> tuple[list, str]:
     # a memfd pool is mapped whole at start and cannot grow: both arms run the static pool
     sp.extra_args = ["--pool-static"]
     sp.log_path = str(tmp_path / f"server-{int(memfd)}.log")
-    sp.env = {"CUDA_VISIBLE_DEVICES": "", **({"LLAMA_KV_MEMFD": "1"} if memfd else {})}
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", **({"LLAMA_KV_MEMFD": "1"} if memfd else {}), **(env or {})}
     sp.start()
     try:
         out = []
@@ -53,4 +53,15 @@ def test_kv_in_a_memfd_answers_byte_identically(tmp_path):
     off, _ = run(tmp_path, False)
     on, maps = run(tmp_path, True)
     assert "memfd:kv cache" in maps, "precondition: the KV memory was not put in a memfd"
+    assert on == off
+
+
+def test_a_memfd_that_would_eat_the_margin_falls_back(tmp_path):
+    # pinned pages cannot be reclaimed: a mapping that leaves less than the margin is refused before it is populated
+    off, _ = run(tmp_path, False)
+    on, maps = run(tmp_path, True, {"LLAMA_KV_MEMFD_MARGIN_MIB": str(1 << 30)})
+    assert "memfd:kv cache" not in maps
+    with open(tmp_path / "server-1.log") as f:
+        log = f.read()
+    assert "would leave less than the margin" in log and "LLAMA_KV_MEMFD could not wrap a memfd" in log
     assert on == off
