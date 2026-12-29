@@ -192,7 +192,7 @@ private:
     json delta_probe(const server_http_req & req, server_tokens tokens);
     // the record of a response id, from whichever tier holds its state (seat, RAM, disk, peer); nullptr when none does
     std::shared_ptr<server_delta_record> delta_lookup(const server_http_req & req, const std::string & id,
-                                                      bool refresh = false, double * pp_tps = nullptr) const;
+                                                      bool refresh = false) const;
     // [delta-peer] an id no tier here holds: the peers are asked to write it, and its record is waited for
     std::shared_ptr<server_delta_record> delta_from_peers(const server_http_req & req, const std::string & id,
                                                           json & extra) const;

@@ -59,7 +59,9 @@ def make_server(cache_dir: str, log: str, *args: str, env: dict | None = None, *
     sp.jinja = True
     sp.chat_template = TEMPLATE
     sp.log_path = log
-    sp.env = {"CUDA_VISIBLE_DEVICES": "", **(env or {})}
+    # what these cases measure is a state that is not on disk when its seat is wanted: the turn's id is handed out at
+    # once, without the durable tip record that would put it there
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_ARG_DELTA_DURABLE_MS": "0", **(env or {})}
     sp.extra_args = list(args)
     for k, v in kw.items():
         setattr(sp, k, v)

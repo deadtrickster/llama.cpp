@@ -796,6 +796,7 @@ struct l2_section_ref {
 };
 
 static const uint32_t L2_DELTA_MAGIC    = 0x31544C44; // "DLT1", the delta record at the end of a header
+static const uint32_t L2_DELTA_PARENT   = 0x32544C44; // "DLT2", after it: the record of the response it continued
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
@@ -1203,6 +1204,13 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
         if (!blob.empty()) {
             w.put(L2_DELTA_MAGIC);
             w.put_bytes(blob.data(), blob.size());
+            // a branch that continues the same id, or a resend of it, finds it here once this record supersedes its own
+            const server_delta_record_ptr par = state.prompt.delta->parent();
+            const std::string pblob = par ? server_delta_serialize(*par, state.prompt.tokens) : std::string();
+            if (!pblob.empty()) {
+                w.put(L2_DELTA_PARENT);
+                w.put_bytes(pblob.data(), pblob.size());
+            }
         }
     }
 
@@ -1559,6 +1567,12 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
             out->delta = std::make_shared<server_delta_link>();
             out->delta->set_record(std::move(rec));
             out->delta->set_final();
+            std::vector<char> pblob;
+            if (r.get(ext) && ext == L2_DELTA_PARENT && r.get_bytes(pblob)) {
+                if (auto par = server_delta_deserialize(pblob.data(), pblob.size())) {
+                    out->delta->set_parent(std::move(par));
+                }
+            }
         }
     }
 
@@ -6701,8 +6715,9 @@ void server_prompt_cache::l2_worker() {
                         SRV_INF(" - L2: took over %d tokens; %s released %s\n", job->n_tokens,
                                 job->release.owner.c_str(), rname.c_str());
                     } else {
-                        SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s)\n", job->n_tokens,
-                                job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
+                        SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s): asked again later\n",
+                                job->n_tokens, job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
+                        release_retry_add(job->release.owner, rname);
                     }
                 }
             }
@@ -9694,7 +9709,9 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         stub.t_unsaved_ms = 0;
         stub.n_system     = -1;
         stub.last_user_pos = -1;
-        stub.delta.reset();
+        // [delta-durable] the file carries the record's id: a seat that takes the state for another conversation must
+        // not take the id away from the index of the file that holds it
+        stub.delta        = prompt.delta;
         stub.sessions.clear();
 
         it->data        = {};
@@ -9706,6 +9723,12 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
             cache_vfs_mark_use(it->spill_path);
             it->t_use_mark = (int64_t) time(nullptr);
         }
+    } else if (commit_lcp >= 0 && commit_lcp < (int) it->prompt.tokens.size() && it->prompt.delta &&
+               it->prompt.delta->get()) {
+        // [delta-c] another conversation shares this one's prefix: it takes a copy, and the entry, this conversation's
+        // only copy, stays where its next turn finds it
+        prompt.assign(it->prompt);
+        it->t_last_used = ggml_time_us();
     } else {
         prompt = std::move(it->prompt);
 
@@ -12450,7 +12473,63 @@ server_prompt_cache::server_prompt_cache(int32_t limit_size_mib, size_t limit_to
     this->limit_disk   = 1024ull*1024ull*(limit_disk_mib < 0 ? 0 : (size_t) limit_disk_mib);
 }
 
+void server_prompt_cache::release_retry_add(const std::string & owner, const std::string & name) {
+    std::lock_guard<std::mutex> lk(release_retry_mtx);
+    const int64_t now = ggml_time_us();
+    release_retry.push_back({ owner, name, now + 5ll * 1000 * 1000, now, 0 });
+    if (!release_retry_thr.joinable()) {
+        release_retry_thr = std::thread([this]() {
+            std::unique_lock<std::mutex> lk(release_retry_mtx);
+            while (!release_retry_stop) {
+                const int64_t t = ggml_time_us();
+                for (auto it = release_retry.begin(); it != release_retry.end();) {
+                    if (it->next_us > t) {
+                        ++it;
+                        continue;
+                    }
+                    const release_retry_entry e = *it;
+                    lk.unlock();
+                    int         status = 0;
+                    std::string reply, err;
+                    const std::vector<std::pair<const void *, size_t>> body = { { e.name.data(), e.name.size() } };
+                    const bool ok = cache_vfs_post(cache_vfs_base(e.owner), "/cache/v1/release", body, status, reply, err) &&
+                                    status == 200;
+                    lk.lock();
+                    if (ok || t - e.first_us > 3600ll * 1000 * 1000) {
+                        SRV_INF(" - L2: %s %s %s after %d retries\n", e.owner.c_str(), ok ? "released" : "never released",
+                                e.name.c_str(), e.tries + 1);
+                        it = std::find_if(release_retry.begin(), release_retry.end(), [&](const release_retry_entry & r) {
+                            return r.owner == e.owner && r.name == e.name;
+                        });
+                        if (it != release_retry.end()) {
+                            it = release_retry.erase(it);
+                        }
+                        continue;
+                    }
+                    it = std::find_if(release_retry.begin(), release_retry.end(), [&](const release_retry_entry & r) {
+                        return r.owner == e.owner && r.name == e.name;
+                    });
+                    if (it != release_retry.end()) {
+                        it->tries++;
+                        it->next_us = t + std::min<int64_t>(60, 5ll << std::min(it->tries, 4)) * 1000 * 1000;
+                        ++it;
+                    }
+                }
+                release_retry_cv.wait_for(lk, std::chrono::seconds(5));
+            }
+        });
+    }
+}
+
 server_prompt_cache::~server_prompt_cache() {
+    if (release_retry_thr.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(release_retry_mtx);
+            release_retry_stop = true;
+        }
+        release_retry_cv.notify_all();
+        release_retry_thr.join();
+    }
     // let the writes in flight land, then stop the writer
     if (l2_thread.joinable()) {
         wait_writes();
@@ -13541,7 +13620,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             }
         }
 
+        commit_lcp = lcp_best;
         install_commit_entry(it_best, prompt);
+        commit_lcp = -1;
 
         // [mover] the staged bytes are installed: the job has done its work and its buffers can go. The file
         // stays, as it does after a live read
@@ -13894,6 +13975,10 @@ static bool l2_forward_send(const std::string & owner, l2_fwd_body & body, std::
 // conversation's owner and writes it here. A 409 is the owner asking for windows it lacks: the first is answered by a
 // resend, the second in a row falls back
 void server_prompt_cache::fwd_failed(const l2_write_job & job) {
+    if (!job.forward.empty() && job.seq >= 0 &&
+            std::find(fwd_refused_seqs.begin(), fwd_refused_seqs.end(), job.seq) == fwd_refused_seqs.end()) {
+        fwd_refused_seqs.push_back(job.seq);
+    }
     if (!peer_fallback || job.forward.empty() || job.seq < 0) {
         return;
     }
