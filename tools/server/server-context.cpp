@@ -4961,8 +4961,10 @@ private:
         }
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
+            // the valve needs somewhere to put a sequence, not a RAM tier: with --cache-ram 0 and a disk tier the
+            // save writes the sequence from its seat, and the cells come back to the pool all the same
+            if (!prompt_cache) {
+                SRV_WRN("%s", "--cache-idle-slots requires a prompt cache (--cache-ram or a disk tier), disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {
