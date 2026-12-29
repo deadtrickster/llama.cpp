@@ -1802,19 +1802,113 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
-// [mem-plan] MemAvailable in bytes now, 0 when it cannot be read
-static size_t common_mem_available() {
+// a /proc/meminfo field in bytes, 0 when absent
+static size_t common_meminfo_bytes(const char * field) {
     size_t kib = 0;
     if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+        const size_t n = strlen(field);
         char line[256];
         while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemAvailable: %zu kB", &kib) == 1) {
+            if (strncmp(line, field, n) == 0 && line[n] == ':') {
+                std::sscanf(line + n + 1, "%zu", &kib);
                 break;
             }
         }
         std::fclose(f);
     }
     return kib << 10;
+}
+
+size_t common_mem_cma_free() {
+    return common_meminfo_bytes("CmaFree");
+}
+
+// [mem-plan] MemAvailable less CmaFree in bytes now, 0 when it cannot be read: MemAvailable counts free CMA pages,
+// which only movable allocations can take
+size_t common_mem_available() {
+    const size_t avail = common_meminfo_bytes("MemAvailable");
+    const size_t cma   = common_mem_cma_free();
+    return avail > cma ? avail - cma : 0;
+}
+
+// [mem-plan] the warm-up's measurements, kept under --slot-save-path for the next plan of the same shape: the plan
+// runs before the context exists and cannot measure touched pages or device pools itself
+static std::string common_mem_plan_measured_path(const common_params & params) {
+    return params.slot_save_path.empty() ? std::string() : params.slot_save_path + "/mem-plan-measured.txt";
+}
+
+static std::string common_mem_plan_key(const common_params & params) {
+    const char * gw = getenv("LLAMA_GRAPH_WIDTH_CACHE_MAX");
+    const char * gm = getenv("GGML_CUDA_GRAPH_MAX");
+    std::string devs;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            devs += std::string(ggml_backend_dev_description(d)) + ";";
+        }
+    }
+    return string_format("model=%s ub=%d b=%d seqs=%d per_slot=%d n_max=%d ngl=%d graphs=%s map=%s devs=%s",
+        params.model.path.c_str(), params.n_ubatch, params.n_batch, params.n_seq_max_eff(), params.kv_unified_per_slot,
+        common_speculative_n_max(&params.speculative), params.n_gpu_layers, gw ? gw : "-", gm ? gm : "-", devs.c_str());
+}
+
+bool common_mem_plan_measured_read(const common_params & params, common_mem_plan_measured & out) {
+    const std::string path = common_mem_plan_measured_path(params);
+    if (path.empty()) {
+        return false;
+    }
+    std::ifstream f(path);
+    std::string line, key;
+    common_mem_plan_measured m;
+    while (std::getline(f, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "key") {
+            key = v;
+        } else if (k == "kept_graph_host") {
+            m.kept_graph_host = std::stoll(v);
+        } else if (k == "dev_warm") {
+            m.dev_warm = std::stoll(v);
+        } else if (k == "dev_graphs") {
+            m.dev_graphs = std::stoi(v);
+        }
+    }
+    if (key.empty()) {
+        return false;
+    }
+    if (key != common_mem_plan_key(params)) {
+        COM_INF("[mem-plan] %s was measured for another shape, not used\n", path.c_str());
+        return false;
+    }
+    out = m;
+    return true;
+}
+
+void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m) {
+    const std::string path = common_mem_plan_measured_path(params);
+    if (path.empty()) {
+        return;
+    }
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        f << "key=" << common_mem_plan_key(params) << "\n";
+        f << "kept_graph_host=" << m.kept_graph_host << "\n";
+        f << "dev_warm=" << m.dev_warm << "\n";
+        f << "dev_graphs=" << m.dev_graphs << "\n";
+        if (!f) {
+            COM_WRN("[mem-plan] cannot write %s\n", tmp.c_str());
+            return;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        COM_WRN("[mem-plan] cannot write %s: %s\n", path.c_str(), ec.message().c_str());
+    }
 }
 
 // [mem-plan] what a context of n_ctx cells costs beside the weights, measured without allocating: context and compute
@@ -1920,6 +2014,13 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     constexpr double MiB  = 1024.0 * 1024.0;
     constexpr int64_t STEP = 4096;
     const int64_t avail   = (int64_t) common_mem_available();
+    const int64_t cma     = (int64_t) common_mem_cma_free();
+    if (params.fit_params) {
+        COM_WRN("%s", "[mem-plan] --fit is on: it runs against the -c ceiling before the plan and can move weights to "
+                "the host; use --fit off with --mem-plan\n");
+    }
+    common_mem_plan_measured meas;
+    const bool have_meas = common_mem_plan_measured_read(params, meas);
     const int64_t margin  = (int64_t) params.mem_plan_margin_mib << 20;
     if (margin == 0) {
         COM_WRN("%s", "[mem-plan] no margin: the pool takes everything available after the fixed buffers\n");
@@ -1940,8 +2041,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     }
     const double host_pc = (double) (m2.host - m1.host) / (c2 - c1);
     const double host_fx = m1.host - host_pc * c1;
+    // the device memory the warm-up grew (pools and the graphs it captured) when measured, else 1280 MiB
+    const bool pools_meas = params.mem_plan_pools_mib < 0 && nd > 0 && have_meas && meas.dev_warm >= 0;
     const int64_t pools  = params.mem_plan_pools_mib >= 0 ? (int64_t) params.mem_plan_pools_mib << 20
-                                                          : (nd > 0 ? (int64_t) 1280 << 20 : 0);
+                         : pools_meas ? meas.dev_warm : (nd > 0 ? (int64_t) 1280 << 20 : 0);
     const int64_t srv_host = params.mem_plan_host_fixed;
     const int64_t srv_dev  = params.mem_plan_dev_fixed;
 
@@ -1954,11 +2057,15 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
         if (g.keep_n == 0) {
             continue;
         }
+        // the warm-up measures the touched pages of the target's kept graphs; the others scale by their nodes
+        const uint32_t tgt_nodes_k = m1.ctx_graphs.front().nodes;
+        const bool meas_k = params.mem_plan_kept_graph_mib < 0 && have_meas && meas.kept_graph_host > 0;
         const int64_t per = params.mem_plan_kept_graph_mib >= 0 ? (int64_t) params.mem_plan_kept_graph_mib << 20
-                                                                : (int64_t) g.meta + KEPT_SCHED_PER_NODE * g.nodes;
+                          : meas_k ? (int64_t) (meas.kept_graph_host * std::min(1.0, tgt_nodes_k > 0 ? (double) g.nodes / tgt_nodes_k : 1.0))
+                          : (int64_t) g.meta + KEPT_SCHED_PER_NODE * g.nodes;
         kept_host += per * g.keep_n;
-        kept_desc += string_format("%s%s %u x %.1f MiB%s", kept_desc.empty() ? "" : ", ", g.name, g.keep_n,
-            per / MiB, g.capped ? "" : " (uncapped: every key of one sequence set)");
+        kept_desc += string_format("%s%s %u x %.1f MiB%s%s", kept_desc.empty() ? "" : ", ", g.name, g.keep_n,
+            per / MiB, meas_k ? " measured" : "", g.capped ? "" : " (uncapped: every key of one sequence set)");
         if (&g == &m1.ctx_graphs.front()) {
             params.mem_plan_kept_graph = per;
         }
@@ -1978,10 +2085,12 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             continue;
         }
         const bool first = map_desc.empty();
+        // the graphs the warm-up captured are in the measured pools line
+        const int64_t map_left = std::max<int64_t>(map_max - (pools_meas ? meas.dev_graphs : 0), 0);
         for (const auto & g : m1.ctx_graphs) {
             const double scale = tgt_nodes > 0 ? (double) g.nodes / tgt_nodes : 1.0;
             const int64_t per = (int64_t) (map_per * std::min(1.0, scale));
-            map_dev[i] += per * std::max<int64_t>(map_max, 0);
+            map_dev[i] += per * map_left;
             map_host   += map_spare;
             if (first) {
                 map_desc += string_format("%s%s %lld x %.1f MiB", map_desc.empty() ? "" : ", ", g.name,
@@ -2037,7 +2146,8 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     const bool ok = cells >= floor_cells;
 
     std::string b;
-    b += string_format("[mem-plan] MemAvailable after the weights and the fixed buffers: %10.1f MiB\n", avail / MiB);
+    b += string_format("[mem-plan] MemAvailable after the weights and the fixed buffers: %10.1f MiB (CmaFree %.1f MiB "
+        "left out)\n", avail / MiB, cma / MiB);
     b += string_format("[mem-plan]  - margin (--mem-plan-margin-mib)                  %10.1f MiB\n", margin / MiB);
     b += string_format("[mem-plan]  - context, fixed, host (compute, outputs)         %10.1f MiB\n", host_fx / MiB);
     for (size_t i = 0; i < nd; i++) {
@@ -2045,7 +2155,8 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "RAM " : "own ", dev_fx[i] / MiB,
             ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "" : " (not RAM)");
     }
-    b += string_format("[mem-plan]  - device pools the first ubatches grow           %10.1f MiB\n", pools / MiB);
+    b += string_format("[mem-plan]  - device pools the first ubatches grow           %10.1f MiB%s\n", pools / MiB,
+        pools_meas ? string_format(" (measured at the last warm-up, %d graphs captured)", meas.dev_graphs).c_str() : "");
     b += string_format("[mem-plan]  - server buffers made after the context (host)  %10.1f MiB\n", srv_host / MiB);
     b += string_format("[mem-plan]  - server buffers made after the context (device)%10.1f MiB\n", srv_dev / MiB);
     if (m1.dft_model > 0) {
