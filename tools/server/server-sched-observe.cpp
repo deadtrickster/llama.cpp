@@ -7,7 +7,7 @@
 #include <cstring>
 
 static const char * const DECISION_NAMES[SD_COUNT] = {
-    "admit", "cells", "victim", "move", "resume", "yield", "chunk", "restore",
+    "admit", "cells", "victim", "move", "resume", "yield", "chunk", "restore", "pause",
 };
 
 const char * sched_decision_name(uint8_t t) {
@@ -24,6 +24,7 @@ const char * sched_action_name(uint8_t type, uint8_t a) {
     static const char * const yield[]   = { "yield", "keep" };
     static const char * const chunk[]   = { "capped", "full" };
     static const char * const restore[] = { "restore_now", "wait_cells", "wait_arena", "prefill", "fetching" };
+    static const char * const pause[]   = { "wait", "near", "no_victim", "cold", "pause" };
 
     const auto pick = [a](const char * const * names, size_t n) { return a < n ? names[a] : "?"; };
 #define SCHED_PICK(arr) pick(arr, sizeof(arr) / sizeof(arr[0]))
@@ -36,6 +37,7 @@ const char * sched_action_name(uint8_t type, uint8_t a) {
         case SD_YIELD:   return SCHED_PICK(yield);
         case SD_CHUNK:   return SCHED_PICK(chunk);
         case SD_RESTORE: return SCHED_PICK(restore);
+        case SD_PAUSE:   return SCHED_PICK(pause);
         default:         return "?";
     }
 #undef SCHED_PICK
@@ -74,6 +76,8 @@ void sched_explain_field_names(uint8_t type, const char * const ** est, const ch
     static const char * const e_restore[4] = { "restore_ms", "prefill_ms", "wait_left_ms", "" };
     static const char * const v_restore[4] = { "tokens", "cached", "bytes", "tier" };
     static const char * const v_admit[4]   = { "tokens", "lane", "", "" };
+    static const char * const e_pause[4]   = { "reserve_s", "bound_s", "cost_s", "benefit_s" };
+    static const char * const v_pause[4]   = { "need", "victim_cells", "waited_ms", "n_unblocked" };
     switch (type) {
         case SD_CELLS:   *est = e_cells;   *v = v_cells;   return;
         case SD_VICTIM:  *est = e_victim;  *v = v_victim;  return;
@@ -82,6 +86,7 @@ void sched_explain_field_names(uint8_t type, const char * const ** est, const ch
         case SD_YIELD:   *est = e_yield;   *v = v_yield;   return;
         case SD_CHUNK:   *est = e_chunk;   *v = v_chunk;   return;
         case SD_RESTORE: *est = e_restore; *v = v_restore; return;
+        case SD_PAUSE:   *est = e_pause;   *v = v_pause;   return;
         case SD_ADMIT:   *est = none;      *v = v_admit;   return;
         default:         *est = none;      *v = none;      return;
     }

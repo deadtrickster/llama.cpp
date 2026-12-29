@@ -20,6 +20,7 @@ enum sched_decision : uint8_t {
     SD_YIELD,     // a generation gives its seat up on its quantum
     SD_CHUNK,     // the prefill chunk of a pass
     SD_RESTORE,   // restore now, wait for cells or arena, or prefill
+    SD_PAUSE,     // [priced-pause] a head waiting for cells: wait, or pause a running generation for it
     SD_COUNT,
 };
 
@@ -126,6 +127,8 @@ enum : uint8_t { SA_YIELD = 0, SA_YIELD_KEEP };
 enum : uint8_t { SA_CHUNK_CAPPED = 0, SA_CHUNK_FULL };
 enum : uint8_t { SA_RESTORE_NOW = 0, SA_RESTORE_WAIT_CELLS, SA_RESTORE_WAIT_ARENA, SA_RESTORE_PREFILL,
                  SA_RESTORE_FETCHING };
+// the values of pause_verdict (server-backfill.h)
+enum : uint8_t { SA_PAUSE_WAIT = 0, SA_PAUSE_NEAR, SA_PAUSE_NO_VICTIM, SA_PAUSE_COLD, SA_PAUSE_TAKE };
 
 // one statistic row: EWMA mean and variance, and a running median of |actual - estimate| / estimate
 struct sched_stat_row {

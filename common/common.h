@@ -1103,6 +1103,7 @@ struct common_params {
     bool    sched_explain_log = false; // one log line per record
     bool    sched_stats       = false; // measured rates per shape, at /sched/stats and /metrics
     bool    sched_shadow      = false; // what the cost model would choose, beside each decision
+    bool    sched_priced_pause = false; // [priced-pause] a cell-waiting head may pause a running generation past its priced bound
 
     // enable built-in tools
     std::vector<std::string> server_tools;

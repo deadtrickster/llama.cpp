@@ -329,6 +329,17 @@ struct server_task {
 
     // [backfill] the cells the waiting restore needs free to launch: its reservation
     size_t restore_wait_need = 0;
+    // [priced-pause] when the head's priced bound falls due and it asks again whether to pause (0 = not armed)
+    int64_t pause_recheck_ms = 0;
+
+    // when a launch waiting for cells asks again on its own: its bound, or the pause recheck before it
+    int64_t restore_wake_ms() const {
+        if (restore_wait_deadline_ms == 0) {
+            return 0;
+        }
+        return pause_recheck_ms != 0 && pause_recheck_ms < restore_wait_deadline_ms ? pause_recheck_ms
+                                                                                     : restore_wait_deadline_ms;
+    }
 
     // [io-wait] LLAMA_SERVER_IO_WAIT_SKIP: what holds this launch is bytes moving - a read on the mover, or a write
     // it owes landing - not pool cells. It is not the head of the line and holds no reservation while it waits

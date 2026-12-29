@@ -183,8 +183,8 @@ public:
                 stall_earliest = t.restore_wait_stall_due;
             }
             if (t.restore_wait_deadline_ms != 0
-                    && (restore_wait_earliest_ms == 0 || t.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
-                restore_wait_earliest_ms = t.restore_wait_deadline_ms;
+                    && (restore_wait_earliest_ms == 0 || t.restore_wake_ms() < restore_wait_earliest_ms)) {
+                restore_wait_earliest_ms = t.restore_wake_ms();
             }
         }
         restore_stall_earliest.store(stall_earliest, std::memory_order_relaxed);

@@ -1694,6 +1694,18 @@ struct server_prompt_cache {
     int64_t restore_price_cap_ms    = 0;      // the hard cap the priced bound may not pass (0 = the price alone)
     size_t install_stall_passes     = 4000;   // passes of the loop a job may go without landing a group
     uint64_t restores_partial       = 0;
+    // [priced-pause] cells per second a grouped record is restored at, end to end: what a paused victim's resume is
+    // priced at before a resume of its own was measured
+    double restore_cps     = 0.0;
+    bool   restore_cps_set = false;
+    void   note_restore_rate(int64_t n_tokens, double t_ms) {
+        if (n_tokens <= 0 || t_ms <= 0.0) {
+            return;
+        }
+        const double x = n_tokens / (t_ms / 1000.0);
+        restore_cps     = restore_cps_set ? restore_cps + 0.2 * (x - restore_cps) : x;
+        restore_cps_set = true;
+    }
 
     // [restore-priced-exit] end an install at its price with what landed kept: the sequence holds the record's
     // positions [0, covered) and the seat is handed a prompt that says so, so it prefills the rest. False when
