@@ -322,6 +322,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     }));
     ctx_http.post_ingest("/v1/chat/completions", ex_wrapper(routes.post_chat_completions), chat_precheck);
     ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
+    ctx_http.drain_exempt.insert(ctx_http.path_prefix + "/v1/chat/completions/control"); // [drain] the control of a request in flight
     ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
@@ -934,7 +935,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
         ctx_server.begin_shutdown();
         // first, while the llama_context and backend are still up: the destructor runs after
         // llama_backend_free() below, and not at all when killed during shutdown (router children)
+        const int64_t t_flush_ms = ggml_time_ms();
         ctx_server.flush_prompt_cache();
+        ctx_server.drain_flushed(ggml_time_ms() - t_flush_ms, ctx_http.n_drain_refused.load());
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
         sse_stopping.store(true); // disconnect the SSE clients
@@ -946,6 +949,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // set before the model loads: a stop request during loading makes start_loop() return at once
     shutdown_handler = [&](int) {
+        // [drain] live: the loop ends the stop itself once the requests in flight are done. The router kills a
+        // child after its own stop timeout, and llama-cli handles its signals itself: neither drains
+        const bool drains = opts.install_signal_handlers && !managed && ctx_server.drain_begin(params.drain_ms);
+        // every POST from here on is refused at once; one that got through before is refused by the loop
+        ctx_http.draining.store(drains);
+        if (drains) {
+            return;
+        }
         sse_stopping.store(true);
         mcp_mgr.shutdown();
         // this will unblock start_loop()
