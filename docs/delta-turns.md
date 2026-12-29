@@ -39,6 +39,10 @@ what it sent.
 
 - The response id is the existing `id` (`chatcmpl-...`): the `id` of every SSE chunk, or of the
   non-streamed body. Every response, full or delta, gets a state the next turn can refer to.
+- With a disk tier, the event that carries `finish_reason` and `delta_state` is sent once the turn's record is on a
+  disk (`--delta-durable-ms`, default 30000): an id a client holds is never lost to a crash or a move. Content
+  chunks are not held. Past the bound `response_id` is `null` with `reason: not_durable`, and the next turn is a
+  full request.
 - `delta_state` (extension field) is on the SSE chunk that carries `finish_reason` (not the
   separate usage chunk), and on the non-streamed body. This is the one place to read it:
 
@@ -90,9 +94,9 @@ what it sent.
   made the id and the response never finished), `restarted` (an earlier process of
   this backend made it and no record of it survived), `other_backend` (another host or port made it and no peer
   record carries it), `never_seen`. Before answering it, a server with `--cache-tier-peer-url` asks its peers
-  (`POST /cache/v1/flush`): the one holding the id in a seat or its RAM tier writes it, and the request waits up to
-  `--delta-peer-wait-ms` (default 20000, never longer than a full prefill of it) for the record. `peer` in the error
-  says what each peer answered. `full_hits_prefix` says whether the
+  (`POST /cache/v1/flush`): the one holding the id writes it, and the request waits for the record while a peer is
+  writing it or still running the turn that continues it (at most `--delta-peer-wait-ms`, default 600000). `peer` in
+  the error says what each peer answered. `full_hits_prefix` says whether the
   full body that follows will start from the previous turn's bytes on this server (the ingest path holds them for
   this `X-Session-Id`).
 - `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected: the

@@ -1039,6 +1039,8 @@ struct server_prompt_cache {
 
     // [shard] seats whose forward failed for good and entries to write here instead (loop only)
     std::vector<int>      fwd_fallback_seqs;
+    // [delta-durable] sequences whose forward the owner did not take (refused, down, timed out), whatever the fallback flag
+    std::vector<int>      fwd_refused_seqs;
     std::vector<uint64_t> fwd_fallback_uids;
     std::map<int, int>    fwd_conflicts;   // 409s in a row per seat: one is a resend, two is a fallback
 

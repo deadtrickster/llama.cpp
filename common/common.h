@@ -1101,8 +1101,11 @@ struct common_params {
     bool    delta_turns     = true;  // [delta] previous_response_id + new messages, docs/delta-turns.md
     int32_t delta_turns_mib = 512;
     // [delta-peer] an id this box does not hold is asked of the --cache-tier-peer-url boxes, which write its state;
-    // the request waits up to N ms for the record, never longer than a full prefill would take (0 = off)
-    int32_t delta_peer_wait_ms = 20000;
+    // the request waits while a peer is writing it or still running its turn, at most N ms (0 = off)
+    int32_t delta_peer_wait_ms = 600000;
+    // [delta-durable] the final event that hands out a turn's id waits until the turn's record is on a disk; past N ms
+    // it goes without the id and the next turn is a full request (0 = the id goes at once)
+    int32_t delta_durable_ms = 30000;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
 
