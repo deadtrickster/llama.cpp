@@ -95,3 +95,28 @@ def test_an_unanswered_probe_is_a_503_not_a_409(tmp_path):
         assert st["hit"] in ("seat", "ram"), st
     finally:
         srv.stop()
+
+
+def test_a_tiny_conversation_the_gates_will_not_write_does_not_hold_its_id(tmp_path):
+    """lu2 19:02: a 273-token first turn ended; the spill-cost gates priced its re-prefill below a write, every write
+    of it was refused, and the never-drop rule kept its cells and its sequence id for minutes. Cheap to re-prefill
+    means droppable: the next conversation gets the id, and a delta on the tiny one re-prefills it from its stub"""
+    from test_delta_turns import make_server
+    srv = make_server(tmp_path, slots=1, cache_ram=0, disk=True,
+                      extra_env={"LLAMA_SERVER_SPILL_COST": "1", "LLAMA_ARG_DELTA_DURABLE_MS": "0"})
+    srv.start()
+    try:
+        a = Conversation(srv, "Tiny")
+        a.history = [{"role": "user", "content": "Hi."}]
+        state_of(a.turn())
+        t0 = time.time()
+        b = Conversation(srv, "Next")
+        res = b.turn()
+        took = time.time() - t0
+        assert res.status_code == 200, f"{res.status_code}: {res.text[:300]}"
+        assert took < 30, f"the next conversation waited {took:.0f} s for the tiny one's id"
+        a.add_user("And?")
+        st = state_of(a.turn())
+        assert st["response_id"], st
+    finally:
+        srv.stop()

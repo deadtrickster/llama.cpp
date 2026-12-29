@@ -6050,6 +6050,9 @@ private:
                                 "for them\n", where, which, nt, wait_pieces ? "the write was refused" : "a seat is busy");
                     }
                     return false;
+                } else if (seq_gate_refused(s)) {
+                    SRV_INF("purging %s %d with %zu tokens (cheaper to re-prefill than to write, %s)\n", where, which,
+                            nt, why);
                 } else {
                     SRV_WRN("purging %s %d with %zu tokens (the prompt cache refused it, conversation lost, %s)\n", where, which, nt, why);
                 }
@@ -11586,12 +11589,27 @@ private:
         // [rewrite-loop] a resident sequence put back on its seat is what it was when it left it, and a record of it
         // at this depth, its checkpoints carried, is on disk: the save would write the same bytes again. A restore
         // waiting for cells re-seated and saved its neighbour on every pass, 489 writes of one record on lu3
-        if (do_save && io.reseated && slot.prompt.n_tokens() > 0 && prompt_cache->record_holds(slot.prompt, /*count_writing*/ true)) {
-            prompt_cache->wear_rewrites_skipped++;
-            SLT_DBG(slot, "%d tokens of the re-seated sequence are on disk as they are: the save writes nothing\n",
-                    slot.prompt.n_tokens());
-            SRV_DBG("%s", "__TEST_TAG_REWRITE_SKIPPED__\n");
-            do_save = false;
+        // A write of these tokens still on its way is not such a record: it may read these very cells, and a forward
+        // to the owner may yet be refused (lu1 18:50). The launch waits for it to land instead of taking the cells
+        if (do_save && io.reseated && slot.prompt.n_tokens() > 0) {
+            if (prompt_cache->record_holds(slot.prompt, /*count_writing*/ false)) {
+                prompt_cache->wear_rewrites_skipped++;
+                SLT_DBG(slot, "%d tokens of the re-seated sequence are on disk as they are: the save writes nothing\n",
+                        slot.prompt.n_tokens());
+                SRV_DBG("%s", "__TEST_TAG_REWRITE_SKIPPED__\n");
+                do_save = false;
+            } else if (slot.seq != nullptr && prompt_cache->record_holds(slot.prompt, /*count_writing*/ true)) {
+                server_sequence & owed = *slot.seq;
+                if (!owed.release_owed) {
+                    owed.release_owed       = true;
+                    owed.t_release_moved_ms = ggml_time_ms();
+                    n_release_waits++;
+                    SLT_INF(slot, "sequence %d (%d tokens): its record is on its way, the launch waits for it to land\n",
+                            owed.seq_id, slot.prompt.n_tokens());
+                }
+                task.wait_events = WAIT_EV_WRITE | WAIT_EV_RELEASE_DONE;
+                return false;
+            }
         }
         // a request that asked for no caching prefills from the top: a restore would be read and then dropped
         const bool do_load = cache_usable && task.params.cache_prompt;
@@ -15687,7 +15705,25 @@ private:
         if (prompt.tokens.empty() || prompt.lora != prompt_cache->disk_lora) {
             return false;
         }
+        if (seq_gate_refused(s)) {
+            return false;
+        }
         return prompt_cache->released.empty() || !prompt_cache->is_released(prompt);
+    }
+
+    // [spill-cost] the gates refuse every write of this sequence: its re-prefill costs less than a write is worth
+    // (lu2 19:02, 273 tokens held its id for minutes). No drain will land, so its cells may go; a delta on its id
+    // re-prefills it from the id's stub
+    bool seq_gate_refused(const server_sequence & s) const {
+        if (!prompt_cache->spill_cost) {
+            return false;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (walk_refusal_holds(s, k)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // the tokens the sequence's cells hold, which is what a record of it can cover
@@ -26245,9 +26281,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
         const int need = delta_need(*prev);
         // an unanswered probe (client gone, probe error) has no tiers: "gone, deepest 0" would read as a lost state
+        // nothing is known about the state, so nothing says it is gone: 503 sends the turn to another box as it is,
+        // where a 409 would make the client resend the whole conversation
         if (!probe.is_object() || !probe.contains("per_tier")) {
-            return miss("gone", string_format("the probe for the state of %s was not answered (client gone or probe "
-                                              "error)", prev_id.c_str()));
+            SRV_WRN("[delta] %s: the probe was not answered (client gone, probe error or a stop starting): 503\n",
+                    prev_id.c_str());
+            auto res = create_response();
+            res->error(format_error_response("the state probe was not answered, try another server",
+                                             ERROR_TYPE_UNAVAILABLE));
+            return res;
         }
         const auto [tier, depth] = delta_best_tier(probe, need, delta_partial_floor(*prev));
         if (tier == "gone") {
