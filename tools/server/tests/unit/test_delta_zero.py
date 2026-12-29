@@ -396,3 +396,37 @@ def test_a_record_written_mid_turn_from_a_restored_seat_carries_the_id(tmp_path)
         assert st["reused"] > 0, st
     finally:
         srv.stop()
+
+
+def test_a_delta_turn_on_a_stopping_server_is_503_and_hits_elsewhere(pool2):
+    """x has begun to stop (its shutdown flush is slow) when a delta turn arrives there: the answer is 503 shutting
+    down, which the router resends as it is, never 409. The same delta on y hits once x's flush has landed"""
+    pool = pool2(extra={"x": HOLD_TIP, "y": HOLD_TIP},
+                 env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "1500", "LLAMA_ARG_DELTA_DURABLE_MS": "0"})
+    history = [SYSTEM, {"role": "user", "content": "Tell me a story about a stop."}]
+    b1, h1 = plain_body(history)
+    r1 = post_body(pool.srv("x"), b1)
+    id1 = state_of(r1)["response_id"]
+    reply1 = {"role": "assistant", "content": r1.json()["choices"][0]["message"]["content"]}
+    b2, _ = plain_body([reply1, {"role": "user", "content": "And then?"}], previous_response_id=id1,
+                       conversation_hash=h1)
+
+    pool.srv("x").process.terminate()   # SIGTERM: the stop begins, the flush runs behind it
+    got = None
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            r = post_body(pool.srv("x"), b2)
+        except requests.RequestException:
+            break       # x is gone
+        got = r
+        if r.status_code != 200:
+            break
+        time.sleep(0.05)
+    assert got is None or got.status_code != 409, f"a stopping server answered 409: {got.text[:300]}"
+    if got is not None and got.status_code != 200:
+        assert got.status_code == 503 and "shutting down" in got.text, got.text[:300]
+
+    # the resend on y is a delta hit, not a 409; how deep it resumes depends on which of x's records landed first
+    st = state_of(post_body(pool.srv("y"), b2))
+    assert st["reused"] > 0, st

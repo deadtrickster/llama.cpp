@@ -7618,14 +7618,14 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
             ++it;
             continue;
         }
-        // [delta] a record whose delta id the successor does not carry stays when the successor names no id it
-        // continued: a build without that field, or a state that held none. Dropping it makes the id unknown everywhere
+        // [delta] a record whose delta id a forwarded successor does not carry stays when that successor names no id it
+        // continued: its writer may be a build without that field (a rollout). Dropping it makes the id unknown
         if (it->prompt.delta && it->prompt.delta->get()) {
             const std::string & old_id = it->prompt.delta->get()->id;
             const auto succ = state.prompt.delta ? state.prompt.delta->get() : nullptr;
             const auto spar = state.prompt.delta ? state.prompt.delta->parent() : nullptr;
             const bool carried = (succ && succ->id == old_id) || (spar && spar->id == old_id);
-            if (!carried && !spar) {
+            if (state.ingested && !carried && !spar) {
                 ++it;
                 continue;
             }
@@ -14621,6 +14621,7 @@ void server_prompt_cache::poll_ingest() {
 
             auto & state = *it;
 
+            state.ingested          = true;
             state.prompt.tokens     = std::move(idx.tokens);
             state.prompt.deep_reuse = idx.deep_reuse;
             state.prompt.delta      = idx.delta;

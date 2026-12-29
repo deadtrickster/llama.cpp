@@ -379,8 +379,8 @@ static void test_prompt_cache_parked_record_survives_supersession(testing & t) {
     std::filesystem::remove_all(dir);
 }
 
-// a record whose delta id the superseding record does not carry stays: a successor written by a build without the
-// id (or from a state that held none) would otherwise make the id unknown on every box
+// a record whose delta id a forwarded successor does not carry stays: a successor written by a build without the
+// continued-from id (a rollout) would otherwise make the id unknown on every box
 static void test_prompt_cache_keeps_a_record_whose_id_the_successor_lacks(testing & t) {
     const auto dir = std::filesystem::temp_directory_path() / ("test-server-component-delta-keep-" + std::to_string(getpid()));
     std::filesystem::create_directories(dir);
@@ -407,6 +407,7 @@ static void test_prompt_cache_keeps_a_record_whose_id_the_successor_lacks(testin
     longer->spill_path    = (dir / "l2p-longer-256-0.spill").string();
     longer->resident      = false;
     longer->uid           = 2;
+    longer->ingested      = true;   // a forward from a box whose build does not name the id it continued
 
     cache.release_superseded(*longer);
 

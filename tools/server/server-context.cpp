@@ -24841,6 +24841,16 @@ server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) co
     if (!params.delta_turns) {
         return delta_miss_response("disabled", "this server runs with --no-delta-turns: send the whole conversation");
     }
+    // [delta] a stopping server cannot serve the turn, and a 409 would make the client resend it whole: 503, which the
+    // router resends as it is to another box, where the id resolves
+    if (queue_tasks.is_shutting_down()) {
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE);
+        res->status = json_value(err, "code", 503);
+        res->data   = safe_json_to_str({{ "error", err }});
+        SRV_INF("%s", "[delta] 503: a delta turn while the server is shutting down\n");
+        return res;
+    }
     server_delta_record_ptr prev;
     std::string reason, message;
     json extra = json::object();
@@ -24851,6 +24861,14 @@ server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) co
         auto res = std::make_unique<server_http_res>();
         const json err = format_error_response(message, ERROR_TYPE_INVALID_REQUEST);
         res->status = json_value(err, "code", 400);
+        res->data   = safe_json_to_str({{ "error", err }});
+        return res;
+    }
+    if (queue_tasks.is_shutting_down()) {
+        // the stop began while the id was looked for
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE);
+        res->status = json_value(err, "code", 503);
         res->data   = safe_json_to_str({{ "error", err }});
         return res;
     }
@@ -25024,6 +25042,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
         t_render_ms = (t1 - t0) / 1000.0;
     } else {
+        if (queue_tasks.is_shutting_down()) {
+            auto res = create_response();
+            res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
         server_delta_record_ptr prev;
         std::string reason, message;
         json extra = json::object();
@@ -25031,6 +25054,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             if (reason.empty()) {
                 auto res = create_response();
                 res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (queue_tasks.is_shutting_down()) {
+                auto res = create_response();
+                res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
                 return res;
             }
             return miss(reason, message, extra);

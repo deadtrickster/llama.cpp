@@ -280,6 +280,10 @@ struct server_prompt_cache_state {
     // [shard] a tip record a takeover or a fallback wrote from its seat: the seat's release adopts it
     bool                        tip_adoptable = false;
 
+    // [delta] the record came in as another box's forward: its writer may be a build that does not name the id its
+    // turn continued, so it does not supersede a record whose id it does not carry
+    bool                        ingested = false;
+
     // the record names row groups the store does not hold, so it cannot install: it is not a match, and it
     // supersedes nothing. A later record that lands whole clears it
     bool                        broken = false;
