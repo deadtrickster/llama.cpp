@@ -859,6 +859,7 @@ struct common_params {
     int32_t restore_install_slice_ms = 0;
     int32_t restore_peer_wait_ms = 0; // [peer-wait] 0 = a peer that stops answering rolls the restore back
     int32_t restore_prefetch_mib = 0; // [row-prefetch] 0 = rows are read after the cells are granted
+    int32_t mem_plan_margin_mib  = 0; // [mem-plan] MemAvailable to keep; > 0 logs the cells the pool could hold at it
     int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
@@ -1820,6 +1821,8 @@ size_t common_state_buf_pool_release(size_t keep_bytes);
 void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 // the fixed state arena (LLAMA_STATE_BUF_ARENA_MIB): its size, the bytes in use, and requests it could not place
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
+// the arena's requested bytes now, and the peaks of its blocks and of its requests since start
+void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & peak_need);
 // whether `p` lies inside the state arena's mapping (false with no arena)
 bool common_state_buf_in_arena(const void * p);
 
