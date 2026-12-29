@@ -4078,6 +4078,10 @@ size_t llama_model_lazy_size(const struct llama_model * model) {
     return model->lazy_size();
 }
 
+size_t llama_model_ple_prefetch_bytes_max(const struct llama_model * model, int32_t n_tokens) {
+    return model->ple_prefetch ? model->ple_prefetch->bytes_max(n_tokens) : 0;
+}
+
 int32_t llama_model_n_devices(const struct llama_model * model) {
     return (int32_t)model->devices.size();
 }

@@ -3257,6 +3257,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_POOLS_MIB"));
     add_opt(common_arg(
+        {"--mem-plan-kept-graph-mib"}, "N",
+        "[mem-plan] host memory per graph a context keeps by batch shape (LLAMA_GRAPH_WIDTH_CACHE), counted at the "
+        "cap for the target and the draft context. -1 = the graph's meta buffer plus 512 B per node for its "
+        "scheduler (default: -1)",
+        [](common_params & params, int value) {
+            params.mem_plan_kept_graph_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_KEPT_GRAPH_MIB"));
+    add_opt(common_arg(
+        {"--mem-plan-graph-map-mib"}, "N",
+        "[mem-plan] memory per captured target graph in the device graph map, counted at GGML_CUDA_GRAPH_MAX per "
+        "context; a draft context's graphs are scaled by their node count. -1 = 11 (default: -1)",
+        [](common_params & params, int value) {
+            params.mem_plan_graph_map_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_GRAPH_MAP_MIB"));
+    add_opt(common_arg(
         {"--restore-peer-wait-ms"}, "N",
         "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
         "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "

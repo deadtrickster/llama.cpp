@@ -338,6 +338,8 @@ private:
 
 public:
     uint32_t graph_max_nodes() const;
+    llama_graph_keep_info graph_keep_info() const;
+    uint32_t graph_nodes_max = 0; // the largest graph reserved, for llama_get_graph_keep_info
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;

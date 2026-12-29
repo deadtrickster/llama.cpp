@@ -105,3 +105,68 @@ def test_plan_refuses_what_does_not_fit(tmp_path):
     sp.stop()
     text = _log(log)
     assert "REFUSED" in text and "refusing to start" in text, "the plan did not refuse"
+
+
+KEPT = re.compile(r"\[mem-plan\]  - kept graphs, host +([\d.]+) MiB \(target (\d+) x ([\d.]+) MiB")
+PER_CELL = re.compile(r"\[mem-plan\] per cell: .* = (\d+) B of RAM")
+AVAIL = re.compile(r"MemAvailable after the weights and the fixed buffers: +([\d.]+) MiB")
+FLOOR = re.compile(r"\[mem-plan\] predicted MemAvailable floor: ([\d.]+) MiB")
+AUDIT_FLOOR = re.compile(r"floor predicted ([\d.]+), lowest ([\d.]+) GiB \(([-+][\d.]+)\)")
+
+
+def test_plan_counts_the_kept_graphs(tmp_path):
+    """the graphs a context keeps by shape are a named line at the cap, and what they cost comes off -c: 8 graphs
+    at 128 MiB each take 1 GiB of cells"""
+    avail = _mem_available_mib()
+    res = {}
+    for name, mib in (("small", "0"), ("big", "128")):
+        log = str(tmp_path / f"{name}.log")
+        sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", str(max(0, avail - 6144)), "--state-arena-mib", "16",
+                       "--read-buf-mib", "8", "--mem-plan-kept-graph-mib", mib], n_ctx=10_000_000)
+        sp.env = {"LLAMA_GRAPH_WIDTH_CACHE": "1", "LLAMA_GRAPH_WIDTH_CACHE_MAX": "8"}
+        try:
+            sp.start(timeout_seconds=120)
+        finally:
+            sp.stop()
+        text = _log(log)
+        k, c, pc = KEPT.search(text), PLAN_C.search(text), PER_CELL.search(text)
+        assert k and c and pc, "no kept graphs line, plan line or per-cell line"
+        assert int(k.group(2)) == 8 and float(k.group(3)) == float(mib), k.group(0)
+        assert float(k.group(1)) == 8 * float(mib), k.group(0)
+        assert FLOOR.search(text), "no predicted floor"
+        res[name] = (int(c.group(1)), int(pc.group(1)), float(AVAIL.search(text).group(1)))
+    # MemAvailable moves between the two starts on a shared box: each plan's own reading is taken out
+    want = ((1 << 30) + (res["small"][2] - res["big"][2]) * 1048576) / res["big"][1]
+    got = res["small"][0] - res["big"][0]
+    assert abs(got - want) <= 2 * 4096 + 0.01 * want, f"-c fell by {got} cells, 1 GiB and the drift are {want:.0f}"
+
+
+def test_plan_kept_graph_default_is_the_meta_buffer(tmp_path):
+    """without the override the line prices a kept graph from the context's own meta buffer and node count"""
+    log = str(tmp_path / "meta.log")
+    sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", "1024", "--state-arena-mib", "16", "--read-buf-mib", "8"])
+    sp.env = {"LLAMA_GRAPH_WIDTH_CACHE": "1", "LLAMA_GRAPH_WIDTH_CACHE_MAX": "8"}
+    try:
+        sp.start(timeout_seconds=120)
+    finally:
+        sp.stop()
+    k = KEPT.search(_log(log))
+    assert k and int(k.group(2)) == 8 and float(k.group(3)) > 0.0, k and k.group(0)
+
+
+def test_plan_audit_prints_the_floor(tmp_path):
+    """the audit line puts the predicted floor beside the lowest MemAvailable seen"""
+    log = str(tmp_path / "audit.log")
+    sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", "1024", "--state-arena-mib", "16", "--read-buf-mib", "8"])
+    sp.env = {"LLAMA_SERVER_MEM_LOG_MS": "200"}
+    try:
+        sp.start(timeout_seconds=120)
+        for _ in range(3):
+            _greedy(sp)
+    finally:
+        sp.stop()
+    text = _log(log)
+    f, a = FLOOR.search(text), AUDIT_FLOOR.search(text)
+    assert f and a, "no predicted floor in the plan block or in the audit line"
+    # the audit prints GiB to two places
+    assert abs(float(a.group(1)) * 1024 - float(f.group(1))) < 6.0, (f.group(0), a.group(0))

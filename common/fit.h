@@ -103,6 +103,11 @@ struct common_device_memory_data {
     uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
     size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
     bool    compute_shareable; // the context and one that is paired with it on the same devices (e.g. a draft context) use the same compute buffers
+    // [mem-plan] host entry only: the graphs the context keeps by shape, see llama_get_graph_keep_info
+    uint32_t graph_keep_n      = 0;
+    bool     graph_keep_capped = true;
+    size_t   graph_meta        = 0;
+    uint32_t graph_nodes       = 0;
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;

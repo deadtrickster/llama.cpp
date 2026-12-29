@@ -1825,6 +1825,15 @@ struct common_mem_plan_cost {
     std::vector<int64_t>            dev;      // per device: context + compute
     int64_t                         host = 0; // context + compute in host buffers
     int64_t                         dft_model = 0;
+    // the graphs each context keeps by shape: the target first, then the draft or MTP context
+    struct graphs {
+        const char * name;
+        uint32_t     keep_n;
+        bool         capped;
+        size_t       meta;
+        uint32_t     nodes;
+    };
+    std::vector<graphs> ctx_graphs;
 };
 
 static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, common_mem_plan_cost & out) {
@@ -1848,6 +1857,8 @@ static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, comm
             compute[i] = (int64_t) mem[i].compute;
         }
         out.host = (int64_t) (mem.back().context + mem.back().compute);
+        out.ctx_graphs.push_back({ "target", mem.back().graph_keep_n, mem.back().graph_keep_capped,
+                                   mem.back().graph_meta, mem.back().graph_nodes });
         if (has_draft || spec_mtp) {
             common_params params_dft = common_base_params_to_speculative(params);
             auto mparams_dft = common_model_params_to_llama(params_dft);
@@ -1875,6 +1886,9 @@ static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, comm
                 }
             }
             out.host      += (int64_t) (mem_dft.back().context + mem_dft.back().compute);
+            out.ctx_graphs.push_back({ spec_mtp ? "mtp" : "draft", mem_dft.back().graph_keep_n,
+                                       mem_dft.back().graph_keep_capped, mem_dft.back().graph_meta,
+                                       mem_dft.back().graph_nodes });
             out.dft_model += has_draft ? (int64_t) (mem_dft.back().model - mem_dft.back().model_lazy) : 0;
         }
         for (size_t i = 0; i < out.devs.size(); i++) {
@@ -1887,10 +1901,22 @@ static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, comm
     return true;
 }
 
+static int64_t common_mem_plan_env(const char * name, int64_t def) {
+    const char * v = getenv(name);
+    return v ? (int64_t) strtoll(v, nullptr, 10) : def;
+}
+
+// the devices whose backend captures graphs into a per-context map (GGML_CUDA_GRAPH_MAX)
+static bool common_mem_plan_graph_map_dev(ggml_backend_dev_t dev) {
+    const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    return getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr && reg != nullptr &&
+        (!strcmp(reg, "CUDA") || !strcmp(reg, "ROCm") || !strcmp(reg, "MUSA") || !strcmp(reg, "HGGC"));
+}
+
 // [mem-plan] -c from memory, after the weights are in: what is available less the margin, the context's fixed cost and
 // the server's capped buffers, divided by what one cell costs, measured by two dry runs. On an integrated GPU the device
 // buffers are RAM too. False refuses the start: the plan does not hold the fixed seats at the per-slot cap
-static bool common_mem_plan_apply(common_params & params, llama_context_params & cparams) {
+static bool common_mem_plan_apply(common_params & params, llama_context_params & cparams, const llama_model * model) {
     constexpr double MiB  = 1024.0 * 1024.0;
     constexpr int64_t STEP = 4096;
     const int64_t avail   = (int64_t) common_mem_available();
@@ -1919,13 +1945,65 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     const int64_t srv_host = params.mem_plan_host_fixed;
     const int64_t srv_dev  = params.mem_plan_dev_fixed;
 
+    // the graphs each context keeps by shape, at the cap: a meta buffer and a scheduler each, on the host. Their
+    // device compute is the shared compute buffers, which the dry runs count
+    constexpr int64_t KEPT_SCHED_PER_NODE = 512;
+    int64_t kept_host = 0;
+    std::string kept_desc;
+    for (const auto & g : m1.ctx_graphs) {
+        if (g.keep_n == 0) {
+            continue;
+        }
+        const int64_t per = params.mem_plan_kept_graph_mib >= 0 ? (int64_t) params.mem_plan_kept_graph_mib << 20
+                                                                : (int64_t) g.meta + KEPT_SCHED_PER_NODE * g.nodes;
+        kept_host += per * g.keep_n;
+        kept_desc += string_format("%s%s %u x %.1f MiB%s", kept_desc.empty() ? "" : ", ", g.name, g.keep_n,
+            per / MiB, g.capped ? "" : " (uncapped: every key of one sequence set)");
+        if (&g == &m1.ctx_graphs.front()) {
+            params.mem_plan_kept_graph = per;
+        }
+    }
+
+    // the device graph map: GGML_CUDA_GRAPH_MAX captured graphs per context and device, each priced per target
+    // graph and scaled by its context's nodes; and the node property spares each map keeps on the host
+    const int64_t map_max   = common_mem_plan_env("GGML_CUDA_GRAPH_MAX", 64);
+    const int64_t map_spare = common_mem_plan_env("GGML_CUDA_GRAPH_SPARE_MB", 64) << 20;
+    const int64_t map_per   = (int64_t) (params.mem_plan_graph_map_mib >= 0 ? params.mem_plan_graph_map_mib : 11) << 20;
+    const uint32_t tgt_nodes = m1.ctx_graphs.empty() ? 0 : m1.ctx_graphs.front().nodes;
+    std::vector<int64_t> map_dev(nd, 0);
+    int64_t map_host = 0;
+    std::string map_desc;
+    for (size_t i = 0; i < nd; i++) {
+        if (!common_mem_plan_graph_map_dev(m1.devs[i])) {
+            continue;
+        }
+        const bool first = map_desc.empty();
+        for (const auto & g : m1.ctx_graphs) {
+            const double scale = tgt_nodes > 0 ? (double) g.nodes / tgt_nodes : 1.0;
+            const int64_t per = (int64_t) (map_per * std::min(1.0, scale));
+            map_dev[i] += per * std::max<int64_t>(map_max, 0);
+            map_host   += map_spare;
+            if (first) {
+                map_desc += string_format("%s%s %lld x %.1f MiB", map_desc.empty() ? "" : ", ", g.name,
+                    (long long) map_max, per / MiB);
+            }
+        }
+    }
+    params.mem_plan_graph_map = map_desc.empty() ? 0 : map_per;
+    if (map_max <= 0 && !map_desc.empty()) {
+        COM_WRN("%s", "[mem-plan] GGML_CUDA_GRAPH_MAX=0 leaves the device graph map uncapped: it is not counted\n");
+    }
+
+    // the PLE row prefetch: queued jobs and spares, each up to one announce of n_batch + 16 positions
+    const int64_t ple = model != nullptr ? (int64_t) llama_model_ple_prefetch_bytes_max(model, params.n_batch + 16) : 0;
+
     // the RAM: every host buffer, and on an integrated GPU every device buffer too
     double ram_pc = host_pc;
-    double ram_fx = host_fx + srv_host + m1.dft_model;
+    double ram_fx = host_fx + srv_host + m1.dft_model + kept_host + map_host + ple;
     for (size_t i = 0; i < nd; i++) {
         if (ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             ram_pc += dev_pc[i];
-            ram_fx += dev_fx[i] + pools + srv_dev;
+            ram_fx += dev_fx[i] + pools + srv_dev + map_dev[i];
         }
     }
     if (nd == 0) {
@@ -1942,7 +2020,7 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
         dev_free[i]  = (int64_t) fr;
         dev_total[i] = (int64_t) tot;
         if (dev_pc[i] > 0 && fr > 0) {
-            dev_cells[i] = (int64_t) ((dev_free[i] - (1ll << 30) - dev_fx[i] - pools - srv_dev) / dev_pc[i]);
+            dev_cells[i] = (int64_t) ((dev_free[i] - (1ll << 30) - dev_fx[i] - pools - srv_dev - map_dev[i]) / dev_pc[i]);
             if (dev_cells[i] < cells) {
                 cells = dev_cells[i];
                 bound = "device memory";
@@ -1973,6 +2051,25 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     if (m1.dft_model > 0) {
         b += string_format("[mem-plan]  - draft model weights                          %10.1f MiB\n", m1.dft_model / MiB);
     }
+    b += string_format("[mem-plan]  - kept graphs, host                            %10.1f MiB%s%s%s\n", kept_host / MiB,
+        kept_desc.empty() ? " (none kept: LLAMA_GRAPH_WIDTH_CACHE off)" : " (", kept_desc.c_str(),
+        kept_desc.empty() ? "" : ", --mem-plan-kept-graph-mib)");
+    for (size_t i = 0; i < nd; i++) {
+        if (map_dev[i] > 0) {
+            b += string_format("[mem-plan]  - device graph map, %-8s (%s)          %10.1f MiB (%s, GGML_CUDA_GRAPH_MAX, "
+                "--mem-plan-graph-map-mib)\n", ggml_backend_dev_name(m1.devs[i]),
+                ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "RAM " : "own ", map_dev[i] / MiB,
+                map_desc.c_str());
+        }
+    }
+    if (map_host > 0) {
+        b += string_format("[mem-plan]  - device graph map, host spares                %10.1f MiB (GGML_CUDA_GRAPH_SPARE_MB per map)\n",
+            map_host / MiB);
+    }
+    if (ple > 0) {
+        b += string_format("[mem-plan]  - PLE row prefetch                             %10.1f MiB (8 jobs and 2 spares of %d positions)\n",
+            ple / MiB, params.n_batch + 16);
+    }
     b += string_format("[mem-plan] per cell: %.0f B host", host_pc);
     for (size_t i = 0; i < nd; i++) {
         b += string_format(" + %.0f B %s", dev_pc[i], ggml_backend_dev_name(m1.devs[i]));
@@ -1993,6 +2090,9 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     }
     params.n_ctx  = (int32_t) cells;
     cparams.n_ctx = (uint32_t) cells;
+    params.mem_plan_floor = (int64_t) (avail - ram_fx - ram_pc * (double) cells);
+    COM_INF("[mem-plan] predicted MemAvailable floor: %.1f MiB (the margin, and what the steps and the bound leave)\n",
+        params.mem_plan_floor / MiB);
     return true;
 }
 
@@ -2114,7 +2214,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
-    if (params.mem_plan && !common_mem_plan_apply(params, cparams)) {
+    if (params.mem_plan && !common_mem_plan_apply(params, cparams, model)) {
         COM_ERR("%s", "[mem-plan] the plan does not fit: refusing to start\n");
         return;
     }
@@ -2298,6 +2398,40 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     }
 
     return res;
+}
+
+int32_t common_warm_graphs(llama_context * ctx, llama_seq_id seq_id, const std::vector<std::pair<int32_t, int32_t>> & shapes,
+                           int32_t reps, llama_context * ctx_also) {
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const llama_token   bos   = llama_vocab_bos(vocab);
+    const llama_token   tok   = bos != LLAMA_TOKEN_NULL ? bos : 0;
+    const auto rm = [&](llama_context * c) {
+        if (c != nullptr && llama_get_memory(c) != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(c), seq_id, -1, -1);
+        }
+    };
+    int32_t n_fail = 0;
+    std::vector<float> zeros;
+    for (const auto & [n_tokens, n_outputs] : shapes) {
+        for (int32_t r = 0; r < std::max(1, reps); r++) {
+            common_batch batch(ctx);
+            for (int32_t i = 0; i < n_tokens; i++) {
+                batch.add(tok, i, seq_id, i >= n_tokens - n_outputs);
+            }
+            common_batch_set_zero_state(batch, model, zeros);
+            const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            llama_synchronize(ctx);
+            rm(ctx);
+            rm(ctx_also);
+            if (ret != 0) {
+                n_fail++;
+                break;
+            }
+        }
+    }
+    llama_perf_context_reset(ctx);
+    return n_fail;
 }
 
 common_init_result::~common_init_result() = default;

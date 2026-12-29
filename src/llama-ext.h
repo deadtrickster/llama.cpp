@@ -121,6 +121,16 @@ struct llama_memory_breakdown_data {
     }
 };
 
+// [mem-plan] the graphs a context keeps by batch shape (LLAMA_GRAPH_WIDTH_CACHE) and what each holds on the host
+struct llama_graph_keep_info {
+    uint32_t n_keep_max = 0; // kept graphs at most, 0 = keeps none
+    bool     capped     = true; // false: LLAMA_GRAPH_WIDTH_CACHE_MAX=0, n_keep_max is every key of one sequence set
+    uint32_t width_max  = 0; // batches of up to this many tokens keep their graph
+    uint32_t n_kept     = 0; // kept now
+    size_t   meta_bytes = 0; // the host meta buffer of one graph result, see llm_graph_result::reset
+    uint32_t n_nodes    = 0; // nodes of the largest graph reserved so far
+};
+
 struct llama_device_memory_data {
     int64_t total;
     int64_t free;
@@ -129,7 +139,14 @@ struct llama_device_memory_data {
     uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
     bool compute_shareable = false; // see llama_get_compute_shareable
+    llama_graph_keep_info graph_keep; // see llama_get_graph_keep_info (host entry only)
 };
+
+LLAMA_API llama_graph_keep_info llama_get_graph_keep_info(const struct llama_context * ctx);
+
+// [mem-plan] host bytes the PLE row prefetch (LLAMA_PLE_PREFETCH_NEXT) holds at most when one announce covers up to
+// n_tokens positions, 0 when the model has none
+LLAMA_API size_t llama_model_ple_prefetch_bytes_max(const struct llama_model * model, int32_t n_tokens);
 
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;

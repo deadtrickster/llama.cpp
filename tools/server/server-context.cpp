@@ -5022,6 +5022,10 @@ private:
             return init();
         }
 
+        if (params_base.mem_static && params_base.warmup) {
+            mem_static_warm_graphs();
+        }
+
         if (callback_state) {
             callback_state(SERVER_STATE_READY, {});
         }
@@ -5103,6 +5107,78 @@ private:
                 "waiting %d), media store %.1f MiB%s, mmproj %.1f MiB host + %.1f MiB device\n",
                 prefetch / MiB, http / MiB, params_base.http_admit_mib, params_base.http_wait_mib, media / MiB,
                 media_est ? " (32 MiB a chunk, --media-store-mib sets it)" : "", mm_host / MiB, mm_dev / MiB);
+    }
+
+    // [mem-static] the graphs kept by shape and the device graphs captured for them are made at load, at the speculative
+    // widths: a verify of 1 .. n_max + 1 tokens with every output, then prompt tails (one output) until the cap. The
+    // tails go first, so the verify widths are the most recent when the cache evicts
+    void mem_static_warm_graphs() {
+        constexpr double MiB = 1024.0 * 1024.0;
+        const int32_t n_verify = 1 + std::max(0, common_speculative_n_max(&params_base.speculative));
+        std::vector<ggml_backend_dev_t> devs;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                devs.push_back(d);
+            }
+        }
+        const auto dev_used = [&]() {
+            int64_t used = 0;
+            for (auto * d : devs) {
+                size_t fr = 0, tot = 0;
+                ggml_backend_dev_memory(d, &fr, &tot);
+                used += (int64_t) tot - (int64_t) fr;
+            }
+            return used;
+        };
+        // device graphs are captured on a shape's third call; a CPU build captures none
+        const int32_t reps = devs.empty() ? 1 : 3;
+
+        const int64_t t0    = ggml_time_us();
+        const int64_t host0 = (int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10;
+        const int64_t dev0  = dev_used();
+        int32_t n_shapes = 0, n_kept = 0, n_new = 0, n_fail = 0;
+        for (llama_context * c : { ctx_tgt, ctx_dft }) {
+            if (c == nullptr) {
+                continue;
+            }
+            const llama_graph_keep_info info = llama_get_graph_keep_info(c);
+            const bool    tgt     = c == ctx_tgt;
+            const int32_t out_max = tgt && params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : 1;
+            std::vector<std::pair<int32_t, int32_t>> verify, tails;
+            for (int32_t w = n_verify; w >= 1; w--) {
+                verify.push_back({ w, std::min(tgt ? w : 1, out_max) });
+            }
+            for (int32_t t = (int32_t) info.width_max; t >= 2; t--) {
+                const std::pair<int32_t, int32_t> sh = { t, 1 };
+                if (std::find(verify.begin(), verify.end(), sh) == verify.end()) {
+                    tails.push_back(sh);
+                }
+            }
+            const size_t room = info.n_keep_max > verify.size() ? info.n_keep_max - verify.size() : 0;
+            if (tails.size() > room) {
+                tails.erase(tails.begin(), tails.begin() + (tails.size() - room));
+            }
+            tails.insert(tails.end(), verify.begin(), verify.end());
+            const uint32_t kept0 = info.n_kept;
+            n_fail   += common_warm_graphs(c, 0, tails, reps, c == ctx_tgt ? ctx_dft : ctx_tgt);
+            n_shapes += (int32_t) tails.size();
+            const uint32_t kept1 = llama_get_graph_keep_info(c).n_kept;
+            n_kept   += (int32_t) kept1;
+            n_new    += (int32_t) kept1 - (int32_t) kept0;
+        }
+        const double  ms    = (ggml_time_us() - t0) / 1000.0;
+        const int64_t host  = ((int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10) - host0;
+        const int64_t dev   = dev_used() - dev0;
+        SRV_INF("[mem-plan] warmed %d graphs: host %.1f MiB, device %.1f MiB in %.1f ms (%d kept by shape, %d of them new, "
+                "%d failed)\n", n_shapes, host / MiB, dev / MiB, ms, n_kept, n_new, n_fail);
+        const std::string planned_kept = params_base.mem_plan_kept_graph > 0
+            ? string_format("%.1f MiB planned", params_base.mem_plan_kept_graph / MiB) : std::string("not planned");
+        const std::string planned_map = params_base.mem_plan_graph_map > 0
+            ? string_format("%.1f MiB planned", params_base.mem_plan_graph_map / MiB) : std::string("not planned");
+        SRV_INF("[mem-plan] per kept graph: host %.1f MiB measured, %s; per device graph: %.1f MiB measured, %s\n",
+                n_new > 0 ? host / MiB / n_new : 0.0, planned_kept.c_str(),
+                !devs.empty() && n_shapes > 0 ? dev / MiB / n_shapes : 0.0, planned_map.c_str());
     }
 
     // unlike load_model(), this is only called once during initialization
@@ -5271,6 +5347,11 @@ private:
                     SRV_WRN("%s", "chat template does NOT support preserving reasoning, --reasoning-preserve has no effect\n");
                 }
             }
+        }
+
+        // [mem-static] last, so no reserve after it drops the graphs it keeps
+        if (params_base.mem_static && params_base.warmup) {
+            mem_static_warm_graphs();
         }
 
         return true;
@@ -10674,13 +10755,16 @@ private:
         const int64_t  spare   = (int64_t) avail_min - (int64_t) margin;
         // whole 4096-cell steps, toward zero: a plan rounds against itself
         const int64_t  d_cells = (int64_t) (spare / plan_cell_bytes) / 4096 * 4096;
+        // the floor the plan predicted, after every named line; the margin when no plan ran
+        const double floor_pred = params_base.mem_plan_floor > 0 ? (double) params_base.mem_plan_floor : (double) margin;
         SRV_INF("[mem-plan] device: weights %.2f, state %.2f (%.2f KiB per cell over %u cells), compute %.2f GiB | "
                 "host buffers %.2f GiB | MemAvailable now %.2f, lowest %.2f GiB %lld s ago (rss %.2f then) | "
-                "at a %d MiB margin: %+lld cells, -c %lld\n",
+                "at a %d MiB margin: %+lld cells, -c %lld | floor predicted %.2f, lowest %.2f GiB (%+.2f)\n",
                 plan_dev_model / GiB, plan_dev_ctx / GiB, plan_cell_bytes / 1024.0, n_cells, plan_dev_compute / GiB,
                 plan_host / GiB, server_mem_available() / GiB, avail_min / GiB,
                 (long long) ((ggml_time_ms() - t_avail_min_ms) / 1000), rss_at_avail_min / GiB,
-                params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells);
+                params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells,
+                floor_pred / GiB, avail_min / GiB, (avail_min - floor_pred) / GiB);
     }
 
     void cache_idle_slots(int32_t id_slot_keep = -1, bool for_cells = false) {
