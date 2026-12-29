@@ -1995,6 +1995,14 @@ std::string server_task_result_metrics::to_metrics() {
             "Speculative: Total speculative decoding verification steps",
             (double) metrics.n_draft_verif_steps
         }, {
+            "spec_mtp_fold_total",
+            "Speculative: MTP draft passes that carried the catch-up of the last verify (LLAMA_MTP_FOLD)",
+            (double) metrics.n_mtp_fold
+        }, {
+            "spec_mtp_fold_eager_total",
+            "Speculative: MTP catch-ups that ran on their own while LLAMA_MTP_FOLD is on",
+            (double) metrics.n_mtp_fold_eager
+        }, {
             "spec_rounds_device_total",
             "Speculative: rounds whose verdict the device's own picks decided",
             (double) metrics.n_spec_round_device

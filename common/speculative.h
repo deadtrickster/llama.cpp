@@ -134,6 +134,12 @@ bool common_speculative_state_by_row(const common_speculative * spec);
 bool common_speculative_get_state_row(common_speculative * spec, llama_seq_id seq_id, int32_t row, common_state_buf & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const common_state_buf & data);
 
+// [mtp-fold] run the draft catch-up deferred for seq_id (-1: all) now; call before the draft memory of the sequence is
+// read or changed outside process/draft/accept, and before a target decode
+void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);
+// [mtp-fold] draft passes that carried deferred rows, and catch-ups that ran eagerly with the fold on
+void common_speculative_fold_stats(const common_speculative * spec, uint64_t & n_fold, uint64_t & n_eager);
+
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 

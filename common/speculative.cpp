@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <unordered_map>
 #include <random>
@@ -261,6 +262,10 @@ struct common_speculative_impl {
     // state_by_row: 0 = no state at all, 1 = get_state_row gives it, 2 = a state get_state_row cannot give
     virtual int  state_by_row() const { return 0; }
     virtual bool get_state_row(llama_seq_id /*seq_id*/, int32_t /*row*/, common_state_buf & /*data*/) const { return false; }
+
+    // [mtp-fold] see common_speculative_flush
+    virtual void flush(llama_seq_id /*seq_id*/) {}
+    virtual void fold_stats(uint64_t & /*n_fold*/, uint64_t & /*n_eager*/) const {}
 
     // [seq-max] resize the per-seq state. The default keeps the arrays and only lowers the bound, so
     // an implementation without a grow path refuses growth and nothing is left half-resized.
@@ -2229,6 +2234,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // [mtp-fold] LLAMA_MTP_FOLD=1: a decode/verify batch's catch-up waits for the next draft(), whose round-1 pass
+    // carries the kept rows in front of the round-1 row: one pass fewer per step and no work on rejected rows
+    struct fold_rows {
+        int32_t   n_rows   = 0;  // 0: nothing deferred
+        int32_t   n_kept   = -1; // set by accept(); -1 keeps every row the target memory still holds
+        llama_pos pos0     = 0;
+        int32_t   row0     = -1; // dev_rows: target row of row 0
+        int32_t   pend_row = -1; // dev_rows: target row equal to pending_h
+        uint64_t  epoch    = 0;  // dev_rows: the rows live until the next target decode
+        std::vector<llama_token> ids;
+        std::vector<float>       h0; // pending_h when deferred: row 0's pair
+    };
+    bool     fold_on      = false;
+    bool     fold_warned  = false;
+    bool     fold_warned_gap = false;
+    uint64_t fold_epoch   = 0;
+    uint64_t fold_n_pass  = 0;
+    uint64_t fold_n_eager = 0;
+    std::vector<fold_rows> fold;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2320,6 +2345,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        static const bool fold_env = getenv("LLAMA_MTP_FOLD") != nullptr && atoi(getenv("LLAMA_MTP_FOLD")) != 0;
+        if (fold_env) {
+            fold_on = !is_mem_shared && !chain_heads && n_mtp_layers == 1 && llama_n_rs_seq(ctx_dft) == 0;
+            fold.resize(n_seq);
+            SPC_INF("[mtp-fold] %s\n", fold_on ? "on" : "requested, off: needs one MTP head with its own KV");
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2342,6 +2374,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     bool set_n_seq(uint32_t n_seq_new) override {
         auto * ctx_dft = this->params.ctx_dft;
+
+        flush(-1);
+        if (fold_on) {
+            fold.resize(n_seq_new);
+        }
 
         // backend chains above the new bound are released; new ids get one like the constructor gave
         for (llama_seq_id seq_id = (llama_seq_id) n_seq_new; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
@@ -2401,6 +2438,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        flush(seq_id);
+
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
 
@@ -2418,6 +2457,106 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     "(need_embd / output flag on every prompt position?). "
                     "Drafts may degrade.\n",
                     (int) pos_max, N - 1);
+        }
+    }
+
+    std::vector<uint8_t>   fold_defer; // process() scratch: the sequences whose catch-up waits
+    std::vector<llama_pos> fold_cap;   // the last position a catch-up may write, per sequence
+
+    void fold_warn(llama_seq_id seq_id, const char * why, int a, int b) {
+        if (!fold_warned) {
+            fold_warned = true;
+            SPC_WRN("[mtp-fold] seq %d: %s (%d vs %d), its deferred rows are dropped; logged once\n", seq_id, why, a, b);
+        }
+    }
+
+    // the rows of a deferred batch still kept: the verdict's, none past the target memory or cap
+    int32_t fold_n_keep(llama_seq_id seq_id, llama_pos cap) const {
+        const auto & f = fold[seq_id];
+        const int32_t n = f.n_kept >= 0 ? std::min(f.n_kept, f.n_rows) : f.n_rows;
+        const llama_pos last = std::min(cap, llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id));
+        return std::max<int32_t>(0, std::min<int32_t>(n, last - f.pos0 + 1));
+    }
+
+    // append seq_id's kept rows, paired as the eager catch-up pairs them, and clear the deferral. Returns the
+    // rows added, -1 when they no longer line up with the draft memory or the device rows were overwritten
+    int32_t fold_take(llama_seq_id seq_id, llama_pos cap) {
+        auto & f = fold[seq_id];
+        if (f.n_rows == 0) {
+            return 0;
+        }
+        const int32_t n = fold_n_keep(seq_id, cap);
+        f.n_rows = 0;
+        if (dev_rows && f.epoch != fold_epoch) {
+            fold_warn(seq_id, "a target decode overwrote the device rows", (int) f.epoch, (int) fold_epoch);
+            return -1;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        const llama_pos dft_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
+        if (dft_max != f.pos0 - 1) {
+            fold_warn(seq_id, "draft memory pos_max does not precede the rows", (int) dft_max, (int) f.pos0);
+            return -1;
+        }
+        for (int32_t j = 0; j < n; ++j) {
+            const int32_t idx = batch.add(f.ids[j], f.pos0 + j, seq_id, false);
+            if (dev_rows) {
+                batch.set_embd_state_row(idx, j == 0 ? n_batch_tgt + seq_id : f.row0 + j - 1);
+            } else {
+                const float * h = j == 0 ? f.h0.data() : verify_h[seq_id].data() + (size_t) (j - 1) * n_embd;
+                batch.set_embd_state(idx, { h, 1, (size_t) n_embd });
+            }
+        }
+        return n;
+    }
+
+    // the eager catch-up of the deferred rows of seq_id (-1: all), each capped at cap (nullptr: no cap)
+    void fold_run_eager(llama_seq_id only, const std::vector<llama_pos> * cap) {
+        batch.clear();
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) fold.size(); ++seq_id) {
+            if (only < 0 || seq_id == only) {
+                fold_take(seq_id, cap ? (*cap)[seq_id] : std::numeric_limits<llama_pos>::max());
+            }
+        }
+        if (batch.size() == 0) {
+            return;
+        }
+        fold_n_eager++;
+        const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (rc != 0) {
+            SPC_ERR("[mtp-fold] catch-up llama_process(ctx_dft) failed rc=%d\n", (int) rc);
+        }
+    }
+
+    void flush(llama_seq_id seq_id) override {
+        if (fold_on && seq_id < (llama_seq_id) fold.size()) {
+            fold_run_eager(seq_id, nullptr);
+        }
+    }
+
+    void fold_stats(uint64_t & n_fold, uint64_t & n_eager) const override {
+        n_fold  += fold_n_pass;
+        n_eager += fold_n_eager;
+    }
+
+    // a sequence defers when its rows are a decode/verify batch: plain ids, all outputs, consecutive positions
+    // right after what the draft memory holds. Prompt rows have their outputs off and catch up eagerly
+    void fold_pick(const common_batch & b) {
+        fold_defer.assign(n_seq, 0);
+        auto * mem_dft = llama_get_memory(params.ctx_dft);
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const int32_t beg = i_batch_beg[seq_id];
+            if (beg < 0) {
+                continue;
+            }
+            const llama_pos p0 = b.tokens[beg].pos[0];
+            bool ok = true;
+            for (int32_t k = beg; k <= i_batch_end[seq_id] && ok; ++k) {
+                const auto & t = b.tokens[k];
+                ok = t.seq_id == seq_id && t.id != LLAMA_TOKEN_NULL && t.output && t.pos[0] == p0 + (k - beg);
+            }
+            fold_defer[seq_id] = ok && llama_memory_seq_pos_max(mem_dft, seq_id) == p0 - 1;
         }
     }
 
@@ -2452,6 +2591,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        // [mtp-fold] rows still deferred catch up first, up to where this batch restarts their sequence
+        if (fold_on) {
+            fold_epoch++;
+            fold_cap.assign(n_seq, std::numeric_limits<llama_pos>::max());
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] >= 0) {
+                    fold_cap[seq_id] = batch_in.tokens[i_batch_beg[seq_id]].pos[0] - 1;
+                }
+            }
+            fold_run_eager(-1, &fold_cap);
+            fold_pick(batch_in);
+        }
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             batch.clear();
@@ -2477,6 +2629,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
+                if (fold_on && fold_defer[seq_id]) {
+                    continue;
+                }
 
                 // vision tokens carry an embedding instead of an id
                 int32_t idx;
@@ -2502,8 +2657,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
+            if (fold_on) {
+                fold_n_eager += batch.size() > 0 ? 1 : 0;
+            }
+
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
+            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2538,6 +2697,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+            if (fold_on && fold_defer[seq_id]) {
+                auto & f = fold[seq_id];
+                f.n_rows   = n_rows;
+                f.n_kept   = -1;
+                f.pos0     = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                f.row0     = i_batch_beg[seq_id];
+                f.pend_row = i_batch_end[seq_id];
+                f.epoch    = fold_epoch;
+                f.ids.resize(n_rows);
+                for (int32_t j = 0; j < n_rows; ++j) {
+                    f.ids[j] = batch_in.tokens[i_batch_beg[seq_id] + j].id;
+                }
+                if (!dev_rows) {
+                    f.h0.assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
+                }
+            }
             if (is_mem_shared && !batch_in.tokens[i_batch_end[seq_id]].output) {
                 verify_h_rows[seq_id] = 0;
                 continue;
@@ -2611,6 +2786,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     std::vector<bool> drafting_buf; // draft()'s per-sequence flags, kept for its capacity
 
+    // whether a deferred batch rides this round-1 pass. One whose kept rows do not end right before its round-1 row,
+    // or a round with nothing drafting, catches up eagerly
+    bool fold_pre(const common_speculative_draft_params_vec & dparams) {
+        bool any_drafting = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            any_drafting |= dparams[seq_id].drafting;
+        }
+        bool any = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & f = fold[seq_id];
+            if (f.n_rows == 0) {
+                continue;
+            }
+            const auto & dp = dparams[seq_id];
+            if (!any_drafting ||
+                (dp.drafting && f.pos0 + fold_n_keep(seq_id, std::numeric_limits<llama_pos>::max()) != dp.pos0)) {
+                if (dp.drafting && !fold_warned_gap) {
+                    fold_warned_gap = true;
+                    SPC_WRN("[mtp-fold] seq %d: kept rows end at %d, round 1 is at %d; caught up eagerly, logged once\n",
+                            seq_id, (int) (f.pos0 + fold_n_keep(seq_id, std::numeric_limits<llama_pos>::max())) - 1,
+                            (int) dp.pos0);
+                }
+                fold_run_eager(seq_id, nullptr);
+                continue;
+            }
+            any = true;
+        }
+        return any;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -2618,6 +2823,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (prof.on && prof.t_last_end) {
             prof.t_gap += t_round0 - prof.t_last_end;
         }
+
+        // [mtp-fold] deferred rows ride the round-1 pass
+        const bool folding = fold_on && fold_pre(dparams);
 
         batch.clear();
 
@@ -2650,8 +2858,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            const bool    deferred = folding && fold[seq_id].n_rows > 0;
+            const int32_t n_fold   = deferred ? fold_take(seq_id, dp.pos0 - 1) : 0;
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (folding && dev_rows) {
+                // a batch reads all its states from host memory or all from device rows
+                int32_t row = fold[seq_id].pend_row;
+                if (!deferred || n_fold < 0) {
+                    row = n_batch_tgt + seq_id;
+                    llama_set_embeddings_nextn_rows(params.ctx_tgt, row, 1, pending_h[seq_id].data());
+                }
+                batch.set_embd_state_row(idx, row);
+            } else {
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             i_last[seq_id] = idx;
 
@@ -2659,6 +2879,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
             }
         }
+
+        // a sequence that does not draft this round brings its deferred rows along, outputs off
+        for (llama_seq_id seq_id = 0; folding && seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (!drafting[seq_id]) {
+                fold_take(seq_id, std::numeric_limits<llama_pos>::max());
+            }
+        }
+        const bool fold_rows_in = folding && batch.size() > n_drafting;
 
         // LLAMA_MTP_GROUP_EQUAL=1: with several sequences drafting, none stops early on p_min or the gate, so every
         // verify is the same width and the hybrid memory's equal split keeps them in one ubatch. Unequal widths split
@@ -2722,6 +2950,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
             }
+            fold_n_pass += fold_rows_in && i == 0 ? 1 : 0;
 
             // the verify's tokens known so far, hinted while this step runs on the GPU
             if (ple_verify_hint && !chain_heads && !is_mem_shared && params.ctx_tgt) {
@@ -2997,6 +3226,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        if (fold_on && fold[seq_id].n_rows > 0) {
+            fold[seq_id].n_kept   = i_h + 1;
+            fold[seq_id].pend_row = verify_row0[seq_id] + i_h;
+        }
         if (dev_rows) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
@@ -3051,6 +3284,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (data.size() != row_bytes) {
             return;
         }
+        flush(seq_id);
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
     }
 };
@@ -5036,6 +5270,26 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
+    }
+}
+
+void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->flush(seq_id);
+    }
+}
+
+void common_speculative_fold_stats(const common_speculative * spec, uint64_t & n_fold, uint64_t & n_eager) {
+    n_fold  = 0;
+    n_eager = 0;
+    if (spec == nullptr) {
+        return;
+    }
+    for (const auto & impl : spec->impls) {
+        impl->fold_stats(n_fold, n_eager);
     }
 }
 
