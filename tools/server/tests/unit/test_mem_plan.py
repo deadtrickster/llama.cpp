@@ -83,9 +83,10 @@ def test_plan_ceiling_and_greedy_unchanged(tmp_path):
 def test_plan_below_the_ceiling(tmp_path):
     """a margin that leaves room for fewer cells than -c: the plan takes what fits, in steps of 4096"""
     avail = _mem_available_mib()
-    # a cell of this model costs a few KiB: leave about 2 GiB of room, far below a 10M-cell ceiling
+    # a cell of this model costs a few KiB: leave about 2 GiB of room past the fixed lines (the server buffers and the
+    # request path's 512 MiB), far below a 10M-cell ceiling
     log = str(tmp_path / "below.log")
-    probe = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", str(max(0, avail - 2048)), "--state-arena-mib", "16",
+    probe = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", str(max(0, avail - 4096)), "--state-arena-mib", "16",
                       "--read-buf-mib", "8"], n_ctx=10_000_000)
     try:
         probe.start(timeout_seconds=120)
@@ -143,6 +144,33 @@ def test_plan_counts_the_kept_graphs(tmp_path):
     want = ((1 << 30) + (res["small"][2] - res["big"][2]) * 1048576) / res["big"][1]
     got = res["small"][0] - res["big"][0]
     assert abs(got - want) <= 2 * 4096 + 0.01 * want, f"-c fell by {got} cells, 1 GiB and the drift are {want:.0f}"
+
+
+HEAP_LINE = re.compile(r"\[mem-plan\]  - request path growth \(arenas, stacks\) +([\d.]+) MiB")
+
+
+def test_plan_counts_the_request_path(tmp_path):
+    """the host memory the request path grows into is a line of the plan (--mem-plan-heap-mib, 512 by default): 0
+    against 512 moves -c by what 512 MiB of cells costs"""
+    avail = _mem_available_mib()
+    res = {}
+    for name, mib in (("counted", "512"), ("off", "0")):
+        log = str(tmp_path / f"{name}.log")
+        sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", str(max(0, avail - 6144)), "--state-arena-mib", "16",
+                       "--read-buf-mib", "8", "--mem-plan-heap-mib", mib], n_ctx=10_000_000)
+        try:
+            sp.start(timeout_seconds=120)
+        finally:
+            sp.stop()
+        text = _log(log)
+        c, pc, line = PLAN_C.search(text), PER_CELL.search(text), HEAP_LINE.search(text)
+        assert c and pc, "no plan line or per-cell line"
+        assert (line is not None) == (mib != "0"), f"the heap line is {'absent' if line else 'printed'} with --mem-plan-heap-mib {mib}"
+        res[name] = (int(c.group(1)), int(pc.group(1)), float(AVAIL.search(text).group(1)))
+    # MemAvailable moves between the two starts on a shared box: each plan's own reading is taken out
+    want = ((512 << 20) + (res["off"][2] - res["counted"][2]) * 1048576) / res["counted"][1]
+    got = res["off"][0] - res["counted"][0]
+    assert abs(got - want) <= 2 * 4096 + 0.01 * want, f"-c moved by {got} cells, 512 MiB and the drift are {want:.0f}"
 
 
 def test_plan_kept_graph_default_is_the_meta_buffer(tmp_path):
@@ -206,3 +234,51 @@ def test_plan_prices_kept_graphs_from_the_last_warmup(tmp_path):
     # the file holds bytes, the lines print MiB to one place
     assert abs(per1 - warm0) <= 0.1, seen
     assert per1 < meta, f"the measured kept graph ({per1} MiB) is not below the meta buffer price ({meta} MiB)"
+
+
+NEXT_START = re.compile(r"\[mem-plan\] for the next start: kept graph ([\d.]+) MiB( \(not measured\))?, "
+                        r"device pools and graphs ([\d.]+) MiB( \(not measured\))?, kept in (.*)")
+NO_MEAS = re.compile(r"\[mem-plan\] no measurements from a warm-up yet \((.*)\)")
+
+
+def test_plan_measured_file_by_name(tmp_path):
+    """--mem-plan-measured is the file the warm-up writes when there is no --slot-save-path: the first start says it
+    has no measurements, the warm-up says where it kept them, and the next start prices the kept graphs from them.
+    A CPU build has no device to measure, and the line says so instead of erasing anything"""
+    meas = tmp_path / "warm.txt"
+    seen = []
+    for run in range(2):
+        log = str(tmp_path / f"run{run}.log")
+        sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", "1024", "--mem-static", "--state-arena-mib", "16",
+                       "--read-buf-mib", "8", "--mem-plan-measured", str(meas)])
+        sp.env = {"LLAMA_GRAPH_WIDTH_CACHE": "1", "LLAMA_GRAPH_WIDTH_CACHE_MAX": "8"}
+        try:
+            sp.start(timeout_seconds=120)
+        finally:
+            sp.stop()
+        text = _log(log)
+        k, n = KEPT_PER.search(text), NEXT_START.search(text)
+        assert k and n, "no kept graphs line or no line for the next start"
+        assert n.group(5) == str(meas), n.group(0)
+        assert n.group(2) is None and float(n.group(1)) > 0.0, n.group(0)
+        assert n.group(4) is not None, f"a CPU build measured device pools: {n.group(0)}"
+        seen.append(k.group(4) is not None)
+        assert (NO_MEAS.search(text) is not None) == (run == 0), "only the first start finds no measurements"
+    assert seen == [False, True], seen
+    assert meas.exists()
+
+
+def test_plan_says_when_nothing_is_kept(tmp_path):
+    """without --slot-save-path and without --mem-plan-measured the warm-up has nowhere to keep its measurements:
+    both the plan and the warm-up say so"""
+    log = str(tmp_path / "nowhere.log")
+    sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", "1024", "--mem-static", "--state-arena-mib", "16",
+                   "--read-buf-mib", "8"])
+    try:
+        sp.start(timeout_seconds=120)
+    finally:
+        sp.stop()
+    text = _log(log)
+    assert "nowhere to keep a warm-up's measurements" in text, "the plan does not say it estimates at every start"
+    n = NEXT_START.search(text)
+    assert n and "kept in nowhere" in n.group(0), "the warm-up does not say where it kept its measurements"

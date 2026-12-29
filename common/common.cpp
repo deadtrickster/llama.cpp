@@ -1823,6 +1823,21 @@ size_t common_mem_cma_free() {
     return common_meminfo_bytes("CmaFree");
 }
 
+// [mem-plan] the memory in use on every device but the CPU (total less free, per device), in bytes
+int64_t common_mem_device_used() {
+    int64_t used = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        size_t fr = 0, tot = 0;
+        ggml_backend_dev_memory(d, &fr, &tot);
+        used += (int64_t) tot - (int64_t) fr;
+    }
+    return used;
+}
+
 // [mem-plan] MemAvailable less CmaFree in bytes now, 0 when it cannot be read: MemAvailable counts free CMA pages,
 // which only movable allocations can take
 size_t common_mem_available() {
@@ -1831,9 +1846,13 @@ size_t common_mem_available() {
     return avail > cma ? avail - cma : 0;
 }
 
-// [mem-plan] the warm-up's measurements, kept under --slot-save-path for the next plan of the same shape: the plan
-// runs before the context exists and cannot measure touched pages or device pools itself
-static std::string common_mem_plan_measured_path(const common_params & params) {
+// [mem-plan] the warm-up's measurements, kept beside the checkpoints (--slot-save-path) or under --mem-plan-measured for
+// the next plan of the same shape: the plan runs before the context exists and cannot measure touched pages or device
+// pools itself
+std::string common_mem_plan_measured_path(const common_params & params) {
+    if (!params.mem_plan_measured.empty()) {
+        return params.mem_plan_measured;
+    }
     return params.slot_save_path.empty() ? std::string() : params.slot_save_path + "/mem-plan-measured.txt";
 }
 
@@ -1852,7 +1871,7 @@ static std::string common_mem_plan_key(const common_params & params) {
         common_speculative_n_max(&params.speculative), params.n_gpu_layers, gw ? gw : "-", gm ? gm : "-", devs.c_str());
 }
 
-bool common_mem_plan_measured_read(const common_params & params, common_mem_plan_measured & out) {
+static bool common_mem_plan_measured_read(const common_params & params, common_mem_plan_measured & out, bool quiet) {
     const std::string path = common_mem_plan_measured_path(params);
     if (path.empty()) {
         return false;
@@ -1866,25 +1885,40 @@ bool common_mem_plan_measured_read(const common_params & params, common_mem_plan
             continue;
         }
         const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-        if (k == "key") {
-            key = v;
-        } else if (k == "kept_graph_host") {
-            m.kept_graph_host = std::stoll(v);
-        } else if (k == "dev_warm") {
-            m.dev_warm = std::stoll(v);
-        } else if (k == "dev_graphs") {
-            m.dev_graphs = std::stoi(v);
+        try {
+            if (k == "key") {
+                key = v;
+            } else if (k == "kept_graph_host") {
+                m.kept_graph_host = std::stoll(v);
+            } else if (k == "dev_warm") {
+                m.dev_warm = std::stoll(v);
+            } else if (k == "dev_pools") {
+                m.dev_pools = std::stoll(v);
+            } else if (k == "dev_graphs") {
+                m.dev_graphs = std::stoi(v);
+            }
+        } catch (const std::exception &) {
+            if (!quiet) {
+                COM_WRN("[mem-plan] %s has a bad %s line, not used\n", path.c_str(), k.c_str());
+            }
+            return false;
         }
     }
     if (key.empty()) {
         return false;
     }
     if (key != common_mem_plan_key(params)) {
-        COM_INF("[mem-plan] %s was measured for another shape, not used\n", path.c_str());
+        if (!quiet) {
+            COM_INF("[mem-plan] %s was measured for another shape, not used\n", path.c_str());
+        }
         return false;
     }
     out = m;
     return true;
+}
+
+bool common_mem_plan_measured_read(const common_params & params, common_mem_plan_measured & out) {
+    return common_mem_plan_measured_read(params, out, false);
 }
 
 void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m) {
@@ -1892,13 +1926,28 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
     if (path.empty()) {
         return;
     }
+    // what this warm-up could not measure stays what the last one did: a start whose host pages were trimmed
+    // while it warmed must not erase a good figure
+    common_mem_plan_measured keep, out = m;
+    if (common_mem_plan_measured_read(params, keep, true)) {
+        if (out.kept_graph_host <= 0) {
+            out.kept_graph_host = keep.kept_graph_host;
+        }
+        if (out.dev_pools < 0) {
+            out.dev_pools = keep.dev_pools;
+        }
+        if (out.dev_warm < 0) {
+            out.dev_warm = keep.dev_warm;
+        }
+    }
     const std::string tmp = path + ".tmp";
     {
         std::ofstream f(tmp, std::ios::trunc);
         f << "key=" << common_mem_plan_key(params) << "\n";
-        f << "kept_graph_host=" << m.kept_graph_host << "\n";
-        f << "dev_warm=" << m.dev_warm << "\n";
-        f << "dev_graphs=" << m.dev_graphs << "\n";
+        f << "kept_graph_host=" << out.kept_graph_host << "\n";
+        f << "dev_warm=" << out.dev_warm << "\n";
+        f << "dev_pools=" << out.dev_pools << "\n";
+        f << "dev_graphs=" << out.dev_graphs << "\n";
         if (!f) {
             COM_WRN("[mem-plan] cannot write %s\n", tmp.c_str());
             return;
@@ -2021,6 +2070,16 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     }
     common_mem_plan_measured meas;
     const bool have_meas = common_mem_plan_measured_read(params, meas);
+    if (!have_meas) {
+        const std::string where = common_mem_plan_measured_path(params);
+        if (where.empty()) {
+            COM_WRN("%s", "[mem-plan] nowhere to keep a warm-up's measurements (--slot-save-path or --mem-plan-measured): "
+                    "the kept graphs and the device pools are estimated at every start\n");
+        } else {
+            COM_INF("[mem-plan] no measurements from a warm-up yet (%s): the kept graphs and the device pools are estimated\n",
+                    where.c_str());
+        }
+    }
     const int64_t margin  = (int64_t) params.mem_plan_margin_mib << 20;
     if (margin == 0) {
         COM_WRN("%s", "[mem-plan] no margin: the pool takes everything available after the fixed buffers\n");
@@ -2105,10 +2164,14 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
 
     // the PLE row prefetch: queued jobs and spares, each up to one announce of n_batch + 16 positions
     const int64_t ple = model != nullptr ? (int64_t) llama_model_ple_prefetch_bytes_max(model, params.n_batch + 16) : 0;
+    // what the request path grows into after the load: the glibc arenas of the HTTP and worker threads (each keeps its
+    // high-water mark), their stacks, and the per-request buffers no cap names. The audit line's (lowest - floor) is
+    // this figure measured; --mem-plan-heap-mib sets it
+    const int64_t heap = (int64_t) std::max(0, params.mem_plan_heap_mib) << 20;
 
     // the RAM: every host buffer, and on an integrated GPU every device buffer too
     double ram_pc = host_pc;
-    double ram_fx = host_fx + srv_host + m1.dft_model + kept_host + map_host + ple;
+    double ram_fx = host_fx + srv_host + m1.dft_model + kept_host + map_host + ple + heap;
     for (size_t i = 0; i < nd; i++) {
         if (ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             ram_pc += dev_pc[i];
@@ -2156,7 +2219,8 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "" : " (not RAM)");
     }
     b += string_format("[mem-plan]  - device pools the first ubatches grow           %10.1f MiB%s\n", pools / MiB,
-        pools_meas ? string_format(" (measured at the last warm-up, %d graphs captured)", meas.dev_graphs).c_str() : "");
+        pools_meas ? string_format(" (measured at the last warm-up: pools %.1f MiB and %d graphs captured)",
+                                   meas.dev_pools > 0 ? meas.dev_pools / MiB : 0.0, meas.dev_graphs).c_str() : "");
     b += string_format("[mem-plan]  - server buffers made after the context (host)  %10.1f MiB\n", srv_host / MiB);
     b += string_format("[mem-plan]  - server buffers made after the context (device)%10.1f MiB\n", srv_dev / MiB);
     if (m1.dft_model > 0) {
@@ -2180,6 +2244,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     if (ple > 0) {
         b += string_format("[mem-plan]  - PLE row prefetch                             %10.1f MiB (8 jobs and 2 spares of %d positions)\n",
             ple / MiB, params.n_batch + 16);
+    }
+    if (heap > 0) {
+        b += string_format("[mem-plan]  - request path growth (arenas, stacks)      %10.1f MiB (--mem-plan-heap-mib; the audit's "
+            "lowest less the floor, measured)\n", heap / MiB);
     }
     b += string_format("[mem-plan] per cell: %.0f B host", host_pc);
     for (size_t i = 0; i < nd; i++) {
@@ -2454,6 +2522,10 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     if (params.warmup) {
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 
+        // [mem-plan] what the warm-up makes the devices allocate is the pools (scratch, work spaces), which the dry
+        // runs cannot see: measured here for the warm-up's file, since it grows before the graph warm-up starts
+        const int64_t dev0 = params.mem_plan ? common_mem_device_used() : 0;
+
         std::vector<llama_token> tmp;
         llama_token bos = llama_vocab_bos(vocab);
         llama_token eos = llama_vocab_eos(vocab);
@@ -2506,6 +2578,11 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
         // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();
+
+        if (params.mem_plan) {
+            params.mem_plan_dev_pools = std::max<int64_t>(common_mem_device_used() - dev0, 0);
+            COM_INF("[mem-plan] the load-time warmup grew device memory by %.1f MiB\n", params.mem_plan_dev_pools / (1024.0 * 1024.0));
+        }
     }
 
     return res;

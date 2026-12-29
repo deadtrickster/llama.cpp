@@ -5295,13 +5295,23 @@ private:
         SRV_INF("[mem-plan] per kept graph: host %.1f MiB measured, %s; per device graph: %.1f MiB measured, %s\n",
                 n_new > 0 ? host / MiB / n_new : 0.0, planned_kept.c_str(),
                 !devs.empty() && n_shapes > 0 ? dev / MiB / n_shapes : 0.0, planned_map.c_str());
-        // the next plan of this shape prices these lines from here
-        if (n_fail == 0) {
+        // the next plan of this shape prices these lines from here. The device line is what the load-time warmup grew
+        // (the pools, measured before this one started) plus what this one grew: the graphs it captured and any pool the
+        // verify and tail shapes needed beyond the full ubatch. A shape that failed leaves the count short, never the
+        // bytes: the writer keeps the last good figure for a line this warm-up could not measure
+        {
+            const int64_t pools = std::max<int64_t>(params_base.mem_plan_dev_pools, 0);
             common_mem_plan_measured m;
             m.kept_graph_host = n_new > 0 ? std::max<int64_t>(host / n_new, 0) : -1;
-            m.dev_warm        = devs.empty() ? -1 : std::max<int64_t>(dev, 0);
-            m.dev_graphs      = devs.empty() ? 0 : n_shapes;
+            m.dev_pools       = devs.empty() || params_base.mem_plan_dev_pools < 0 ? -1 : params_base.mem_plan_dev_pools;
+            m.dev_warm        = devs.empty() ? -1 : std::max<int64_t>(dev, 0) + pools;
+            m.dev_graphs      = devs.empty() ? 0 : n_shapes - n_fail;
             common_mem_plan_measured_write(params_base, m);
+            const std::string kept_to = common_mem_plan_measured_path(params_base);
+            SRV_INF("[mem-plan] for the next start: kept graph %.1f MiB%s, device pools and graphs %.1f MiB%s, kept in %s\n",
+                    n_new > 0 ? host / MiB / n_new : 0.0, n_new > 0 ? "" : " (not measured)",
+                    devs.empty() ? 0.0 : (std::max<int64_t>(dev, 0) + pools) / MiB, devs.empty() ? " (not measured)" : "",
+                    kept_to.empty() ? "nowhere: no --slot-save-path and no --mem-plan-measured" : kept_to.c_str());
         }
     }
 

@@ -3284,6 +3284,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_GRAPH_MAP_MIB"));
     add_opt(common_arg(
+        {"--mem-plan-measured"}, "PATH",
+        "[mem-plan] the file the load-time warm-up's measurements are kept in for the next start of the same shape "
+        "(touched host pages per kept graph, device pools): the plan runs before the context exists and reads it "
+        "instead of estimating. Empty = mem-plan-measured.txt under --slot-save-path, and without that nothing is kept",
+        [](common_params & params, const std::string & value) {
+            params.mem_plan_measured = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_MEASURED"));
+    add_opt(common_arg(
+        {"--mem-plan-heap-mib"}, "N",
+        "[mem-plan] host memory the request path grows into after the load: the glibc arenas of the HTTP and worker "
+        "threads, their stacks and the per-request buffers no cap names. The audit line's lowest MemAvailable less the "
+        "predicted floor is this figure measured. 0 = not counted (default: 512)",
+        [](common_params & params, int value) {
+            params.mem_plan_heap_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_HEAP_MIB"));
+    add_opt(common_arg(
         {"--restore-peer-wait-ms"}, "N",
         "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
         "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "

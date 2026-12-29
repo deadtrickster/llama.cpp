@@ -877,6 +877,9 @@ struct common_params {
     int64_t mem_plan_floor          = 0;  // [mem-plan] the MemAvailable the plan leaves, set by the plan
     int64_t mem_plan_kept_graph     = 0;  // [mem-plan] host bytes the plan counted per kept target graph
     int64_t mem_plan_graph_map      = 0;  // [mem-plan] bytes the plan counted per captured target graph
+    int64_t mem_plan_dev_pools      = -1; // [mem-plan] device bytes the load-time warmup grew (the pools), -1 = not measured
+    std::string mem_plan_measured;        // [mem-plan] the file of the last warm-up's measurements; empty = under --slot-save-path
+    int32_t mem_plan_heap_mib       = 512; // [mem-plan] host memory the request path grows into (glibc arenas, stacks, per-request buffers); 0 = not counted
     int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
@@ -1860,15 +1863,21 @@ void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & pe
 // [mem-plan] MemAvailable less CmaFree, and CmaFree alone, in bytes
 size_t common_mem_available();
 size_t common_mem_cma_free();
+// [mem-plan] the memory in use on every device but the CPU, in bytes
+int64_t common_mem_device_used();
 
-// [mem-plan] what the last warm-up of the same shape measured, under --slot-save-path; -1 = not measured
+// [mem-plan] what the last warm-up of the same shape measured, under --slot-save-path or --mem-plan-measured; -1 = not measured
 struct common_mem_plan_measured {
     int64_t kept_graph_host = -1; // host bytes per kept target graph, touched pages
-    int64_t dev_warm        = -1; // device bytes the warm-up grew: pools and the graphs it captured
-    int32_t dev_graphs      = 0;  // device graphs the warm-up captured
+    int64_t dev_warm        = -1; // device bytes the load-time and the graph warm-ups grew: pools and the graphs captured
+    int64_t dev_pools       = -1; // the part of dev_warm the load-time warmup grew (the pools)
+    int32_t dev_graphs      = 0;  // device graphs the graph warm-up captured
 };
+// read: false when there is no file or it was measured for another shape.
+// write: a field the warm-up could not measure (kept_graph_host <= 0, dev_warm < 0) keeps the file's own value
 bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
 void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
+std::string common_mem_plan_measured_path(const common_params & params);
 
 // [mem-static] make the state arena now at `bytes` (2 MiB granules), not at first use from LLAMA_STATE_BUF_ARENA_MIB.
 // exact: a block is the run of granules a request needs, best fit, instead of a power-of-two block. strict: a request
