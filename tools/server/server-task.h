@@ -596,6 +596,23 @@ struct server_task {
     bool is_stateless() const {
         return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK;
     }
+
+    // [drain] a task the model computes for, the kinds process_single_task() seats: everything else only reads or steers
+    bool is_work() const {
+        switch (type) {
+            case SERVER_TASK_TYPE_COMPLETION:
+            case SERVER_TASK_TYPE_EMBEDDING:
+            case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_DECISION:
+            case SERVER_TASK_TYPE_INFILL:
+            case SERVER_TASK_TYPE_TRANSCRIBE_RT:
+            case SERVER_TASK_TYPE_REALTIME:
+            case SERVER_TASK_TYPE_TTS:
+                return true;
+            default:
+                return false;
+        }
+    }
 };
 
 struct result_prompt_progress {

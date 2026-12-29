@@ -155,6 +155,13 @@ enum common_conversation_mode {
     COMMON_CONVERSATION_MODE_AUTO     = 2,
 };
 
+// what the server does on SIGTERM while requests run, see --drain-mode
+enum common_drain_mode {
+    COMMON_DRAIN_OFF    = 0,  // stop at once
+    COMMON_DRAIN_SHADOW = 1,  // the same stop, with a log of what a drain would have done
+    COMMON_DRAIN_LIVE   = 2,  // refuse new work and let the running requests finish
+};
+
 enum common_grammar_trigger_type {
     COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN,
     COMMON_GRAMMAR_TRIGGER_TYPE_WORD,
@@ -1098,6 +1105,8 @@ struct common_params {
     bool tool_none_strip   = false; // [tool-none-strip] tool_choice=none drops tool-call blocks from the reply; see --tool-none-strip
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
     bool sleep_on_ram_pressure = false; // the idle sleep is also gated on the prompt cache being near --cache-ram
+    common_drain_mode drain_mode = COMMON_DRAIN_SHADOW; // [drain] what SIGTERM does while requests run, see --drain-mode
+    int32_t drain_ms = 120000;     // [drain] how long a draining server waits for its running requests, see --drain-ms
 
     std::vector<std::string> api_keys;
 

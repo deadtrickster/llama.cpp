@@ -43,6 +43,13 @@ private:
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
     bool shutting_down = false; // set once, before the cache is flushed on the way out
 
+    // [drain] a stop that lets the running requests finish, see begin_drain(). `draining` is read without the lock by
+    // the handlers and the loop; the rest is guarded by mutex_tasks
+    std::atomic<bool> draining{false};
+    bool    drain_begun       = false; // the loop thread ran on_drain_begin
+    int64_t drain_deadline_ms = 0;
+    bool    loop_running      = false; // start_loop() is on the stack
+
     // queues
     std::deque<server_task> queue_tasks;
     std::deque<server_task> queue_tasks_deferred;
@@ -267,6 +274,26 @@ public:
     void begin_shutdown();
     // [delta] a stopping server answers a delta turn 503 so the router resends it to another box
     bool is_shutting_down();
+
+    // [drain] the stop asked for a drain (LLAMA_ARG_DRAIN_MODE live): true when the loop is up and awake, and it then
+    // ends the stop itself, by terminate(), once the work in flight is done or `bound_ms` passed. False: the caller
+    // stops the server as before
+    bool begin_drain(int64_t bound_ms);
+    bool is_draining() const {
+        return draining.load(std::memory_order_relaxed);
+    }
+    // [drain] when the drain's bound passes, in ggml ms
+    int64_t drain_deadline() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return drain_deadline_ms;
+    }
+    // [drain] the tasks waiting for a seat that the model computes for, by where they wait
+    void waiting_work(std::vector<int> & queued, std::vector<int> & deferred);
+
+    // [drain] hooks of the loop thread, each called with the queue's lock let go. Set once, before start_loop()
+    std::function<void()> on_drain_begin; // once, before the loop looks at anything else of the drain
+    std::function<bool()> on_drain_poll;  // is a request the drain began with still in flight?
+    std::function<void()> on_stopped;     // the loop ends by terminate(), the stop without a drain
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
 
@@ -413,6 +440,11 @@ public:
 
 private:
     void cleanup_pending_task(int id_target);
+
+    // [drain] the loop thread looks at the drain before it waits: the first look runs on_drain_begin, and the drain is
+    // over when nothing it began with is left or its bound passed. True when it is over: the loop then ends as after
+    // terminate(). The lock is let go around each hook
+    bool drain_check(std::unique_lock<std::mutex> & lock);
 
     // process all pending tasks in the queue
     // returns true if the queue is terminated, false if there is no more task to process

@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 #include <cstdint>
+#include <set>
 #include <unordered_map>
 
 struct common_params;
@@ -112,6 +113,12 @@ struct server_http_context {
     std::unique_ptr<Impl> pimpl;
 
     std::atomic<bool> is_ready = false;
+
+    // [drain] a draining server (LLAMA_ARG_DRAIN_MODE live) answers every POST 503 at once, before its body is read,
+    // except the paths in drain_exempt (the control route of a request already running). /health is a GET
+    std::atomic<bool> draining = false;
+    std::set<std::string> drain_exempt;
+    std::atomic<int> n_drain_refused = 0; // POSTs answered that way
 
     // note: the handler should never throw exceptions
     using handler_t = std::function<server_http_res_ptr(const server_http_req & req)>;
