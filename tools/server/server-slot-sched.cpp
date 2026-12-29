@@ -9708,7 +9708,9 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         stub.t_unsaved_ms = 0;
         stub.n_system     = -1;
         stub.last_user_pos = -1;
-        stub.delta.reset();
+        // [delta-durable] the file carries the record's id: a seat that takes the state for another conversation must
+        // not take the id away from the index of the file that holds it
+        stub.delta        = prompt.delta;
         stub.sessions.clear();
 
         it->data        = {};
