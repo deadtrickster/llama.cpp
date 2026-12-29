@@ -429,7 +429,10 @@ def test_a_paused_victim_never_waits_on_nothing(tmp_path):
     # "no decode", 40 s+. With no seat running the victim asks again on its own, and if it still cannot come back
     # its reservation is released so the work behind it runs
     log = os.path.join(str(tmp_path), "server.log")
-    sp = _mk(log, str(tmp_path), priced=True, env={"LLAMA_SERVER_TEST_RESUME_ID_FAIL_IDLE": "1"})
+    # one generation in a pool that cannot hold it beside A's return: it is the victim, and once A's short turn
+    # ends nothing runs
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152,
+             env={"LLAMA_SERVER_TEST_RESUME_ID_FAIL_IDLE": "1", "LLAMA_SERVER_ANTI_CHURN": "1"})
     sp.start()
     try:
         pg1 = _prompt_of(sp, SENT_G1, N_G)
@@ -444,12 +447,10 @@ def test_a_paused_victim_never_waits_on_nothing(tmp_path):
             run.out[tag] = _gen(sp, prompt, n, cache)
             run.done[tag] = time.time()
 
-        threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False)),
-                   threading.Thread(target=go, args=("g2", pg2, 64, False))]
+        threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False))]
         for t in threads:
             t.start()
-            time.sleep(0.05)
-        _wait_decoded(sp, 2, 40)
+        _wait_decoded(sp, 1, TRIGGER)
         ta = threading.Thread(target=go, args=("a", follow, A_REPLY, True))
         ta.start()
         threads.append(ta)
@@ -459,7 +460,7 @@ def test_a_paused_victim_never_waits_on_nothing(tmp_path):
     finally:
         sp.stop()
     assert _paused(log), "precondition: nothing was paused:\n" + _lines(log, "[priced-pause]")
-    for tag in ("g1", "g2", "a"):
+    for tag in ("g1", "a"):
         assert tag in run.out, f"{tag} never finished: the victim or the work behind it waited on nothing\n" + \
             _lines(log, "[priced-pause]", "resum")
     assert "__TEST_TAG_PRICED_PAUSE_RESUMED__" in text or "__TEST_TAG_PRICED_PAUSE_RELEASED_STUCK__" in text
