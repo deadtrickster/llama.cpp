@@ -8331,6 +8331,33 @@ static int64_t l2_install_test_delay_us() {
     return us;
 }
 
+// test only: the first install to reach this row group reads it as a group that does not hash, as a punched or
+// corrupt copy does
+static bool l2_install_test_fail_group(size_t at) {
+    static const long k = []() {
+        const char * val = std::getenv("LLAMA_SERVER_TEST_INSTALL_FAIL_GROUP");
+        return val != nullptr ? std::atol(val) : -1L;
+    }();
+    static bool fired = false;
+
+    if (k < 0 || fired || (long) at != k) {
+        return false;
+    }
+    fired = true;
+    return true;
+}
+
+// test only: a failed install that asks for its restore again is claimed this long after it failed, as a loop busy
+// with other launches claims it
+static int64_t l2_install_test_retry_claim_delay_ms() {
+    static const int64_t ms = []() {
+        const char * val = std::getenv("LLAMA_SERVER_TEST_RETRY_CLAIM_DELAY_MS");
+        return val != nullptr ? (int64_t) std::max(0, std::atoi(val)) : (int64_t) 0;
+    }();
+
+    return ms;
+}
+
 // how far a grouped install has got. The order is the whole design, and slicing does not change it: the record's
 // non-row state is a PARTIAL_ONLY read, which empties the sequence before it fills it, so it goes first; a span
 // read never empties anything, so the row groups follow it in window order and the record's tail after them. The
@@ -8429,6 +8456,9 @@ struct server_prompt_cache::l2_install_job {
     // [ladder] a group read was answered no for and the state the cut needs (a checkpoint below it) was not read
     // with the record: the restore is asked again, cut before that group, instead of prefilling in full
     bool        ladder_retry       = false;
+
+    int64_t     failed_ms          = 0;     // when it failed: the test hook's claim delay counts from here
+    bool        retry_woken        = false; // the test hook's delayed claim has been posted as a wake
 };
 
 // [peer-wait] a read that failed because the peer did not answer, not because it answered no: a restart, a link
@@ -8570,7 +8600,8 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
         }
 
-        job.stage = L2_INSTALL_FAILED;
+        job.stage     = L2_INSTALL_FAILED;
+        job.failed_ms = ggml_time_ms();
     };
 
     // the state a span does not carry. for a pure attention model this is a handful of framing bytes and the
@@ -8667,7 +8698,13 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                 return false;
             }
 
-            if (!job.rows->next(i, buf, why)) {
+            bool got = job.rows->next(i, buf, why);
+            if (got && l2_install_test_fail_group(job.stream_base + i)) {
+                got = false;
+                why = "test: row group " + std::to_string(job.stream_base + i) + " does not hash";
+            }
+
+            if (!got) {
                 if (!why.empty()) {
                     job.rows->cancel();
 
@@ -10203,10 +10240,16 @@ bool server_prompt_cache::install_job(uint64_t key, llama_seq_id * seq_id) const
 
 // an install this key names has reached its end, so the task waiting for it may be handed a seat and claim it. The
 // job outlives its end until that claim, and the stage is the only thing that says which side of it the job is on
+// test only: the claim of a failed install that asks again is held back by LLAMA_SERVER_TEST_RETRY_CLAIM_DELAY_MS
+static bool l2_retry_claim_held(const server_prompt_cache::l2_install_job & job) {
+    const int64_t d = l2_install_test_retry_claim_delay_ms();
+    return d > 0 && job.stage == L2_INSTALL_FAILED && job.ladder_retry && ggml_time_ms() < job.failed_ms + d;
+}
+
 bool server_prompt_cache::install_ready(uint64_t key) const {
     for (const auto & job : install_live) {
         if (job->key == key) {
-            return job->stage == L2_INSTALL_DONE || job->stage == L2_INSTALL_FAILED;
+            return job->stage == L2_INSTALL_DONE || (job->stage == L2_INSTALL_FAILED && !l2_retry_claim_held(*job));
         }
     }
 
@@ -10335,6 +10378,11 @@ void server_prompt_cache::install_slices(int64_t budget_us,
 
         if (job.stage == L2_INSTALL_DONE || job.stage == L2_INSTALL_FAILED) {
             // finished, waiting to be claimed by the task that asked for it
+            if (l2_install_test_retry_claim_delay_ms() > 0 && job.stage == L2_INSTALL_FAILED && job.ladder_retry &&
+                !job.retry_woken && !l2_retry_claim_held(job)) {
+                job.retry_woken = true;
+                install_done++;
+            }
             i++;
             continue;
         }
@@ -10425,6 +10473,10 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
 
             // an install this claim finished is the claimer's own wait ending, so it needs no wake - and
             // install_done is not touched, because it counts the installs the loop ended, not this one
+        }
+
+        if (job.stage == L2_INSTALL_FAILED && l2_retry_claim_held(job)) {
+            return 0;
         }
 
         if (job.stage == L2_INSTALL_FAILED) {
