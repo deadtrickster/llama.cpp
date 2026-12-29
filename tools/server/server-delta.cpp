@@ -73,6 +73,11 @@ bool server_delta_link::has_parent() {
     return par != nullptr;
 }
 
+server_delta_record_ptr server_delta_link::prev() {
+    std::lock_guard<std::mutex> lock(mtx);
+    return par;
+}
+
 
 namespace {
 struct delta_writer {
@@ -139,7 +144,12 @@ std::string server_delta_serialize(const server_delta_record & rec, const server
         prompt = delta_prompt_of(rec, record_tokens.has_mtmd);
         lcp = prompt.get_common_prefix(record_tokens);
         if (lcp < std::min(prompt.size(), record_tokens.size())) {
-            return std::string();
+            // the state continues the record's conversation but re-tokenizes its seam differently (the generation
+            // prompt's last token met the reply's first one here and not in the record). Past the record's stable
+            // history prefix its own tokens are the extra the reader puts back after the shared one
+            if (rec.media != nullptr || rec.n_stable < 0 || lcp < (size_t) rec.n_stable || lcp == 0) {
+                return std::string();
+            }
         }
         // the text past the record; media there has no chunk in the record to name
         for (size_t i = lcp; i < prompt.size(); i++) {
