@@ -1833,6 +1833,13 @@ static void l2_write_vec(std::ostream & f, const V & v) {
     }
 }
 
+template <typename V>
+static void l2_write_vec(l2_record_pieces & f, const V & v) {
+    const uint64_t n = v.size();
+    f.write(reinterpret_cast<const char *>(&n), sizeof(n));
+    f.ref(v.data(), n);
+}
+
 // read a payload in units: each one is handed to `run`, which is where the caller yields to the task queue, so a
 // multi-gigabyte restore is a series of short stays on the server thread instead of one long one. unit 0 = the
 // whole payload in a single read. the length comes first either way, so a truncated file fails in one place
@@ -1900,12 +1907,22 @@ static const l2_section_ref * l2_find_section(const std::vector<l2_section_ref> 
 // lays sections down at the current position - {u64 len, bytes, u64 crc} - and keeps the offsets the manifest has
 // to name. The offset is carried rather than asked for, because the caller knows where the payload starts and an
 // ostream that has to seek to tell you is a writer that can get out of step with itself
-struct l2_section_writer {
-    std::ostream &              f;
+// a section's payload: copied into an ostream, referenced in place by a piece list
+static void l2_put_payload(std::ostream & f, const void * p, size_t n) {
+    f.write(static_cast<const char *>(p), (std::streamsize) n);
+}
+
+static void l2_put_payload(l2_record_pieces & f, const void * p, size_t n) {
+    f.ref(p, n);
+}
+
+template <typename Out>
+struct l2_section_writer_t {
+    Out &                       f;
     uint64_t                    offset;
     std::vector<l2_section_ref> refs;
 
-    l2_section_writer(std::ostream & f_, uint64_t offset_) : f(f_), offset(offset_) {}
+    l2_section_writer_t(Out & f_, uint64_t offset_) : f(f_), offset(offset_) {}
 
     template <typename V>
     void put(uint32_t id, const V & v) {
@@ -1914,7 +1931,7 @@ struct l2_section_writer {
 
         f.write(reinterpret_cast<const char *>(&n), sizeof(n));
         if (n > 0) {
-            f.write(reinterpret_cast<const char *>(v.data()), (std::streamsize) n);
+            l2_put_payload(f, v.data(), n);
         }
         f.write(reinterpret_cast<const char *>(&crc), sizeof(crc));
 
@@ -1922,6 +1939,40 @@ struct l2_section_writer {
         offset += sizeof(uint64_t) + n + sizeof(uint64_t);
     }
 };
+
+using l2_section_writer = l2_section_writer_t<std::ostream>;
+
+void l2_record_pieces::write(const char * p, std::streamsize n) {
+    if (n <= 0) {
+        return;
+    }
+    if (!list.empty() && list.back().ext == nullptr && list.back().off + list.back().n == frame.size()) {
+        list.back().n += (size_t) n;
+    } else {
+        list.push_back({ nullptr, frame.size(), (size_t) n });
+    }
+    frame.append(p, (size_t) n);
+    bytes += (size_t) n;
+}
+
+void l2_record_pieces::ref(const void * p, size_t n) {
+    if (n > 0) {
+        list.push_back({ p, 0, n });
+        bytes += n;
+    }
+}
+
+void l2_record_pieces::gather(std::vector<std::pair<const void *, size_t>> & out) const {
+    for (const auto & pc : list) {
+        out.emplace_back(pc.ext != nullptr ? pc.ext : frame.data() + pc.off, pc.n);
+    }
+}
+
+void l2_record_pieces::clear() {
+    frame.clear();
+    list.clear();
+    bytes = 0;
+}
 
 // the manifest: what sections the file holds, where they are, how long the record is. Built in memory so its own
 // checksum covers everything in it, and its length is what the trailer carries - which is how a reader finds it
@@ -6555,13 +6606,14 @@ void server_prompt_cache::stop_mover() {
 
 // the record's payload behind its header: sections, manifest and trailer (v7+), or the blocks back to back. One body
 // for the file and for a record forwarded to its owner
-static void l2_write_record_body(std::ostream & f, server_prompt_cache::l2_write_job & job_ref) {
+template <typename Out>
+static void l2_write_record_body(Out & f, server_prompt_cache::l2_write_job & job_ref) {
     auto * job = &job_ref;
     if (job->version >= L2_SPILL_VERSION_SECTIONS) {
         // the payload as sections, then the manifest that says where they are and how long the file
         // is, then the fixed trailer that says where the manifest is. Last, so that a write which did
         // not finish has no manifest to be believed by
-        l2_section_writer sec(f, (uint64_t) job->header.size());
+        l2_section_writer_t<Out> sec(f, (uint64_t) job->header.size());
 
         sec.put(L2_SECTION_MAIN, job->main);
         sec.put(L2_SECTION_DRFT, job->drft);
@@ -13884,6 +13936,15 @@ struct l2_fwd_body {
         bytes += n;
     }
 
+    // one frame whose data is the record's pieces, in order
+    void add_pieces(uint32_t type, const void * meta, uint32_t meta_len, const l2_record_pieces & rec) {
+        add(type, meta, meta_len, nullptr, 0);
+        const l2_fwd_frame_hdr fh = { type, meta_len, (uint64_t) rec.bytes };
+        std::memcpy(owned.back().data(), &fh, sizeof(fh));
+        rec.gather(pieces);
+        bytes += rec.bytes;
+    }
+
     template <typename B>
     void add_group(uint32_t type, const cache_group_id & id, const B & data) {
         const l2_fwd_id m = { id.key.pos_lo, id.key.n_window, id.hash_hi, id.hash_lo };
@@ -14016,6 +14077,8 @@ void server_prompt_cache::l2_forward_rows(l2_write_job & job) {
     job.new_groups.clear();
 }
 
+void l2_forward_record_pieces(server_prompt_cache::l2_write_job & job, bool zero_copy, l2_record_pieces & out);
+
 void server_prompt_cache::l2_forward_record(l2_write_job & job) {
     const std::string rname = std::filesystem::path(job.path).filename().string();
     {
@@ -14038,12 +14101,10 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
         }), job.new_ckpt_states.end());
     }
 
-    std::ostringstream rec;
-    rec.write(job.header.data(), (std::streamsize) job.header.size());
-    l2_write_record_body(rec, job);
+    l2_record_pieces rec;
+    l2_forward_record_pieces(job, fwd_zero_copy, rec);
 
-    const std::string bytes = rec.str();
-    const std::string name  = std::filesystem::path(job.path).filename().string();
+    const std::string name = std::filesystem::path(job.path).filename().string();
 
     l2_fwd_body body;
     body.owned.reserve(job.new_ckpt_states.size() + 1);
@@ -14082,7 +14143,7 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
         }
     }
 
-    body.add(L2_FWD_RECORD, name.data(), (uint32_t) name.size(), bytes.data(), bytes.size());
+    body.add_pieces(L2_FWD_RECORD, name.data(), (uint32_t) name.size(), rec);
     body.bytes += sent_ahead;
 
     if (!l2_forward_send(job.forward, body, err)) {
@@ -14109,8 +14170,52 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
     job.status = 1;
 
     SRV_INF(" - L2: forwarded %d tokens to their owner %s (%.3f MiB: record %.1f, checkpoint states %.1f)\n",
-            job.n_tokens, job.forward.c_str(), body.bytes / (1024.0 * 1024.0), bytes.size() / (1024.0 * 1024.0),
-            (body.bytes - bytes.size()) / (1024.0 * 1024.0));
+            job.n_tokens, job.forward.c_str(), body.bytes / (1024.0 * 1024.0), rec.bytes / (1024.0 * 1024.0),
+            (body.bytes - rec.bytes) / (1024.0 * 1024.0));
+}
+
+void l2_forward_record_pieces(server_prompt_cache::l2_write_job & job, bool zero_copy, l2_record_pieces & out) {
+    out.clear();
+    if (zero_copy) {
+        // [mem-static] the framing is copied, the sections are the job's own buffers, alive until the send returns
+        out.write(job.header.data(), (std::streamsize) job.header.size());
+        l2_write_record_body(out, job);
+        return;
+    }
+    std::ostringstream rec;
+    rec.write(job.header.data(), (std::streamsize) job.header.size());
+    l2_write_record_body(rec, job);
+    const std::string bytes = rec.str();
+    out.write(bytes.data(), (std::streamsize) bytes.size());
+}
+
+void l2_forward_record_test(const std::string & header, const std::vector<char> & main, const std::vector<char> & ckpt,
+                            bool zero_copy, const std::function<void()> & before, const std::function<void()> & after,
+                            std::string & sent, std::string & file) {
+    server_prompt_cache::l2_write_job job;
+    job.version = L2_SPILL_VERSION;
+    job.header  = header;
+    job.main.resize(main.size());
+    std::memcpy(job.main.data(), main.data(), main.size());
+    job.ckpt = ckpt;
+
+    l2_record_pieces rec;
+    rec.frame.reserve(4096);
+    rec.list.reserve(64);
+    before();
+    l2_forward_record_pieces(job, zero_copy, rec);
+    after();
+
+    std::vector<std::pair<const void *, size_t>> pieces;
+    rec.gather(pieces);
+    sent.clear();
+    for (const auto & [p, n] : pieces) {
+        sent.append(static_cast<const char *>(p), n);
+    }
+    std::ostringstream f;
+    f.write(job.header.data(), (std::streamsize) job.header.size());
+    l2_write_record_body(f, job);
+    file = f.str();
 }
 
 // the owner's side, on the --cache-tier-serve thread. The groups go to the stores (deduped), the record lands beside this

@@ -4737,6 +4737,7 @@ private:
             prompt_cache->peer_whole          = params_base.cache_peer_whole;
             prompt_cache->peer_fallback       = params_base.cache_peer_fallback;
             prompt_cache->fwd_batch_bytes     = (size_t) params_base.cache_peer_forward_batch_mib << 20;
+            prompt_cache->fwd_zero_copy       = params_base.mem_static;
             if (!params_base.cache_serve.empty()) {
                 prompt_cache->serve_url = "http://" + params_base.cache_serve[0];
             }

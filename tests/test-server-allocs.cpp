@@ -24,14 +24,21 @@ void * __libc_calloc(size_t, size_t);
 void * __libc_realloc(void *, size_t);
 void * __libc_memalign(size_t, size_t);
 }
-static std::atomic<long> n_allocs{ 0 };
-extern "C" void * malloc(size_t n) { n_allocs++; return __libc_malloc(n); }
-extern "C" void * calloc(size_t a, size_t b) { n_allocs++; return __libc_calloc(a, b); }
-extern "C" void * realloc(void * p, size_t n) { n_allocs++; return __libc_realloc(p, n); }
-extern "C" void * aligned_alloc(size_t al, size_t n) { n_allocs++; return __libc_memalign(al, n); }
-extern "C" void * memalign(size_t al, size_t n) { n_allocs++; return __libc_memalign(al, n); }
-extern "C" int posix_memalign(void ** p, size_t al, size_t n) {
+static std::atomic<long>   n_allocs{ 0 };
+static std::atomic<size_t> max_alloc{ 0 }; // the largest single allocation since the last reset
+static void note(size_t n) {
     n_allocs++;
+    size_t m = max_alloc.load();
+    while (n > m && !max_alloc.compare_exchange_weak(m, n)) {
+    }
+}
+extern "C" void * malloc(size_t n) { note(n); return __libc_malloc(n); }
+extern "C" void * calloc(size_t a, size_t b) { note(a * b); return __libc_calloc(a, b); }
+extern "C" void * realloc(void * p, size_t n) { note(n); return __libc_realloc(p, n); }
+extern "C" void * aligned_alloc(size_t al, size_t n) { note(n); return __libc_memalign(al, n); }
+extern "C" void * memalign(size_t al, size_t n) { note(n); return __libc_memalign(al, n); }
+extern "C" int posix_memalign(void ** p, size_t al, size_t n) {
+    note(n);
     *p = __libc_memalign(al, n);
     return *p ? 0 : ENOMEM;
 }
@@ -115,6 +122,35 @@ static void test_direct_bufs() {
 #endif
 }
 
+// [mem-static] a record forwarded to its owner goes out as pieces of the job's buffers: the bytes are the file's, and
+// no allocation is anywhere near the record's size
+static void test_l2_forward_record() {
+    std::vector<char> main(3u << 20), ckpt(1u << 20);
+    for (size_t i = 0; i < main.size(); ++i) {
+        main[i] = (char) (i * 2654435761u >> 11);
+    }
+    for (size_t i = 0; i < ckpt.size(); ++i) {
+        ckpt[i] = (char) (i * 40503u >> 7);
+    }
+    const std::string header(200, 'h');
+    for (bool zero_copy : { false, true }) {
+        std::string sent, file;
+        size_t      largest = 0;
+        l2_forward_record_test(header, main, ckpt, zero_copy, [] { max_alloc = 0; }, [&] { largest = max_alloc; },
+                               sent, file);
+        check(sent == file && sent.size() > main.size() + ckpt.size(),
+              zero_copy ? "forwarded record (pieces): the file's bytes" : "forwarded record (copy): the file's bytes");
+#ifdef TEST_COUNT_ALLOCS
+        if (zero_copy) {
+            printf("      largest allocation while building the pieces: %zu bytes of a %zu byte record\n", largest, sent.size());
+            check(largest < (64u << 10), "forwarded record (pieces): no allocation of record size");
+        } else {
+            check(largest >= sent.size(), "forwarded record (copy): the control sees the whole-record copy");
+        }
+#endif
+    }
+}
+
 int main(int argc, char ** argv) {
     std::string dir = argc > 1 ? argv[1] : "";
     if (dir.empty()) {
@@ -123,6 +159,7 @@ int main(int argc, char ** argv) {
     }
     test_direct_bufs();
     test_l2_write_durable(dir);
+    test_l2_forward_record();
     if (argc <= 1) {
         rmdir(dir.c_str());
     }
