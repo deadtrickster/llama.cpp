@@ -57,6 +57,14 @@ static void test_no_waiters() {
     CHECK(near(eta_place(st, r, 2000, 1000, ETA_SRC_VRAM).restore_s, 0.0));
     CHECK(near(eta_place(st, r, 2000, 1000, ETA_SRC_PEER).restore_s, 0.1));
     CHECK(near(eta_place(st, r, 2000, 1000, ETA_SRC_NONE).total_s, 1.0));   // caller passes d=0 for none
+
+    // no restore measured: a saved prefix is not known, never priced as something else
+    eta_rates cold = r;
+    cold.restore_tps[ETA_SRC_DISK] = 0.0;
+    CHECK(!eta_place(st, cold, 2000, 1000, ETA_SRC_PEER).known);
+    CHECK(!eta_place(st, cold, 2000, 1000, ETA_SRC_DISK).known);
+    CHECK(eta_place(st, cold, 2000, 1000, ETA_SRC_VRAM).known);
+    CHECK(eta_place(st, cold, 2000, 0, ETA_SRC_NONE).known);
 }
 
 // every seat busy: the request starts at the earliest end

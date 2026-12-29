@@ -115,10 +115,11 @@ def eta(**q) -> dict:
 
 
 def warm(n: int = 3):
-    # measured rates: a prefill, a turn, a release
+    # measured rates: a prefill of 512 tokens or more, a turn of 16 or more, a release
     for i in range(n):
         res = server.make_request("POST", "/completion", data={
-            "prompt": f"Once upon a time warm {i} " + "the fox ran " * 40, "n_predict": 24, "temperature": 0.0,
+            "prompt": f"Once upon a time warm {i} " + "the fox ran to the river " * 80, "n_predict": 24,
+            "temperature": 0.0,
             "cache_prompt": False})
         assert res.status_code == 200, res.body
 
