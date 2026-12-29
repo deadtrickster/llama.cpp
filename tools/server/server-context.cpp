@@ -11186,6 +11186,11 @@ private:
                     // when it falls due, even if no event moves
                     if (restore_priced_exit() && task.restore_wait_stall_pass0 != 0) {
                         task.restore_wait_stall_due = task.restore_wait_stall_pass0 + restore_stall_passes();
+                        // a bound that fell due and did not end the wait (the prefill has no room either) is asked
+                        // again a bound later, not on every pass: idle passes are microseconds
+                        if (task.restore_wait_stall_due <= loop_pass) {
+                            task.restore_wait_stall_due = loop_pass + restore_stall_passes();
+                        }
                     }
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
