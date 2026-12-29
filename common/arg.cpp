@@ -3156,6 +3156,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_PREFETCH_MIB"));
     add_opt(common_arg(
+        {"--mem-plan-margin-mib"}, "N",
+        "[mem-plan] once a minute, log the KV cost per pool cell, the lowest MemAvailable since start (sampled each "
+        "second) and the -c that would have left N MiB available at that low point. Logging only, -c is not changed. "
+        "0 = off (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--mem-plan-margin-mib must be non-negative");
+            }
+            params.mem_plan_margin_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_MARGIN_MIB"));
+    add_opt(common_arg(
         {"--restore-peer-wait-ms"}, "N",
         "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
         "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "

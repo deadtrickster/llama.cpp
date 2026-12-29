@@ -54,6 +54,7 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <malloc.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <strings.h>
 #endif
 #include <exception>
@@ -558,6 +559,38 @@ static std::atomic<int> g_actx_installing{0};
 // [stall] work in flight that owes progress: seats computing (not waiting for audio) and generations off their seat
 static std::atomic<int> g_actx_running{0};
 static std::atomic<int> g_actx_suspended{0};
+
+// [mem-plan] /proc reads into a stack buffer: the once-a-second sampler must not allocate
+static size_t server_proc_field_kib(const char * path, const char * key) {
+    char buf[8192];
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    const char * p = std::strstr(buf, key);
+    if (p == nullptr) {
+        return 0;
+    }
+    p += std::strlen(key);
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    return (size_t) std::strtoull(p, nullptr, 10);
+}
+
+static size_t server_mem_available() {
+    return server_proc_field_kib("/proc/meminfo", "MemAvailable:") << 10;
+}
+
+static size_t server_rss_bytes() {
+    return server_proc_field_kib("/proc/self/status", "VmRSS:") << 10;
+}
 
 // [stall] progress age for /health and /metrics: the last decode or slot launch. Waiting work with no progress
 // for the bound means the server cannot serve, whatever the process looks like
@@ -3213,6 +3246,14 @@ private:
     // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-tier-spill-seconds drives how often
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
+    // [mem-plan] the lowest MemAvailable seen, sampled once a second; the pool's cost per cell, measured once
+    int64_t t_last_avail_ms   = 0;
+    int64_t t_avail_min_ms    = 0;
+    size_t  avail_min         = SIZE_MAX;
+    size_t  rss_at_avail_min  = 0;
+    bool    plan_measured     = false;
+    double  plan_cell_bytes   = 0.0;
+    size_t  plan_dev_model    = 0, plan_dev_ctx = 0, plan_dev_compute = 0, plan_host = 0;
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
     uint64_t n_restore_arena_waits = 0;   // [arena] restores that waited for room in the state arena
@@ -9951,6 +9992,53 @@ private:
     // launch (T2.5 makes it lazy); --no-cache-idle-slots keeps residents until an id or the pool is needed.
     // for_cells: the pool needs the cells now, so a conversation mid-walk is evicted like the rest; the eager
     // valve leaves it for the walk to finish, see seq_walk_pending()
+    // [mem-plan] what the pool costs per cell and how many cells the lowest MemAvailable since start would have
+    // paid for at the margin. The device split is measured once: weights, KV and compute are fixed after load
+    void mem_plan_log() {
+        if (!plan_measured && ctx_tgt != nullptr) {
+            plan_measured = true;
+            size_t ctx_bytes = 0, host_ctx_bytes = 0;
+            for (llama_context * c : { ctx_tgt, ctx_dft }) {
+                if (c == nullptr) {
+                    continue;
+                }
+                for (const auto & row : common_memory_breakdown_rows(c)) {
+                    if (row.kind == common_memory_breakdown_row::DEVICE) {
+                        // the draft shares the target's weights: only its own state and compute are added
+                        plan_dev_model   += c == ctx_tgt ? row.model : 0;
+                        plan_dev_ctx     += row.context;
+                        plan_dev_compute += row.compute;
+                        ctx_bytes        += row.context;
+                    } else if (row.kind == common_memory_breakdown_row::HOST) {
+                        plan_host += (c == ctx_tgt ? row.model : 0) + row.context + row.compute;
+                        host_ctx_bytes += row.context;
+                    }
+                }
+            }
+            if (ctx_bytes == 0) {
+                ctx_bytes = host_ctx_bytes;   // no device: the pool lives in host memory
+            }
+            const uint32_t n_cells = llama_n_ctx(ctx_tgt);
+            plan_cell_bytes = n_cells > 0 ? (double) ctx_bytes / n_cells : 0.0;
+        }
+        if (plan_cell_bytes <= 0.0 || avail_min == SIZE_MAX) {
+            return;
+        }
+        constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+        const size_t   margin  = (size_t) params_base.mem_plan_margin_mib << 20;
+        const uint32_t n_cells = llama_n_ctx(ctx_tgt);
+        const int64_t  spare   = (int64_t) avail_min - (int64_t) margin;
+        // whole 4096-cell steps, toward zero: a plan rounds against itself
+        const int64_t  d_cells = (int64_t) (spare / plan_cell_bytes) / 4096 * 4096;
+        SRV_INF("[mem-plan] device: weights %.2f, state %.2f (%.2f KiB per cell over %u cells), compute %.2f GiB | "
+                "host buffers %.2f GiB | MemAvailable now %.2f, lowest %.2f GiB %lld s ago (rss %.2f then) | "
+                "at a %d MiB margin: %+lld cells, -c %lld\n",
+                plan_dev_model / GiB, plan_dev_ctx / GiB, plan_cell_bytes / 1024.0, n_cells, plan_dev_compute / GiB,
+                plan_host / GiB, server_mem_available() / GiB, avail_min / GiB,
+                (long long) ((ggml_time_ms() - t_avail_min_ms) / 1000), rss_at_avail_min / GiB,
+                params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells);
+    }
+
     void cache_idle_slots(int32_t id_slot_keep = -1, bool for_cells = false) {
         if (!params_base.cache_idle_slots) {
             return;
@@ -15339,6 +15427,21 @@ private:
         }
         spec_round_lap(__LINE__);
 
+        // [mem-plan] the lowest MemAvailable is what -c can be raised against: sampled each second, because a
+        // restore or a seat raise dips it for seconds and the minute line would miss the dip
+        if (params_base.mem_plan_margin_mib > 0) {
+            const int64_t now = ggml_time_ms();
+            if (now - t_last_avail_ms >= 1000) {
+                t_last_avail_ms = now;
+                const size_t avail = server_mem_available();
+                if (avail > 0 && avail < avail_min) {
+                    avail_min        = avail;
+                    t_avail_min_ms   = now;
+                    rss_at_avail_min = server_rss_bytes();
+                }
+            }
+        }
+
         // [mem] once a minute: where the process's memory is. Measured 2026-09-19: the server was OOM-killed
         // at 163 GB while the prompt cache reported 36.2 GB used / 36.7 GB mapped - ~100 GB had no owner in any
         // log line. RSS is split into the state-buffer slabs in use (the cache's, the slots' checkpoints, the
@@ -15497,9 +15600,15 @@ private:
                     size_t ar_size = 0, ar_used = 0, ar_fb = 0;
                     common_state_buf_arena_stats(ar_size, ar_used, ar_fb);
                     if (ar_size > 0) {
-                        SRV_INF("[mem] state arena: %zu of %zu MiB in use, %zu request(s) it could not place\n",
-                                ar_used >> 20, ar_size >> 20, ar_fb);
+                        size_t ar_need = 0, ar_peak_used = 0, ar_peak_need = 0;
+                        common_state_buf_arena_peaks(ar_need, ar_peak_used, ar_peak_need);
+                        SRV_INF("[mem] state arena: %zu of %zu MiB in use, %zu request(s) it could not place | "
+                                "asked %zu MiB, peak %zu MiB in use, %zu MiB asked\n",
+                                ar_used >> 20, ar_size >> 20, ar_fb, ar_need >> 20, ar_peak_used >> 20, ar_peak_need >> 20);
                     }
+                }
+                if (params_base.mem_plan_margin_mib > 0) {
+                    mem_plan_log();
                 }
                 {
                     int n_in = 0, n_wait = 0;
