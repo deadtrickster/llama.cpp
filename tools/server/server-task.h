@@ -382,6 +382,8 @@ struct server_task {
     uint64_t restore_wait_stall_due   = 0;    // [restore-priced-exit] pass the stall bound falls due, 0 = none
     bool     restore_wait_stall_fired = false; // [restore-priced-exit] popped at its stall bound, not relaunched yet
     bool     restore_wait_priced_out  = false; // [restore-priced-exit] price passed, held: its prefill had no room
+    bool     restore_wait_overdue     = false; // [zero-reprefill] its bound passed with the state still saved: it
+                                               // keeps waiting, and the priced pause no longer waits on the forecast
     uint64_t wait_seen_rescan       = 0;      // [wait-event] the idle rescan generation at defer time
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
@@ -686,6 +688,9 @@ struct server_task_result_cmpl_final : server_task_result {
     common_chat_input content;
     llama_tokens tokens;
 
+    // [delta-durable] the turn's state did not reach a disk in time: its id is not handed out
+    bool delta_not_durable = false;
+
     bool stream;
     bool include_usage;
     server_slot_stats stats;
@@ -954,8 +959,6 @@ struct server_task_result_cache_probe : server_task_result {
 
     // [delta] the record a delta_lookup_id asked for, with its tokens; nullptr when no tier holds it
     std::shared_ptr<server_delta_record> delta;
-    // [delta-peer] the measured prompt rate, tokens/s (0: none yet): what a full resend would cost
-    double pp_tps = 0.0;
     // [lora-id] the adapter config of the state that carries the record, and the one the asking request runs under
     server_lora_id delta_lora;
     server_lora_id req_lora;

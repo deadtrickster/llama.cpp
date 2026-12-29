@@ -1,6 +1,7 @@
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
+#include "../tools/server/server-delta.h"
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-queue.h"
@@ -378,6 +379,62 @@ static void test_prompt_cache_parked_record_survives_supersession(testing & t) {
     std::filesystem::remove_all(dir);
 }
 
+// a record whose delta id a forwarded successor does not carry stays: a successor written by a build without the
+// continued-from id (a rollout) would otherwise make the id unknown on every box
+static void test_prompt_cache_keeps_a_record_whose_id_the_successor_lacks(testing & t) {
+    const auto dir = std::filesystem::temp_directory_path() / ("test-server-component-delta-keep-" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+
+    server_prompt_cache cache(64, 0, dir.string(), 0);
+
+    auto rec = std::make_shared<server_delta_record>();
+    rec->id = "chatcmpl-parent";
+    auto link = std::make_shared<server_delta_link>();
+    link->set_record(rec);
+    link->set_final();
+
+    cache.states.emplace_back();
+    auto older = std::prev(cache.states.end());
+    older->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
+    older->prompt.delta  = link;
+    older->spill_path    = (dir / "l2p-older-64-0.spill").string();
+    older->resident      = false;
+    older->uid           = 1;
+
+    cache.states.emplace_back();
+    auto longer = std::prev(cache.states.end());
+    longer->prompt.tokens = server_tokens(llama_tokens(256, 7), false);
+    longer->spill_path    = (dir / "l2p-longer-256-0.spill").string();
+    longer->resident      = false;
+    longer->uid           = 2;
+    longer->ingested      = true;   // a forward from a box whose build does not name the id it continued
+
+    cache.release_superseded(*longer);
+
+    bool found = false;
+    for (const auto & st : cache.states) {
+        found = found || (st.uid == 1 && !st.dropped);
+    }
+    t.assert_true("a record whose id the successor lacks survives the supersession", found);
+
+    // a successor that names the id it continued releases it as before
+    auto child = std::make_shared<server_delta_record>();
+    child->id = "chatcmpl-child";
+    auto clink = std::make_shared<server_delta_link>();
+    clink->set_record(child);
+    clink->set_parent(rec);
+    clink->set_final();
+    longer->prompt.delta = clink;
+    cache.release_superseded(*longer);
+    bool gone = true;
+    for (const auto & st : cache.states) {
+        gone = gone && !(st.uid == 1 && !st.dropped);
+    }
+    t.assert_true("a successor that carries the id as its parent releases the record", gone);
+
+    std::filesystem::remove_all(dir);
+}
+
 // [alloc-count] heap calls of one restore commit, counted when tools/server/bench/alloc-count.c is preloaded: the
 // seat's buffers are reused and media chunks shared, so nothing scales with the prompt
 static void test_prompt_cache_commit_allocs(testing & t) {
@@ -493,6 +550,7 @@ static void test_prompt_cache_commit(testing & t) {
     t.test("holds_nest",                 test_prompt_cache_holds_nest);
     t.test("write_holds_entry",          test_prompt_cache_write_holds_entry);
     t.test("parked_record_survives",     test_prompt_cache_parked_record_survives_supersession);
+    t.test("delta_id_record_survives",   test_prompt_cache_keeps_a_record_whose_id_the_successor_lacks);
     t.test("commit_allocs",              test_prompt_cache_commit_allocs);
 }
 

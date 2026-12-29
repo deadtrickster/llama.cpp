@@ -1,4 +1,5 @@
 import http.client
+import os
 import json
 import re
 import socket
@@ -218,9 +219,35 @@ def test_a_conversation_held_here_is_priced_from_memory():
     res = server.make_request("POST", "/completion", headers={"X-Session-Id": "conv-eta-1"}, data={
         "prompt": "Once upon a time held " + "the fox ran " * 40, "n_predict": 8, "temperature": 0.0})
     assert res.status_code == 200, res.body
-    held = eta(n=400, d=0, key="conv-eta-1")
+    held = eta(n=1500, d=0, key="conv-eta-1")
     assert held["src"] == "vram" and held["d"] > 0, held
     assert held["restore_ms"] == 0, held
-    other = eta(n=400, d=0, key="conv-eta-2")
+    other = eta(n=1500, d=0, key="conv-eta-2")
     assert other["src"] == "none" and other["d"] == 0, other
     assert other["prefill_ms"] >= held["prefill_ms"], (held, other)
+    # a prompt shorter than what is held does not extend it: the launch could not reuse the cells
+    short = eta(n=5, d=0, key="conv-eta-1")
+    assert short["src"] == "none" and short["d"] == 0, short
+
+
+def test_measured_rates_survive_a_restart():
+    global server
+    server.slot_save_path = take_tmpdir("llama-eta-rates-")
+    server.env = {**server.env, "LLAMA_SERVER_ETA_SAVE_MS": "200"}
+    server.start()
+    assert eta(n=1000)["known"] is False, "nothing measured yet"
+    warm()
+    time.sleep(0.6)
+    warm(1)   # a pass after the interval writes the file
+    assert os.path.exists(os.path.join(server.slot_save_path, "eta-rates.txt"))
+    server.stop()
+    server.start()
+    body = eta(n=1000)
+    assert body["known"] is True and body["prefill_tps"] > 0, body
+
+    # another shape (here the ubatch) does not take them
+    server.stop()
+    server.n_ubatch = 16
+    server.start()
+    assert eta(n=1000)["known"] is False
+    assert "for another shape" in open(server.log_path).read()

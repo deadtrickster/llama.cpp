@@ -796,7 +796,8 @@ struct l2_section_ref {
 };
 
 static const uint32_t L2_DELTA_MAGIC    = 0x31544C44; // "DLT1", the delta record at the end of a header
-static const uint32_t L2_LORA_MAGIC     = 0x3141524C; // "LRA1", the adapter config of a non-base record, after the delta
+static const uint32_t L2_DELTA_PARENT   = 0x32544C44; // "DLT2", after it: the record of the response it continued
+static const uint32_t L2_LORA_MAGIC     = 0x3141524C; // "LRA1", the adapter config of a non-base record, after the deltas
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
@@ -1202,11 +1203,20 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
     // that does not know it stops before it and seeks past the header. Media is named by the chunk ids the record's
     // own tokens carry; a record whose media sits past this record's tokens is not written here
     if (state.prompt.delta) {
-        const server_delta_record_ptr rec = state.prompt.delta->get();
+        // a record read back from disk names its tokens by count and hash: it is resolved against this state's own
+        // tokens first, or a seat restored from it writes records that carry no id at all
+        const server_delta_record_ptr rec = server_delta_resolve(state.prompt.delta->get(), state.prompt.tokens);
         const std::string blob = rec ? server_delta_serialize(*rec, state.prompt.tokens) : std::string();
         if (!blob.empty()) {
             w.put(L2_DELTA_MAGIC);
             w.put_bytes(blob.data(), blob.size());
+            // a branch that continues the same id, or a resend of it, finds it here once this record supersedes its own
+            const server_delta_record_ptr par = server_delta_resolve(state.prompt.delta->parent(), state.prompt.tokens);
+            const std::string pblob = par ? server_delta_serialize(*par, state.prompt.tokens) : std::string();
+            if (!pblob.empty()) {
+                w.put(L2_DELTA_PARENT);
+                w.put_bytes(pblob.data(), pblob.size());
+            }
         }
     }
 
@@ -1572,6 +1582,12 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
                 out->delta = std::make_shared<server_delta_link>();
                 out->delta->set_record(std::move(rec));
                 out->delta->set_final();
+            }
+        } else if (ext == L2_DELTA_PARENT) {
+            if (out->delta) {
+                if (auto par = server_delta_deserialize(blob.data(), blob.size())) {
+                    out->delta->set_parent(std::move(par));
+                }
             }
         } else if (ext == L2_LORA_MAGIC) {
             out->lora.key.assign(blob.begin(), blob.end());
@@ -3978,9 +3994,66 @@ struct l2_ckpt_hash_scope {
     l2_ckpt_hash_scope & operator=(const l2_ckpt_hash_scope &) = delete;
 };
 
+// [tip-resume] a record whose states all sit at its tip, or that names none, cannot serve a request that ends there:
+// a recurrent state resumes only where it was written. On by default, --no-cache-tier-tip-resume turns it off
+static bool l2_tip_resume = true;
+void server_prompt_cache_set_tip_resume(bool on) {
+    l2_tip_resume = on;
+}
+// set by a writer whose record is not at the conversation's tip (a window boundary mid-prefill): nothing ends there
+static thread_local bool l2_tip_resume_skip = false;
+
+static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & prompt, size_t budget, int max_ckpt,
+        cache_pack_store * store, int ckpt_tokens, int recorded_depth, int * chosen_depth, bool carry_missing,
+        int band_tokens, bool interval_names);
+
+// the selection below, then one resume point under the tip whatever the interval gate decided: the newest state
+// below the record's last token, carried when the store lacks it. A request that ends at the tip (an identical
+// resend, a prefill-only extension asked again) resumes there and computes only the tokens above it
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr,
         bool carry_missing = false, int band_tokens = 0, bool interval_names = false) {
+    std::vector<uint64_t> sizes = l2_select_ckpt_state_gated(prompt, budget, max_ckpt, store, ckpt_tokens, recorded_depth,
+                                                             chosen_depth, carry_missing, band_tokens, interval_names);
+    if (!l2_tip_resume || l2_tip_resume_skip || budget == 0 || max_ckpt <= 0 || sizes.empty()) {
+        return sizes;
+    }
+    const int64_t tip = (int64_t) prompt.tokens.size();
+    size_t i = 0;
+    size_t best = sizes.size();
+    size_t used = 0;
+    int    carried = 0;
+    for (const auto & c : prompt.checkpoints) {
+        if (sizes[i] != 0) {
+            used += sizes[i];
+            carried++;
+            if ((int64_t) c->n_tokens < tip) {
+                return sizes;   // the record has a resume point below its tip already
+            }
+        }
+        if (!c->data_tgt.empty() && (int64_t) c->n_tokens < tip &&
+                (best == sizes.size() || c->n_tokens > std::next(prompt.checkpoints.begin(), best)->get()->n_tokens)) {
+            best = i;
+        }
+        i++;
+    }
+    if (best == sizes.size()) {
+        return sizes;
+    }
+    const size_t n = std::next(prompt.checkpoints.begin(), best)->get()->data_tgt.size();
+    if (carried >= max_ckpt || used + n > budget) {
+        return sizes;
+    }
+    sizes[best] = n;
+    if (chosen_depth != nullptr) {
+        *chosen_depth = std::max<int>(*chosen_depth, (int) std::next(prompt.checkpoints.begin(), best)->get()->n_tokens);
+    }
+    return sizes;
+}
+
+static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & prompt, size_t budget, int max_ckpt,
+        cache_pack_store * store, int ckpt_tokens, int recorded_depth, int * chosen_depth, bool carry_missing,
+        int band_tokens, bool interval_names) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
     std::vector<const common_prompt_checkpoint *> ckpts;
@@ -4966,9 +5039,11 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     const std::string forward    = peer_whole ? forward_of(prompt) : std::string();
     cache_pack_store * ckpt_dedup = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? peer_store(true) : nullptr);
 
+    l2_tip_resume_skip = n_tokens < (int) prompt.tokens.size();
     auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_dedup,
                                                    ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                    ckpt_interval_names);
+    l2_tip_resume_skip = false;
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
 
     // [shutdown-flush] the disk tier has no room for a record this size: say so, the flush reports it
@@ -5421,9 +5496,11 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const bool ckpt_gate = ckpt_tokens > 0 && packs_ckpt != nullptr;
     const int  ckpt_from = ckpt_gate ? std::max(recorded_ckpt, stored_ckpt_depth(prefix)) : recorded_ckpt;
     cache_pack_store * ckpt_store = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? fwd_ckpt : nullptr);
+    l2_tip_resume_skip = !tail;
     auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_store,
                                                   ckpt_tokens, ckpt_from, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
+    l2_tip_resume_skip = false;
 
     pre_lap(prof.pre_sel);
 
@@ -6732,8 +6809,9 @@ void server_prompt_cache::l2_worker() {
                         SRV_INF(" - L2: took over %d tokens; %s released %s\n", job->n_tokens,
                                 job->release.owner.c_str(), rname.c_str());
                     } else {
-                        SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s)\n", job->n_tokens,
-                                job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
+                        SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s): asked again later\n",
+                                job->n_tokens, job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
+                        release_retry_add(job->release.owner, rname);
                     }
                 }
             }
@@ -7631,6 +7709,18 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
                 it->prompt.tokens.size() >= state.prompt.tokens.size()) {
             ++it;
             continue;
+        }
+        // [delta] a record whose delta id a forwarded successor does not carry stays when that successor names no id it
+        // continued: its writer may be a build without that field (a rollout). Dropping it makes the id unknown
+        if (it->prompt.delta && it->prompt.delta->get()) {
+            const std::string & old_id = it->prompt.delta->get()->id;
+            const auto succ = state.prompt.delta ? state.prompt.delta->get() : nullptr;
+            const auto spar = state.prompt.delta ? state.prompt.delta->parent() : nullptr;
+            const bool carried = (succ && succ->id == old_id) || (spar && spar->id == old_id);
+            if (state.ingested && !carried && !spar) {
+                ++it;
+                continue;
+            }
         }
         const size_t n_old = it->prompt.tokens.size();
         const int len = n_old == 0 ? 0 : it->prompt.tokens.get_common_prefix(state.prompt.tokens);
@@ -9726,7 +9816,9 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         stub.t_unsaved_ms = 0;
         stub.n_system     = -1;
         stub.last_user_pos = -1;
-        stub.delta.reset();
+        // [delta-durable] the file carries the record's id: a seat that takes the state for another conversation must
+        // not take the id away from the index of the file that holds it
+        stub.delta        = prompt.delta;
         stub.sessions.clear();
 
         it->data        = {};
@@ -9738,6 +9830,12 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
             cache_vfs_mark_use(it->spill_path);
             it->t_use_mark = (int64_t) time(nullptr);
         }
+    } else if (commit_lcp >= 0 && commit_lcp < (int) it->prompt.tokens.size() && it->prompt.delta &&
+               it->prompt.delta->get()) {
+        // [delta-c] another conversation shares this one's prefix: it takes a copy, and the entry, this conversation's
+        // only copy, stays where its next turn finds it
+        prompt.assign(it->prompt);
+        it->t_last_used = ggml_time_us();
     } else {
         prompt = std::move(it->prompt);
 
@@ -12235,6 +12333,14 @@ bool server_prompt_cache::refresh_peers(bool force) {
     // said before the scan: a listing that throws on one odd file must not make every later request pay to scan the same directories again
     peer_listed_us = now;
 
+    // [loop-io] the refresh runs on the decode loop: all of its peer requests together get one budget, and what it did
+    // not reach is read on a later refresh. A hung peer held the loop 78.6 s here (lu1 16:00, lu2 frozen)
+    static const int64_t budget_ms = [] {
+        const char * e = std::getenv("LLAMA_CACHE_PEER_REFRESH_BUDGET_MS");
+        return e != nullptr ? std::max<int64_t>(10, std::atoll(e)) : (int64_t) 500;
+    }();
+    cache_vfs_deadline deadline(budget_ms);
+
     struct candidate {
         std::string path;
         size_t      bytes = 0;
@@ -12484,7 +12590,63 @@ server_prompt_cache::server_prompt_cache(int32_t limit_size_mib, size_t limit_to
     this->limit_disk   = 1024ull*1024ull*(limit_disk_mib < 0 ? 0 : (size_t) limit_disk_mib);
 }
 
+void server_prompt_cache::release_retry_add(const std::string & owner, const std::string & name) {
+    std::lock_guard<std::mutex> lk(release_retry_mtx);
+    const int64_t now = ggml_time_us();
+    release_retry.push_back({ owner, name, now + 5ll * 1000 * 1000, now, 0 });
+    if (!release_retry_thr.joinable()) {
+        release_retry_thr = std::thread([this]() {
+            std::unique_lock<std::mutex> lk(release_retry_mtx);
+            while (!release_retry_stop) {
+                const int64_t t = ggml_time_us();
+                for (auto it = release_retry.begin(); it != release_retry.end();) {
+                    if (it->next_us > t) {
+                        ++it;
+                        continue;
+                    }
+                    const release_retry_entry e = *it;
+                    lk.unlock();
+                    int         status = 0;
+                    std::string reply, err;
+                    const std::vector<std::pair<const void *, size_t>> body = { { e.name.data(), e.name.size() } };
+                    const bool ok = cache_vfs_post(cache_vfs_base(e.owner), "/cache/v1/release", body, status, reply, err) &&
+                                    status == 200;
+                    lk.lock();
+                    if (ok || t - e.first_us > 3600ll * 1000 * 1000) {
+                        SRV_INF(" - L2: %s %s %s after %d retries\n", e.owner.c_str(), ok ? "released" : "never released",
+                                e.name.c_str(), e.tries + 1);
+                        it = std::find_if(release_retry.begin(), release_retry.end(), [&](const release_retry_entry & r) {
+                            return r.owner == e.owner && r.name == e.name;
+                        });
+                        if (it != release_retry.end()) {
+                            it = release_retry.erase(it);
+                        }
+                        continue;
+                    }
+                    it = std::find_if(release_retry.begin(), release_retry.end(), [&](const release_retry_entry & r) {
+                        return r.owner == e.owner && r.name == e.name;
+                    });
+                    if (it != release_retry.end()) {
+                        it->tries++;
+                        it->next_us = t + std::min<int64_t>(60, 5ll << std::min(it->tries, 4)) * 1000 * 1000;
+                        ++it;
+                    }
+                }
+                release_retry_cv.wait_for(lk, std::chrono::seconds(5));
+            }
+        });
+    }
+}
+
 server_prompt_cache::~server_prompt_cache() {
+    if (release_retry_thr.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(release_retry_mtx);
+            release_retry_stop = true;
+        }
+        release_retry_cv.notify_all();
+        release_retry_thr.join();
+    }
     // let the writes in flight land, then stop the writer
     if (l2_thread.joinable()) {
         wait_writes();
@@ -13575,7 +13737,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             }
         }
 
+        commit_lcp = lcp_best;
         install_commit_entry(it_best, prompt);
+        commit_lcp = -1;
 
         // [mover] the staged bytes are installed: the job has done its work and its buffers can go. The file
         // stays, as it does after a live read
@@ -13928,6 +14092,10 @@ static bool l2_forward_send(const std::string & owner, l2_fwd_body & body, std::
 // conversation's owner and writes it here. A 409 is the owner asking for windows it lacks: the first is answered by a
 // resend, the second in a row falls back
 void server_prompt_cache::fwd_failed(const l2_write_job & job) {
+    if (!job.forward.empty() && job.seq >= 0 &&
+            std::find(fwd_refused_seqs.begin(), fwd_refused_seqs.end(), job.seq) == fwd_refused_seqs.end()) {
+        fwd_refused_seqs.push_back(job.seq);
+    }
     if (!peer_fallback || job.forward.empty() || job.seq < 0) {
         return;
     }
@@ -14556,6 +14724,7 @@ void server_prompt_cache::poll_ingest() {
 
             auto & state = *it;
 
+            state.ingested          = true;
             state.prompt.tokens     = std::move(idx.tokens);
             state.prompt.deep_reuse = idx.deep_reuse;
             state.prompt.delta      = idx.delta;

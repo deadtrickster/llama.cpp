@@ -949,6 +949,8 @@ struct common_params {
     int32_t cache_peer_forward_batch_mib = 0;
     // [tip] write tip records (reply-end tail, idle seated conversations) under a disk-write budget
     bool    cache_tip_records       = false;
+    // [tip-resume] every record keeps one state below its tip: a request ending at the tip resumes, not re-prefills
+    bool    cache_tip_resume        = true;
     int32_t cache_tip_budget_mib    = 2048;
     int32_t cache_tip_window_s      = 600;
     float   cache_tip_mib_per_token = 0.0f;
@@ -1101,8 +1103,12 @@ struct common_params {
     bool    delta_turns     = true;  // [delta] previous_response_id + new messages, docs/delta-turns.md
     int32_t delta_turns_mib = 512;
     // [delta-peer] an id this box does not hold is asked of the --cache-tier-peer-url boxes, which write its state;
-    // the request waits up to N ms for the record, never longer than a full prefill would take (0 = off)
-    int32_t delta_peer_wait_ms = 20000;
+    // the request waits while a peer is writing it or still running its turn, at most N ms (0 = off)
+    int32_t delta_peer_wait_ms = 600000;
+    // [delta-durable] the final event that hands out a turn's id waits until the turn's record is on a disk; past N ms
+    // it goes without the id and the next turn is a full request. Off by default: RAM first, disk is power-loss
+    // insurance and a graceful stop flushes every seat (0 = the id goes at once)
+    int32_t delta_durable_ms = 0;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
 

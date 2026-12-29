@@ -373,6 +373,11 @@ size_t server_queue::pop_all_deferred() {
     return n;
 }
 
+bool server_queue::is_shutting_down() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    return shutting_down;
+}
+
 void server_queue::begin_shutdown() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     shutting_down = true;

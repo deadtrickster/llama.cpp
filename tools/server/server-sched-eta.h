@@ -29,6 +29,8 @@ eta_src eta_src_parse(const char * s, size_t n);
 // measured rates, 0 when not measured yet
 struct eta_rates {
     double prefill_tps = 0.0;                   // prompt tokens per second one request sees
+    double prefill_tps_busy[5] = {};            // the same with 0, 1, 2, 3, 4+ other seats decoding beside it
+    int    busy        = 0;                     // seats decoding now: which of those prices a prefill
     double restore_tps[ETA_SRC_COUNT] = {};     // saved tokens per second, by source
     double turn_s      = 0.0;                   // a seat's hold from its first token to its release
     double turn_tokens = 0.0;                   // cells a turn adds
@@ -60,27 +62,38 @@ struct eta_parts {
     double fixed_s   = 0.0;
     size_t cells     = 0;       // what it holds once seated
     int    ahead     = 0;       // requests placed before it
+    bool   backfill  = false;   // starts now ahead of a waiting head, as EASY backfill lets it
 };
 
-// the schedule a placement reads and extends; fixed arrays, nothing allocated
+// the schedule a placement reads and extends; fixed arrays, nothing allocated. Besides the FIFO line it keeps what
+// EASY backfill reads: the seats and cells free now, and the head - the first placement that has to wait - whose
+// start and cells a later arrival must not delay
 struct eta_state {
     int     seats      = 1;
     size_t  pool_cells = 0;
     int64_t cells_free = 0;     // free now, less every job's cells; a job gives its cells back at its end
     double  t_floor    = 0.0;   // FIFO: no start before the previous one
     int     placed     = 0;
+    int     seats_now  = 1;     // seats free now, after the placements that start now
+    int64_t spare_now  = 0;     // cells free now, less those placements and the head's reservation
+    double  head_s     = 0.0;   // the head's start, infinite with no head
+    size_t  head_cells = 0;
+    bool    head       = false;
+    bool    no_backfill = false;  // placing requests the scheduler already holds: they wait in line
     int     n_jobs     = 0;
     eta_job jobs[ETA_MAX_JOBS]; // sorted by end_s
 
     void reset(int seats, size_t pool_cells, size_t cells_free);
     // a running holder; false when the table is full
     bool hold(double end_s, size_t cells);
+    bool insert(double end_s, size_t cells);
 };
 
 // place one request: when it starts, restores and prefills. Read-only: eta_commit adds it to the schedule
 eta_parts eta_place(const eta_state & st, const eta_rates & r, size_t n_tokens, size_t cached, eta_src src);
 // the same for a request whose seat-to-first-token time is known as a whole (a resume, or one nothing is known about)
-eta_parts eta_place_fill(const eta_state & st, size_t cells, double fill_s, bool rates_known);
+// turn_s prices a backfill that would finish before the head starts
+eta_parts eta_place_fill(const eta_state & st, size_t cells, double fill_s, bool rates_known, double turn_s = 0.0);
 // the placed request holds a seat and its cells until `turn_s` past its first token; later placements start no
 // earlier. An unknown placement leaves everything after it unknown
 void eta_commit(eta_state & st, const eta_parts & p, double turn_s);
@@ -108,6 +121,7 @@ struct eta_snapshot {
     struct held_t {
         uint64_t key;
         uint32_t depth;
+        uint32_t ck;      // its newest checkpoint: where a prompt that does not extend it resumes
         uint8_t  src;     // ETA_SRC_VRAM or ETA_SRC_RAM
     } held[ETA_MAX_HELD];
 
@@ -116,6 +130,22 @@ struct eta_snapshot {
 };
 
 uint64_t eta_key_hash(const char * s, size_t n);
+
+// what a held conversation is worth to a prompt of n tokens: its cells when the prompt extends them (depth <= n),
+// else its newest checkpoint when that is inside the prompt, else nothing - the caller's restore path stands
+bool eta_held_reuse(const eta_snapshot::held_t & h, size_t n_tokens, size_t & cached);
+
+// [eta] the lengths finished turns ran to, in log2 bins with a slow decay: what a generation that has made n tokens
+// still has ahead of it, E[L - n | L > n], instead of one typical turn for every holder
+struct eta_turns {
+    static constexpr int N_BINS = 24;   // [2^i, 2^(i+1)) tokens
+    double w[N_BINS] = {};
+    double total     = 0.0;
+
+    void add(double tokens);
+    // < 0 when nothing finished past n yet; never more than budget_left when that is >= 0
+    double expected_left(double n_gen, double budget_left) const;
+};
 
 // what a probe answers beside its parts: the box as the snapshot saw it
 struct eta_meta {

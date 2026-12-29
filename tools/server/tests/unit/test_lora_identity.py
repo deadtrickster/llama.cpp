@@ -347,7 +347,7 @@ def delta_adapter(tmp_path_factory) -> str:
     return write_adapter(DELTA_MODEL, str(d / "attn.gguf"), r"(attn_q|attn_k|attn_v|attn_output)\.weight$")
 
 
-def delta_server(tmp_path, adapter: str) -> ServerProcess:
+def delta_server(tmp_path, adapter: str, durable_ms: int | None = None) -> ServerProcess:
     sp = ServerProcess()
     sp.model_file = DELTA_MODEL
     sp.model_hf_repo = None
@@ -367,6 +367,12 @@ def delta_server(tmp_path, adapter: str) -> ServerProcess:
     sp.cache_ram = 256
     sp.lora_files = [adapter]
     sp.extra_args = ["--override-kv", "llama.context_length=int:8192", "--delta-turns", "--lora-init-without-apply"]
+    if durable_ms is not None:
+        cache_dir = str(tmp_path / "cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        sp.slot_save_path = cache_dir
+        sp.cache_tier_disk_mib = 256
+        sp.extra_args += ["--delta-durable-ms", str(durable_ms)]
     sp.log_path = str(tmp_path / "server.log")
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_DELTA_VERIFY": "1"}
     return sp
@@ -415,5 +421,27 @@ def test_delta_across_adapter_configs_is_a_409(tmp_path, delta_adapter, first, t
         res3, _ = chat(server, tail, first, previous_response_id=prev, conversation_hash=h)
         assert res3.status_code == 200, res3.text[:500]
         assert res3.json()["delta_state"]["hit"] == "seat", res3.json()["delta_state"]
+    finally:
+        server.stop()
+
+
+def test_durable_final_of_an_adapter_turn_goes_without_the_id(tmp_path, delta_adapter):
+    """--delta-durable-ms: a final is held until its record is on a disk. A state of a config the disk tier does not
+    hold never gets there, so its final goes at once without the id, and the next turn is a full request"""
+    server = delta_server(tmp_path, delta_adapter, durable_ms=30000)
+    server.start()
+    try:
+        history = [SYSTEM, {"role": "user", "content": "Tell me a long story about a fox."}]
+        t0 = time.time()
+        res, _ = chat(server, history, [{"id": 0, "scale": 1.0}])
+        took = time.time() - t0
+        assert res.status_code == 200, res.text[:500]
+        st = res.json()["delta_state"]
+        assert st["response_id"] is None and st.get("reason") == "not_durable", st
+        assert took < 20, f"the adapter final waited for a write that cannot happen: {took:.1f} s"
+
+        res, _ = chat(server, history, None)
+        assert res.status_code == 200, res.text[:500]
+        assert res.json()["delta_state"]["response_id"], "a base turn on a base disk tier lost its id"
     finally:
         server.stop()

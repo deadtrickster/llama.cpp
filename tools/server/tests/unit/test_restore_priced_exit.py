@@ -450,7 +450,9 @@ def test_a_priced_exit_waits_while_its_prefill_has_no_room(tmp_path):
     assert "parking the largest prefill" not in text, "a prefill was parked for room"
     assert "went to disk as record" not in text, "a sequence was moved to disk for room"
     assert "restore wait timed out" not in text, "a priced exit fired with no room for its prefill"
-    assert text.count("restore wait passed its price") >= 1, (
+    # [zero-reprefill] a wait past its price is held: as "passed its price" while its prefill has no room, or, once
+    # its bound passes, as overdue with the saved state kept
+    assert text.count("restore wait passed its price") + text.count("the saved state stays") >= 1, (
         "no priced wait was held: the case proves nothing\n" + "\n".join(
             l for l in text.splitlines() if "restore" in l)[-3000:])
     assert on_us <= off_us * 1.3 + 100, (

@@ -253,6 +253,8 @@ public:
     // a request that arrives while the server is stopping must not wake it: the wake loads the model, and the
     // stop then spends its timeout loading a model it is about to free
     void begin_shutdown();
+    // [delta] a stopping server answers a delta turn 503 so the router resends it to another box
+    bool is_shutting_down();
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
 

@@ -280,6 +280,10 @@ struct server_prompt_cache_state {
     // [shard] a tip record a takeover or a fallback wrote from its seat: the seat's release adopts it
     bool                        tip_adoptable = false;
 
+    // [delta] the record came in as another box's forward: its writer may be a build that does not name the id its
+    // turn continued, so it does not supersede a record whose id it does not carry
+    bool                        ingested = false;
+
     // the record names row groups the store does not hold, so it cannot install: it is not a match, and it
     // supersedes nothing. A later record that lands whole clears it
     bool                        broken = false;
@@ -504,6 +508,9 @@ private:
 
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
+
+// [tip-resume] every record keeps one state below its tip, so a request ending at the tip resumes (default on)
+void server_prompt_cache_set_tip_resume(bool on);
 
 struct server_prompt_cache {
     // out of line with the destructor: `install_live` holds unique_ptrs to a job type that is only complete in
@@ -1046,6 +1053,28 @@ struct server_prompt_cache {
 
     // [shard] seats whose forward failed for good and entries to write here instead (loop only)
     std::vector<int>      fwd_fallback_seqs;
+    // [delta-durable] sequences whose forward the owner did not take (refused, down, timed out), whatever the fallback flag
+    std::vector<int>      fwd_refused_seqs;
+
+    // [release-retry] a release the old owner did not take (restarting, down) is asked again from a thread of its own,
+    // with a backoff, for an hour: otherwise its record stays behind as an orphan on that box
+    struct release_retry_entry {
+        std::string owner;
+        std::string name;
+        int64_t     next_us = 0;
+        int64_t     first_us = 0;
+        int         tries   = 0;
+    };
+    std::mutex                       release_retry_mtx;
+    std::condition_variable          release_retry_cv;
+    std::vector<release_retry_entry> release_retry;
+    std::thread                      release_retry_thr;
+    bool                             release_retry_stop = false;
+    void release_retry_add(const std::string & owner, const std::string & name);
+
+    // [delta-c] the request's shared prefix with the RAM entry load() installs: below the entry's end the request is
+    // another conversation, and the entry stays (-1: unknown, the entry moves into the seat as before)
+    int commit_lcp = -1;
     std::vector<uint64_t> fwd_fallback_uids;
     std::map<int, int>    fwd_conflicts;   // 409s in a row per seat: one is a resend, two is a fallback
 

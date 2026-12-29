@@ -1034,9 +1034,9 @@ struct server_sequence {
     int64_t t_release_moved_ms = 0;   // when its pieces last staged something
 
     // a conversation wants these cells and this one is not on disk yet: it is written in pieces, and the deferred
-    // launch is retried once its record has landed. `release_free`: a drain that made no progress gave up
-    bool release_owed = false;
-    bool release_free = false;
+    // launch is retried once its record has landed. A drain that cannot progress keeps the cells and says so
+    bool    release_owed            = false;
+    int64_t t_release_stall_log_ms = 0;
 
     // [move] a move to disk staged while a seat was busy: the record of `move_n` tokens being written (its uid, once
     // the record itself is staged), and the windows already staged before it. The cells stay until the record lands
@@ -3158,11 +3158,14 @@ private:
     backfill_rate  bf_move_bpc;      // bytes a move writes per cell
     backfill_class bf_classes[3];
     uint64_t       n_bf_parked       = 0;   // backfills the head moved out at its reservation
+    uint64_t       n_restore_overdue = 0;
+    uint64_t       n_prefetch_skipped_resident = 0;   // [row-prefetch] reads not started: a sequence in memory covers them   // [zero-reprefill] restore waits that passed their bound and kept waiting
     size_t         restore_need_seen = 0;   // the last restore's total need, for the task that waits for it
     int            restore_asker_id  = -1;  // the task launching a restore now
     server_task_arrival restore_asker_arrival; // [queue-since] its arrival key, for "a later arrival"
     int64_t        restore_asker_started_ms = 0;   // [priced-pause] when its wait for cells began, 0 not yet
     int32_t        restore_asker_budget     = -1;  // [priced-pause] its n_predict, -1 for none
+    bool           restore_asker_overdue    = false;   // [zero-reprefill] its wait passed its bound
 
     // [priced-pause] what a pause is priced from beyond the backfill rates: a typical turn when a request names no
     // budget, and the rate a suspended sequence comes back at
@@ -3190,10 +3193,13 @@ private:
     backfill_rate eta_turn_s;        // first token to release
     backfill_rate eta_typ_tokens;    // a request's prompt
     backfill_rate eta_fixed_s;       // what a request that waited for nothing took beyond its restore and prefill
+    backfill_rate eta_prefill_busy[5];   // eta_prefill_tps beside 0, 1, 2, 3, 4+ decoding seats
+    eta_turns     eta_turn_hist;     // the lengths finished turns ran to
     eta_snapshot  eta_snap;
     server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
     int64_t       eta_built_ms = 0;
     bool          eta_dirty    = true;   // a seat, the line or a rate changed since the last publish
+    int64_t       eta_saved_ms = 0;      // the measured rates last written to --slot-save-path, 0 not yet loaded
 
     // reserved once, so a decision allocates nothing
     std::vector<backfill_holder> pp_holders;
@@ -3806,6 +3812,8 @@ private:
                 const int64_t deadline = t0 + 4000;
                 auto result = rd.next([&]() { return ggml_time_ms() > deadline; }, 50);
                 if (!result || result->is_error()) {
+                    // the loop is busy or stopping: a stopping server's flush writes its seats, so this is no "none"
+                    out = { { "state", "writing" }, { "n_tokens", 0 } };
                     break;
                 }
                 out = result->to_json();
@@ -4800,6 +4808,7 @@ private:
                 }
             }
             prompt_cache->tip_records       = params_base.cache_tip_records;
+            server_prompt_cache_set_tip_resume(params_base.cache_tip_resume);
             prompt_cache->tip_budget_bytes  = (size_t) params_base.cache_tip_budget_mib * 1024ull * 1024ull;
             prompt_cache->tip_window_us     = (int64_t) params_base.cache_tip_window_s * 1000 * 1000;
             prompt_cache->tip_mib_per_token = params_base.cache_tip_mib_per_token;
@@ -5746,9 +5755,15 @@ private:
                 // a forced eviction loses the conversation unless the save lands, so it waits for its pieces - on an
                 // idle server. With a seat busy the pieces go on the passes that follow and the caller waits for them
                 const bool wait_pieces = force && !seats_busy();
+                const seq_fwd fwd = seq_forward_gate(s);
+                if (fwd == SEQ_FWD_IN_FLIGHT) {
+                    seq_wait_owner(s, "the eviction");
+                    return false;
+                }
                 // [wear] a landed record already holds these tokens and every state the sequence has: an eviction
                 // would only write the same record again
-                const bool held = prompt_cache->groups_enabled(ctx_tgt) && prompt_cache->record_holds(prompt);
+                const bool held = fwd == SEQ_FWD_ACKED ||
+                                  (prompt_cache->groups_enabled(ctx_tgt) && prompt_cache->record_holds(prompt));
                 if (held && !prompt_cache->adopt_disk_copy(prompt, seq_wt_written(s))) {
                     SRV_INF("%s %d: a record holds all %zu tokens and their states, the eviction writes nothing\n",
                             where, which, nt);
@@ -5759,8 +5774,9 @@ private:
                 if (saved) {
                     prompt_cache->update();
                 }
-                if (!saved && !prompt_cache->contains(prompt)) {
-                    seq_take_ownership(s, why);
+                if (saved && fwd == SEQ_FWD_TODO && seq_forward_gate(s) != SEQ_FWD_ACKED) {
+                    seq_wait_owner(s, "the eviction");
+                    return false;
                 }
                 if (saved || prompt_cache->contains(prompt)) {
                     SRV_WRN("purging %s %d with %zu tokens (saved to the prompt cache, %s)\n", where, which, nt, why);
@@ -5769,7 +5785,7 @@ private:
                     // written in pieces on the passes that follow, so a later eviction finds it on disk
                     s.pieces_owed = s.pieces_owed || seq_drain_possible(s);
                     return false;
-                } else if (!s.release_free && seq_drain_possible(s)) {
+                } else if (seq_drain_possible(s)) {
                     // not now: the drain writes it in pieces, and its landing asks the deferred tasks again. A forced
                     // eviction on an idle server waited for its pieces and was still refused (a full permit, the
                     // arena): it waits for the drain too rather than dropping the only copy
@@ -7957,6 +7973,7 @@ private:
             // [priced-pause] what a turn generates, for requests that name no budget, and its wall-clock rate
             eta_dirty = true;
             if (slot.stats.n_gen > 0 && slot.task && !slot.task->is_child()) {
+                eta_turn_hist.add((double) slot.stats.n_gen);
                 if (slot.stats.t_prompt_last > 0 && slot.stats.n_gen >= 16) {
                     eta_turn_s.add((ggml_time_us() - slot.stats.t_prompt_last) / 1e6);
                 }
@@ -8779,6 +8796,16 @@ private:
     // [priced-pause] tokens a generation still produces: what its budget leaves, capped by a typical turn's rest -
     // and past a typical turn, as many again as it has made (a long turn tends to run long). -1 when neither is known
     double pp_tokens_left(const server_slot & s) const {
+        // [cell-head] what the finished turns say a generation this long still has ahead. The rule below ("past a
+        // typical turn, as many tokens again") grows with every token generated, so a reservation priced on it
+        // recedes as fast as it is approached: on lu3 the pause was refused "near" for 13 min
+        {
+            const int32_t rem  = s.n_remaining();
+            const double  hist = eta_turn_hist.expected_left((double) s.stats.n_gen, rem >= 0 ? (double) rem : -1.0);
+            if (hist >= 0.0) {
+                return hist;
+            }
+        }
         double left = -1.0;
         const int32_t rem = s.n_remaining();
         if (rem >= 0) {
@@ -8999,7 +9026,15 @@ private:
         a.n_unblocked = 1;   // the victim's own reservation holds every later arrival: the head alone is let in
 
         const pause_rules &  rules = pp_rules();
-        const pause_decision d     = pause_decide(a, pp_cands.data(), pp_cands.size(), rules);
+        pause_decision       d     = pause_decide(a, pp_cands.data(), pp_cands.size(), rules);
+        // [zero-reprefill] the head's wait passed its bound: the reservation it was told to wait for did not come, so
+        // it is no reason to wait again. The cheapest victim the rules allow is taken
+        if (restore_asker_overdue && d.victim >= 0 &&
+                (d.verdict == PAUSE_WAIT || d.verdict == PAUSE_NEAR || d.verdict == PAUSE_COLD)) {
+            SRV_INF("[priced-pause] task %d is overdue: %s overruled, the pause is taken\n", restore_asker_id,
+                    pause_verdict_str(d.verdict));
+            d.verdict = PAUSE_TAKE;
+        }
         n_pp_verdict[d.verdict]++;
 
         server_slot * victim = d.verdict == PAUSE_TAKE ? pp_cand_slots[d.victim] : nullptr;
@@ -9821,25 +9856,16 @@ private:
                 borrowed += s.prompt.n_tokens();   // moved out at the reservation if they are still there
                 continue;
             }
-            const double gen = bf_gen_tps.set ? bf_gen_tps.value : 0.0;
-            const double pp  = bf_prompt_tps.set ? bf_prompt_tps.value : 0.0;
-            double finish = BACKFILL_NEVER;
-            const int32_t left = s.n_remaining();
-            if (left >= 0 && gen > 0.0) {
-                finish = left / gen;
-                if (s.state != SLOT_STATE_GENERATING && s.state != SLOT_STATE_PREEMPTED) {
-                    const int32_t prompt_left = std::max(0, s.task->n_tokens() - s.prompt.n_tokens());
-                    finish = pp > 0.0 ? finish + prompt_left / pp : BACKFILL_NEVER;
-                }
-            }
-            holders.push_back({ finish, (size_t) s.prompt.n_tokens() });
+            // [cell-head] the end the priced pause predicts: the stream's own wall-clock rate and the turn's likely rest.
+            // The batch decode rate per sequence, which this used, leaves out every prefill and every other seat a
+            // stream waits behind: it put a reservation 0.25 s away that the pause, on the same holders, put at 6.6 s
+            holders.push_back({ pp_finish_s(s), (size_t) s.prompt.n_tokens() });
         }
-        // finished conversations are the restore's first rung: their cells are the head's already
-        size_t evictable = 0;
-        for (const auto * e : seq_evictable(SEQ_NEED_CELLS)) {
-            evictable += seq_prompt(*e).tokens.size();
-        }
-        const backfill_forecast f = backfill_forecast_of(pool_cells_free() + borrowed + evictable, head.need, holders);
+        // [cell-head] the same basis the head's own ladder and the priced pause use: the cells free now and the backfills
+        // it takes back. Finished residents are not counted: the head evicted every one it could on its last attempt,
+        // and the ones left are not its to take. Counting them made a reservation 0.2 s away with spare cells while the
+        // pause saw 6.6 s and the head short, and every arrival launched as "spare" (lu3 14:44)
+        const backfill_forecast f = backfill_forecast_of(pool_cells_free() + borrowed, head.need, holders);
 
         int32_t budget = task.params.n_predict > 0 ? task.params.n_predict : params_base.n_predict;
         if (budget <= 0) {
@@ -9847,8 +9873,10 @@ private:
         }
         backfill_candidate c;
         c.cells    = (size_t) task.n_tokens() + (size_t) budget + 1;
-        c.finish_s = bf_gen_tps.set && bf_prompt_tps.set
-            ? task.n_tokens() / bf_prompt_tps.value + budget / bf_gen_tps.value : BACKFILL_NEVER;
+        // [cell-head] at the wall-clock rate a stream sees, as the holders above
+        const double gen_wall = pp_seq_tps(nullptr);
+        c.finish_s = gen_wall > 0.0 && bf_prompt_tps.set
+            ? task.n_tokens() / bf_prompt_tps.value + budget / gen_wall : BACKFILL_NEVER;
         c.move_s   = bf_move_bps.set && bf_move_bpc.set ? c.cells * bf_move_bpc.value / bf_move_bps.value : BACKFILL_NEVER;
         // test only: an optimistic predictor, so a backfill overruns and the head has to move it out
         static const double optimism = [] {
@@ -10111,6 +10139,33 @@ private:
         return n;
     }
 
+    // [zero-reprefill] a restore wait whose bound passed while its state is still saved keeps waiting: a prefill of a
+    // state on disk is never the way out of a wait (lu3 14:51: 215797 tokens re-prefilled after 390 s, still 39k
+    // cells short, first token 14 min after arrival). The head is marked overdue, which turns the priced pause from
+    // a forecast it waits on into a decision it takes; it asks again every recheck period and on every event
+    static int64_t restore_overdue_recheck_ms() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SERVER_RESTORE_OVERDUE_RECHECK_MS");
+            return e != nullptr ? std::max<int64_t>(10, std::atoll(e)) : (int64_t) 5000;
+        }();
+        return v;
+    }
+
+    bool restore_overdue_rearm(int64_t now_ms, int64_t * wait_deadline_ms, int64_t * wait_started_ms, bool * overdue,
+                               const char * why) {
+        if (!*overdue) {
+            n_restore_overdue++;
+            SRV_WRN("[pool] restore wait %s after %lld ms, %zu cells short: the saved state stays and the wait goes on; "
+                    "the head may now pause a generation for it\n", why,
+                    (long long) (wait_started_ms != nullptr && *wait_started_ms != 0 ? now_ms - *wait_started_ms : 0),
+                    restore_need_seen > pool_cells_free() ? restore_need_seen - pool_cells_free() : (size_t) 0);
+            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_OVERDUE__\n");
+        }
+        *overdue          = true;
+        *wait_deadline_ms = now_ms + restore_overdue_recheck_ms();
+        return true;
+    }
+
     // [pool-restore] a cached conversation coming back into `slot` for a prompt `tokens_new`: room for the entry
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
@@ -10118,7 +10173,7 @@ private:
     bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
                                int64_t * wait_started_ms, size_t * stall_passes = nullptr,
                                size_t * stall_need = nullptr, uint64_t * stall_pass0 = nullptr,
-                               bool * priced_out = nullptr) {
+                               bool * priced_out = nullptr, bool * overdue = nullptr) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -10328,6 +10383,10 @@ private:
                             return false;
                         }
                     }
+                } else if (overdue != nullptr && (stalled || now_ms >= *wait_deadline_ms) &&
+                           restore_overdue_rearm(now_ms, wait_deadline_ms, wait_started_ms, overdue,
+                                                 stalled ? "stalled" : "passed its bound")) {
+                    return false;
                 } else if (stalled) {
                     // the wait is not closing: the bound it was given is not the thing to wait for any more
                     n_restore_timeouts++;
@@ -10358,6 +10417,9 @@ private:
                             (long long) (now_ms - *wait_started_ms), tokens_new.size(), pool_cells_for_prefill(slot),
                             (long long) (*wait_deadline_ms - now_ms));
                     SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_PRICED_HELD__\n");
+                    return false;
+                } else if (overdue != nullptr &&
+                           restore_overdue_rearm(now_ms, wait_deadline_ms, wait_started_ms, overdue, "was priced out")) {
                     return false;
                 } else {
                     // the bound passed: the wait is over and the prefill starts now
@@ -11154,18 +11216,6 @@ private:
         task.restore_wait_stall_due   = 0;
         task.restore_wait_stall_fired = false;
 
-        // [io-wait] the record this launch would restore is on a tier below RAM: its bytes have to be read before the
-        // cells it asks for can be of any use, whatever the pool does meanwhile
-        const auto record_not_in_ram = [&]() {
-            if (!prompt_cache) {
-                return false;
-            }
-            const int64_t t0 = ggml_time_us();
-            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
-            pass_io_lookups++;
-            pass_io_lookup_us += ggml_time_us() - t0;
-            return cur != nullptr && cur->spilled() && !cur->resident;
-        };
         if (!resuming) {
             slot.tr_restored = 0;
             slot.tr_peer     = false;
@@ -11289,13 +11339,34 @@ private:
                 // the cells go to this task only once the conversation that holds them is kept somewhere. A save the
                 // tier cannot take now (arena, permit, a record over the stage cap) is "not now": the task waits for
                 // its seat while the sequence is written in pieces, and nothing is dropped
-                const bool saved = slot.prompt_save(*prompt_cache, /*must_save*/ true);
+                const seq_fwd fwd = slot.seq != nullptr ? seq_forward_gate(*slot.seq) : SEQ_FWD_NONE;
+                bool saved = fwd == SEQ_FWD_ACKED;
+                if (fwd != SEQ_FWD_ACKED && fwd != SEQ_FWD_IN_FLIGHT) {
+                    saved = slot.prompt_save(*prompt_cache, /*must_save*/ true);
+                }
                 if (!saved && slot.seq != nullptr && !prompt_cache->contains(slot.prompt)) {
                     slot.seq->t_save_refused_ms = ggml_time_ms();
-                    seq_take_ownership(*slot.seq, "a launch wants its cells");
                 }
-                if (!saved && !prompt_cache->contains(slot.prompt) &&
-                        !prompt_cache->keep_refused_save && slot.seq != nullptr && !slot.seq->release_free &&
+                if (slot.seq != nullptr && (fwd == SEQ_FWD_IN_FLIGHT ||
+                        (saved && fwd == SEQ_FWD_TODO && seq_forward_gate(*slot.seq) != SEQ_FWD_ACKED))) {
+                    seq_wait_owner(*slot.seq, "a launch that wants its cells");
+                    task.wait_events = WAIT_EV_WRITE | WAIT_EV_RELEASE_DONE;
+                    return false;
+                }
+                // the conversation's own next turn keeps nearly all of it: what it drops past the divergence is the
+                // part its new turn supersedes, and waiting on that write can only stall the conversation itself
+                const size_t n_held = slot.prompt.tokens.size();
+                const bool   own    = n_held > 0 && slot.prompt.tokens.get_common_prefix(task.tokens) * 10 >= n_held * 9;
+                if (!saved && own && slot.seq != nullptr) {
+                    if (slot.seq->release_owed) {
+                        SLT_INF(slot, "sequence %d: its own continuation takes it, the write it waited for is not needed\n",
+                                slot.seq->seq_id);
+                    }
+                    slot.seq->release_owed           = false;
+                    slot.seq->t_release_stall_log_ms = 0;
+                }
+                if (!saved && !own && !prompt_cache->contains(slot.prompt) &&
+                        !prompt_cache->keep_refused_save && slot.seq != nullptr &&
                         seq_drain_possible(*slot.seq)) {
                     server_sequence & owed = *slot.seq;
                     if (!owed.release_owed) {
@@ -11337,10 +11408,12 @@ private:
                 restore_asker_arrival = task.arrival_key();
                 restore_asker_started_ms = task.restore_wait_started_ms;
                 restore_asker_budget     = task.params.n_predict;
+                restore_asker_overdue    = task.restore_wait_overdue;
                 pp_recheck_ms            = 0;
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
                         &task.restore_wait_stall_passes, &task.restore_wait_stall_need, &task.restore_wait_stall_pass0,
-                        &task.restore_wait_priced_out);
+                        &task.restore_wait_priced_out, &task.restore_wait_overdue);
+                restore_asker_overdue = false;
                 restore_asker_id  = -1;
                 // [priced-pause] a head told to wait its bound asks again when the bound falls due
                 task.pause_recheck_ms = !load_now && restore_wait_ms != 0 ? pp_recheck_ms : 0;
@@ -11362,12 +11435,9 @@ private:
                 }
                 if (!load_now && restore_wait_ms != 0) {
                     sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_CELLS, restore_wait_ms - ggml_time_ms());
-                    // [io-wait] the bytes are not in RAM, so what this launch waits for is a read and not cells. It
-                    // leaves the head and holds no reservation: the reservation predicts when cells come free, and a
-                    // launch could not use them before its read lands anyway. The read is already on the mover
-                    if (io_wait_skip() && record_not_in_ram()) {
-                        io_wait_note(task);
-                    }
+                    // [cell-head] refused for cells, it is the cell head whether its bytes are in RAM or not: the read
+                    // runs while it waits, and without the reservation every later arrival took the cells it was
+                    // waiting for (lu3 14:44: 24458 short grew to 39285 over 6.5 min, no arrival ever held)
                     // [wait-event] what a refused restore for cells waits for: a seat released, cells freed, the
                     // peer epoch moving, and its own bound (read in wait_changed), never another launch's cleanup
                     task.wait_events = WAIT_EV_RELEASE | WAIT_EV_CELLS | WAIT_EV_PEER;
@@ -12258,7 +12328,43 @@ private:
 
     // [delta-peer] a peer was sent a delta on an id this box holds: write its state. "disk" once our record landed,
     // "writing" while it is on its way (here or forwarded), "busy" while it runs here, "none" when nothing carries it
-    std::vector<llama_seq_id> delta_flush_seqs;
+    std::vector<std::pair<llama_seq_id, std::string>> delta_flush_seqs;
+
+    // [delta-durable] a final result held until its turn's record is on a disk
+    struct delta_held_final {
+        std::unique_ptr<server_task_result_cmpl_final> res;
+        std::string  id;
+        int64_t      t_start_ms = 0;
+    };
+    std::vector<delta_held_final> delta_held_finals;
+
+    // a record carrying the id landed (on our disk, or forwarded to its owner and taken) and it holds the whole prompt
+    // the id names: a window-aligned record below the tip carries the id without the state a delta resumes from
+    bool delta_durable(const std::string & id) const {
+        if (!prompt_cache) {
+            return false;
+        }
+        for (const auto & st : prompt_cache->states) {
+            if (st.dropped || st.broken || st.writing || !st.spilled() || !st.prompt.delta) {
+                continue;
+            }
+            const auto rec = st.prompt.delta->get();
+            if (rec && rec->id == id && (!rec->tokens || st.prompt.tokens.size() >= rec->tokens->size())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool delta_flush_add(llama_seq_id seq_id, const std::string & id) {
+        for (const auto & e : delta_flush_seqs) {
+            if (e.first == seq_id && e.second == id) {
+                return false;
+            }
+        }
+        delta_flush_seqs.emplace_back(seq_id, id);
+        return true;
+    }
 
     static bool delta_link_is(const std::shared_ptr<server_delta_link> & link, const std::string & id) {
         if (!link) {
@@ -12275,24 +12381,43 @@ private:
         if (!prompt_cache) {
             return answer("none", 0);
         }
+        // our own record, or one forwarded to the conversation's owner and taken there: the asker lists it. A record
+        // that continued the id carries it as its parent, and resolves it as well
         for (const auto & st : prompt_cache->states) {
-            if (!st.from_peer && !st.dropped && !st.broken && st.spilled() && !st.writing && delta_link_is(st.prompt.delta, id)) {
+            if (st.dropped || st.broken || !st.spilled() || st.writing || !st.prompt.delta) {
+                continue;
+            }
+            const auto par = st.prompt.delta->parent();
+            if (delta_link_is(st.prompt.delta, id) || (par && par->id == id)) {
                 return answer("disk", st.prompt.tokens.size());
+            }
+        }
+        for (const auto & h : delta_held_finals) {
+            if (h.id == id) {
+                return answer("writing", 0);
             }
         }
         for (auto & s : seqs) {
             const auto & prompt = seq_prompt(s);
             if (!delta_link_is(prompt.delta, id)) {
+                if (s.slot != nullptr && seq_running(s) && s.slot->task && s.slot->task->delta_link) {
+                    const auto par = s.slot->task->delta_link->prev();
+                    if (par && par->id == id) {
+                        return answer("busy", prompt.tokens.size());
+                    }
+                }
                 continue;
             }
             if (s.offloaded()) {
                 break;  // its state left the cells: the tier's entries below are where it is
             }
+            if (prompt.lora != prompt_cache->disk_lora) {
+                return answer("none", 0);   // [lora-id] a config the disk tier does not hold: never written here
+            }
             if (seq_running(s) || s.mid_flight() || seq_installing(s)) {
                 return answer("busy", prompt.tokens.size());
             }
-            if (std::find(delta_flush_seqs.begin(), delta_flush_seqs.end(), s.seq_id) == delta_flush_seqs.end()) {
-                delta_flush_seqs.push_back(s.seq_id);
+            if (delta_flush_add(s.seq_id, id)) {
                 SRV_INF("[delta-peer] a peer asks for %s: writing sequence %d (%zu tokens) at its tip\n", id.c_str(),
                         s.seq_id, prompt.tokens.size());
             }
@@ -12300,8 +12425,14 @@ private:
             return answer("writing", prompt.tokens.size());
         }
         for (auto & st : prompt_cache->states) {
-            if (st.from_peer || st.dropped || st.broken || !delta_link_is(st.prompt.delta, id)) {
+            if (st.dropped || st.broken || !delta_link_is(st.prompt.delta, id)) {
                 continue;
+            }
+            if (st.from_peer && !st.writing) {
+                continue;   // a peer's record this box indexed: that peer answers for it
+            }
+            if (st.prompt.lora != prompt_cache->disk_lora) {
+                return answer("none", 0);   // [lora-id] RAM only, see disk_lora
             }
             if (!st.writing && st.resident && !st.spilled()) {
                 const size_t staged = prompt_cache->spill(st, /*release_ram*/ false, L2_WEAR_TIP);
@@ -12321,15 +12452,18 @@ private:
             return;
         }
         for (auto it = delta_flush_seqs.begin(); it != delta_flush_seqs.end();) {
-            server_sequence * s = seq_by_id(*it);
-            if (s == nullptr || s->offloaded()) {
+            server_sequence * s = seq_by_id(it->first);
+            if (s == nullptr || s->offloaded() || !delta_link_is(seq_prompt(*s).delta, it->second) ||
+                    seq_prompt(*s).tokens.has_media() || seq_prompt(*s).lora != prompt_cache->disk_lora ||
+                    delta_durable(it->second)) {
                 it = delta_flush_seqs.erase(it);
                 continue;
             }
-            if (seq_running(*s) || s->mid_flight() || seq_installing(*s) || seq_prompt(*s).tokens.has_media()) {
-                it = delta_flush_seqs.erase(it);
+            if (seq_running(*s) || s->mid_flight() || seq_installing(*s)) {
+                ++it;   // the seat is finishing the turn: written once it lets go
                 continue;
             }
+            seq_owner_refused(*s);
             int & recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
             const int was  = recorded;
             bool   rec    = false;
@@ -12337,17 +12471,21 @@ private:
             const size_t staged = seq_write_tip(*s, L2_WEAR_TIP, &rec, /*whole_ok*/ true);
             prompt_cache->next_tip_adoptable = false;
             if (staged == 0) {
-                // seq_write_tip marks a refused write as recorded: the record is either on its way, landed, or owed
+                // seq_write_tip marks a refused write as recorded: the record is on its way, or it is owed. A record
+                // that covers the tokens but carries an older id is rewritten: the id is what a peer looks up
                 if (seq_record_in_flight(*s)) {
-                    it = delta_flush_seqs.erase(it);
+                    ++it;
                     continue;
                 }
                 const int covered = prompt_cache->covered_by(seq_prompt(*s)).covered;
-                if (covered >= seq_kv_tokens(*s)) {
-                    it = delta_flush_seqs.erase(it);
-                    continue;
+                recorded = covered >= seq_kv_tokens(*s) ? 0 : std::min(was, covered);
+                // nothing a tip record can take (shorter than a window, write-through off): the whole state goes into
+                // an entry, and delta_make_durable writes that entry down
+                if (!prompt_cache->contains(seq_prompt(*s))) {
+                    prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s->seq_id, seq_prompt(*s), seq_wt_written(*s),
+                                      seq_wt_groups(*s), seq_wt_draft_groups(*s), /*must_save*/ true,
+                                      prompt_cache->ckpt_tokens, 0, /*wait_pieces*/ false);
                 }
-                recorded = std::min(was, covered);
                 ++it;
                 continue;
             }
@@ -12356,13 +12494,78 @@ private:
                 continue;
             }
             (s->slot != nullptr ? s->slot->wt_tip_at : s->wt_tip_at) = recorded;
-            it = delta_flush_seqs.erase(it);
+            ++it;       // dropped once the record lands (delta_durable)
         }
+    }
+
+    // [delta-durable] the finals held for their records: each goes once its id is durable, or without the id at the bound
+    void delta_finals_poll() {
+        if (delta_held_finals.empty()) {
+            return;
+        }
+        const int64_t now = ggml_time_ms();
+        for (auto it = delta_held_finals.begin(); it != delta_held_finals.end();) {
+            const bool durable = delta_durable(it->id);
+            if (!durable && now - it->t_start_ms < params_base.delta_durable_ms) {
+                delta_make_durable(it->id);
+                ++it;
+                continue;
+            }
+            if (durable) {
+                SRV_INF("[delta-durable] %s is on a disk after %lld ms: its final goes out\n", it->id.c_str(),
+                        (long long) (now - it->t_start_ms));
+            } else {
+                it->res->delta_not_durable = true;
+                SRV_WRN("[delta-durable] %s did not reach a disk within %d ms: its final goes without the id, the next "
+                        "turn is a full request\n", it->id.c_str(), params_base.delta_durable_ms);
+            }
+            queue_results.send(std::move(it->res));
+            it = delta_held_finals.erase(it);
+        }
+    }
+
+    // [delta-durable] wherever the state of a held id went (its seat, a RAM entry the seat was saved to), it is written
+    void delta_make_durable(const std::string & id) {
+        for (auto & st : prompt_cache->states) {
+            if (st.dropped || st.broken || !delta_link_is(st.prompt.delta, id)) {
+                continue;
+            }
+            if (!st.writing && st.resident && !st.spilled()) {
+                prompt_cache->spill(st, /*release_ram*/ false, L2_WEAR_TIP);
+            }
+            return;
+        }
+        for (auto & sq : seqs) {
+            if (!sq.offloaded() && delta_link_is(seq_prompt(sq).delta, id)) {
+                delta_flush_add(sq.seq_id, id);
+                return;
+            }
+        }
+    }
+
+    // [delta-durable] hold this final until the turn's record is on a disk: an id a client holds is always resolvable
+    bool delta_hold_final(server_slot & slot, std::unique_ptr<server_task_result_cmpl_final> & res) {
+        if (params_base.delta_durable_ms <= 0 || !prompt_cache || prompt_cache->disk_dir.empty() || slot.seq == nullptr ||
+                !slot.task || !slot.task->delta_link || !slot.task->params.cache_prompt || slot.prompt.tokens.has_media()) {
+            return false;
+        }
+        const auto rec = slot.task->delta_link->get();
+        if (!rec || rec->id.empty() || rec->media) {
+            return false;
+        }
+        // [lora-id] a state the disk tier does not hold never becomes durable: the final goes now, without the id
+        if (slot.prompt.lora != prompt_cache->disk_lora) {
+            res->delta_not_durable = true;
+            return false;
+        }
+        delta_flush_add(slot.seq->seq_id, rec->id);
+        delta_held_finals.push_back({ std::move(res), rec->id, ggml_time_ms() });
+        return true;
     }
 
 public:
     bool delta_flush_due() const {
-        return !delta_flush_seqs.empty();
+        return !delta_flush_seqs.empty() || !delta_held_finals.empty();
     }
 
 private:
@@ -12448,6 +12651,9 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
+        if (delta_hold_final(slot, res)) {
+            return;
+        }
         queue_results.send(std::move(res));
     }
 
@@ -13400,6 +13606,24 @@ private:
             return false;
         }
         const auto * st = prompt_cache->best_for(task.tokens, get_task_lora_id(task));
+        // [row-prefetch] a sequence in memory that covers what the record would give back is where the launch resumes:
+        // reading the record anyway was 758 row groups (~200k tokens) per delta turn of a seated conversation (lu1
+        // 16:00, f_keep 1.000, on its seat)
+        if (st != nullptr && st->spilled() && !st->resident) {
+            const int lcp   = (int) st->prompt.tokens.get_common_prefix(task.tokens);
+            const int depth = prompt_cache->restorable_depth(*st, lcp);
+            for (const auto & sq : seqs) {
+                if (sq.offloaded()) {
+                    continue;
+                }
+                const auto & p = seq_prompt(sq).tokens;
+                if (!p.empty() && (int) p.get_common_prefix(task.tokens) >= depth) {
+                    n_prefetch_skipped_resident++;
+                    SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_SKIPPED_RESIDENT__\n");
+                    return true;
+                }
+            }
+        }
         if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
             prompt_cache->watch_next = task.watch;
             task.fetch_key = prompt_cache->submit_fetch_key(*st);
@@ -13851,7 +14075,6 @@ private:
                             }
                             res->delta    = delta_find(task.delta_lookup_id, &res->delta_lora);
                             res->req_lora = get_task_lora_id(task);
-                            res->pp_tps   = bf_prompt_tps.set ? bf_prompt_tps.value : 0.0;
                         } else {
                             res->data = cache_probe(task.tokens, task.cache_probe_media,
                                                     task.cache_probe_lora_set ? task.cache_probe_lora : get_task_lora_id(task));
@@ -14846,6 +15069,7 @@ private:
 
     void prompt_idle_write() {
         prompt_delta_flush();
+        delta_finals_poll();
         prompt_fwd_fallback();
         prompt_tip_idle();
 
@@ -15019,8 +15243,62 @@ private:
         return std::max(0, wt_pos_of(prompt.tokens, prompt.n_tokens()) / gt - l2_list_windows(groups));
     }
 
-    // [delta-c] a forwarded conversation cannot be drained here and waited on. When its cells are wanted and its save
-    // is refused, this box takes it over and writes it here, as the fallback and the move to disk do
+    // [delta-c] the owner did not take a forward of this sequence (refused, down, timed out): this box writes it from
+    // now on, before its cells can go
+    bool seq_owner_refused(server_sequence & s) {
+        auto & refused = prompt_cache->fwd_refused_seqs;
+        if (s.seq_id < 0 || std::find(refused.begin(), refused.end(), s.seq_id) == refused.end()) {
+            return false;
+        }
+        refused.erase(std::remove(refused.begin(), refused.end(), s.seq_id), refused.end());
+        return seq_take_ownership(s, "the owner did not take its record");
+    }
+
+    // [delta-c] how far a record the owner took holds this conversation: a forward is a copy once it is acked
+    int forward_covered(const server_prompt & prompt) const {
+        int best = 0;
+        for (const auto & st : prompt_cache->states) {
+            if (!st.from_peer || st.writing || st.dropped || st.broken || !st.spilled() ||
+                    st.prompt.tokens.size() > prompt.tokens.size()) {
+                continue;
+            }
+            const int lcp = (int) st.prompt.tokens.get_common_prefix(prompt.tokens);
+            if (lcp == (int) st.prompt.tokens.size()) {
+                best = std::max(best, lcp);
+            }
+        }
+        return best;
+    }
+
+    // [delta-c] a forwarded conversation's cells go only once its owner took the record. A forward on its way is waited
+    // for, and a refused one makes this box the writer (seq_owner_refused)
+    enum seq_fwd { SEQ_FWD_NONE, SEQ_FWD_ACKED, SEQ_FWD_IN_FLIGHT, SEQ_FWD_TODO };
+    seq_fwd seq_forward_gate(server_sequence & s) {
+        if (!prompt_cache || s.offloaded()) {
+            return SEQ_FWD_NONE;
+        }
+        seq_owner_refused(s);
+        const auto & prompt = seq_prompt(s);
+        if (prompt_cache->forward_of(prompt).empty()) {
+            return SEQ_FWD_NONE;
+        }
+        if (forward_covered(prompt) >= seq_kv_tokens(s)) {
+            return SEQ_FWD_ACKED;
+        }
+        return seq_record_in_flight(s) ? SEQ_FWD_IN_FLIGHT : SEQ_FWD_TODO;
+    }
+
+    void seq_wait_owner(server_sequence & s, const char * what) {
+        if (!s.release_owed) {
+            s.release_owed        = true;
+            s.t_release_moved_ms = ggml_time_ms();
+            n_release_not_now++;
+            SRV_INF("sequence %d (%d tokens): %s waits for its owner to take the record\n", s.seq_id,
+                    seq_prompt(s).n_tokens(), what);
+        }
+    }
+
+    // [delta-c] the conversation is written here from now on, as --cache-peer-fallback and the move to disk do
     bool seq_take_ownership(server_sequence & s, const char * why) {
         if (!prompt_cache || s.offloaded()) {
             return false;
@@ -15056,7 +15334,8 @@ private:
             return false;
         }
         const auto & prompt = seq_prompt(s);
-        if (prompt.tokens.empty() || !prompt_cache->forward_of(prompt).empty()) {
+        // [lora-id] a state of a LoRA config the disk tier does not hold is never written: no drain can land
+        if (prompt.tokens.empty() || prompt.lora != prompt_cache->disk_lora) {
             return false;
         }
         return prompt_cache->released.empty() || !prompt_cache->is_released(prompt);
@@ -15074,7 +15353,8 @@ private:
         if (n > 0 && seq_windows_left(s) > 0) {
             return false;   // the cheap answer first: covered_by() walks every record
         }
-        return n <= 0 || prompt_cache->covered_by(seq_prompt(s)).covered >= n;
+        return n <= 0 || prompt_cache->covered_by(seq_prompt(s)).covered >= n ||
+               (!prompt_cache->forward_of(seq_prompt(s)).empty() && forward_covered(seq_prompt(s)) >= n);
     }
 
     bool seq_record_in_flight(const server_sequence & s) const {
@@ -15150,6 +15430,15 @@ private:
 
     // [release] the sequences owed the rest of a split record: a piece each per pass, until a record covers them. A
     // drain that stages nothing for a minute stops. One a deferred launch waits for wakes the deferred tasks when done
+    // [release] how long a drain may stage nothing before it is reported, and reported again (test: LLAMA_SERVER_RELEASE_STALL_MS)
+    static int64_t release_stall_ms() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SERVER_RELEASE_STALL_MS");
+            return e != nullptr && std::atoll(e) > 0 ? (int64_t) std::atoll(e) : (int64_t) 60000;
+        }();
+        return v;
+    }
+
     void prompt_release_drain() {
         if (!prompt_cache) {
             return;
@@ -15196,27 +15485,35 @@ private:
                 continue;
             }
 
-            const char * why       = nullptr;
-            bool         abandoned = false;
+            const char * why = nullptr;
+            seq_owner_refused(s);
             if (seq_running(s) || s.offloaded() || s.mid_flight() || seq_installing(s) || !seq_drain_possible(s)) {
                 why = "it is no longer waiting to be written";
             } else if (seq_drain_done(s)) {
                 why = "a record covers it";
+            } else if (!prompt_cache->forward_of(seq_prompt(s)).empty() && seq_record_in_flight(s)) {
+                s.t_release_moved_ms = now;   // the owner has not answered the forward yet
             } else if (seq_drain_step(s)) {
                 s.t_release_moved_ms = now;
-            } else if (now - s.t_release_moved_ms > 60000) {
-                why       = "nothing could be staged for 60 s, the cells are let go";
-                abandoned = true;
+            } else if (now - s.t_release_moved_ms > release_stall_ms() &&
+                       now - s.t_release_stall_log_ms >= release_stall_ms()) {
+                // [release] the state is on no disk: its cells stay, whatever waits for them. Once per interval this
+                // is said loudly and the deferred tasks are asked again, so they can plan around the cells, not on them
+                s.t_release_stall_log_ms = now;
                 n_release_abandoned++;
+                wake = true;
+                SRV_ERR("[release] sequence %d (%d tokens): nothing of its record could be staged for %lld s. Its state "
+                        "is on no disk, so its cells are kept and the eviction stays not now\n", s.seq_id,
+                        seq_prompt(s).n_tokens(), (long long) ((now - s.t_release_moved_ms) / 1000));
             }
 
             if (why != nullptr) {
                 SRV_INF("[release] sequence %d (%d tokens): %s, the deferred tasks are asked again\n", s.seq_id,
                         seq_prompt(s).n_tokens(), why);
-                s.release_owed = false;
-                s.pieces_owed  = false;
-                s.release_free = abandoned;
-                wake           = true;
+                s.release_owed           = false;
+                s.pieces_owed            = false;
+                s.t_release_stall_log_ms = 0;
+                wake                     = true;
             }
         }
 
@@ -15708,12 +16005,43 @@ private:
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
+    // [eta] when a running seat gives its seat and cells back: its own decode rate, and what the finished turns say a
+    // generation that has made this many tokens still has ahead (capped by its budget); a typical turn only until a
+    // turn has finished. Separate from pp_finish_s, which prices the pause and must not move with the estimate
+    double eta_finish_s(const server_slot & s) const {
+        const double gen = pp_seq_tps(&s);
+        if (gen <= 0.0) {
+            return BACKFILL_NEVER;
+        }
+        const int32_t rem  = s.n_remaining();
+        double        left = eta_turn_hist.expected_left((double) s.stats.n_gen, rem >= 0 ? (double) rem : -1.0);
+        if (left < 0.0) {
+            left = pp_tokens_left(s);
+        }
+        if (left < 0.0) {
+            return BACKFILL_NEVER;
+        }
+        double fin = left / gen;
+        if (s.state != SLOT_STATE_GENERATING && s.task) {
+            const double  pp          = eta_prefill_tps.set ? eta_prefill_tps.value : 0.0;
+            const int32_t prompt_left = std::max(0, s.task->n_tokens() - s.prompt.n_tokens());
+            fin = prompt_left == 0 ? fin : pp > 0.0 ? fin + prompt_left / pp : BACKFILL_NEVER;
+        }
+        return fin;
+    }
+
     // [eta] the rates the schedule is priced at, each measured on real requests: a prefill of 512 tokens or more, a
     // turn of 16 tokens or more, a restore. Until then an estimate that needs it is not known, rather than priced off
     // a health check's few tokens
     eta_rates eta_rates_now() const {
         eta_rates r;
         r.prefill_tps = eta_prefill_tps.set ? eta_prefill_tps.value : 0.0;
+        for (int i = 0; i < 5; ++i) {
+            r.prefill_tps_busy[i] = eta_prefill_busy[i].set ? eta_prefill_busy[i].value : 0.0;
+        }
+        for (const auto & o : slots) {
+            r.busy += o.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
         if (prompt_cache) {
             const double local = prompt_cache->restore_cps_src[0] > 0.0 ? prompt_cache->restore_cps_src[0]
                                : prompt_cache->restore_cps_set ? prompt_cache->restore_cps : 0.0;
@@ -15731,8 +16059,126 @@ private:
     // [eta] the schedule as the loop holds it, priced and published for the HTTP threads: the running seats with
     // their predicted ends, the paused generations, the line in arrival order, then the admission gate. After a pass
     // that changed a seat, the line or a rate, else every 100 ms, from fixed arrays: nothing allocated
+    // [eta] the measured rates survive a restart: written to --slot-save-path every 5 min, read back at the first
+    // publish, so a box that just came back empty is priced at once instead of answering "not known" while it is
+    // the emptiest box in the pool. Fresh measurements replace them by the EWMA as requests come
+    std::string eta_rates_path() const {
+        return params_base.slot_save_path.empty() ? std::string() : params_base.slot_save_path + "/eta-rates.txt";
+    }
+
+    // what the rates were measured on: the model file, the ubatch, the draft length, the pool and its seat cap, and
+    // the file's own schema. Rates measured on any other shape do not price this one
+    std::string eta_rates_key() const {
+        char k[96];
+        snprintf(k, sizeof(k), "eta-rates-v2 ub=%d nmax=%d ctx=%u seats=%u model=", (int) llama_n_ubatch(ctx_tgt),
+                 common_speculative_n_max(&params_base.speculative), (unsigned) llama_n_ctx(ctx_tgt),
+                 (unsigned) seat_cap());
+        std::string key = k;
+        const std::string & m = params_base.model.path;
+        key += m.substr(m.find_last_of('/') == std::string::npos ? 0 : m.find_last_of('/') + 1);
+        for (auto & c : key) {
+            c = c == '\n' ? ' ' : c;
+        }
+        return key;
+    }
+
+    void eta_rates_io(int64_t now) {
+        static const int64_t every_ms = [] {
+            const char * v = std::getenv("LLAMA_SERVER_ETA_SAVE_MS");   // tests
+            return v != nullptr ? std::max<int64_t>(50, std::atoll(v)) : (int64_t) 300000;
+        }();
+        const bool first = eta_saved_ms == 0;
+        if (!first && now - eta_saved_ms < every_ms) {
+            return;
+        }
+        eta_saved_ms = now;
+        const std::string path = eta_rates_path();
+        if (path.empty()) {
+            return;
+        }
+        backfill_rate * rs[] = { &eta_prefill_tps, &eta_fill_s, &eta_turn_s, &eta_typ_tokens, &eta_fixed_s, &bf_turn_tokens,
+                                 &eta_prefill_busy[0], &eta_prefill_busy[1], &eta_prefill_busy[2], &eta_prefill_busy[3],
+                                 &eta_prefill_busy[4] };
+        constexpr int n_rs = (int) (sizeof(rs) / sizeof(rs[0]));
+        if (first) {
+            FILE * f = fopen(path.c_str(), "r");
+            if (f == nullptr) {
+                return;
+            }
+            char line[512];
+            const bool  got  = fgets(line, sizeof(line), f) != nullptr;
+            const std::string want = eta_rates_key();
+            std::string have = got ? std::string(line) : std::string();
+            while (!have.empty() && (have.back() == '\n' || have.back() == '\r')) {
+                have.pop_back();
+            }
+            if (have != want) {
+                fclose(f);
+                SRV_INF("[eta] rates in %s are for another shape (%s), not this one (%s): not used\n", path.c_str(),
+                        have.c_str(), want.c_str());
+                return;
+            }
+            double v[n_rs + 2 + eta_turns::N_BINS + 1] = {};
+            int n = 0;
+            while (n < (int) (sizeof(v) / sizeof(v[0])) && fscanf(f, "%lf", &v[n]) == 1) {
+                n++;
+            }
+            fclose(f);
+            if (n < n_rs + 2) {
+                return;
+            }
+            for (int i = 0; i < n_rs; ++i) {
+                if (!rs[i]->set) {
+                    rs[i]->add(v[i]);
+                }
+            }
+            if (prompt_cache) {
+                for (int i = 0; i < 2; ++i) {
+                    if (prompt_cache->restore_cps_src[i] <= 0.0 && v[n_rs + i] > 0.0) {
+                        prompt_cache->restore_cps_src[i] = v[n_rs + i];
+                    }
+                }
+            }
+            if (n == n_rs + 2 + eta_turns::N_BINS + 1 && eta_turn_hist.total <= 0.0) {
+                for (int i = 0; i < eta_turns::N_BINS; ++i) {
+                    eta_turn_hist.w[i] = v[n_rs + 2 + i];
+                }
+                eta_turn_hist.total = v[n_rs + 2 + eta_turns::N_BINS];
+            }
+            SRV_INF("[eta] rates read from %s: prefill %.0f t/s, turn %.1f s, fixed %.2f s, restore %.0f/%.0f t/s, "
+                    "%.0f turns\n", path.c_str(), v[0], v[2], v[4], v[n_rs], v[n_rs + 1], eta_turn_hist.total);
+            eta_dirty = true;
+            return;
+        }
+        if (!eta_prefill_tps.set) {
+            return;
+        }
+        double src[2] = { 0.0, 0.0 };
+        if (prompt_cache) {
+            src[0] = prompt_cache->restore_cps_src[0];
+            src[1] = prompt_cache->restore_cps_src[1];
+        }
+        const std::string tmp = path + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "w");
+        if (f == nullptr) {
+            return;
+        }
+        fprintf(f, "%s\n", eta_rates_key().c_str());
+        for (const auto * r : rs) {
+            fprintf(f, "%.6f ", r->set ? r->value : 0.0);
+        }
+        fprintf(f, "%.6f %.6f\n", src[0], src[1]);
+        for (const double w : eta_turn_hist.w) {
+            fprintf(f, "%.6f ", w);
+        }
+        fprintf(f, "%.6f\n", eta_turn_hist.total);
+        fclose(f);
+        std::rename(tmp.c_str(), path.c_str());
+    }
+
     void eta_publish() {
         const int64_t now = ggml_time_ms();
+        eta_rates_io(now);
         if (!eta_dirty && now - eta_built_ms < 100) {
             return;
         }
@@ -15765,11 +16211,13 @@ private:
         s.tail.reset(std::max(seats, n_run), pool, free_cells);
         for (const auto & sl : slots) {
             if (sl.is_processing() && sl.task) {
-                s.tail.hold(pp_finish_s(sl), (size_t) sl.prompt.n_tokens());
+                s.tail.hold(eta_finish_s(sl), (size_t) sl.prompt.n_tokens());
             }
         }
 
-        // paused generations come back before new work, at the measured resume rate
+        // paused generations come back before new work, at the measured resume rate; they and the line the scheduler
+        // already holds wait their turn, only a new arrival may backfill
+        s.tail.no_backfill = true;
         int n_paused = 0;
         for (auto & sq : seqs) {
             if (!sq.mid_flight() || sq.seated()) {
@@ -15777,7 +16225,7 @@ private:
             }
             const size_t cells = seq_prompt(sq).tokens.size();
             const double back  = bf_resume_cps.set ? cells / bf_resume_cps.value : r.restore_s(cells, ETA_SRC_DISK);
-            const eta_parts p  = eta_place_fill(s.tail, cells + (size_t) r.turn_tokens, back, r.turn_s > 0.0);
+            const eta_parts p  = eta_place_fill(s.tail, cells + (size_t) r.turn_tokens, back, r.turn_s > 0.0, r.turn_s);
             eta_commit(s.tail, p, r.turn_s);
             n_paused++;
         }
@@ -15800,9 +16248,10 @@ private:
         const int    n_typ = (n_total - n_in) + n_gate;
         const size_t typ   = (size_t) (r.typ_tokens + r.turn_tokens);
         for (int i = 0; i < n_typ; ++i) {
-            const eta_parts p = eta_place_fill(s.tail, typ, r.fill_s, r.fill_s > 0.0);
+            const eta_parts p = eta_place_fill(s.tail, typ, r.fill_s, r.fill_s > 0.0, r.turn_s);
             eta_commit(s.tail, p, r.turn_s);
         }
+        s.tail.no_backfill = false;
         s.n_running = n_run;
         s.n_waiting = n_paused + n_total;
         s.n_gate    = n_gate;
@@ -15811,11 +16260,16 @@ private:
         s.n_held = 0;
         for (const auto & sq : seqs) {
             const auto & pr = seq_prompt(sq);
-            if (pr.tokens.empty()) {
+            // a sequence a turn is running on is not there for the next one
+            if (pr.tokens.empty() || seq_running(sq) || sq.mid_flight()) {
                 continue;
             }
+            uint32_t ck = 0;
+            for (const auto & c : pr.checkpoints) {
+                ck = std::max(ck, (uint32_t) c->n_tokens);
+            }
             for (const auto & id : pr.sessions) {
-                eta_snapshot::held_t h = { eta_key_hash(id.data(), id.size()), (uint32_t) pr.tokens.size(),
+                eta_snapshot::held_t h = { eta_key_hash(id.data(), id.size()), (uint32_t) pr.tokens.size(), ck,
                                            (uint8_t) (sq.offloaded() ? ETA_SRC_RAM : ETA_SRC_VRAM) };
                 if (s.n_held < ETA_MAX_HELD) {
                     s.held[s.n_held++] = h;
@@ -15919,8 +16373,14 @@ private:
         const double  wait_ms = slot.t_seated_us > tk.t_arrive_us ? (slot.t_seated_us - tk.t_arrive_us) / 1000.0 : 0.0;
         const double  fill_ms = std::max(0.0, act_ms - wait_ms);
         const double  pms     = st.t_prompt_ms();
+        int busy = 0;   // seats decoding beside this prefill as it ends
+        for (const auto & o : slots) {
+            busy += &o != &slot && o.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
         if (st.n_prompt_processed >= 512 && pms > 0.0) {
-            eta_prefill_tps.add(st.n_prompt_processed / (pms / 1000.0));
+            const double tps = st.n_prompt_processed / (pms / 1000.0);
+            eta_prefill_tps.add(tps);
+            eta_prefill_busy[std::min(busy, 4)].add(tps);
         }
         eta_fill_s.add(fill_ms / 1000.0);
         // a request estimated to start at once: what it took beyond the model is the fixed part every request pays
@@ -15937,11 +16397,11 @@ private:
         }
         SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
                 "prefill %.0f, fixed %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
-                "prefilled %llu, restored %lld%s; lookup %d us\n",
+                "prefilled %llu, restored %lld%s; lookup %d us; busy %d\n",
                 tk.id, act_ms, est, tk.eta_start_ms, tk.eta_seat_ms, tk.eta_restore_ms, eta_src_str((eta_src) tk.eta_src),
                 tk.eta_cached, tk.eta_prefill_ms, tk.eta_fixed_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
                 (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed,
-                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us);
+                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us, busy);
     }
 
     void publish_live() {
@@ -16104,6 +16564,7 @@ private:
 
     void update_slots() {
         loop_pass++;
+        cache_vfs_mark_loop_thread();
         // [session-release] a release that waited for its turns is looked at once the pass is over
         struct session_release_guard {
             server_context_impl * self;
@@ -16625,7 +17086,7 @@ private:
                         (unsigned long long) n_restore_wait_unchanged, (unsigned long long) n_wait_rescans,
                         (unsigned long long) n_ladder_relaunches,
                         (unsigned long long) (prompt_cache ? prompt_cache->n_install_cell_waits.load() : 0));
-                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
+                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains stalled (cells kept): %llu, "
                         "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
                         "tier waits skipped for a busy seat: %llu, moves staged %llu (completed %llu), write-downs staged "
                         "%llu (landed %llu)\n",
@@ -21842,6 +22303,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             *delta_final = nullptr;
         }
         json st = *delta_state;
+        if (fin->delta_not_durable) {
+            st["response_id"] = nullptr;
+            st["tier"]        = "gone";
+            st["reason"]      = "not_durable";
+        }
         st["prefilled"] = fin->n_prompt_tokens - fin->n_prompt_tokens_cache;
         st["reused"]    = fin->n_prompt_tokens_cache;
         if (out.is_array()) {
@@ -24448,7 +24914,7 @@ static llama_tokens delta_token_view(const server_tokens & t) {
 }
 
 std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id,
-                                                                bool refresh, double * pp_tps, delta_lora_info * lora) const {
+                                                                bool refresh, delta_lora_info * lora) const {
     // a lookup reads no state of the routes; the response generator is only its channel to the loop
     auto res = const_cast<server_routes *>(this)->create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
@@ -24461,9 +24927,6 @@ std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_ht
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
     const auto * probe = dynamic_cast<const server_task_result_cache_probe *>(result.get());
-    if (probe != nullptr && pp_tps != nullptr) {
-        *pp_tps = probe->pp_tps;
-    }
     if (probe != nullptr && probe->delta && lora != nullptr) {
         lora->rec = probe->delta_lora;
         lora->req = probe->req_lora;
@@ -24471,18 +24934,19 @@ std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_ht
     return probe != nullptr ? probe->delta : nullptr;
 }
 
-// [delta-peer] an id made on a peer whose record is not here yet. Every peer is asked to write what it holds, and the
-// request waits for the record while that is cheaper than the full resend a 409 costs
+// [delta-peer] an id made on a peer whose record is not here yet: every peer is asked to write what it holds, and the
+// request waits for the record
 std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const server_http_req & req, const std::string & id,
                                                                      json & extra, delta_lora_info * lora) const {
     if (params.delta_peer_wait_ms <= 0 || params.cache_peer_url.empty() || id.empty() || id.size() > 128) {
         return nullptr;
     }
     const int64_t t0 = ggml_time_ms();
+    // [loop-io] every peer call below ends with the bound: an unreachable peer held this wait 144 s against 20 s
+    cache_vfs_deadline deadline(params.delta_peer_wait_ms);
 
     // a record a peer wrote since the last listing, which the rate limit kept this box from seeing
-    double pp_tps = 0.0;
-    if (auto rec = delta_lookup(req, id, /*refresh*/ true, &pp_tps, lora)) {
+    if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
         SRV_INF("[delta-peer] %s: found on a peer's disk by a fresh listing, %lld ms\n", id.c_str(),
                 (long long) (ggml_time_ms() - t0));
         extra["peer"] = "listed";
@@ -24493,7 +24957,7 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         std::string base;
         int         status = 0;
         std::string state;
-        int64_t     n_tokens = 0;
+        bool        seen   = false;   // it answered once: a later failure is a box going down, not one that was down
     };
     std::vector<asked> peers;
     for (const auto & u : params.cache_peer_url) {
@@ -24503,20 +24967,32 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         }
         peers.push_back({ base });
     }
-    {
+    int64_t t_active   = ggml_time_ms();
+    int64_t t_stopping = 0;
+    const auto ask = [&]() {
         std::vector<std::thread> threads;
+        const int64_t left_ms = std::max<int64_t>(1, params.delta_peer_wait_ms - (ggml_time_ms() - t0));
         for (auto & p : peers) {
-            threads.emplace_back([&p, &id]() {
+            threads.emplace_back([&p, &id, left_ms]() {
+                cache_vfs_deadline bound(left_ms);
                 std::string reply, err;
                 const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
+                p.state = "unreachable";
                 if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err)) {
-                    p.state = "unreachable";
+                    if (p.seen) {
+                        p.state = "stopping";   // it answered a moment ago: it is going down, its stop is landing
+                    }
+                    return;   // the box is down: what it wrote is in its listing, if it is listed at all
+                }
+                p.seen = true;
+                if (p.status != 200 && p.status != 404) {
+                    // the sidecar answers for a model server that is not up: stopping (its flush is landing) or
+                    // restarting. Its listing gets the records the stop writes
+                    p.state = "stopping";
                     return;
                 }
                 try {
-                    const json j = json::parse(reply);
-                    p.state    = json_value(j, "state", std::string("none"));
-                    p.n_tokens = json_value(j, "n_tokens", (int64_t) 0);
+                    p.state = json_value(json::parse(reply), "state", std::string("none"));
                 } catch (const std::exception &) {
                     p.state = "none";   // an older peer that has no such route
                 }
@@ -24525,43 +25001,64 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         for (auto & t : threads) {
             t.join();
         }
-    }
-
-    int64_t n_tokens = 0;
-    std::string said;
-    for (const auto & p : peers) {
-        said += (said.empty() ? "" : ", ") + p.base + " " + p.state;
-        if (p.state == "disk" || p.state == "writing") {
-            n_tokens = std::max(n_tokens, p.n_tokens);
+        std::string said;
+        bool pending = false;
+        bool active  = false;
+        for (const auto & p : peers) {
+            said += (said.empty() ? "" : ", ") + p.base + " " + p.state;
+            pending = pending || p.state == "disk" || p.state == "writing" || p.state == "busy";
+            active  = active || p.state == "writing" || p.state == "busy";
+            // a stopping peer is waited for as long as a graceful stop's flush takes, not longer: a crashed server
+            // answers the same 503 and has nothing coming
+            if (p.state == "stopping") {
+                if (t_stopping == 0) {
+                    t_stopping = ggml_time_ms();
+                }
+                if (ggml_time_ms() - t_stopping < 30000) {
+                    pending = true;
+                    active  = true;
+                }
+            }
         }
-    }
-    extra["peer"] = said;
-    if (n_tokens == 0) {
-        SRV_INF("[delta-peer] %s: no peer holds it (%s), %lld ms\n", id.c_str(), said.c_str(),
-                (long long) (ggml_time_ms() - t0));
-        return nullptr;
-    }
+        extra["peer"] = said;
+        if (active) {
+            t_active = ggml_time_ms();
+        }
+        // a record a peer says is on its disk is listed at once: one that stays unreadable is not coming
+        return pending && ggml_time_ms() - t_active < 5000;
+    };
 
-    // priced against the resend: waiting longer than a full prefill of the conversation would take buys nothing
-    int64_t bound = params.delta_peer_wait_ms;
-    if (pp_tps > 0.0) {
-        bound = std::min<int64_t>(bound, std::max<int64_t>(1000, (int64_t) (1000.0 * (double) n_tokens / pp_tps)));
-    }
-    int n_polls = 0;
+    // a peer that holds the id writes it; one still running the turn that continues it writes it when that turn
+    // ends. Either way the record comes, and the wait ends when it does, when no peer holds the id any more, or at
+    // the bound. A peer that stops answering holds nothing
+    int n_asks = 0;
+    int64_t t_asked = 0;
     while (!req.should_stop()) {
-        n_polls++;
-        if (auto rec = delta_lookup(req, id, /*refresh*/ true, nullptr, lora)) {
-            SRV_INF("[delta-peer] %s: %s, the record landed after %lld ms (%d listings)\n", id.c_str(), said.c_str(),
-                    (long long) (ggml_time_ms() - t0), n_polls);
+        if (n_asks == 0 || ggml_time_ms() - t_asked >= 1000) {
+            n_asks++;
+            t_asked = ggml_time_ms();
+            if (!ask()) {
+                // the record may have landed between the listing and the answer
+                if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
+                    return rec;
+                }
+                SRV_INF("[delta-peer] %s: no peer holds it (%s), %lld ms\n", id.c_str(),
+                        extra.value("peer", std::string()).c_str(), (long long) (ggml_time_ms() - t0));
+                return nullptr;
+            }
+        }
+        if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
+            SRV_INF("[delta-peer] %s: %s, the record landed after %lld ms (%d asks)\n", id.c_str(),
+                    extra.value("peer", std::string()).c_str(), (long long) (ggml_time_ms() - t0), n_asks);
             return rec;
         }
-        if (ggml_time_ms() - t0 >= bound) {
+        if (ggml_time_ms() - t0 >= params.delta_peer_wait_ms) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
-    SRV_WRN("[delta-peer] %s: %s, no record within %lld ms (bound %lld ms, %lld tokens)\n", id.c_str(), said.c_str(),
-            (long long) (ggml_time_ms() - t0), (long long) bound, (long long) n_tokens);
+    SRV_WRN("[delta-peer] %s: %s, no record within %lld ms\n", id.c_str(), extra.value("peer", std::string()).c_str(),
+            (long long) (ggml_time_ms() - t0));
     return nullptr;
 }
 
@@ -24626,7 +25123,7 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
     if (body.contains("lora") && body.at("lora").is_array()) {
         li.req_scales = parse_lora_request(body.at("lora"));
     }
-    prev = delta_lookup(req, prev_id, false, nullptr, &li);
+    prev = delta_lookup(req, prev_id, false, &li);
     if (!prev) {
         prev = delta_from_peers(req, prev_id, extra, &li);
     }
@@ -24711,6 +25208,16 @@ server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) co
     if (!params.delta_turns) {
         return delta_miss_response("disabled", "this server runs with --no-delta-turns: send the whole conversation");
     }
+    // [delta] a stopping server cannot serve the turn, and a 409 would make the client resend it whole: 503, which the
+    // router resends as it is to another box, where the id resolves
+    if (queue_tasks.is_shutting_down()) {
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE);
+        res->status = json_value(err, "code", 503);
+        res->data   = safe_json_to_str({{ "error", err }});
+        SRV_INF("%s", "[delta] 503: a delta turn while the server is shutting down\n");
+        return res;
+    }
     server_delta_record_ptr prev;
     std::string reason, message;
     json extra = json::object();
@@ -24721,6 +25228,14 @@ server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) co
         auto res = std::make_unique<server_http_res>();
         const json err = format_error_response(message, ERROR_TYPE_INVALID_REQUEST);
         res->status = json_value(err, "code", 400);
+        res->data   = safe_json_to_str({{ "error", err }});
+        return res;
+    }
+    if (queue_tasks.is_shutting_down()) {
+        // the stop began while the id was looked for
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE);
+        res->status = json_value(err, "code", 503);
         res->data   = safe_json_to_str({{ "error", err }});
         return res;
     }
@@ -24894,6 +25409,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
         t_render_ms = (t1 - t0) / 1000.0;
     } else {
+        if (queue_tasks.is_shutting_down()) {
+            auto res = create_response();
+            res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
         server_delta_record_ptr prev;
         std::string reason, message;
         json extra = json::object();
@@ -24902,6 +25422,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             if (reason.empty()) {
                 auto res = create_response();
                 res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (queue_tasks.is_shutting_down()) {
+                auto res = create_response();
+                res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
                 return res;
             }
             return miss(reason, message, extra);
@@ -25099,7 +25624,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const se
     auto res = create_response();
     const std::string id = req.get_param("response_id");
     delta_lora_info dlora;
-    auto rec = params.delta_turns ? delta_lookup(req, id, false, nullptr, &dlora) : nullptr;
+    auto rec = params.delta_turns ? delta_lookup(req, id, false, &dlora) : nullptr;
     if (!rec) {
         res->status = 404;
         res->data = safe_json_to_str({{ "response_id", id }, { "tier", "gone" }});
