@@ -103,6 +103,7 @@ const char * pause_prune_str(pause_prune p) {
         case PAUSE_FRESH:        return "fresh";
         case PAUSE_TURN_FLOOR:   return "turn floor";
         case PAUSE_TOO_SMALL:    return "too small";
+        case PAUSE_UNMOVABLE:    return "cannot move";
         case PAUSE_PRUNE_COUNT:  break;
     }
     return "?";
@@ -120,6 +121,9 @@ pause_prune pause_prune_of(const pause_candidate & c, const pause_ask & a, const
     }
     if (c.cells < a.need) {
         return PAUSE_TOO_SMALL;
+    }
+    if (!c.movable) {
+        return PAUSE_UNMOVABLE;
     }
     return PAUSE_OK;
 }

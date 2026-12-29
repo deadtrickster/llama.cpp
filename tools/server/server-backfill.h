@@ -86,6 +86,7 @@ struct pause_candidate {
     int64_t n_gen_floor = 0;                // a resumed generation's owed turn, 0 for none
     double  seated_s    = 0.0;              // since it was seated, restored or resumed
     double  finish_s    = BACKFILL_NEVER;   // predicted to its own end
+    bool    movable     = true;             // it can leave the pool now: a route exists and its last refusal is stale
 };
 
 struct pause_ask {
@@ -112,6 +113,7 @@ enum pause_prune : uint8_t {
     PAUSE_FRESH,          // seated, restored or resumed within min_seated_s
     PAUSE_TURN_FLOOR,     // a resumed generation that has not run the turn its copy is owed
     PAUSE_TOO_SMALL,      // frees less than the head needs
+    PAUSE_UNMOVABLE,      // cannot leave the pool now: choosing it keeps its seat and the head waits anyway
     PAUSE_PRUNE_COUNT,
 };
 

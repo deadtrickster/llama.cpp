@@ -214,6 +214,27 @@ static void test_pause_bound_per_waiter() {
     CHECK(near(b3, b1 / 3.0, 1e-9));
 }
 
+// lu2 12-29: the cheapest victim could not leave the pool. It is pruned, so the next one is taken, and with none
+// left the verdict is no victim, never a pause that keeps its seat
+static void test_pause_skips_an_unmovable_victim() {
+    const pause_rules r;
+    pause_ask a = lu2_ask();
+    a.waited_s = 1000.0;
+    pause_candidate c[2] = {
+        gen(0, 200000, 199000, 4000, 600.0, 300.0),   // the cheapest, but its move is refused
+        gen(1, 200000, 0, 4000, 600.0, 300.0),
+    };
+    c[0].movable = false;
+    auto d = pause_decide(a, c, 2, r);
+    CHECK(d.verdict == PAUSE_TAKE && d.victim == 1);
+    CHECK(d.n_pruned[PAUSE_UNMOVABLE] == 1);
+
+    c[1].movable = false;
+    d = pause_decide(a, c, 2, r);
+    CHECK(d.verdict == PAUSE_NO_VICTIM && d.victim == -1);
+    CHECK(d.n_pruned[PAUSE_UNMOVABLE] == 2);
+}
+
 int main() {
     test_rate_converges_on_a_change();
     test_forecast();
@@ -226,6 +247,7 @@ int main() {
     test_pause_picks_the_cheapest();
     test_pause_cold_and_unknown();
     test_pause_bound_per_waiter();
+    test_pause_skips_an_unmovable_victim();
     printf("test-server-backfill: ok\n");
     return 0;
 }
