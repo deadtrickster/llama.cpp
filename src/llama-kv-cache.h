@@ -266,6 +266,10 @@ public:
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
 
+    // undo one state_read_span_sinfo() that another memory module failed to complete: only the cells it placed go,
+    // the rows the sequence held before the span stay
+    void state_span_undo(llama_seq_id seq_id, const slot_info_vec_t & sinfos);
+
     //
     // graph_build API
     //

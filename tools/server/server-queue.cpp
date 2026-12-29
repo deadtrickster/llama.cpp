@@ -100,8 +100,8 @@ void server_queue::defer(server_task && task) {
     // [pool-restore-wait] remember the earliest bound among launches waiting for pool cells, so the loop's
     // 1 s wake can ask whether one has expired without walking the list
     if (task.restore_wait_deadline_ms != 0
-            && (restore_wait_earliest_ms == 0 || task.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
-        restore_wait_earliest_ms = task.restore_wait_deadline_ms;
+            && (restore_wait_earliest_ms == 0 || task.restore_wake_ms() < restore_wait_earliest_ms)) {
+        restore_wait_earliest_ms = task.restore_wake_ms();
     }
     deferred_wait_events |= task.wait_events;
     if (task.restore_wait_stall_due != 0) {
@@ -161,7 +161,7 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
                 // passes and not before: its retry is asked for by its event, and treating it as ready while
                 // it waits would make every unrelated pop cycle it through a defer and a re-defer
                 if (t.restore_wait_deadline_ms != 0) {
-                    return now >= t.restore_wait_deadline_ms;
+                    return now >= t.restore_wake_ms();
                 }
                 // [wait-event] a waiter whose event did not move would go straight back and the wake would be lost
                 return !t.wait_armed || !wait_ready || wait_ready(t);

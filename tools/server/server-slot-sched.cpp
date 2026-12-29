@@ -35,6 +35,7 @@
 #else
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -2672,6 +2673,22 @@ void server_prompt_cache::scan_foreign(bool reap) {
 
     const auto own = own_dirs();
 
+    // an alias key's packs are open in the stores and disk_size() already charges the payload they index: only the
+    // bytes the index no longer names (a group rewritten under the own key) are charged here
+    std::map<std::string, uint64_t> indexed;
+    {
+        std::map<std::string, uint64_t> raw;
+        if (packs) {
+            packs->payload_by_path(raw);
+        }
+        if (packs_ckpt) {
+            packs_ckpt->payload_by_path(raw);
+        }
+        for (const auto & [p, n] : raw) {
+            indexed[std::filesystem::path(p).lexically_normal().string()] += n;
+        }
+    }
+
     struct stale_key {
         std::vector<std::string> paths;
         size_t  bytes  = 0;
@@ -2703,6 +2720,15 @@ void server_prompt_cache::scan_foreign(bool reap) {
                 if (accounted.count(name) != 0 || ends(name, ".tmp") ||
                     (key == model_key && ends(name, ".pack") && (name.rfind("pkp-", 0) == 0 || name.rfind("pkc-", 0) == 0))) {
                     continue;
+                }
+                if (key != model_key && ends(name, ".pack")) {
+                    const auto in = indexed.find(std::filesystem::path(path).lexically_normal().string());
+                    if (in != indexed.end()) {
+                        const size_t rest = bytes > in->second ? bytes - in->second : 0;
+                        foreign += rest;
+                        foreign_by_dir[di] += rest;
+                        continue;
+                    }
                 }
             } else if (!key.empty() && key.compare(0, tag.size() + 1, tag + "-") == 0) {
                 auto & sk = stale[key];
@@ -7775,6 +7801,11 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
 
     const int64_t t_start = ggml_time_us();
 
+    // [trim] a restore from a peer is a use of its record, and the owner's trim reads that from the file's mark
+    if (meta.from_peer) {
+        cache_vfs_note_use(meta.spill_path);
+    }
+
     // [shard] a peer's record over the network reads through the same stream, straight into the sink's buffers
     const auto     fp = cache_vfs_istream(meta.spill_path);
     std::istream & f  = *fp;
@@ -8331,6 +8362,33 @@ static int64_t l2_install_test_delay_us() {
     return us;
 }
 
+// test only: the first install to reach this row group reads it as a group that does not hash, as a punched or
+// corrupt copy does
+static bool l2_install_test_fail_group(size_t at) {
+    static const long k = []() {
+        const char * val = std::getenv("LLAMA_SERVER_TEST_INSTALL_FAIL_GROUP");
+        return val != nullptr ? std::atol(val) : -1L;
+    }();
+    static bool fired = false;
+
+    if (k < 0 || fired || (long) at != k) {
+        return false;
+    }
+    fired = true;
+    return true;
+}
+
+// test only: a failed install that asks for its restore again is claimed this long after it failed, as a loop busy
+// with other launches claims it
+static int64_t l2_install_test_retry_claim_delay_ms() {
+    static const int64_t ms = []() {
+        const char * val = std::getenv("LLAMA_SERVER_TEST_RETRY_CLAIM_DELAY_MS");
+        return val != nullptr ? (int64_t) std::max(0, std::atoi(val)) : (int64_t) 0;
+    }();
+
+    return ms;
+}
+
 // how far a grouped install has got. The order is the whole design, and slicing does not change it: the record's
 // non-row state is a PARTIAL_ONLY read, which empties the sequence before it fills it, so it goes first; a span
 // read never empties anything, so the row groups follow it in window order and the record's tail after them. The
@@ -8429,6 +8487,16 @@ struct server_prompt_cache::l2_install_job {
     // [ladder] a group read was answered no for and the state the cut needs (a checkpoint below it) was not read
     // with the record: the restore is asked again, cut before that group, instead of prefilling in full
     bool        ladder_retry       = false;
+
+    // [install-cells] a group that found no cells waits in the stream's held slot for the next pass: the span
+    // left nothing behind, so the groups before it stay and the same bytes go in once the pool gives cells back
+    bool             held_view          = false;
+    size_t           held_i             = 0;
+    cache_group_view held_buf;
+    int64_t          cells_wait_since_ms = 0;
+
+    int64_t          failed_ms          = 0;     // when it failed: the test hook's claim delay counts from here
+    bool             retry_woken        = false; // the test hook's delayed claim has been posted as a wake
 };
 
 // [peer-wait] a read that failed because the peer did not answer, not because it answered no: a restart, a link
@@ -8570,7 +8638,52 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
         }
 
-        job.stage = L2_INSTALL_FAILED;
+        job.stage     = L2_INSTALL_FAILED;
+        job.failed_ms = ggml_time_ms();
+    };
+
+    // [install-cells] a group that found no cells waits for them, bounded by the price of the prefill the install
+    // replaces. The span undid itself, so what landed before it stays. Any other failure goes to the ladder
+    const auto install_cells_wait = [&](size_t at) -> bool {
+        const int64_t free = llama_memory_n_cells_free(mem);
+        const int     wsz  = at < job.it->groups.size() ? job.it->groups[at].key.n_window : 0;
+
+        if (free < 0 || wsz <= 0 || free >= wsz || job.priced_deadline_ms <= 0) {
+            return false;
+        }
+
+        const int64_t now = ggml_time_ms();
+
+        if (job.cells_wait_since_ms == 0) {
+            job.cells_wait_since_ms = now;
+            n_install_cell_waits.fetch_add(1, std::memory_order_relaxed);
+            SRV_WRN(" - L2: [install-cells] row group %zu of %zu found %lld free cells for its %d: the install keeps "
+                    "its %zu groups and waits for cells, up to %lld ms\n", at, job.it->groups.size(), (long long) free,
+                    wsz, job.next, (long long) std::max<int64_t>(0, job.priced_deadline_ms - now));
+            SRV_DBG("%s", "__TEST_TAG_INSTALL_CELLS_WAIT__\n");
+        }
+
+        return now < job.priced_deadline_ms;
+    };
+
+    // [ladder] a group that did not go in leaves the groups before it: rung 4 keeps them down to the deepest
+    // checkpoint read with the record. Without one, a record still on disk is asked again through the room check
+    const auto install_short_span = [&](size_t at) {
+        if (job.key != 0 && job.next > 0) {
+            SRV_WRN(" - L2: [ladder] row group %zu of %zu did not install: rung 4 at the %zu groups before it\n", at,
+                    job.it->groups.size(), job.next);
+            if (install_salvage_commit(job)) {
+                return;
+            }
+        }
+
+        job.ladder_retry = job.key != 0 && job.it->spilled() && job.it->n_short_retries == 0 && !job.it->groups.empty() &&
+                         job.it->groups[0].key.pos_lo == 0 && !job.it->prompt.tokens.has_media();
+        if (job.ladder_retry) {
+            job.it->n_short_retries++;
+        }
+
+        rollback("a group of rows did not install");
     };
 
     // the state a span does not carry. for a pure attention model this is a handful of framing bytes and the
@@ -8616,8 +8729,16 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             cache_group_view  buf;
             std::string       why;
 
+            const bool held = job.held_view;
+            if (held) {
+                // the stream still holds this group's slot: nothing asked it for the next one since
+                i             = job.held_i;
+                buf           = job.held_buf;
+                job.held_view = false;
+            }
+
             // [peer-wait] the peer is away: ask again once a second, from the group the install stopped at
-            if (job.rows == nullptr) {
+            if (!held && job.rows == nullptr) {
                 const int64_t now = ggml_time_ms();
 
                 if (now >= job.peer_wait_until_ms) {
@@ -8663,11 +8784,20 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             }
 
             // [shard] sliced, the loop does not wait for a group still on its way: the next pass installs it
-            if (deadline_us != nullptr && !job.rows->wait_ready(200)) {
+            if (!held && deadline_us != nullptr && !job.rows->wait_ready(200)) {
                 return false;
             }
 
-            if (!job.rows->next(i, buf, why)) {
+            bool got = held;
+            if (!held) {
+                got = job.rows->next(i, buf, why);
+                if (got && l2_install_test_fail_group(job.stream_base + i)) {
+                    got = false;
+                    why = "test: row group " + std::to_string(job.stream_base + i) + " does not hash";
+                }
+            }
+
+            if (!got) {
                 if (!why.empty()) {
                     job.rows->cancel();
 
@@ -8764,10 +8894,27 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             job.install_us += ggml_time_us() - t_inst;
 
             if (n_inst != buf.size()) {
+                const size_t at = job.stream_base + i;
+
+                if (deadline_us != nullptr && install_cells_wait(at)) {
+                    job.held_view = true;
+                    job.held_i    = i;
+                    job.held_buf  = buf;
+
+                    return false;
+                }
+
                 job.rows->cancel();
-                rollback("a group of rows did not install");
+                install_short_span(at);
 
                 return true;
+            }
+
+            if (job.cells_wait_since_ms != 0) {
+                SRV_INF(" - L2: [install-cells] row group %zu of %zu went in after %lld ms waiting for cells\n",
+                        job.stream_base + i, job.it->groups.size(),
+                        (long long) (ggml_time_ms() - job.cells_wait_since_ms));
+                job.cells_wait_since_ms = 0;
             }
 
             job.n_fetched++;
@@ -8847,7 +8994,12 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     job.install_us += ggml_time_us() - t_inst;
 
                     if (n_inst != buf.size()) {
-                        rollback("a group of rows did not install");
+                        // the buffers stay the job's, so a group short of cells is installed again next pass
+                        if (deadline_us != nullptr && install_cells_wait(job.next)) {
+                            return false;
+                        }
+
+                        install_short_span(job.next);
 
                         return true;
                     }
@@ -9125,12 +9277,11 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
 // nothing above them - a checkpoint past the cut is a state of positions the seat does not have, and a pin or a
 // turn boundary there would keep or name one
 static void l2_prompt_trim_to(server_prompt & p, int covered) {
-    const llama_tokens & all      = p.tokens.get_tokens();
-    const bool           has_mtmd = p.tokens.has_mtmd;
-    llama_tokens         head(all.begin(), all.begin() + std::min<size_t>((size_t) covered, all.size()));
-
-    p.tokens = server_tokens(head, false);
-    p.tokens.has_mtmd = has_mtmd;
+    // keep_first, not get_tokens(): a server with a projector marks every prompt has_mtmd, and get_tokens()
+    // asserts on that even for a text-only prompt (lu2 12-29 05:40:10, the first rung-4 cut with --mmproj)
+    if ((size_t) std::max(covered, 0) < p.tokens.size()) {
+        p.tokens.keep_first((size_t) std::max(covered, 0));
+    }
 
     // the list is deepest first
     while (!p.checkpoints.empty() && p.checkpoints.front()->n_tokens > covered) {
@@ -9432,6 +9583,7 @@ void server_prompt_cache::install_report(l2_install_job & job) {
     SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
             (int) job.it->prompt.n_tokens(), job.n_fetched, job.n_fetched == 1 ? "" : "s",
             job.bytes / (1024.0 * 1024.0), job.it->data.main.size() / (1024.0 * 1024.0), src, t_ms);
+    note_restore_rate(job.it->prompt.n_tokens(), t_ms);
 
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
@@ -9548,6 +9700,12 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         it->data        = {};
         it->resident    = false;
         it->t_last_used = ggml_time_us();
+
+        // [trim] the restore is a use the next start must see as well
+        if (!it->from_peer) {
+            cache_vfs_mark_use(it->spill_path);
+            it->t_use_mark = (int64_t) time(nullptr);
+        }
     } else {
         prompt = std::move(it->prompt);
 
@@ -9644,6 +9802,15 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
 
         if (job.no_draft) {
             loaded_no_draft = true;
+        }
+
+        // a cut install leaves a prefix in the sequence, and this caller can only take the whole record
+        if (job.stage == L2_INSTALL_DONE && job.partial_tokens > 0) {
+            llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+            if (ctx_dft != nullptr) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            }
+            return false;
         }
 
         return job.stage == L2_INSTALL_DONE;
@@ -9987,6 +10154,7 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
     SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
             (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
             state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
+    note_restore_rate(state.prompt.n_tokens(), t_ms);
 
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
@@ -10201,10 +10369,16 @@ bool server_prompt_cache::install_job(uint64_t key, llama_seq_id * seq_id) const
 
 // an install this key names has reached its end, so the task waiting for it may be handed a seat and claim it. The
 // job outlives its end until that claim, and the stage is the only thing that says which side of it the job is on
+// test only: the claim of a failed install that asks again is held back by LLAMA_SERVER_TEST_RETRY_CLAIM_DELAY_MS
+static bool l2_retry_claim_held(const server_prompt_cache::l2_install_job & job) {
+    const int64_t d = l2_install_test_retry_claim_delay_ms();
+    return d > 0 && job.stage == L2_INSTALL_FAILED && job.ladder_retry && ggml_time_ms() < job.failed_ms + d;
+}
+
 bool server_prompt_cache::install_ready(uint64_t key) const {
     for (const auto & job : install_live) {
         if (job->key == key) {
-            return job->stage == L2_INSTALL_DONE || job->stage == L2_INSTALL_FAILED;
+            return job->stage == L2_INSTALL_DONE || (job->stage == L2_INSTALL_FAILED && !l2_retry_claim_held(*job));
         }
     }
 
@@ -10217,15 +10391,18 @@ bool server_prompt_cache::install_ready(uint64_t key) const {
 // itself and there is no per-span counter to drift. A job whose sequence holds more than the claim (the seat's
 // previous conversation, until the partial read empties it in the first slice) reserves nothing beyond it: the
 // cells come back to the pool with that read and the spans take them from the grant. Done and failed jobs hold
-// nothing - their sequence is committed or rolled back - and every end path (claim, give up, seat lost, cancel,
-// teardown) erases the job from the list, which is the release
+// nothing - their sequence is committed or rolled back - except a failed job its task asks again, which holds its
+// claim until that claim. Every end path (claim, give up, seat lost, cancel, teardown) erases the job from the
+// list, which is the release
 size_t server_prompt_cache::install_reserved_cells(size_t * tgt, size_t * dft) const {
     size_t reserved = 0;
     size_t sum_t    = 0;
     size_t sum_d    = 0;
 
     for (const auto & job : install_live) {
-        if (job->stage == L2_INSTALL_DONE || job->stage == L2_INSTALL_FAILED) {
+        // [ladder] a failed job its task asks again keeps the room it was granted until that claim: released at the
+        // failure, it goes to another restore, and the retry installs into the cells that restore still needs
+        if (job->stage == L2_INSTALL_DONE || (job->stage == L2_INSTALL_FAILED && !job->ladder_retry)) {
             continue;
         }
 
@@ -10333,6 +10510,11 @@ void server_prompt_cache::install_slices(int64_t budget_us,
 
         if (job.stage == L2_INSTALL_DONE || job.stage == L2_INSTALL_FAILED) {
             // finished, waiting to be claimed by the task that asked for it
+            if (l2_install_test_retry_claim_delay_ms() > 0 && job.stage == L2_INSTALL_FAILED && job.ladder_retry &&
+                !job.retry_woken && !l2_retry_claim_held(job)) {
+                job.retry_woken = true;
+                install_done++;
+            }
             i++;
             continue;
         }
@@ -10423,6 +10605,10 @@ int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, lla
 
             // an install this claim finished is the claimer's own wait ending, so it needs no wake - and
             // install_done is not touched, because it counts the installs the loop ended, not this one
+        }
+
+        if (job.stage == L2_INSTALL_FAILED && l2_retry_claim_held(job)) {
+            return 0;
         }
 
         if (job.stage == L2_INSTALL_FAILED) {
@@ -10739,6 +10925,9 @@ bool server_prompt_cache::entry_on_dir(const server_prompt_cache_state & state, 
 }
 
 void server_prompt_cache::trim_dirs() {
+    if (shutdown_flush || shutdown_keep) {
+        return;
+    }
     for (size_t d = 0; d < dir_caps.size(); ++d) {
         if (dir_caps[d] == 0) {
             continue; // read-only: no cap of its own, its entries go under the total budget and as they go stale
@@ -10758,15 +10947,27 @@ void server_prompt_cache::trim_dirs() {
             return;
         }
 
+        const bool hard = trim_accrue();
+
         while (dir_used_[d] > dir_caps[d]) {
-            auto it = lru_find(states, [this, d](const server_prompt_cache_state & st) {
-                return st.spilled() && !st.resident && !st.from_peer && !st.preamble &&
-                       !entry_held_by_sequence(st.uid) && entry_on_dir(st, d);
+            if (!hard && trim_bytes_per_min > 0 && trim_allow <= 0.0) {
+                return;
+            }
+
+            auto it = lru_find(states, [this, d, hard](const server_prompt_cache_state & st) {
+                return trim_candidate(st, hard) && entry_on_dir(st, d);
             });
 
             if (it == states.end()) {
                 break;
             }
+
+            if (refresh_use(*it)) {
+                continue;
+            }
+
+            const uint64_t before = dir_used_[d];
+            const size_t   bytes  = it->spill_bytes;
 
             SRV_WRN(" - L2: device %zu (%s) is over its cap (%.3f / %.3f GiB), removing its oldest spilled entry\n",
                     d + 1, disk_dirs[d].c_str(), dir_used_[d] / (1024.0 * 1024.0 * 1024.0),
@@ -10776,10 +10977,12 @@ void server_prompt_cache::trim_dirs() {
             reclaim_packs();
 
             if (reclaim_deferred_) {
+                trim_allow -= (double) bytes;
                 return;
             }
 
             dir_usage(dir_used_);
+            trim_allow -= (double) std::max<uint64_t>(bytes, before > dir_used_[d] ? before - dir_used_[d] : 0);
         }
     }
 }
@@ -11065,13 +11268,22 @@ void server_prompt_cache::trim_disk() {
         return;
     }
 
-    // still over the budget: now a conversation goes, oldest spilled first. Its groups become reclaimable only
+    // [trim] the exit flush and destroy() after it only write: what they put over the budget is the next start's
+    if (shutdown_flush || shutdown_keep) {
+        return;
+    }
+
+    const bool hard = trim_accrue();
+
+    // still over the budget: now a conversation goes, least recently used first. Its groups become reclaimable only
     // when its entry is gone, so the punch after each eviction is what the budget actually gets back
     while (disk_size() > limit_disk) {
-        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it.
-        // [shutdown-flush] so is an entry a sequence holds by uid: it is that sequence's only copy
-        auto it = lru_find(states, [this](const server_prompt_cache_state & st) {
-            return st.spilled() && !st.resident && !st.from_peer && !st.preamble && !entry_held_by_sequence(st.uid);
+        if (!hard && trim_bytes_per_min > 0 && trim_allow <= 0.0) {
+            break;
+        }
+
+        auto it = lru_find(states, [this, hard](const server_prompt_cache_state & st) {
+            return trim_candidate(st, hard);
         });
 
         if (it == states.end()) {
@@ -11080,17 +11292,36 @@ void server_prompt_cache::trim_disk() {
             if (reclaim_packs() > 0) {
                 continue;
             }
+            const int64_t now = ggml_time_us();
+            if (now - t_trim_stuck_log > 60ll * 1000000) {
+                t_trim_stuck_log = now;
+                SRV_WRN(" - L2: over the disk budget (%.3f / %.3f GiB) and every record is in use or used in the last "
+                        "%lld s; trimming waits\n", disk_size() / (1024.0*1024.0*1024.0),
+                        limit_disk / (1024.0*1024.0*1024.0), (long long) trim_recent_s);
+            }
             break;
         }
 
-        SRV_WRN(" - L2: disk limit reached (%.3f / %.3f GiB), removing oldest spilled entry\n",
-                disk_size() / (1024.0*1024.0*1024.0), limit_disk / (1024.0*1024.0*1024.0));
+        // a peer's read through the serve marks the file, not the entry: a newer mark puts it back in line
+        if (refresh_use(*it)) {
+            continue;
+        }
+
+        const size_t before = disk_size();
+        const size_t bytes  = it->spill_bytes;
+
+        SRV_WRN(" - L2: disk limit reached (%.3f / %.3f GiB), removing oldest spilled entry (idle %.0f s)\n",
+                before / (1024.0*1024.0*1024.0), limit_disk / (1024.0*1024.0*1024.0),
+                (ggml_time_us() - it->t_last_used) / 1e6);
 
         erase(it);
 
         // the entry's groups are free now: giving them back is what the budget asked for, and the record that
         // named them may be the only thing that was holding the disk over the limit
         reclaim_packs();
+
+        const size_t after = disk_size();
+        trim_allow -= (double) std::max(bytes, before > after ? before - after : 0);
 
         if (reclaim_deferred_) {
             // a pass is being written, so the punch of those groups is the next pass's. Evicting another entry
@@ -11102,6 +11333,66 @@ void server_prompt_cache::trim_disk() {
     if (!dir_caps.empty() && !reclaim_deferred_) {
         trim_dirs();
     }
+}
+
+// [trim] a record the budget may take: our own file, at rest, held by nothing, and not used recently. A use in the
+// last two minutes holds it even under the disk-full guard: that is a read in flight
+bool server_prompt_cache::trim_candidate(const server_prompt_cache_state & st, bool hard) const {
+    if (!st.spilled() || st.resident || st.from_peer || st.preamble || st.writing || st.loading > 0 || st.dropped ||
+            entry_held_by_sequence(st.uid)) {
+        return false;
+    }
+    const int64_t idle_s = (ggml_time_us() - st.t_last_used) / 1000000;
+    return idle_s >= (hard ? std::min<int64_t>(trim_recent_s, 120) : trim_recent_s);
+}
+
+// [trim] fold the record's last-use mark into the entry; true when it moved the entry's last use
+bool server_prompt_cache::refresh_use(server_prompt_cache_state & st) {
+    const int64_t mark = cache_vfs_last_use(st.spill_path);
+    if (mark <= st.t_use_mark) {
+        return false;
+    }
+    st.t_use_mark = mark;
+    const int64_t t = ggml_time_us() - std::max<int64_t>(0, (int64_t) time(nullptr) - mark) * 1000000;
+    if (t <= st.t_last_used) {
+        return false;
+    }
+    st.t_last_used = t;
+    return true;
+}
+
+// [trim] the rate bound: bytes accrue at trim_bytes_per_min, at most a minute's worth, and each eviction spends what
+// it gave back. Returns true under the disk-full guard, where the bound is off
+bool server_prompt_cache::trim_accrue() {
+    const int64_t now = ggml_time_us();
+    if (t_trim_tick_us == 0) {
+        t_trim_tick_us = now;
+    }
+    const double per_min = (double) trim_bytes_per_min;
+    trim_allow     = std::min(per_min, trim_allow + per_min * (double) (now - t_trim_tick_us) / 60e6);
+    t_trim_tick_us = now;
+
+#if !defined(_WIN32)
+    if (trim_free_floor > 0) {
+        for (const auto & d : own_dirs()) {
+            struct statvfs vs {};
+            if (::statvfs(d.c_str(), &vs) == 0 && (uint64_t) vs.f_bavail * vs.f_frsize < trim_free_floor) {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
+bool server_prompt_cache::trim_due() {
+    if (limit_disk == 0 || disk_dir.empty() || shutdown_flush || shutdown_keep) {
+        return false;
+    }
+    if (ggml_time_us() - t_trim_tick_us < 1000000) {
+        return false;
+    }
+    return disk_size() > limit_disk;
 }
 
 void server_prompt_cache::spill_all() {
@@ -11413,6 +11704,7 @@ void server_prompt_cache::index_disk() {
         std::string          path;
         size_t               bytes;
         int64_t              mtime;
+        int64_t              use        = 0; // [trim] last use, unix seconds: the mark, else the write
         int                  n_tokens   = 0; // parsed from the filename
         bool                 superseded = false;
         bool                 salvaged   = false; // no manifest: the entry is the whole windows, not the record
@@ -11512,6 +11804,10 @@ void server_prompt_cache::index_disk() {
             }
         }
         c.from_peer = scan_peer;
+        if (!scan_peer) {
+            struct stat us {};
+            c.use = std::max<int64_t>(cache_vfs_last_use(c.path), ::stat(c.path.c_str(), &us) == 0 ? (int64_t) us.st_mtime : 0);
+        }
         found.push_back(std::move(c));
     }
     if (!relist) {
@@ -11713,23 +12009,12 @@ void server_prompt_cache::index_disk() {
         return a.mtime > b.mtime;
     });
 
-    size_t budget = 0;
+    // [trim] every record is indexed: a directory over its budget is trimmed by trim_disk(), by last use and at
+    // its rate, not here in one sweep by write time
     size_t n_kept = 0;
     for (const auto & c : found) {
         if (c.n_tokens < 0) {
             continue;
-        }
-        // the budget is this replica's disk, and a peer's record is a view of a file on the peer's disk: charging
-        // it here spent the budget on bytes we do not hold, and our own conversations were unlinked to make room
-        // for them. A peer's record is indexed whatever our figure says, and it never counts against it
-        if (!c.from_peer && limit_disk > 0 && budget + c.bytes > limit_disk) {
-            SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s%s\n",
-                    c.path.c_str(), c.superseded ? " (superseded snapshot)" : "");
-            unlink_own(c.path, "over the budget while indexing");
-            continue;
-        }
-        if (!c.from_peer) {
-            budget += c.bytes;
         }
         if (n_kept != (size_t) (&c - found.data())) {
             found[n_kept] = std::move(c);
@@ -11741,7 +12026,8 @@ void server_prompt_cache::index_disk() {
     // back to oldest first, so insertion order and t_last_used agree with the LRU
     std::reverse(found.begin(), found.end());
 
-    const int64_t t_now = ggml_time_us();
+    const int64_t t_now    = ggml_time_us();
+    const int64_t wall_now = (int64_t) time(nullptr);
 
 
     for (size_t i = 0; i < found.size(); ++i) {
@@ -11783,6 +12069,11 @@ void server_prompt_cache::index_disk() {
 
         // keep the relative order of the files, and every restored entry older than this run's
         state.t_last_used = t_now - (int64_t) (found.size() - i);
+        // [trim] an own record's last use survives the restart: the trim's order and its recent window read it
+        if (!c.from_peer && c.use > 0) {
+            state.t_last_used = t_now - std::max<int64_t>(0, wall_now - c.use) * 1000000 - (int64_t) (found.size() - i);
+            state.t_use_mark  = c.use;
+        }
 
         // a record holds its groups: while this entry is indexed, the rows it names are not free to punch.
         // index_disk() runs once, before anything can drop an entry, and mark_seeded() is what tells the store
@@ -11920,6 +12211,7 @@ bool server_prompt_cache::refresh_peers(bool force) {
 
     std::map<std::string, uint64_t> pack_sizes;
     std::set<std::string>           indexed;
+    std::map<std::string, size_t>   strangers;
 
     // what this listing can see, per directory it completed: a view of a file the peer reaped under a deeper
     // record keeps winning the match, and every request that takes it pays a read that cannot land
@@ -11952,6 +12244,13 @@ bool server_prompt_cache::refresh_peers(bool force) {
             }
 
             if (l2_record_prefix(name, prefix).empty() || name.size() < 6 || name.compare(name.size() - 6, 6, ".spill") != 0) {
+                // l2p-<key>-<n_tokens>-<hash>.spill
+                const size_t hash_at = name.rfind('-');
+                const size_t n_at    = hash_at == std::string::npos || hash_at == 0 ? std::string::npos : name.rfind('-', hash_at - 1);
+                if (name.rfind(L2_SPILL_PREFIX, 0) == 0 && n_at != std::string::npos && n_at > strlen(L2_SPILL_PREFIX) &&
+                        name.compare(name.size() - 6, 6, ".spill") == 0) {
+                    strangers[name.substr(strlen(L2_SPILL_PREFIX), n_at - strlen(L2_SPILL_PREFIX))]++;
+                }
                 continue;
             }
 
@@ -11970,6 +12269,24 @@ bool server_prompt_cache::refresh_peers(bool force) {
 
         if (ok) {
             listed_dirs.insert(std::filesystem::path(dir).lexically_normal().string());
+        }
+    }
+
+    // a peer on another key is silent otherwise: every conversation moved from it re-prefills and nothing says why.
+    // Said when the set of keys changes, not on every refresh
+    {
+        std::string keys;
+        std::string which;
+        for (const auto & [key, count] : strangers) {
+            keys  += key + ",";
+            which += (which.empty() ? "" : ", ") + key + " (" + std::to_string(count) + ")";
+        }
+        if (keys != peer_stranger_keys) {
+            peer_stranger_keys = keys;
+            if (!strangers.empty()) {
+                SRV_WRN(" - L2: peer records under another model or geometry: not read (%s; this box reads %s)\n",
+                        which.c_str(), model_key.c_str());
+            }
         }
     }
 
@@ -12819,9 +13136,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // under it. A view of that file must not cost the whole prompt - drop it, re-list past the rate limit, and
     // let the record that superseded it, or the next best entry, answer. Own records keep the
     // discard-and-prefill behaviour
-    load_arena_refused = false;
-    load_peer_down     = false;
+    load_arena_refused   = false;
+    load_peer_down       = false;
+    load_ladder_relaunch = false;
     bool ladder_retried = false;
+    // a claim of an install that ran across passes: its grant is as old as the install
+    const bool resumed = fetch_key != nullptr && (*fetch_key & install_key_bit) != 0;
     for (int attempt = 0; attempt < 3; ++attempt) {
         bool peer_dead = false;
 
@@ -12830,7 +13150,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // only a retry is capped by the cells free right now: the entry the caller priced decides the first
         // attempt exactly as it did before
         const bool untouched = load_once(prompt, tokens_new, lora_new, ctx_tgt, ctx_dft, id_slot, not_ready, fetch_key, &peer_dead,
-                                         attempt == 0 ? 0 : cells_avail, n_seqs);
+                                         attempt == 0 && !ladder_retried ? 0 : cells_avail, n_seqs);
 
         // [ladder] the install stopped at a group its peer answered no for, with no state to resume below it: the
         // seat's sequence is empty, and the restore is asked again from the top, cut before that group
@@ -12846,6 +13166,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
             n_ladder_retries++;
             SRV_DBG("%s", "__TEST_TAG_RESTORE_LADDER_RETRY__\n");
+            // the retry is a new restore: the caller prices its room again rather than installing into cells
+            // that were granted before the install began
+            if (resumed) {
+                load_ladder_relaunch = true;
+                return false;
+            }
             attempt--;
             continue;
         }
@@ -14002,9 +14328,14 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
     if (rec != nullptr) {
         name = rec->meta;
 
-        const std::string want = std::string(L2_SPILL_PREFIX) + model_key + "-";
+        // a peer that still writes under an alias key (another pool size, before the key named the window) forwards
+        // records of the same geometry: they are taken as they are named
+        bool keyed = name.rfind(std::string(L2_SPILL_PREFIX) + model_key + "-", 0) == 0;
+        for (const auto & a : model_key_aliases) {
+            keyed = keyed || name.rfind(std::string(L2_SPILL_PREFIX) + a + "-", 0) == 0;
+        }
 
-        if (name.rfind(want, 0) != 0 || name.find('/') != std::string::npos || name.size() < 6 ||
+        if (!keyed || name.find('/') != std::string::npos || name.size() < 6 ||
             name.compare(name.size() - 6, 6, ".spill") != 0) {
             unpin_frames();
             reply = "not this model's record: " + name;

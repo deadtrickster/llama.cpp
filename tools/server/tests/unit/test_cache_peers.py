@@ -385,8 +385,9 @@ def test_the_disk_budget_does_not_count_or_evict_a_peers_record(tmp_path):
 
     assert peer_files(peer) == before, \
         f"the budget evicted a peer's entry and took its file: {sorted(peer_files(peer))} against {sorted(before)}"
-    assert "removing oldest spilled entry" not in text, \
-        f"the budget acted on a peer's bytes: {[l for l in text.splitlines() if 'disk limit' in l][-3:]}"
+    # [trim] the idle loop trims too, so this replica's own record may go under the 1 MiB budget; a peer's may not
+    acted = [l for l in text.splitlines() if "dropping the file" in l and peer in l]
+    assert not acted, f"the budget acted on a peer's bytes: {acted[-3:]}"
 
 
 def test_indexing_under_a_small_budget_does_not_remove_a_peers_records(tmp_path):

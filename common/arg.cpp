@@ -2459,6 +2459,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_STALE_KEY_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-trim-recent-min"}, "N",
+        string_format("[trim] --cache-tier-disk-mib evicts by last use (a restore, a peer's read through the serve, a "
+            "forward) and never takes a record used in the last N minutes; 0 = no such window (default: %d)",
+            params.cache_trim_recent_min),
+        [](common_params & params, int value) {
+            params.cache_trim_recent_min = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_TRIM_RECENT_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tier-trim-mib-per-min"}, "N",
+        string_format("[trim] a directory over --cache-tier-disk-mib is trimmed by at most N MiB a minute, so a "
+            "restart over its budget does not drop it in one sweep; 0 = no bound (default: %d)",
+            params.cache_trim_mib_per_min),
+        [](common_params & params, int value) {
+            params.cache_trim_mib_per_min = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_TRIM_MIB_PER_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tier-trim-free-gib"}, "N",
+        string_format("[trim] with less than N GiB free on a cache directory's filesystem the trim rate bound and "
+            "the recent window are off (a read in flight is still kept); 0 = never (default: %d)",
+            params.cache_trim_free_gib),
+        [](common_params & params, int value) {
+            params.cache_trim_free_gib = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_TRIM_FREE_GIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-wt-tokens"}, "N",
         string_format("[cache-wt] write a prefill chunk through to the disk cache once N new tokens exist "
             "past the last written point, so the KV reaches disk during the request instead of at eviction. "
@@ -2856,6 +2883,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_MODEL_KEY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-key-legacy-ctx"}, "N[,N...]",
+        "[shard] read the records written under the content key of a unified pool of N cells, from before the key "
+        "named the seat window instead of the pool size. Repeatable or comma separated; every box of a fleet lists "
+        "every pool size its peers ran, so a resize never hides a record (default: none)",
+        [](common_params & params, const std::string & value) {
+            std::stringstream ss(value);
+            std::string       item;
+            while (std::getline(ss, item, ',')) {
+                if (!item.empty()) {
+                    params.cache_key_legacy_ctx.push_back(std::stoi(item));
+                }
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_KEY_LEGACY_CTX").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-serve"}, "HOST:PORT",
         "[shard] serve this box's cache records read-only to peers on HOST:PORT (bind it to a private link). "
         "Repeatable. Requires --slot-save-path",
@@ -3155,6 +3197,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.restore_prefetch_mib = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_PREFETCH_MIB"));
+    add_opt(common_arg(
+        {"--mem-plan-margin-mib"}, "N",
+        "[mem-plan] once a minute, log the KV cost per pool cell, the lowest MemAvailable since start (sampled each "
+        "second) and the -c that would have left N MiB available at that low point. Logging only, -c is not changed. "
+        "0 = off (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--mem-plan-margin-mib must be non-negative");
+            }
+            params.mem_plan_margin_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_MARGIN_MIB"));
     add_opt(common_arg(
         {"--restore-peer-wait-ms"}, "N",
         "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
@@ -5609,6 +5663,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sched_explain_log = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_EXPLAIN_LOG"));
+    add_opt(common_arg(
+        {"--sched-priced-pause"},
+        "[priced-pause] under --pool-admit wait, a returning conversation that waits for pool cells may pause one running\n"
+        "generation once it has waited the priced bound B (the cheapest pause's tail write, restore and lost decode\n"
+        "time per waiter unblocked) and the cells' reservation is still further away than B. Waiting stays the first move\n"
+        "(default: disabled)",
+        [](common_params & params) {
+            params.sched_priced_pause = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SCHED_PRICED_PAUSE"));
     add_opt(common_arg(
         {"--sched-stats"},
         "[sched] collect moving rates per shape (prefill tok/s by depth, decode ms by rows, restore GB/s, move, park "

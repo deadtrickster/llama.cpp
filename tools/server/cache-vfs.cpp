@@ -38,6 +38,10 @@
 #  include <unistd.h>
 #endif
 
+#if defined(__linux__)
+#  include <sys/xattr.h>
+#endif
+
 #if defined(LLAMA_CACHE_ZSTD)
 #  include <zstd.h>
 #endif
@@ -437,6 +441,50 @@ bool cache_vfs_list(const std::string & dir, std::vector<cache_vfs_entry> & out,
     }
 
     return vfs_parse_entries(body, out);
+}
+
+static constexpr const char * VFS_USE_XATTR = "user.llama.used";
+
+int64_t cache_vfs_last_use(const std::string & path) {
+#if defined(__linux__)
+    char          buf[32];
+    const ssize_t n = ::getxattr(path.c_str(), VFS_USE_XATTR, buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::strtoll(buf, nullptr, 10);
+    }
+#else
+    (void) path;
+#endif
+    return 0;
+}
+
+void cache_vfs_note_use(const std::string & path) {
+    std::string base;
+    std::string name;
+    int         d = 0;
+
+    if (!vfs_split(path, base, d, name)) {
+        cache_vfs_mark_use(path);
+        return;
+    }
+
+    std::string body;
+    std::string err;
+    int         status = 0;
+    vfs_get(base, "/cache/v1/use/" + std::to_string(d) + "/" + name, body, status, err);
+}
+
+void cache_vfs_mark_use(const std::string & path) {
+#if defined(__linux__)
+    if (cache_vfs_remote(path)) {
+        return;
+    }
+    const std::string v = std::to_string((long long) time(nullptr));
+    ::setxattr(path.c_str(), VFS_USE_XATTR, v.data(), v.size(), 0);
+#else
+    (void) path;
+#endif
 }
 
 bool cache_vfs_stat(const std::string & path, uint64_t & size, int64_t * mtime) {
@@ -1350,6 +1398,26 @@ struct cache_vfs_server::impl {
             }
 
             res.set_content(name + "\t" + std::to_string(size) + "\t" + std::to_string(mtime) + "\n", "text/plain");
+        });
+
+        // [trim] a peer's restore of a record is a use of it: marked on the file, where the owner's trim reads it.
+        // A route of its own, so the reads that only index a record's header are not uses
+        s.Get(R"(/cache/v1/use/(\d+)/([^/]+))", [this](const httplib::Request & req, httplib::Response & res) {
+            size_t d = 0;
+            const std::string name = req.matches[2];
+
+            if (!dir_ok(req.matches[1], d) || !name_ok(name) || name.rfind("l2p-", 0) != 0) {
+                res.status = 404;
+                return;
+            }
+            const std::string path = dirs[d] + "/" + name;
+            struct stat st {};
+            if (::stat(path.c_str(), &st) != 0) {
+                res.status = 404;
+                return;
+            }
+            cache_vfs_mark_use(path);
+            res.set_content("ok\n", "text/plain");
         });
 
         s.Get(R"(/cache/v1/file/(\d+)/([^/]+))", [this](const httplib::Request & req, httplib::Response & res) {

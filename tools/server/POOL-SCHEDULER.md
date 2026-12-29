@@ -143,3 +143,47 @@ from darwin-0: a 460032-cell pool fully held, three conversations of ~150k, and 
 every ~5 s at 3.2 s a resize (it re-stages every live cell) - 300 resizes, 668 s, ~60% of decode
 stalled. `--pool-min-grow` sets the floor; its derived default is on. A lone conversation still takes
 crumbs: it has no rung that frees its cells.
+
+## The priced pause (`--sched-priced-pause`, default off)
+
+Under `--pool-admit wait` a returning conversation short of cells waits for the running generations to
+finish. Nothing bounded that wait: lu2 12-29 00:51-00:56 held six returns (49k-220k tokens) behind two
+or three generations for five minutes, and a client gave up after 548 s. The flag adds one rule to the
+head of the cell queue; waiting stays the first move.
+
+Rules, applied before any price:
+
+- only the head of the cell queue asks, and only from its restore launch
+- one pause outstanding: no pause while an earlier victim has not resumed
+- a victim is a running generation, not a parent or child task, past its first
+  `LLAMA_SERVER_PRICED_PAUSE_MIN_GEN` tokens (256), seated, restored or resumed more than
+  `LLAMA_SERVER_PRICED_PAUSE_MIN_SEATED_MS` ago (30 s), past a resumed generation's turn floor, whose
+  refused move saw a pool change since, and which frees the shortfall alone
+
+Cost model, per surviving victim, in seconds:
+
+    tail    = (cells - durable cells) / write rate     write-through keeps most of it durable
+    restore = cells / read rate                         measured resumes, else measured restores
+    lost    = min(R, head turn)                         the victim waits for the head's turn at most
+    cost    = tail + restore + lost
+    B       = cost / k                                  k waiters let in; 1 while the victim holds a reservation
+    benefit = k * (R - tail)
+
+`R` is the reservation: when the running work frees the shortfall on its own, from each holder's
+remaining budget, capped by a typical turn's rest (past a typical turn, as many tokens again), at its
+own wall-clock rate. Rates not measured yet are priced as a prefill of the same cells.
+
+Decision, ski rental: the cheapest victim is taken when the head has waited at least `B` and
+`benefit > cost`, i.e. `R > B + tail`. Before `B` the head waits and asks again when `B` falls due
+(`pause_recheck_ms`). With `R` closer than that the verdict is `near`: the generation ends before the
+pause would pay.
+
+Fairness: the victim holds the next reservation. Later arrivals are backfilled against it exactly as
+against a waiting head (`backfill_check`); it does not resume before the head it was paused for is in,
+and then it takes an idle seat even with work waiting. A resumed victim is fresh, so it is not taken
+again inside the window, and a second waiter cannot pause anyone until the first victim is back.
+
+EXPLAIN: every decision logs one `[priced-pause]` line (verdict, waited, reservation, bound, cost split,
+benefit, victim, pruned counts) and, with `--sched-explain`, a `pause` record (`est`: reserve_s,
+bound_s, cost_s, benefit_s; `v`: need, victim_cells, waited_ms, n_unblocked). `[mem] priced pause`
+counts taken, kept, resumed and each held verdict.

@@ -619,6 +619,10 @@ public:
     // two differ and the difference is the space that came back. 0 where the platform reports neither
     uint64_t bytes_allocated() const;
 
+    // the payload stats() charges, by the pack file that holds it. A caller that measures a file's blocks charges
+    // only what this leaves out, so a byte is counted once whichever accounting sees it first
+    void payload_by_path(std::map<std::string, uint64_t> & out) const;
+
     size_t n_groups() const;
 
     size_t n_packs() const;

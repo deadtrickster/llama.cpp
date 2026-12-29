@@ -263,6 +263,12 @@ struct server_prompt_cache_state {
     // without this was written and thrown away: the counter of those is the measure of what the write bought
     bool                        read_by_restore = false;
 
+    // [trim] the record's last-use mark (unix seconds) already folded into t_last_used
+    int64_t                     t_use_mark = 0;
+    // [install-cells] restores of this record asked again after a group did not install: one, so a record whose
+    // span cannot go in does not loop through reads
+    int                         n_short_retries = 0;
+
     // an erase() that found it held: the entry is wanted gone and cannot leave while a caller holds it. Swept
     // once the last hold is given back, and never picked for a restore in between
     bool                        dropped = false;
@@ -588,6 +594,22 @@ struct server_prompt_cache {
 
     // a spilled entry older than this many seconds is reaped from disk regardless of size; 0 = size-only
     int64_t reap_seconds = 0;
+
+    // [trim] the disk budget evicts by last use, never a record used in the last trim_recent_s seconds, and at
+    // most trim_bytes_per_min a minute, so a restart over its budget trims over minutes and not in one sweep.
+    // Below trim_free_floor bytes free on a cache filesystem the rate bound is off: a full disk is worse
+    int64_t trim_recent_s      = 1800;
+    size_t  trim_bytes_per_min = 4096ull << 20;
+    size_t  trim_free_floor    = 20ull << 30;
+    int64_t t_trim_tick_us     = 0;
+    double  trim_allow         = 0.0;
+    int64_t t_trim_stuck_log   = 0;
+
+    // a trim pass is due: over the budget and the rate bound has accrued since the last pass. Asked by the idle loop
+    bool trim_due();
+    bool trim_candidate(const server_prompt_cache_state & st, bool hard) const;
+    bool refresh_use(server_prompt_cache_state & st);
+    bool trim_accrue();
 
     // a recurrent or hybrid model: the sequence state lives at one position per sequence rather than in
     // per-token rows, so an entry can serve only from a depth where it holds a state - its tip, or a checkpoint
@@ -1176,6 +1198,7 @@ struct server_prompt_cache {
     std::atomic<bool> peer_ckpt_ok {false};
     // the peers' pack files as they looked at the last open, by path: a store sees the packs of the moment it was opened, so a change here says its index is behind the peer
     std::map<std::string, uint64_t> peer_pack_sizes;
+    std::string                     peer_stranger_keys; // the foreign keys the last peer listing held, as logged
     // when the peer directories were last listed, in monotonic us (0 = never)
     int64_t peer_listed_us = 0;
 
@@ -1533,6 +1556,8 @@ struct server_prompt_cache {
     bool load_arena_refused = false;
     bool load_peer_down     = false;   // [peer-wait] the record's peer did not answer: the caller waits for it
     bool load_ladder_retry  = false;   // [ladder] a claim failed on a group answered no for: load() asks again, cut before it
+    // [ladder] the retry a resumed install asked for goes back to the caller's room check: time passed since its grant
+    bool load_ladder_relaunch = false;
     uint64_t n_ladder_retries = 0;   // [ladder] restores asked again below a bad group instead of prefilling
     uint64_t n_writes_landed = 0;   // write results applied: each can give state arena room back
     bool unspill_meta_inner(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt);
@@ -1678,6 +1703,7 @@ struct server_prompt_cache {
     void prune_row_prefetches();
     std::atomic<uint64_t> n_peer_waits{0};
     std::atomic<uint64_t> n_ladder_salvaged{0};
+    std::atomic<uint64_t> n_install_cell_waits{0};   // [install-cells] installs that waited in place for cells
     std::atomic<uint64_t> n_groups_installed{0};
     // [stall] row groups installed, progress for /health
 
@@ -1694,6 +1720,18 @@ struct server_prompt_cache {
     int64_t restore_price_cap_ms    = 0;      // the hard cap the priced bound may not pass (0 = the price alone)
     size_t install_stall_passes     = 4000;   // passes of the loop a job may go without landing a group
     uint64_t restores_partial       = 0;
+    // [priced-pause] cells per second a grouped record is restored at, end to end: what a paused victim's resume is
+    // priced at before a resume of its own was measured
+    double restore_cps     = 0.0;
+    bool   restore_cps_set = false;
+    void   note_restore_rate(int64_t n_tokens, double t_ms) {
+        if (n_tokens <= 0 || t_ms <= 0.0) {
+            return;
+        }
+        const double x = n_tokens / (t_ms / 1000.0);
+        restore_cps     = restore_cps_set ? restore_cps + 0.2 * (x - restore_cps) : x;
+        restore_cps_set = true;
+    }
 
     // [restore-priced-exit] end an install at its price with what landed kept: the sequence holds the record's
     // positions [0, covered) and the seat is handed a prompt that says so, so it prefills the rest. False when

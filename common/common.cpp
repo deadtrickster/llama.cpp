@@ -3287,6 +3287,12 @@ struct state_buf_pool {
         size_t used = 0;
         size_t n_fallback = 0;   // requests the arena could not place
         size_t n_refused  = 0;   // of those, refused outright (strict): the caller's "not now"
+        // the bytes asked for, beside the power-of-two blocks that hold them: their gap is the buddy rounding,
+        // and the peaks are what the arena has to be sized for
+        std::vector<size_t> need_at;              // per block head: the bytes its request asked for
+        size_t need_total = 0;
+        size_t peak_used = 0;
+        size_t peak_need = 0;
 
         bool contains(const uint8_t * p) const { return base != nullptr && p >= base && p < base + n_g * G; }
 
@@ -3317,6 +3323,7 @@ struct state_buf_pool {
             mlock(base, n_g * G);
             next.assign(n_g, -1); prev.assign(n_g, -1);
             free_order.assign(n_g, -1); used_order.assign(n_g, -1);
+            need_at.assign(n_g, 0);
             top_order.assign(n_g, 0); top_start.assign(n_g, 0);
             head.fill(-1);
             // top blocks: the arena split greedily into powers of two, each its own buddy tree
@@ -3349,6 +3356,10 @@ struct state_buf_pool {
             used_order[i] = (int8_t) k;
             cap = ((size_t) 1 << k) * G;
             used += cap;
+            need_at[i] = need;
+            need_total += need;
+            peak_used = std::max(peak_used, used);
+            peak_need = std::max(peak_need, need_total);
             return base + (size_t) i * G;
         }
 
@@ -3358,6 +3369,8 @@ struct state_buf_pool {
             used_order[i] = -1;
             const size_t cap = ((size_t) 1 << k) * G;
             used -= cap;
+            need_total -= need_at[i];
+            need_at[i] = 0;
             // coalesce with free buddies inside the same top block
             while (k < top_order[i]) {
                 const int32_t rel   = i - top_start[i];
@@ -3637,6 +3650,14 @@ void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallb
     size       = p.arena.n_g * decltype(p.arena)::G;
     used       = p.arena.used;
     n_fallback = p.arena.n_fallback;
+}
+
+void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & peak_need) {
+    auto & p = pool();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    need      = p.arena.need_total;
+    peak_used = p.arena.peak_used;
+    peak_need = p.arena.peak_need;
 }
 
 bool common_state_buf_in_arena(const void * p) {

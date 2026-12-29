@@ -3463,6 +3463,19 @@ uint64_t cache_pack_store::bytes_allocated() const {
 #endif
 }
 
+void cache_pack_store::payload_by_path(std::map<std::string, uint64_t> & out) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    for (const auto & p : packs_) {
+        out.emplace(p.path, 0);
+    }
+    for (const auto & [id, e] : index_) {
+        if (e.pack >= 0 && (size_t) e.pack < packs_.size()) {
+            out[packs_[e.pack].path] += e.size;
+        }
+    }
+}
+
 void cache_pack_store::mark_seeded() {
     std::lock_guard<std::mutex> lock(mtx_);
 

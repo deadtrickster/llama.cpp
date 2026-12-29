@@ -792,6 +792,9 @@ struct common_params {
     int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
     int32_t cache_reap_seconds   = 0;    // reap spilled entries idle longer than N seconds from disk (0 = size-only)
     int32_t cache_stale_key_seconds = 3600; // remove this model's files under another key once idle this long (0 = keep)
+    int32_t cache_trim_recent_min  = 30;    // [trim] the disk budget never takes a record used in the last N minutes
+    int32_t cache_trim_mib_per_min = 4096;  // [trim] the disk budget trims at most N MiB a minute (0 = no bound)
+    int32_t cache_trim_free_gib    = 20;    // [trim] under N GiB free on a cache filesystem the rate bound is off
     // -1 = auto: on only where a snapshot of this model can be priced, which means row groups; a whole-state
     // snapshot writes (N/wt + 1)/2 times the final state, so auto declines that form rather than pay it.
     // 0 = write-through off, which is the default: a conversation is written when it leaves its seat, not every
@@ -859,6 +862,7 @@ struct common_params {
     int32_t restore_install_slice_ms = 0;
     int32_t restore_peer_wait_ms = 0; // [peer-wait] 0 = a peer that stops answering rolls the restore back
     int32_t restore_prefetch_mib = 0; // [row-prefetch] 0 = rows are read after the cells are granted
+    int32_t mem_plan_margin_mib  = 0; // [mem-plan] MemAvailable to keep; > 0 logs the cells the pool could hold at it
     int32_t restore_install_share = 0; // [install-share] percent of the previous loop pass a restore slice may take
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
@@ -911,6 +915,7 @@ struct common_params {
     // Records under the path key stay readable. "portable": content plus the --shard files, without n_ctx and the
     // slot count
     std::string cache_model_key = "path";
+    std::vector<int32_t> cache_key_legacy_ctx; // [shard] pool sizes whose old content keys stay readable
     // [shard] read-only record endpoints for peers, one listener per HOST:PORT (a Thunderbolt address)
     std::vector<std::string> cache_serve;
     // [shard] the endpoints also take records forwarded by a reader that restored a conversation from here
@@ -1103,6 +1108,7 @@ struct common_params {
     bool    sched_explain_log = false; // one log line per record
     bool    sched_stats       = false; // measured rates per shape, at /sched/stats and /metrics
     bool    sched_shadow      = false; // what the cost model would choose, beside each decision
+    bool    sched_priced_pause = false; // [priced-pause] a cell-waiting head may pause a running generation past its priced bound
 
     // enable built-in tools
     std::vector<std::string> server_tools;
@@ -1820,6 +1826,8 @@ size_t common_state_buf_pool_release(size_t keep_bytes);
 void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 // the fixed state arena (LLAMA_STATE_BUF_ARENA_MIB): its size, the bytes in use, and requests it could not place
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
+// the arena's requested bytes now, and the peaks of its blocks and of its requests since start
+void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & peak_need);
 // whether `p` lies inside the state arena's mapping (false with no arena)
 bool common_state_buf_in_arena(const void * p);
 

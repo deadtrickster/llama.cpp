@@ -144,7 +144,7 @@ static void test_hot_path_allocates_nothing() {
     }
     CHECK(n == 0);
     CHECK(o.ring.total() == 20000);
-    CHECK(o.n_type[SD_ADMIT].load() == 20000 / SD_COUNT);
+    CHECK(o.n_type[SD_ADMIT].load() == (20000 + SD_COUNT - 1) / SD_COUNT);
     CHECK(strstr(line, "[explain] #") == line);
 }
 
