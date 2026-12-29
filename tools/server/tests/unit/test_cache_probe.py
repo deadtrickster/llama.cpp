@@ -745,3 +745,32 @@ def test_a_probe_reports_what_the_request_will_reuse():
             f"{served_b['timings']['cache_n']}: probe {b}, timings {served_b['timings']}")
     finally:
         sp.stop()
+
+
+def test_a_slow_read_is_progress_for_the_idle_watchdog():
+    """[idle-progress] lu3 21:15:53: nothing ran, three installs were mid-read and landed 1-2 s later, and the
+    watchdog forced the release path anyway. A read still moving bytes is progress: with a 1 s stuck bound and a
+    record that takes ~3 s to read, the force never fires and the restore lands."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-idle-read-")
+    sp = _mk(log, cache_ram=2, disk=disk, cache_tier_disk_mib=256, group_tokens=0,
+             env={"LLAMA_SERVER_IDLE_STUCK_MS": "1000",
+                  "LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768",
+                  "LLAMA_SERVER_RESTORE_DELAY_MS": "300"})   # a ~0.28 MiB record takes ~3 s to read
+    sp.debug = True
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp)
+        time.sleep(0.5)
+        assert _probe(sp, toks)["best"]["tier"] == "disk", "precondition: the record is on disk"
+        t0 = time.time()
+        _turn(sp, toks, n_predict=4)
+        took = time.time() - t0
+    finally:
+        sp.stop()
+    with open(log, errors="replace") as f:
+        text = f.read()
+    assert took >= 2.0, f"precondition: the read was not slow ({took:.1f} s)"
+    assert "[sched] idle with" in text, "precondition: the idle watch never saw the waiting restore"
+    assert "__TEST_TAG_IDLE_FORCED__" not in text, "the watchdog fired while the read was moving bytes"
