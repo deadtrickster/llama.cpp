@@ -547,18 +547,22 @@ def test_an_older_suspended_sequence_does_not_keep_the_paused_victim_off_a_seat(
     # [idle-progress] lu3 19:52: a paused victim held the next reservation, the head it was paused for finished, and
     # nothing ran. An older suspended sequence came first in the resume order; it could not take a seat while new
     # work was deferred, and its "the younger ones cannot either" ended the pass before the victim was asked. The work
-    # behind the victim waited on the victim. Here a parked prefill is the older one; the watchdog is off
+    # behind the victim waited on the victim. Here a parked prefill is the older one: A's return parks P and is still
+    # short, so G1 is paused for it. The watchdog is off
     log = os.path.join(str(tmp_path), "server.log")
-    sp = _mk(log, str(tmp_path), priced=True, pool=1152, n_slots=2,
+    # three seats and no more, as production's six: a seat for a new one is only an idle one
+    sp = _mk(log, str(tmp_path), priced=True, pool=1152, n_slots=3,
              env={"LLAMA_SERVER_ANTI_CHURN": "1", "LLAMA_SERVER_IDLE_STUCK_MS": "600000"})
+    sp.parallel_max = 3
     sp.start()
     try:
         pg1 = _prompt_of(sp, SENT_G1, N_G)
         pp_ = _prompt_of(sp, SENT_G2, 600)
-        pa = _prompt_of(sp, SENT_A, N_A)
+        pa = _prompt_of(sp, SENT_A, 900)
         first = _gen(sp, pa, A_REPLY, cache=True)
         follow = pa + first["content"] + " And what happened next? "
-        behind = [_prompt_of(sp, SENT_C + f" Part {i}. ", 400) for i in range(2)]
+        # too big to backfill beside A: deferred for cells, they are the new work that holds P off an idle seat
+        behind = [_prompt_of(sp, SENT_C + f" Part {i}. ", 700) for i in range(2)]
         run = Run()
 
         def go(tag, prompt, n, cache):
@@ -568,7 +572,7 @@ def test_an_older_suspended_sequence_does_not_keep_the_paused_victim_off_a_seat(
 
         threads = [threading.Thread(target=go, args=("g1", pg1, G_TOKENS, False))]
         threads[0].start()
-        _wait_decoded(sp, 1, 60)
+        _wait_decoded(sp, 1, TRIGGER)
         for tag, prompt, n, cache in (("p", pp_, 8, False), ("a", follow, 64, True)):
             t = threading.Thread(target=go, args=(tag, prompt, n, cache))
             t.start()
@@ -582,13 +586,14 @@ def test_an_older_suspended_sequence_does_not_keep_the_paused_victim_off_a_seat(
             t = threading.Thread(target=go, args=(f"b{i}", p, 8, True))
             t.start()
             threads.append(t)
+        deadline = time.time() + 90
         for t in threads:
-            t.join(timeout=90)
+            t.join(timeout=max(0.1, deadline - time.time()))
         text = _log(log)
     finally:
         sp.stop()
     assert _paused(log), "precondition: nothing was paused:\n" + _lines(log, "[priced-pause]")
-    assert "__TEST_TAG_POOL_PARK_PREFILL__" in text or "__TEST_TAG_POOL_SUSPEND__" in text, \
+    assert "parking the largest prefill" in text, \
         "precondition: no older sequence was suspended:\n" + _lines(log, "[pool]", "park")
     for tag in ("g1", "p", "a", "b0", "b1"):
         assert tag in run.out, f"{tag} never finished: the victim was never asked\n" + _lines(log, "[sched]", "[priced-pause]")
