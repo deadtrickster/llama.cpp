@@ -435,6 +435,9 @@ private:
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
+// [tip-resume] every record keeps one state below its tip, so a request ending at the tip resumes (default on)
+void server_prompt_cache_set_tip_resume(bool on);
+
 struct server_prompt_cache {
     // out of line with the destructor: `install_live` holds unique_ptrs to a job type that is only complete in
     // server-slot-sched.cpp, and an inline body here would need its deleter

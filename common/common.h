@@ -942,6 +942,8 @@ struct common_params {
     int32_t cache_peer_forward_batch_mib = 0;
     // [tip] write tip records (reply-end tail, idle seated conversations) under a disk-write budget
     bool    cache_tip_records       = false;
+    // [tip-resume] every record keeps one state below its tip: a request ending at the tip resumes, not re-prefills
+    bool    cache_tip_resume        = true;
     int32_t cache_tip_budget_mib    = 2048;
     int32_t cache_tip_window_s      = 600;
     float   cache_tip_mib_per_token = 0.0f;

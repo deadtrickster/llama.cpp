@@ -4274,6 +4274,7 @@ private:
                 }
             }
             prompt_cache->tip_records       = params_base.cache_tip_records;
+            server_prompt_cache_set_tip_resume(params_base.cache_tip_resume);
             prompt_cache->tip_budget_bytes  = (size_t) params_base.cache_tip_budget_mib * 1024ull * 1024ull;
             prompt_cache->tip_window_us     = (int64_t) params_base.cache_tip_window_s * 1000 * 1000;
             prompt_cache->tip_mib_per_token = params_base.cache_tip_mib_per_token;

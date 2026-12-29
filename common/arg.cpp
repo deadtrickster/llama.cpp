@@ -2976,6 +2976,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-tip-resume"},
+        {"--no-cache-tier-tip-resume"},
+        "[tip-resume] every record of a hybrid/recurrent model keeps one state below its tip, whatever "
+        "--cache-tier-ckpt-tokens decided: a request that ends at the tip (an identical resend) resumes there instead of "
+        "re-prefilling from 0. Costs one state per record the store does not hold yet (default: enabled)",
+        [](common_params & params, bool value) {
+            params.cache_tip_resume = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-tip-records"},
         "[tip] write a record at the conversation's tip at the end of a reply and once a seated conversation is "
         "idle, while the disk writes of the last --cache-tier-tip-window-s stay under --cache-tier-tip-budget-mib "
