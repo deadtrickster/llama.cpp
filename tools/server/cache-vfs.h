@@ -121,7 +121,11 @@ public:
     // POST /cache/v1/release: the body is a record name this box no longer owns
     using release_fn  = std::function<int(const std::string & name, std::string & reply)>;
 
-    cache_vfs_server(std::vector<std::string> dirs, accept_fn accept, ingest_fn ingest, release_fn release = nullptr);
+    // [delta-peer] POST /cache/v1/flush: the body is a delta response id; the owner writes the state that carries it
+    using flush_fn    = std::function<int(const std::string & id, std::string & reply)>;
+
+    cache_vfs_server(std::vector<std::string> dirs, accept_fn accept, ingest_fn ingest, release_fn release = nullptr,
+                     flush_fn flush = nullptr);
     ~cache_vfs_server();
 
     // listen on HOST:PORT on a thread of its own. false when the address could not be bound

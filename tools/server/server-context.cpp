@@ -3765,7 +3765,36 @@ private:
             release = [this](const std::string & name, std::string & reply) { return prompt_cache->release(name, reply); };
         }
 
-        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest, release);
+        // [delta-peer] the loop writes the state of the id a peer was sent; the answer waits for the record to land,
+        // a little under the peer's 5 s read timeout
+        cache_vfs_server::flush_fn flush = [this](const std::string & body, std::string & reply) {
+            const std::string id = body.size() <= 128 ? body : std::string();
+            json out = { { "state", "none" }, { "n_tokens", 0 } };
+            const int64_t t0 = ggml_time_ms();
+            while (!id.empty()) {
+                server_response_reader rd(queue_tasks, queue_results, 1);
+                server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
+                task.id             = rd.get_new_id();
+                task.delta_flush_id = id;
+                rd.post_task(std::move(task), true);
+                const int64_t deadline = t0 + 4000;
+                auto result = rd.next([&]() { return ggml_time_ms() > deadline; }, 50);
+                if (!result || result->is_error()) {
+                    break;
+                }
+                out = result->to_json();
+                if (json_value(out, "state", std::string()) != "writing" || ggml_time_ms() - t0 > 3800) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            SRV_INF("[delta-peer] flush of %s answered %s in %lld ms\n", id.c_str(), out.dump().c_str(),
+                    (long long) (ggml_time_ms() - t0));
+            reply = out.dump();
+            return json_value(out, "state", std::string()) == "none" ? 404 : 200;
+        };
+
+        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest, release, flush);
 
         for (const auto & addr : params_base.cache_serve) {
             std::string err;
@@ -12068,6 +12097,116 @@ private:
         return best;
     }
 
+    // [delta-peer] a peer was sent a delta on an id this box holds: write its state. "disk" once our record landed,
+    // "writing" while it is on its way (here or forwarded), "busy" while it runs here, "none" when nothing carries it
+    std::vector<llama_seq_id> delta_flush_seqs;
+
+    static bool delta_link_is(const std::shared_ptr<server_delta_link> & link, const std::string & id) {
+        if (!link) {
+            return false;
+        }
+        const auto rec = link->get();
+        return rec && rec->id == id;
+    }
+
+    json delta_flush(const std::string & id) {
+        const auto answer = [&](const char * state, size_t n_tokens) {
+            return json{ { "state", state }, { "n_tokens", (int64_t) n_tokens } };
+        };
+        if (!prompt_cache) {
+            return answer("none", 0);
+        }
+        for (const auto & st : prompt_cache->states) {
+            if (!st.from_peer && !st.dropped && !st.broken && st.spilled() && !st.writing && delta_link_is(st.prompt.delta, id)) {
+                return answer("disk", st.prompt.tokens.size());
+            }
+        }
+        for (auto & s : seqs) {
+            const auto & prompt = seq_prompt(s);
+            if (!delta_link_is(prompt.delta, id)) {
+                continue;
+            }
+            if (s.offloaded()) {
+                break;  // its state left the cells: the tier's entries below are where it is
+            }
+            if (seq_running(s) || s.mid_flight() || seq_installing(s)) {
+                return answer("busy", prompt.tokens.size());
+            }
+            if (std::find(delta_flush_seqs.begin(), delta_flush_seqs.end(), s.seq_id) == delta_flush_seqs.end()) {
+                delta_flush_seqs.push_back(s.seq_id);
+                SRV_INF("[delta-peer] a peer asks for %s: writing sequence %d (%zu tokens) at its tip\n", id.c_str(),
+                        s.seq_id, prompt.tokens.size());
+            }
+            prompt_delta_flush();
+            return answer("writing", prompt.tokens.size());
+        }
+        for (auto & st : prompt_cache->states) {
+            if (st.from_peer || st.dropped || st.broken || !delta_link_is(st.prompt.delta, id)) {
+                continue;
+            }
+            if (!st.writing && st.resident && !st.spilled()) {
+                const size_t staged = prompt_cache->spill(st, /*release_ram*/ false, L2_WEAR_TIP);
+                SRV_INF("[delta-peer] a peer asks for %s: writing its RAM entry (%zu tokens, %.1f MiB staged)\n",
+                        id.c_str(), st.prompt.tokens.size(), staged / (1024.0 * 1024.0));
+            }
+            return answer("writing", st.prompt.tokens.size());
+        }
+        return answer("none", 0);
+    }
+
+    // [delta-peer] the sequences a peer asked for: each pass writes the next piece until the record is staged. A refusal
+    // (a full permit, the stage cap) is asked again next pass; the record is never marked written without a write
+    void prompt_delta_flush() {
+        if (!prompt_cache) {
+            delta_flush_seqs.clear();
+            return;
+        }
+        for (auto it = delta_flush_seqs.begin(); it != delta_flush_seqs.end();) {
+            server_sequence * s = seq_by_id(*it);
+            if (s == nullptr || s->offloaded()) {
+                it = delta_flush_seqs.erase(it);
+                continue;
+            }
+            if (seq_running(*s) || s->mid_flight() || seq_installing(*s) || seq_prompt(*s).tokens.has_media()) {
+                it = delta_flush_seqs.erase(it);
+                continue;
+            }
+            int & recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+            const int was  = recorded;
+            bool   rec    = false;
+            prompt_cache->next_tip_adoptable = true;
+            const size_t staged = seq_write_tip(*s, L2_WEAR_TIP, &rec, /*whole_ok*/ true);
+            prompt_cache->next_tip_adoptable = false;
+            if (staged == 0) {
+                // seq_write_tip marks a refused write as recorded: the record is either on its way, landed, or owed
+                if (seq_record_in_flight(*s)) {
+                    it = delta_flush_seqs.erase(it);
+                    continue;
+                }
+                const int covered = prompt_cache->covered_by(seq_prompt(*s)).covered;
+                if (covered >= seq_kv_tokens(*s)) {
+                    it = delta_flush_seqs.erase(it);
+                    continue;
+                }
+                recorded = std::min(was, covered);
+                ++it;
+                continue;
+            }
+            if (!rec) {
+                ++it;   // a rows-only piece: the next pass continues it
+                continue;
+            }
+            (s->slot != nullptr ? s->slot->wt_tip_at : s->wt_tip_at) = recorded;
+            it = delta_flush_seqs.erase(it);
+        }
+    }
+
+public:
+    bool delta_flush_due() const {
+        return !delta_flush_seqs.empty();
+    }
+
+private:
     void send_final_response(server_slot & slot) {
         // [delta] the response finished: the seat's state is now this response's, and so is its record
         if (slot.task->delta_link) {
@@ -13539,8 +13678,14 @@ private:
                     try {
                         auto res = std::make_unique<server_task_result_cache_probe>();
                         res->id   = task.id;
-                        if (!task.delta_lookup_id.empty()) {
-                            res->delta = delta_find(task.delta_lookup_id);
+                        if (!task.delta_flush_id.empty()) {
+                            res->data = delta_flush(task.delta_flush_id);
+                        } else if (!task.delta_lookup_id.empty()) {
+                            if (task.delta_lookup_refresh && prompt_cache) {
+                                prompt_cache->refresh_peers(/*force*/ true);
+                            }
+                            res->delta  = delta_find(task.delta_lookup_id);
+                            res->pp_tps = bf_prompt_tps.set ? bf_prompt_tps.value : 0.0;
                         } else {
                             res->data = cache_probe(task.tokens, task.cache_probe_media);
                         }
@@ -14524,6 +14669,7 @@ private:
     }
 
     void prompt_idle_write() {
+        prompt_delta_flush();
         prompt_fwd_fallback();
         prompt_tip_idle();
 
@@ -21008,6 +21154,8 @@ void server_context::start_loop() {
     periodic_wake = [impl = impl.get(), periodic_wake]() {
         return (impl->prompt_cache && impl->prompt_cache->install_working()) || periodic_wake();
     };
+    // [delta-peer] a sequence a peer asked for is written in pieces, one per pass, on a quiet server too
+    periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->delta_flush_due() || periodic_wake(); };
     // [tip] an idle seated conversation is due its tip record on a quiet server: nothing else runs the loop
     if (params.cache_tip_records) {
         periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->tip_idle_due() || periodic_wake(); };
@@ -23849,16 +23997,115 @@ static llama_tokens delta_token_view(const server_tokens & t) {
     return out;
 }
 
-std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id) const {
+std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id,
+                                                                bool refresh, double * pp_tps) const {
     // a lookup reads no state of the routes; the response generator is only its channel to the loop
     auto res = const_cast<server_routes *>(this)->create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
-    task.id              = res->rd.get_new_id();
-    task.delta_lookup_id = id;
+    task.id                   = res->rd.get_new_id();
+    task.delta_lookup_id      = id;
+    task.delta_lookup_refresh = refresh;
     res->rd.post_task(std::move(task), true);
     auto result = res->rd.next(req.should_stop);
     const auto * probe = dynamic_cast<const server_task_result_cache_probe *>(result.get());
+    if (probe != nullptr && pp_tps != nullptr) {
+        *pp_tps = probe->pp_tps;
+    }
     return probe != nullptr ? probe->delta : nullptr;
+}
+
+// [delta-peer] an id made on a peer whose record is not here yet. Every peer is asked to write what it holds, and the
+// request waits for the record while that is cheaper than the full resend a 409 costs
+std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const server_http_req & req, const std::string & id,
+                                                                     json & extra) const {
+    if (params.delta_peer_wait_ms <= 0 || params.cache_peer_url.empty() || id.empty() || id.size() > 128) {
+        return nullptr;
+    }
+    const int64_t t0 = ggml_time_ms();
+
+    // a record a peer wrote since the last listing, which the rate limit kept this box from seeing
+    double pp_tps = 0.0;
+    if (auto rec = delta_lookup(req, id, /*refresh*/ true, &pp_tps)) {
+        SRV_INF("[delta-peer] %s: found on a peer's disk by a fresh listing, %lld ms\n", id.c_str(),
+                (long long) (ggml_time_ms() - t0));
+        extra["peer"] = "listed";
+        return rec;
+    }
+
+    struct asked {
+        std::string base;
+        int         status = 0;
+        std::string state;
+        int64_t     n_tokens = 0;
+    };
+    std::vector<asked> peers;
+    for (const auto & u : params.cache_peer_url) {
+        std::string base = u;
+        while (!base.empty() && base.back() == '/') {
+            base.pop_back();
+        }
+        peers.push_back({ base });
+    }
+    {
+        std::vector<std::thread> threads;
+        for (auto & p : peers) {
+            threads.emplace_back([&p, &id]() {
+                std::string reply, err;
+                const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
+                if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err)) {
+                    p.state = "unreachable";
+                    return;
+                }
+                try {
+                    const json j = json::parse(reply);
+                    p.state    = json_value(j, "state", std::string("none"));
+                    p.n_tokens = json_value(j, "n_tokens", (int64_t) 0);
+                } catch (const std::exception &) {
+                    p.state = "none";   // an older peer that has no such route
+                }
+            });
+        }
+        for (auto & t : threads) {
+            t.join();
+        }
+    }
+
+    int64_t n_tokens = 0;
+    std::string said;
+    for (const auto & p : peers) {
+        said += (said.empty() ? "" : ", ") + p.base + " " + p.state;
+        if (p.state == "disk" || p.state == "writing") {
+            n_tokens = std::max(n_tokens, p.n_tokens);
+        }
+    }
+    extra["peer"] = said;
+    if (n_tokens == 0) {
+        SRV_INF("[delta-peer] %s: no peer holds it (%s), %lld ms\n", id.c_str(), said.c_str(),
+                (long long) (ggml_time_ms() - t0));
+        return nullptr;
+    }
+
+    // priced against the resend: waiting longer than a full prefill of the conversation would take buys nothing
+    int64_t bound = params.delta_peer_wait_ms;
+    if (pp_tps > 0.0) {
+        bound = std::min<int64_t>(bound, std::max<int64_t>(1000, (int64_t) (1000.0 * (double) n_tokens / pp_tps)));
+    }
+    int n_polls = 0;
+    while (!req.should_stop()) {
+        n_polls++;
+        if (auto rec = delta_lookup(req, id, /*refresh*/ true)) {
+            SRV_INF("[delta-peer] %s: %s, the record landed after %lld ms (%d listings)\n", id.c_str(), said.c_str(),
+                    (long long) (ggml_time_ms() - t0), n_polls);
+            return rec;
+        }
+        if (ggml_time_ms() - t0 >= bound) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    SRV_WRN("[delta-peer] %s: %s, no record within %lld ms (bound %lld ms, %lld tokens)\n", id.c_str(), said.c_str(),
+            (long long) (ggml_time_ms() - t0), (long long) bound, (long long) n_tokens);
+    return nullptr;
 }
 
 // tier name and depth of the deepest state a probe found; "gone" below `need`
@@ -23918,6 +24165,9 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
     const std::string prev_id = body.at("previous_response_id").get<std::string>();
     (void) touch;
     prev = delta_lookup(req, prev_id);
+    if (!prev) {
+        prev = delta_from_peers(req, prev_id, extra);
+    }
     if (!prev) {
         reason  = "unknown_id";
         message = "no state for " + prev_id + " on this server";
