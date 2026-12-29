@@ -2459,6 +2459,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_STALE_KEY_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-trim-recent-min"}, "N",
+        string_format("[trim] --cache-tier-disk-mib evicts by last use (a restore, a peer's read through the serve, a "
+            "forward) and never takes a record used in the last N minutes; 0 = no such window (default: %d)",
+            params.cache_trim_recent_min),
+        [](common_params & params, int value) {
+            params.cache_trim_recent_min = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_TRIM_RECENT_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tier-trim-mib-per-min"}, "N",
+        string_format("[trim] a directory over --cache-tier-disk-mib is trimmed by at most N MiB a minute, so a "
+            "restart over its budget does not drop it in one sweep; 0 = no bound (default: %d)",
+            params.cache_trim_mib_per_min),
+        [](common_params & params, int value) {
+            params.cache_trim_mib_per_min = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_TRIM_MIB_PER_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tier-trim-free-gib"}, "N",
+        string_format("[trim] with less than N GiB free on a cache directory's filesystem the trim rate bound and "
+            "the recent window are off (a read in flight is still kept); 0 = never (default: %d)",
+            params.cache_trim_free_gib),
+        [](common_params & params, int value) {
+            params.cache_trim_free_gib = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_TRIM_FREE_GIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-wt-tokens"}, "N",
         string_format("[cache-wt] write a prefill chunk through to the disk cache once N new tokens exist "
             "past the last written point, so the KV reaches disk during the request instead of at eviction. "

@@ -35,6 +35,7 @@
 #else
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -2672,6 +2673,22 @@ void server_prompt_cache::scan_foreign(bool reap) {
 
     const auto own = own_dirs();
 
+    // an alias key's packs are open in the stores and disk_size() already charges the payload they index: only the
+    // bytes the index no longer names (a group rewritten under the own key) are charged here
+    std::map<std::string, uint64_t> indexed;
+    {
+        std::map<std::string, uint64_t> raw;
+        if (packs) {
+            packs->payload_by_path(raw);
+        }
+        if (packs_ckpt) {
+            packs_ckpt->payload_by_path(raw);
+        }
+        for (const auto & [p, n] : raw) {
+            indexed[std::filesystem::path(p).lexically_normal().string()] += n;
+        }
+    }
+
     struct stale_key {
         std::vector<std::string> paths;
         size_t  bytes  = 0;
@@ -2703,6 +2720,15 @@ void server_prompt_cache::scan_foreign(bool reap) {
                 if (accounted.count(name) != 0 || ends(name, ".tmp") ||
                     (key == model_key && ends(name, ".pack") && (name.rfind("pkp-", 0) == 0 || name.rfind("pkc-", 0) == 0))) {
                     continue;
+                }
+                if (key != model_key && ends(name, ".pack")) {
+                    const auto in = indexed.find(std::filesystem::path(path).lexically_normal().string());
+                    if (in != indexed.end()) {
+                        const size_t rest = bytes > in->second ? bytes - in->second : 0;
+                        foreign += rest;
+                        foreign_by_dir[di] += rest;
+                        continue;
+                    }
                 }
             } else if (!key.empty() && key.compare(0, tag.size() + 1, tag + "-") == 0) {
                 auto & sk = stale[key];
@@ -9549,6 +9575,12 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         it->data        = {};
         it->resident    = false;
         it->t_last_used = ggml_time_us();
+
+        // [trim] the restore is a use the next start must see as well
+        if (!it->from_peer) {
+            cache_vfs_mark_use(it->spill_path);
+            it->t_use_mark = (int64_t) time(nullptr);
+        }
     } else {
         prompt = std::move(it->prompt);
 
@@ -10741,6 +10773,9 @@ bool server_prompt_cache::entry_on_dir(const server_prompt_cache_state & state, 
 }
 
 void server_prompt_cache::trim_dirs() {
+    if (shutdown_flush || shutdown_keep) {
+        return;
+    }
     for (size_t d = 0; d < dir_caps.size(); ++d) {
         if (dir_caps[d] == 0) {
             continue; // read-only: no cap of its own, its entries go under the total budget and as they go stale
@@ -10760,15 +10795,27 @@ void server_prompt_cache::trim_dirs() {
             return;
         }
 
+        const bool hard = trim_accrue();
+
         while (dir_used_[d] > dir_caps[d]) {
-            auto it = lru_find(states, [this, d](const server_prompt_cache_state & st) {
-                return st.spilled() && !st.resident && !st.from_peer && !st.preamble &&
-                       !entry_held_by_sequence(st.uid) && entry_on_dir(st, d);
+            if (!hard && trim_bytes_per_min > 0 && trim_allow <= 0.0) {
+                return;
+            }
+
+            auto it = lru_find(states, [this, d, hard](const server_prompt_cache_state & st) {
+                return trim_candidate(st, hard) && entry_on_dir(st, d);
             });
 
             if (it == states.end()) {
                 break;
             }
+
+            if (refresh_use(*it)) {
+                continue;
+            }
+
+            const uint64_t before = dir_used_[d];
+            const size_t   bytes  = it->spill_bytes;
 
             SRV_WRN(" - L2: device %zu (%s) is over its cap (%.3f / %.3f GiB), removing its oldest spilled entry\n",
                     d + 1, disk_dirs[d].c_str(), dir_used_[d] / (1024.0 * 1024.0 * 1024.0),
@@ -10778,10 +10825,12 @@ void server_prompt_cache::trim_dirs() {
             reclaim_packs();
 
             if (reclaim_deferred_) {
+                trim_allow -= (double) bytes;
                 return;
             }
 
             dir_usage(dir_used_);
+            trim_allow -= (double) std::max<uint64_t>(bytes, before > dir_used_[d] ? before - dir_used_[d] : 0);
         }
     }
 }
@@ -11067,13 +11116,22 @@ void server_prompt_cache::trim_disk() {
         return;
     }
 
-    // still over the budget: now a conversation goes, oldest spilled first. Its groups become reclaimable only
+    // [trim] the exit flush and destroy() after it only write: what they put over the budget is the next start's
+    if (shutdown_flush || shutdown_keep) {
+        return;
+    }
+
+    const bool hard = trim_accrue();
+
+    // still over the budget: now a conversation goes, least recently used first. Its groups become reclaimable only
     // when its entry is gone, so the punch after each eviction is what the budget actually gets back
     while (disk_size() > limit_disk) {
-        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it.
-        // [shutdown-flush] so is an entry a sequence holds by uid: it is that sequence's only copy
-        auto it = lru_find(states, [this](const server_prompt_cache_state & st) {
-            return st.spilled() && !st.resident && !st.from_peer && !st.preamble && !entry_held_by_sequence(st.uid);
+        if (!hard && trim_bytes_per_min > 0 && trim_allow <= 0.0) {
+            break;
+        }
+
+        auto it = lru_find(states, [this, hard](const server_prompt_cache_state & st) {
+            return trim_candidate(st, hard);
         });
 
         if (it == states.end()) {
@@ -11082,17 +11140,36 @@ void server_prompt_cache::trim_disk() {
             if (reclaim_packs() > 0) {
                 continue;
             }
+            const int64_t now = ggml_time_us();
+            if (now - t_trim_stuck_log > 60ll * 1000000) {
+                t_trim_stuck_log = now;
+                SRV_WRN(" - L2: over the disk budget (%.3f / %.3f GiB) and every record is in use or used in the last "
+                        "%lld s; trimming waits\n", disk_size() / (1024.0*1024.0*1024.0),
+                        limit_disk / (1024.0*1024.0*1024.0), (long long) trim_recent_s);
+            }
             break;
         }
 
-        SRV_WRN(" - L2: disk limit reached (%.3f / %.3f GiB), removing oldest spilled entry\n",
-                disk_size() / (1024.0*1024.0*1024.0), limit_disk / (1024.0*1024.0*1024.0));
+        // a peer's read through the serve marks the file, not the entry: a newer mark puts it back in line
+        if (refresh_use(*it)) {
+            continue;
+        }
+
+        const size_t before = disk_size();
+        const size_t bytes  = it->spill_bytes;
+
+        SRV_WRN(" - L2: disk limit reached (%.3f / %.3f GiB), removing the least recently used entry (idle %.0f s)\n",
+                before / (1024.0*1024.0*1024.0), limit_disk / (1024.0*1024.0*1024.0),
+                (ggml_time_us() - it->t_last_used) / 1e6);
 
         erase(it);
 
         // the entry's groups are free now: giving them back is what the budget asked for, and the record that
         // named them may be the only thing that was holding the disk over the limit
         reclaim_packs();
+
+        const size_t after = disk_size();
+        trim_allow -= (double) std::max(bytes, before > after ? before - after : 0);
 
         if (reclaim_deferred_) {
             // a pass is being written, so the punch of those groups is the next pass's. Evicting another entry
@@ -11104,6 +11181,66 @@ void server_prompt_cache::trim_disk() {
     if (!dir_caps.empty() && !reclaim_deferred_) {
         trim_dirs();
     }
+}
+
+// [trim] a record the budget may take: our own file, at rest, held by nothing, and not used recently. A use in the
+// last two minutes holds it even under the disk-full guard: that is a read in flight
+bool server_prompt_cache::trim_candidate(const server_prompt_cache_state & st, bool hard) const {
+    if (!st.spilled() || st.resident || st.from_peer || st.preamble || st.writing || st.loading > 0 || st.dropped ||
+            entry_held_by_sequence(st.uid)) {
+        return false;
+    }
+    const int64_t idle_s = (ggml_time_us() - st.t_last_used) / 1000000;
+    return idle_s >= (hard ? std::min<int64_t>(trim_recent_s, 120) : trim_recent_s);
+}
+
+// [trim] fold the record's last-use mark into the entry; true when it moved the entry's last use
+bool server_prompt_cache::refresh_use(server_prompt_cache_state & st) {
+    const int64_t mark = cache_vfs_last_use(st.spill_path);
+    if (mark <= st.t_use_mark) {
+        return false;
+    }
+    st.t_use_mark = mark;
+    const int64_t t = ggml_time_us() - std::max<int64_t>(0, (int64_t) time(nullptr) - mark) * 1000000;
+    if (t <= st.t_last_used) {
+        return false;
+    }
+    st.t_last_used = t;
+    return true;
+}
+
+// [trim] the rate bound: bytes accrue at trim_bytes_per_min, at most a minute's worth, and each eviction spends what
+// it gave back. Returns true under the disk-full guard, where the bound is off
+bool server_prompt_cache::trim_accrue() {
+    const int64_t now = ggml_time_us();
+    if (t_trim_tick_us == 0) {
+        t_trim_tick_us = now;
+    }
+    const double per_min = (double) trim_bytes_per_min;
+    trim_allow     = std::min(per_min, trim_allow + per_min * (double) (now - t_trim_tick_us) / 60e6);
+    t_trim_tick_us = now;
+
+#if !defined(_WIN32)
+    if (trim_free_floor > 0) {
+        for (const auto & d : own_dirs()) {
+            struct statvfs vs {};
+            if (::statvfs(d.c_str(), &vs) == 0 && (uint64_t) vs.f_bavail * vs.f_frsize < trim_free_floor) {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
+bool server_prompt_cache::trim_due() {
+    if (limit_disk == 0 || disk_dir.empty() || shutdown_flush || shutdown_keep) {
+        return false;
+    }
+    if (ggml_time_us() - t_trim_tick_us < 1000000) {
+        return false;
+    }
+    return disk_size() > limit_disk;
 }
 
 void server_prompt_cache::spill_all() {
@@ -11415,6 +11552,7 @@ void server_prompt_cache::index_disk() {
         std::string          path;
         size_t               bytes;
         int64_t              mtime;
+        int64_t              use        = 0; // [trim] last use, unix seconds: the mark, else the write
         int                  n_tokens   = 0; // parsed from the filename
         bool                 superseded = false;
         bool                 salvaged   = false; // no manifest: the entry is the whole windows, not the record
@@ -11514,6 +11652,10 @@ void server_prompt_cache::index_disk() {
             }
         }
         c.from_peer = scan_peer;
+        if (!scan_peer) {
+            struct stat us {};
+            c.use = std::max<int64_t>(cache_vfs_last_use(c.path), ::stat(c.path.c_str(), &us) == 0 ? (int64_t) us.st_mtime : 0);
+        }
         found.push_back(std::move(c));
     }
     if (!relist) {
@@ -11715,23 +11857,12 @@ void server_prompt_cache::index_disk() {
         return a.mtime > b.mtime;
     });
 
-    size_t budget = 0;
+    // [trim] every record is indexed: a directory over its budget is trimmed by trim_disk(), by last use and at
+    // its rate, not here in one sweep by write time
     size_t n_kept = 0;
     for (const auto & c : found) {
         if (c.n_tokens < 0) {
             continue;
-        }
-        // the budget is this replica's disk, and a peer's record is a view of a file on the peer's disk: charging
-        // it here spent the budget on bytes we do not hold, and our own conversations were unlinked to make room
-        // for them. A peer's record is indexed whatever our figure says, and it never counts against it
-        if (!c.from_peer && limit_disk > 0 && budget + c.bytes > limit_disk) {
-            SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s%s\n",
-                    c.path.c_str(), c.superseded ? " (superseded snapshot)" : "");
-            unlink_own(c.path, "over the budget while indexing");
-            continue;
-        }
-        if (!c.from_peer) {
-            budget += c.bytes;
         }
         if (n_kept != (size_t) (&c - found.data())) {
             found[n_kept] = std::move(c);
@@ -11743,7 +11874,8 @@ void server_prompt_cache::index_disk() {
     // back to oldest first, so insertion order and t_last_used agree with the LRU
     std::reverse(found.begin(), found.end());
 
-    const int64_t t_now = ggml_time_us();
+    const int64_t t_now    = ggml_time_us();
+    const int64_t wall_now = (int64_t) time(nullptr);
 
 
     for (size_t i = 0; i < found.size(); ++i) {
@@ -11785,6 +11917,11 @@ void server_prompt_cache::index_disk() {
 
         // keep the relative order of the files, and every restored entry older than this run's
         state.t_last_used = t_now - (int64_t) (found.size() - i);
+        // [trim] an own record's last use survives the restart: the trim's order and its recent window read it
+        if (!c.from_peer && c.use > 0) {
+            state.t_last_used = t_now - std::max<int64_t>(0, wall_now - c.use) * 1000000 - (int64_t) (found.size() - i);
+            state.t_use_mark  = c.use;
+        }
 
         // a record holds its groups: while this entry is indexed, the rows it names are not free to punch.
         // index_disk() runs once, before anything can drop an entry, and mark_seeded() is what tells the store

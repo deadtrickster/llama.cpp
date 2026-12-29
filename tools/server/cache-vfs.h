@@ -33,6 +33,11 @@ bool cache_vfs_list(const std::string & dir, std::vector<cache_vfs_entry> & out,
 
 bool cache_vfs_stat(const std::string & path, uint64_t & size, int64_t * mtime = nullptr);
 
+// a local record's last use, unix seconds: an xattr the server sets on a restore and a serve sets on a peer's read.
+// An xattr, not atime: relatime moves atime on the server's own reads, so a restart would read every record as used
+int64_t cache_vfs_last_use(const std::string & path);
+void    cache_vfs_mark_use(const std::string & path);
+
 // exactly n bytes at off, or false
 bool cache_vfs_pread(const std::string & path, uint64_t off, size_t n, void * dst, std::string & err);
 

@@ -263,6 +263,9 @@ struct server_prompt_cache_state {
     // without this was written and thrown away: the counter of those is the measure of what the write bought
     bool                        read_by_restore = false;
 
+    // [trim] the record's last-use mark (unix seconds) already folded into t_last_used
+    int64_t                     t_use_mark = 0;
+
     // an erase() that found it held: the entry is wanted gone and cannot leave while a caller holds it. Swept
     // once the last hold is given back, and never picked for a restore in between
     bool                        dropped = false;
@@ -588,6 +591,22 @@ struct server_prompt_cache {
 
     // a spilled entry older than this many seconds is reaped from disk regardless of size; 0 = size-only
     int64_t reap_seconds = 0;
+
+    // [trim] the disk budget evicts by last use, never a record used in the last trim_recent_s seconds, and at
+    // most trim_bytes_per_min a minute, so a restart over its budget trims over minutes and not in one sweep.
+    // Below trim_free_floor bytes free on a cache filesystem the rate bound is off: a full disk is worse
+    int64_t trim_recent_s      = 1800;
+    size_t  trim_bytes_per_min = 4096ull << 20;
+    size_t  trim_free_floor    = 20ull << 30;
+    int64_t t_trim_tick_us     = 0;
+    double  trim_allow         = 0.0;
+    int64_t t_trim_stuck_log   = 0;
+
+    // a trim pass is due: over the budget and the rate bound has accrued since the last pass. Asked by the idle loop
+    bool trim_due();
+    bool trim_candidate(const server_prompt_cache_state & st, bool hard) const;
+    bool refresh_use(server_prompt_cache_state & st);
+    bool trim_accrue();
 
     // a recurrent or hybrid model: the sequence state lives at one position per sequence rather than in
     // per-token rows, so an entry can serve only from a depth where it holds a state - its tip, or a checkpoint

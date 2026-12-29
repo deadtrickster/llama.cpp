@@ -4608,6 +4608,9 @@ private:
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
             prompt_cache->stale_key_seconds = params_base.cache_stale_key_seconds;
+            prompt_cache->trim_recent_s      = 60ll * params_base.cache_trim_recent_min;
+            prompt_cache->trim_bytes_per_min = (size_t) params_base.cache_trim_mib_per_min << 20;
+            prompt_cache->trim_free_floor    = (size_t) params_base.cache_trim_free_gib << 30;
             // write-through is inert without a disk tier: the writer has nowhere to write. -1 means auto: the
             // boundary is priced from the first grouped snapshot's own sizes, and a start value keeps the cadence
             // from being every group until then. Auto with no row groups writes nothing at all
@@ -20930,6 +20933,13 @@ void server_context::start_loop() {
         }
     });
     periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->media_waiting.exchange(false) || periodic_wake(); };
+    // [trim] a directory over its budget is trimmed at its rate on a quiet server too; this runs on the loop's thread
+    periodic_wake = [impl = impl.get(), periodic_wake]() {
+        if (impl->prompt_cache && impl->prompt_cache->trim_due()) {
+            impl->prompt_cache->trim_disk();
+        }
+        return periodic_wake();
+    };
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure, periodic_wake);
     server_media_set_wake(nullptr);
 }
