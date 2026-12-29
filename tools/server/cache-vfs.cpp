@@ -172,6 +172,16 @@ uint64_t cache_vfs_peer_epoch() {
     return g_peer_epoch.load(std::memory_order_relaxed);
 }
 
+static thread_local bool t_try_down = false;
+
+cache_vfs_try_down::cache_vfs_try_down() : prev(t_try_down) {
+    t_try_down = true;
+}
+
+cache_vfs_try_down::~cache_vfs_try_down() {
+    t_try_down = prev;
+}
+
 static bool vfs_is_down(const std::string & base) {
     std::lock_guard<std::mutex> lk(g_down_mtx);
     const auto it = g_down_until.find(base);
@@ -179,7 +189,7 @@ static bool vfs_is_down(const std::string & base) {
         return false;
     }
     if (vfs_now_us() < it->second) {
-        return true;
+        return !t_try_down;
     }
     g_down_until.erase(it);
     g_peer_epoch++;
