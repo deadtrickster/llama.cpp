@@ -3172,7 +3172,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "[mem-static] make every speed buffer once at load, at its cap, prefaulted and locked: the state arena "
         "(exact runs, strict), the shared group-read buffers, the row prefetch arena, and the device pools through a "
         "full-ubatch warmup. A full buffer is \"not now\" (a skipped checkpoint, a waiting restore, a deferred read), "
-        "never an allocation (default: off)",
+        "never an allocation. Needs --pool-static and --seq-max: the cells and the sequence ids are paid for at load "
+        "(default: off)",
         [](common_params & params) {
             params.mem_static = true;
         }

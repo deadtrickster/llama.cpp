@@ -4925,6 +4925,12 @@ private:
     // [mem-static] the state arena (exact runs, strict) and the shared group-read region, made once before the weights,
     // prefaulted and locked; the device pools grow in a full-ubatch warmup. What fills up is "not now" from here on
     bool mem_static_make() {
+        // the cells and the sequence ids are paid for at load: a ceiling that moved would re-reserve the compute
+        // buffers and reallocate the recurrent state while serving
+        if (!params_base.pool_static || params_base.n_seq_max <= 0) {
+            SRV_ERR("%s", "[mem-static] needs --pool-static and --seq-max N\n");
+            return false;
+        }
         const char *  env       = std::getenv("LLAMA_STATE_BUF_ARENA_MIB");
         const int64_t arena_mib = params_base.state_arena_mib >= 0 ? params_base.state_arena_mib
                                 : (env != nullptr ? std::atoll(env) : 0);

@@ -23,6 +23,7 @@ def _mk(log: str, extra: list[str], n_ctx: int = 65536) -> ServerProcess:
     sp.spec_type = "none"
     sp.n_threads = 2
     sp.override_kv = "llama.context_length=int:4096"
+    sp.seq_max = 2
     sp.extra_args = ["--kv-unified-per-slot", "4096", "--pool-static"] + extra
     sp.log_path = log
     sp.debug = True

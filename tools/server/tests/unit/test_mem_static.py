@@ -18,6 +18,7 @@ def _mk(log: str, extra: list[str], n_ctx: int = 65536) -> ServerProcess:
     sp.spec_type = "none"
     sp.n_threads = 2
     sp.override_kv = "llama.context_length=int:4096"
+    sp.seq_max = 2
     sp.extra_args = ["--kv-unified-per-slot", "4096", "--pool-static"] + extra
     sp.log_path = log
     sp.debug = True
@@ -66,3 +67,14 @@ def test_static_needs_an_arena(tmp_path):
         sp.start(timeout_seconds=60)
     sp.stop()
     assert "[mem-static] needs a state arena" in _log(log)
+
+
+def test_static_needs_fixed_ids(tmp_path):
+    """--mem-static without --seq-max: the ceiling could move and re-reserve the compute buffers while serving"""
+    log = str(tmp_path / "noseq.log")
+    sp = _mk(log, ["--mem-static", "--state-arena-mib", "16"])
+    sp.seq_max = None
+    with pytest.raises(Exception):
+        sp.start(timeout_seconds=60)
+    sp.stop()
+    assert "[mem-static] needs --pool-static and --seq-max N" in _log(log)
