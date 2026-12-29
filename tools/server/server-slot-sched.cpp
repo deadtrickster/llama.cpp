@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +29,10 @@
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #if defined(_WIN32)
 #include <process.h>
@@ -1616,12 +1621,12 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 class l2_durable_writer : public std::streambuf {
 public:
     static constexpr size_t BLOCK = 4096;
-    static constexpr size_t CAP   = 8u << 20;
+    static constexpr size_t CAP   = CACHE_DIRECT_BUF_CAP;
 
-    bool open(const std::string & path, bool want_direct) {
+    bool open(const char * path, bool want_direct) {
 #if defined(__linux__) && defined(O_DIRECT)
         if (want_direct) {
-            fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0666);
+            fd_ = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0666);
             if (fd_ >= 0) {
                 direct_ = true;
             } else {
@@ -1632,7 +1637,7 @@ public:
         (void) want_direct;
 #endif
         if (fd_ < 0) {
-            fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            fd_ = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
         }
         if (fd_ < 0) {
             return false;
@@ -1640,13 +1645,12 @@ public:
         if (direct_) {
             note_mode(true, path, "");
         }
-        void * p = nullptr;
-        if (posix_memalign(&p, BLOCK, CAP) != 0) {
+        buf_ = reinterpret_cast<char *>(cache_direct_buf_take());
+        if (buf_ == nullptr) {
             ::close(fd_);
             fd_ = -1;
             return false;
         }
-        buf_ = static_cast<char *>(p);
         return true;
     }
 
@@ -1683,7 +1687,7 @@ public:
         if (fd_ >= 0) {
             ::close(fd_);
         }
-        free(buf_);
+        cache_direct_buf_give(reinterpret_cast<uint8_t *>(buf_));
     }
 
 protected:
@@ -1742,15 +1746,15 @@ private:
         return true;
     }
 
-    static void note_mode(bool direct, const std::string & path, const char * why) {
+    static void note_mode(bool direct, const char * path, const char * why) {
         static std::atomic<int> said{-1};
         const int want = direct ? 1 : 0;
         if (said.exchange(want) != want) {
             if (direct) {
-                SRV_INF(" - L2: records are written with O_DIRECT (%s)\n", path.c_str());
+                SRV_INF(" - L2: records are written with O_DIRECT (%s)\n", path);
             } else {
                 SRV_WRN(" - L2: O_DIRECT refused (%s%s%s), records are written buffered and dropped from the page "
-                        "cache after their sync\n", why, path.empty() ? "" : ": ", path.c_str());
+                        "cache after their sync\n", why, *path == '\0' ? "" : ": ", path);
             }
         }
     }
@@ -1763,10 +1767,17 @@ private:
     uint64_t off_    = 0;
 };
 
-static void l2_fsync_dir(const std::string & path) {
+static void l2_fsync_dir(const char * path) {
 #if defined(__linux__)
-    const std::string dir = std::filesystem::path(path).parent_path().string();
-    const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char dir[PATH_MAX];
+    const char * slash = strrchr(path, '/');
+    const size_t n = slash == nullptr ? 0 : (slash == path ? 1 : (size_t) (slash - path));
+    if (n >= sizeof(dir)) {
+        return;
+    }
+    memcpy(dir, path, n);
+    dir[n] = '\0';
+    const int fd = ::open(n == 0 ? "." : dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
         fsync(fd);
         ::close(fd);
@@ -1776,10 +1787,17 @@ static void l2_fsync_dir(const std::string & path) {
 #endif
 }
 
-// `body` writes the record; true when `path` names all of it durably. On false nothing is left under either name
-static bool l2_write_durable(const std::string & path, bool direct, std::string & err,
-                             const std::function<bool(std::ostream &)> & body) {
-    const std::string tmp = path + ".tmp";
+// `body` writes the record; true when `path` names all of it durably. On false nothing is left under either name.
+// The names live on the stack and the buffer comes from the direct-write pool: a write allocates nothing
+bool l2_write_durable(const std::string & path, bool direct, std::string & err,
+                      const std::function<bool(std::ostream &)> & body) {
+    char tmp[PATH_MAX];
+    if (path.size() + 5 > sizeof(tmp)) {
+        err = "path too long";
+        return false;
+    }
+    memcpy(tmp, path.c_str(), path.size());
+    memcpy(tmp + path.size(), ".tmp", 5);
     bool ok = false;
     {
         l2_durable_writer out;
@@ -1793,18 +1811,16 @@ static bool l2_write_durable(const std::string & path, bool direct, std::string 
             err = "write failed";
         }
     }
-    std::error_code ec;
     if (!ok) {
-        std::filesystem::remove(tmp, ec);
+        ::unlink(tmp);
         return false;
     }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        err = "the finished record could not be given its name: " + ec.message();
-        std::filesystem::remove(tmp, ec);
+    if (::rename(tmp, path.c_str()) != 0) {
+        err = std::string("the finished record could not be given its name: ") + strerror(errno);
+        ::unlink(tmp);
         return false;
     }
-    l2_fsync_dir(path);
+    l2_fsync_dir(path.c_str());
     return true;
 }
 
@@ -2287,7 +2303,7 @@ static bool l2_salvage_tmp(const std::string & tmp_path, const std::string & dir
 
 // the aligned scratch a direct read of a record's payload comes through: a section is then a handful of reads, and
 // the bounce is not a second copy of the conversation
-static const size_t L2_SPILL_BOUNCE_BYTES = 8ull << 20;
+static constexpr size_t L2_SPILL_BOUNCE_BYTES = 8ull << 20;
 
 // a record read with a direct descriptor alongside the buffered stream: the framing - the length prefixes, the
 // checksums, the manifest - is a few hundred bytes and stays on the stream, while the payload blocks, which are
@@ -2298,14 +2314,23 @@ struct l2_direct_read {
     uint8_t *         bounce   = nullptr;
     size_t            bounce_n = 0;
     uint64_t          size     = 0;
-    cache_group_bytes buf; // the aligned scratch the blocks land in, for a payload that is not on the block grid
+    // the aligned scratch the blocks land in, for a payload that is not on the block grid: borrowed from the
+    // direct-write pool, so a restore allocates no bounce of its own
+    uint8_t *         borrowed = nullptr;
 
     l2_direct_read() = default;
+
+    bool take_bounce() {
+        static_assert(L2_SPILL_BOUNCE_BYTES == CACHE_DIRECT_BUF_CAP, "the bounce is one direct-write buffer");
+        borrowed = cache_direct_buf_take();
+        return borrowed != nullptr;
+    }
 
     ~l2_direct_read() {
         if (fd >= 0) {
             cache_close_read(fd);
         }
+        cache_direct_buf_give(borrowed);
     }
 
     l2_direct_read(const l2_direct_read &) = delete;
@@ -7840,10 +7865,10 @@ bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sin
         std::error_code  ec;
         const uint64_t   size        = fd >= 0 ? std::filesystem::file_size(meta.spill_path, ec) : 0;
 
-        if (fd >= 0 && gave_direct && !ec && direct.buf.reserve(L2_SPILL_BOUNCE_BYTES)) {
+        if (fd >= 0 && gave_direct && !ec && direct.take_bounce()) {
             direct.fd       = fd;
-            direct.bounce   = direct.buf.data();
-            direct.bounce_n = direct.buf.capacity();
+            direct.bounce   = direct.borrowed;
+            direct.bounce_n = CACHE_DIRECT_BUF_CAP;
             direct.size     = size;
         } else if (fd >= 0) {
             cache_close_read(fd);
