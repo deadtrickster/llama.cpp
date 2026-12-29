@@ -366,6 +366,17 @@ llama_test(
 )
 set_tests_properties(test-llama-context-idx-cand-only-deepseek41 PROPERTIES FIXTURES_REQUIRED generate-models)
 
+# candidate-only indexer scores per ubatch width: decode and verify steps only when the full scan shares key tiles
+llama_test(
+    test-llama-context
+    NAME test-llama-context-idx-cand-shapes-deepseek41
+    LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/deepseek41-moe.gguf"
+         --override-kv deepseek41.attention.indexer.top_k=int:64,deepseek41.attention.indexer.candidate_top_k_blocks=int:64
+         --test "^idx_cand_shapes$"
+)
+set_tests_properties(test-llama-context-idx-cand-shapes-deepseek41 PROPERTIES FIXTURES_REQUIRED generate-models)
+
 llama_build(test-memory-can-shift.cpp)
 # every cache shifts positions (attention-only, recurrent, hybrid) except one that cannot apply a K-shift (M-RoPE)
 foreach(can_shift_model mamba-dense qwen35-dense nemotron_h-dense llama-dense)

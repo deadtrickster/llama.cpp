@@ -1580,6 +1580,164 @@ struct case_idx_cand_only : ctx_test {
     }
 };
 
+// LLAMA_DSV4_IDX_CAND_ONLY=1 per ubatch shape: one stream prefilled to twice the candidate rows in calls of 4 ubatches
+// (past the last KV source only the call's tail rows are computed), then decode (1 row) and verify (4 rows) steps.
+// Without GGML_CUDA_INDEXER_ROWS every step past the candidate rows takes the candidate path; with it, only steps
+// narrower than GGML_CUDA_INDEXER_ROWS_MIN rows (8 here: above the verify width, below the tail). Logits byte-equal.
+struct case_idx_cand_shapes : ctx_test {
+    const char * name() const override { return "idx_cand_shapes"; }
+
+    const char * description() const override {
+        return "DeepSeek V4.1 candidate-only indexer: which ubatch shapes take it, byte-equal logits";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        return case_idx_cand_only().skip_reason(mr);
+    }
+
+    static int64_t kv_int(const model_run & mr, const char * key) {
+        for (const auto & o : mr.params.kv_overrides) {
+            if (o.tag == LLAMA_KV_OVERRIDE_TYPE_INT && strcmp(o.key, key) == 0) {
+                return o.val_i64;
+            }
+        }
+        char buf[64] = {};
+        return llama_model_meta_val_str(mr.model, key, buf, sizeof(buf)) > 0 ? atoll(buf) : -1;
+    }
+
+    static constexpr int32_t ROWS_MIN = 8;
+
+    struct step {
+        int32_t     rows = 0;
+        int32_t     end  = 0; // positions after the step
+        int64_t     full = 0;
+        int64_t     cand = 0;
+        std::string layers;
+    };
+
+    // arm 0: flag off, 1: on without the tile rule, 2: on with GGML_CUDA_INDEXER_ROWS=2
+    static bool run_arm(model_run & mr, int arm, int32_t depth, int32_t n_ub, std::vector<step> & steps, std::vector<float> & logits) {
+        using base = case_idx_cand_only;
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const std::string rows_min = std::to_string(ROWS_MIN);
+        base::env_scope e_on("LLAMA_DSV4_IDX_CAND_ONLY", arm ? "1" : "0");
+        base::env_scope e_rows("GGML_CUDA_INDEXER_ROWS", arm == 2 ? "2" : nullptr);
+        base::env_scope e_min("GGML_CUDA_INDEXER_ROWS_MIN", arm == 2 ? rows_min.c_str() : nullptr);
+
+        base::layer_counts n;
+        common_params p = mr.params;
+        p.cb_eval           = base::count_scores;
+        p.cb_eval_user_data = &n;
+
+        const int32_t n_call = 4*n_ub;
+        ctx_opts opts;
+        opts.n_ctx     = depth + 256;
+        opts.n_batch   = n_call;
+        opts.n_ubatch  = n_ub;
+        opts.n_seq_max = 1;
+        opts.fill      = mr.fill;
+
+        auto ctx = make_ctx(mr.model, p, opts);
+        if (!ctx) {
+            return false;
+        }
+
+        std::vector<int32_t> widths(depth / n_call, n_call);
+        for (const int32_t w : { 1, 1, 1, 4, 4, 4 }) {
+            widths.push_back(w);
+        }
+
+        llama_pos pos = 0;
+        for (const int32_t w : widths) {
+            n.clear();
+            const bool all = w < ROWS_MIN;
+            common_batch batch(ctx.get());
+            for (int32_t i = 0; i < w; ++i, ++pos) {
+                batch.add(gen_token(n_vocab, 0, pos), pos, 0, all || i == w - 1);
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return false;
+            }
+            for (int32_t j = all ? 0 : w - 1; j < w; ++j) {
+                const float * l = llama_get_logits_ith(ctx.get(), j);
+                if (!l) {
+                    return false;
+                }
+                logits.insert(logits.end(), l, l + n_vocab);
+            }
+            step st;
+            st.rows = w;
+            st.end  = pos;
+            for (const auto & [name, c] : n) {
+                st.full += c.full;
+                st.cand += c.cand;
+                st.layers += " " + name + " " + std::to_string(c.full) + "+" + std::to_string(c.cand);
+            }
+            steps.push_back(st);
+        }
+        return true;
+    }
+
+    case_result run(model_run & mr) const override {
+        const int64_t n_blocks = kv_int(mr, "deepseek41.attention.indexer.candidate_top_k_blocks");
+        const int64_t bs       = kv_int(mr, "deepseek41.attention.indexer.candidate_block_size");
+        CTX_REQUIRE(n_blocks > 0 && bs > 0, "no candidate blocks in the model");
+        // the candidate rows, a multiple of the 256-row compressed view: the ratio-1 layers switch past them
+        const int32_t n_rows = (int32_t) (n_blocks*bs);
+        CTX_REQUIRE(n_rows % 256 == 0, "candidate rows not a multiple of 256");
+        const int32_t depth = 2*n_rows;
+        const int32_t n_ub  = std::max(32, depth/16);
+
+        std::vector<step>  steps[3];
+        std::vector<float> logits[3];
+        for (int arm = 0; arm < 3; ++arm) {
+            CTX_REQUIRE(run_arm(mr, arm, depth, n_ub, steps[arm], logits[arm]), "decode failed, arm " + std::to_string(arm));
+        }
+
+        std::string fail;
+        int n_old = 0;
+        int n_new = 0;
+        for (size_t i = 0; i < steps[0].size(); ++i) {
+            const step & a = steps[0][i];
+            const step & b = steps[1][i];
+            const step & c = steps[2][i];
+            TLOG_INF("%s: rows %5d, end %6d: indexer nodes full+cand: off%s | on%s | on, rows min %d%s\n", __func__,
+                    a.rows, a.end, a.layers.c_str(), b.layers.c_str(), ROWS_MIN, c.layers.c_str());
+            const bool past = a.end > n_rows;
+            n_old += b.cand > 0;
+            n_new += c.cand > 0;
+            if (fail.empty() && a.cand != 0) {
+                fail = "candidate scores with the flag off";
+            }
+            if (fail.empty() && (b.cand > 0) != past) {
+                fail = "the candidate path without the tile rule does not follow the depth, end " + std::to_string(a.end);
+            }
+            if (fail.empty() && (c.cand > 0) != (past && a.rows < ROWS_MIN)) {
+                fail = "the candidate path with the tile rule does not follow the ubatch width, rows " +
+                    std::to_string(a.rows) + ", end " + std::to_string(a.end);
+            }
+            if (fail.empty() && (a.full + a.cand != b.full + b.cand || a.full + a.cand != c.full + c.cand)) {
+                fail = "different indexer node counts";
+            }
+        }
+        CTX_REQUIRE(fail.empty(), fail);
+        CTX_REQUIRE(n_new > 0 && n_old > n_new, "the shapes did not cover both rules");
+
+        for (int arm = 1; arm < 3; ++arm) {
+            CTX_REQUIRE(logits[arm].size() == logits[0].size(), "different logit counts");
+            if (std::memcmp(logits[arm].data(), logits[0].data(), logits[0].size()*sizeof(float)) != 0) {
+                const logits_diff diff = compare_logits(logits[0].data(), logits[arm].data(), logits[0].size());
+                return case_result::fail("arm " + std::to_string(arm) + " changed the logits: max diff " +
+                        std::to_string(diff.diff_max) + ", nmse " + std::to_string(diff.nmse()));
+            }
+        }
+        TLOG_INF("%s: %zu logits byte-equal in all arms; candidate steps %d without the tile rule, %d with it\n", __func__,
+                logits[0].size(), n_old, n_new);
+
+        return case_result::pass();
+    }
+};
+
 // the row store's round trip: read a position window's rows, write them into a sequence that already holds other
 // rows, generate, compare. A span carries no recurrent state (a hybrid needs its PARTIAL_ONLY state alongside),
 // arrival order must not matter, and a window's bytes must not depend on how the pool placed the rows.
@@ -1898,6 +2056,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_seq_gap>());
     cases.push_back(std::make_unique<case_mirror_refill>());
     cases.push_back(std::make_unique<case_idx_cand_only>());
+    cases.push_back(std::make_unique<case_idx_cand_shapes>());
     cases.push_back(std::make_unique<case_keep_per_seq>());
     cases.push_back(std::make_unique<case_engram_ahead>());
 
