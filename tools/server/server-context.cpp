@@ -4840,6 +4840,16 @@ private:
             prompt_cache->peer_fallback       = params_base.cache_peer_fallback;
             prompt_cache->fwd_batch_bytes     = (size_t) params_base.cache_peer_forward_batch_mib << 20;
             prompt_cache->fwd_zero_copy       = params_base.mem_static;
+            // [stream] a pass of an idle sequence may be read on the writer thread
+            prompt_cache->wt_stream_ok        = true;
+            prompt_cache->seq_idle            = [this](llama_seq_id id) {
+                for (const auto & s : seqs) {
+                    if (s.seq_id == id) {
+                        return !seq_running(s) && !s.mid_flight() && !seq_installing(s);
+                    }
+                }
+                return false;
+            };
             if (!params_base.cache_serve.empty()) {
                 prompt_cache->serve_url = "http://" + params_base.cache_serve[0];
             }
@@ -16160,6 +16170,105 @@ private:
         return v;
     }
 
+    // [arena] the strict arena refused a request since the last pass: the least recently used idle conversation gives
+    // up the checkpoint states its landed record carries. They read back from the record; nothing else frees them,
+    // and a restore or a checkpoint waiting for that room would wait forever. One conversation per refusing pass
+    size_t arena_fail_seen = 0;
+    uint64_t n_arena_shed = 0, bytes_arena_shed = 0;
+
+    // [stream] the list and record point of a pass that landed, if the sequence still holds what it covered and its
+    // list has not moved since: otherwise the next pass walks it again and dedups what is on disk
+    void apply_wt_stream_landings() {
+        if (!prompt_cache || prompt_cache->wt_stream_landed.empty()) {
+            return;
+        }
+        auto landed = std::move(prompt_cache->wt_stream_landed);
+        prompt_cache->wt_stream_landed.clear();
+        const int gt = prompt_cache->group_tokens;
+        for (auto & l : landed) {
+            for (auto & s : seqs) {
+                if (s.seq_id != l.seq) {
+                    continue;
+                }
+                const auto & prompt = seq_prompt(s);
+                if (l.tokens.size() > prompt.tokens.size() || prompt.tokens.get_common_prefix(l.tokens) != l.tokens.size()) {
+                    break;
+                }
+                auto & groups  = s.slot != nullptr ? s.slot->wt_groups       : s.wt_groups;
+                auto & dgroups = s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups;
+                auto & written = s.slot != nullptr ? s.slot->wt_n_tokens     : s.wt_n_tokens;
+                if (l2_list_windows(l.groups) < l2_list_windows(groups)) {
+                    break;
+                }
+                groups  = std::move(l.groups);
+                dgroups = std::move(l.draft_groups);
+                written = l2_list_windows(groups) * gt;
+                if (l.record) {
+                    (s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded) = l.n_snap;
+                    if (l.ckpt_depth > 0) {
+                        (s.slot != nullptr ? s.slot->wt_ckpt_depth : s.wt_ckpt_depth) = l.ckpt_depth;
+                    }
+                }
+                (s.slot != nullptr ? s.slot->wt_n_whole : s.wt_n_whole) = l2_list_windows(groups);
+                break;
+            }
+        }
+    }
+
+    void arena_shed_recorded_ckpts() {
+        size_t size = 0, used = 0, n_fail = 0;
+        common_state_buf_arena_stats(size, used, n_fail);
+        if (size == 0 || n_fail == arena_fail_seen || !prompt_cache || !common_state_buf_arena_strict()) {
+            return;
+        }
+        arena_fail_seen = n_fail;
+
+        // an idle seat's prompt or a waiting conversation's: the candidates, oldest first
+        server_prompt * best   = nullptr;
+        int64_t         best_t = INT64_MAX;
+        const auto consider = [&](server_prompt & p, int64_t t_used) {
+            if (t_used >= best_t || p.checkpoints.empty()) {
+                return;
+            }
+            for (const auto & c : p.checkpoints) {
+                if (prompt_cache->ckpt_carried(p, c->n_tokens)) {
+                    best   = &p;
+                    best_t = t_used;
+                    return;
+                }
+            }
+        };
+        for (auto & slot : slots) {
+            if (!slot.is_processing() && !slot.installing_restore) {
+                consider(slot.prompt, slot.t_last_used);
+            }
+        }
+        for (auto & s : seqs) {
+            if (s.slot == nullptr && !s.mid_flight() && !seq_installing(s)) {
+                consider(s.prompt, s.t_last_used);
+            }
+        }
+        if (best == nullptr) {
+            return;
+        }
+
+        size_t n_live0 = 0, live0 = 0, n_live1 = 0, live1 = 0;
+        common_state_buf_live_stats(n_live0, live0);
+        size_t n = 0;
+        best->checkpoints.remove_if([&](const auto & c) {
+            const bool go = prompt_cache->ckpt_carried(*best, c->n_tokens);
+            n += go ? 1 : 0;
+            return go;
+        });
+        common_state_buf_live_stats(n_live1, live1);
+        const size_t freed = live0 > live1 ? live0 - live1 : 0;
+        n_arena_shed++;
+        bytes_arena_shed += freed;
+        SRV_INF("[arena] the state arena refused %zu request(s) so far, %zu of %zu MiB in use: %zu checkpoint state(s) "
+                "of an idle conversation (%zu tokens) went, its landed record carries them (%.1f MiB freed)\n", n_fail,
+                used >> 20, size >> 20, n, best->tokens.size(), freed / (1024.0 * 1024.0));
+    }
+
     void prompt_release_drain() {
         if (!prompt_cache) {
             return;
@@ -16192,7 +16301,7 @@ private:
                         seq_drain_done(s)) {
                     s.pieces_owed        = false;
                     s.t_release_moved_ms = 0;
-                } else if (seq_drain_step(s) || s.t_release_moved_ms == 0) {
+                } else if (seq_drain_step(s) || s.t_release_moved_ms == 0 || prompt_cache->wt_stream_seqs.count(s.seq_id) != 0) {
                     s.t_release_moved_ms = now;
                 } else if (now - s.t_release_moved_ms > 60000) {
                     SRV_WRN("[release] sequence %d: nothing of its record could be staged for 60 s, its pieces stop\n",
@@ -16214,6 +16323,8 @@ private:
                 why = "a record covers it";
             } else if (!prompt_cache->forward_of(seq_prompt(s)).empty() && seq_record_in_flight(s)) {
                 s.t_release_moved_ms = now;   // the owner has not answered the forward yet
+            } else if (prompt_cache->wt_stream_seqs.count(s.seq_id) != 0) {
+                s.t_release_moved_ms = now;   // [stream] a pass of it is on the writer
             } else if (seq_drain_step(s)) {
                 s.t_release_moved_ms = now;
             } else if (now - s.t_release_moved_ms > release_stall_ms() &&
@@ -17672,6 +17783,12 @@ private:
         // whole length, is written down once it has been idle long enough
         prompt_idle_write();
 
+        // [stream] a pass that landed on the writer moves its sequence's list and record point
+        apply_wt_stream_landings();
+
+        // [arena] checkpoint states a landed record carries give the strict arena its room back
+        arena_shed_recorded_ckpts();
+
         // [release] the pieces of a record over the stage cap, on idle passes too
         prompt_release_drain();
 
@@ -17980,6 +18097,13 @@ private:
                             (unsigned long long) prompt_cache->reserve_uses.load(std::memory_order_relaxed),
                             (unsigned long long) rp.n_not_now,
                             (unsigned long long) prompt_cache->n_reserve_oversize.load(std::memory_order_relaxed));
+                }
+                if (prompt_cache) {
+                    SRV_INF("[mem] past the full arena: %llu write-throughs streamed (%.1f MiB), %llu without a direct-write "
+                            "buffer | %llu idle conversations gave up recorded checkpoint states (%.1f MiB)\n",
+                            (unsigned long long) prompt_cache->n_wt_streamed, prompt_cache->bytes_wt_streamed / (1024.0 * 1024.0),
+                            (unsigned long long) prompt_cache->n_wt_stream_busy.load(), (unsigned long long) n_arena_shed,
+                            bytes_arena_shed / (1024.0 * 1024.0));
                 }
                 {
                     uint64_t nb = 0, bb = 0;

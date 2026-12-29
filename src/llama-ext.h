@@ -327,6 +327,30 @@ typedef size_t (*llama_state_span_pull_fn)(void * ud, uint8_t * dst, size_t n);
 LLAMA_API size_t llama_state_seq_set_data_span_pull(struct llama_context * ctx, uint8_t * buf, size_t buf_cap,
                                                     llama_state_span_pull_fn pull, void * ud, size_t size, llama_seq_id seq_id);
 
+// [stream] a sequence state read as a plan: where its bytes lie (framing copied, tensor ranges named), captured on the
+// thread that decodes, read later from any thread a buffer-sized piece at a time with one batched device read per
+// piece. The bytes are those llama_state_seq_get_data_ext / one run of llama_state_seq_get_spans_rows /
+// llama_state_seq_get_data_span write. A plan is valid while the sequence's epoch has not moved and the context's
+// buffers stay where they are (a static pool). Narrowed state types are read a row at a time
+struct llama_state_plan;
+LLAMA_API struct llama_state_plan * llama_state_plan_init(void);
+LLAMA_API void                      llama_state_plan_free(struct llama_state_plan * plan);
+// each adds a section and returns its index, -1 on error. LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is refused
+LLAMA_API int32_t llama_state_plan_add_data(struct llama_state_plan * plan, struct llama_context * ctx, llama_seq_id seq_id,
+                                            llama_state_seq_flags flags);
+LLAMA_API int32_t llama_state_plan_add_span_rows(struct llama_state_plan * plan, struct llama_context * ctx,
+                                                 llama_seq_id seq_id, const struct llama_state_span_rows * span);
+LLAMA_API int32_t llama_state_plan_add_data_span(struct llama_state_plan * plan, struct llama_context * ctx,
+                                                 llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+LLAMA_API size_t  llama_state_plan_size(const struct llama_state_plan * plan, int32_t section);
+// the section's bytes through `buf`: `push` gets each piece, every one `buf_cap` bytes but the last, and returns
+// false to stop. False on a stop or a bad section
+typedef bool (*llama_state_push_fn)(void * ud, const uint8_t * src, size_t n);
+LLAMA_API bool    llama_state_plan_read(struct llama_state_plan * plan, int32_t section, uint8_t * buf, size_t buf_cap,
+                                        llama_state_push_fn push, void * ud);
+// moves before anything changes the sequence's cells; safe to read from any thread
+LLAMA_API uint64_t llama_state_seq_epoch(const struct llama_context * ctx, llama_seq_id seq_id);
+
 // [wear] a whole-state blob of one sequence (llama_state_seq_get_data_ext, no flags) indexed so it can be split the
 // way the live sequence would have been: the same span bytes for a window, and the same PARTIAL_ONLY state. nullptr
 // when the model cannot be split (see the span functions above). The blob must outlive the index, which reads no

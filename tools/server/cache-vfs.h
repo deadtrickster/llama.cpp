@@ -60,6 +60,18 @@ bool cache_vfs_post(const std::string & base, const std::string & route,
                     const std::vector<std::pair<const void *, size_t>> & pieces, int & status, std::string & reply,
                     std::string & err);
 
+// [stream] a body part: bytes in memory, or `n` bytes a producer hands over in order through `put`
+struct cache_vfs_part {
+    const void * p = nullptr;
+    size_t       n = 0;
+    std::function<bool(const std::function<bool(const void *, size_t)> & put)> produce;
+};
+
+// POST a body of parts, written as they are produced: nothing is held whole. A producer that fails, or a send that
+// would have to start over, fails the request
+bool cache_vfs_post_parts(const std::string & base, const std::string & route, const std::vector<cache_vfs_part> & parts,
+                          int & status, std::string & reply, std::string & err);
+
 // bytes and time the remote reads took, process-wide
 struct cache_vfs_counters {
     std::atomic<uint64_t> bytes{0};
