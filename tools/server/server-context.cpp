@@ -3158,11 +3158,13 @@ private:
     backfill_rate  bf_move_bpc;      // bytes a move writes per cell
     backfill_class bf_classes[3];
     uint64_t       n_bf_parked       = 0;   // backfills the head moved out at its reservation
+    uint64_t       n_restore_overdue = 0;   // [zero-reprefill] restore waits that passed their bound and kept waiting
     size_t         restore_need_seen = 0;   // the last restore's total need, for the task that waits for it
     int            restore_asker_id  = -1;  // the task launching a restore now
     server_task_arrival restore_asker_arrival; // [queue-since] its arrival key, for "a later arrival"
     int64_t        restore_asker_started_ms = 0;   // [priced-pause] when its wait for cells began, 0 not yet
     int32_t        restore_asker_budget     = -1;  // [priced-pause] its n_predict, -1 for none
+    bool           restore_asker_overdue    = false;   // [zero-reprefill] its wait passed its bound
 
     // [priced-pause] what a pause is priced from beyond the backfill rates: a typical turn when a request names no
     // budget, and the rate a suspended sequence comes back at
@@ -8792,6 +8794,16 @@ private:
     // [priced-pause] tokens a generation still produces: what its budget leaves, capped by a typical turn's rest -
     // and past a typical turn, as many again as it has made (a long turn tends to run long). -1 when neither is known
     double pp_tokens_left(const server_slot & s) const {
+        // [cell-head] what the finished turns say a generation this long still has ahead. The rule below ("past a
+        // typical turn, as many tokens again") grows with every token generated, so a reservation priced on it
+        // recedes as fast as it is approached: on lu3 the pause was refused "near" for 13 min
+        {
+            const int32_t rem  = s.n_remaining();
+            const double  hist = eta_turn_hist.expected_left((double) s.stats.n_gen, rem >= 0 ? (double) rem : -1.0);
+            if (hist >= 0.0) {
+                return hist;
+            }
+        }
         double left = -1.0;
         const int32_t rem = s.n_remaining();
         if (rem >= 0) {
@@ -9012,7 +9024,15 @@ private:
         a.n_unblocked = 1;   // the victim's own reservation holds every later arrival: the head alone is let in
 
         const pause_rules &  rules = pp_rules();
-        const pause_decision d     = pause_decide(a, pp_cands.data(), pp_cands.size(), rules);
+        pause_decision       d     = pause_decide(a, pp_cands.data(), pp_cands.size(), rules);
+        // [zero-reprefill] the head's wait passed its bound: the reservation it was told to wait for did not come, so
+        // it is no reason to wait again. The cheapest victim the rules allow is taken
+        if (restore_asker_overdue && d.victim >= 0 &&
+                (d.verdict == PAUSE_WAIT || d.verdict == PAUSE_NEAR || d.verdict == PAUSE_COLD)) {
+            SRV_INF("[priced-pause] task %d is overdue: %s overruled, the pause is taken\n", restore_asker_id,
+                    pause_verdict_str(d.verdict));
+            d.verdict = PAUSE_TAKE;
+        }
         n_pp_verdict[d.verdict]++;
 
         server_slot * victim = d.verdict == PAUSE_TAKE ? pp_cand_slots[d.victim] : nullptr;
@@ -9834,25 +9854,16 @@ private:
                 borrowed += s.prompt.n_tokens();   // moved out at the reservation if they are still there
                 continue;
             }
-            const double gen = bf_gen_tps.set ? bf_gen_tps.value : 0.0;
-            const double pp  = bf_prompt_tps.set ? bf_prompt_tps.value : 0.0;
-            double finish = BACKFILL_NEVER;
-            const int32_t left = s.n_remaining();
-            if (left >= 0 && gen > 0.0) {
-                finish = left / gen;
-                if (s.state != SLOT_STATE_GENERATING && s.state != SLOT_STATE_PREEMPTED) {
-                    const int32_t prompt_left = std::max(0, s.task->n_tokens() - s.prompt.n_tokens());
-                    finish = pp > 0.0 ? finish + prompt_left / pp : BACKFILL_NEVER;
-                }
-            }
-            holders.push_back({ finish, (size_t) s.prompt.n_tokens() });
+            // [cell-head] the end the priced pause predicts: the stream's own wall-clock rate and the turn's likely rest.
+            // The batch decode rate per sequence, which this used, leaves out every prefill and every other seat a
+            // stream waits behind: it put a reservation 0.25 s away that the pause, on the same holders, put at 6.6 s
+            holders.push_back({ pp_finish_s(s), (size_t) s.prompt.n_tokens() });
         }
-        // finished conversations are the restore's first rung: their cells are the head's already
-        size_t evictable = 0;
-        for (const auto * e : seq_evictable(SEQ_NEED_CELLS)) {
-            evictable += seq_prompt(*e).tokens.size();
-        }
-        const backfill_forecast f = backfill_forecast_of(pool_cells_free() + borrowed + evictable, head.need, holders);
+        // [cell-head] the same basis the head's own ladder and the priced pause use: the cells free now and the backfills
+        // it takes back. Finished residents are not counted: the head evicted every one it could on its last attempt,
+        // and the ones left are not its to take. Counting them made a reservation 0.2 s away with spare cells while the
+        // pause saw 6.6 s and the head short, and every arrival launched as "spare" (lu3 14:44)
+        const backfill_forecast f = backfill_forecast_of(pool_cells_free() + borrowed, head.need, holders);
 
         int32_t budget = task.params.n_predict > 0 ? task.params.n_predict : params_base.n_predict;
         if (budget <= 0) {
@@ -9860,8 +9871,10 @@ private:
         }
         backfill_candidate c;
         c.cells    = (size_t) task.n_tokens() + (size_t) budget + 1;
-        c.finish_s = bf_gen_tps.set && bf_prompt_tps.set
-            ? task.n_tokens() / bf_prompt_tps.value + budget / bf_gen_tps.value : BACKFILL_NEVER;
+        // [cell-head] at the wall-clock rate a stream sees, as the holders above
+        const double gen_wall = pp_seq_tps(nullptr);
+        c.finish_s = gen_wall > 0.0 && bf_prompt_tps.set
+            ? task.n_tokens() / bf_prompt_tps.value + budget / gen_wall : BACKFILL_NEVER;
         c.move_s   = bf_move_bps.set && bf_move_bpc.set ? c.cells * bf_move_bpc.value / bf_move_bps.value : BACKFILL_NEVER;
         // test only: an optimistic predictor, so a backfill overruns and the head has to move it out
         static const double optimism = [] {
@@ -10124,6 +10137,33 @@ private:
         return n;
     }
 
+    // [zero-reprefill] a restore wait whose bound passed while its state is still saved keeps waiting: a prefill of a
+    // state on disk is never the way out of a wait (lu3 14:51: 215797 tokens re-prefilled after 390 s, still 39k
+    // cells short, first token 14 min after arrival). The head is marked overdue, which turns the priced pause from
+    // a forecast it waits on into a decision it takes; it asks again every recheck period and on every event
+    static int64_t restore_overdue_recheck_ms() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SERVER_RESTORE_OVERDUE_RECHECK_MS");
+            return e != nullptr ? std::max<int64_t>(10, std::atoll(e)) : (int64_t) 5000;
+        }();
+        return v;
+    }
+
+    bool restore_overdue_rearm(int64_t now_ms, int64_t * wait_deadline_ms, int64_t * wait_started_ms, bool * overdue,
+                               const char * why) {
+        if (!*overdue) {
+            n_restore_overdue++;
+            SRV_WRN("[pool] restore wait %s after %lld ms, %zu cells short: the saved state stays and the wait goes on; "
+                    "the head may now pause a generation for it\n", why,
+                    (long long) (wait_started_ms != nullptr && *wait_started_ms != 0 ? now_ms - *wait_started_ms : 0),
+                    restore_need_seen > pool_cells_free() ? restore_need_seen - pool_cells_free() : (size_t) 0);
+            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_OVERDUE__\n");
+        }
+        *overdue          = true;
+        *wait_deadline_ms = now_ms + restore_overdue_recheck_ms();
+        return true;
+    }
+
     // [pool-restore] a cached conversation coming back into `slot` for a prompt `tokens_new`: room for the entry
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
@@ -10131,7 +10171,7 @@ private:
     bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
                                int64_t * wait_started_ms, size_t * stall_passes = nullptr,
                                size_t * stall_need = nullptr, uint64_t * stall_pass0 = nullptr,
-                               bool * priced_out = nullptr) {
+                               bool * priced_out = nullptr, bool * overdue = nullptr) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -10341,6 +10381,10 @@ private:
                             return false;
                         }
                     }
+                } else if (overdue != nullptr && (stalled || now_ms >= *wait_deadline_ms) &&
+                           restore_overdue_rearm(now_ms, wait_deadline_ms, wait_started_ms, overdue,
+                                                 stalled ? "stalled" : "passed its bound")) {
+                    return false;
                 } else if (stalled) {
                     // the wait is not closing: the bound it was given is not the thing to wait for any more
                     n_restore_timeouts++;
@@ -10371,6 +10415,9 @@ private:
                             (long long) (now_ms - *wait_started_ms), tokens_new.size(), pool_cells_for_prefill(slot),
                             (long long) (*wait_deadline_ms - now_ms));
                     SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_PRICED_HELD__\n");
+                    return false;
+                } else if (overdue != nullptr &&
+                           restore_overdue_rearm(now_ms, wait_deadline_ms, wait_started_ms, overdue, "was priced out")) {
                     return false;
                 } else {
                     // the bound passed: the wait is over and the prefill starts now
@@ -11167,18 +11214,6 @@ private:
         task.restore_wait_stall_due   = 0;
         task.restore_wait_stall_fired = false;
 
-        // [io-wait] the record this launch would restore is on a tier below RAM: its bytes have to be read before the
-        // cells it asks for can be of any use, whatever the pool does meanwhile
-        const auto record_not_in_ram = [&]() {
-            if (!prompt_cache) {
-                return false;
-            }
-            const int64_t t0 = ggml_time_us();
-            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
-            pass_io_lookups++;
-            pass_io_lookup_us += ggml_time_us() - t0;
-            return cur != nullptr && cur->spilled() && !cur->resident;
-        };
         if (!resuming) {
             slot.tr_restored = 0;
             slot.tr_peer     = false;
@@ -11371,10 +11406,12 @@ private:
                 restore_asker_arrival = task.arrival_key();
                 restore_asker_started_ms = task.restore_wait_started_ms;
                 restore_asker_budget     = task.params.n_predict;
+                restore_asker_overdue    = task.restore_wait_overdue;
                 pp_recheck_ms            = 0;
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
                         &task.restore_wait_stall_passes, &task.restore_wait_stall_need, &task.restore_wait_stall_pass0,
-                        &task.restore_wait_priced_out);
+                        &task.restore_wait_priced_out, &task.restore_wait_overdue);
+                restore_asker_overdue = false;
                 restore_asker_id  = -1;
                 // [priced-pause] a head told to wait its bound asks again when the bound falls due
                 task.pause_recheck_ms = !load_now && restore_wait_ms != 0 ? pp_recheck_ms : 0;
@@ -11396,12 +11433,9 @@ private:
                 }
                 if (!load_now && restore_wait_ms != 0) {
                     sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_CELLS, restore_wait_ms - ggml_time_ms());
-                    // [io-wait] the bytes are not in RAM, so what this launch waits for is a read and not cells. It
-                    // leaves the head and holds no reservation: the reservation predicts when cells come free, and a
-                    // launch could not use them before its read lands anyway. The read is already on the mover
-                    if (io_wait_skip() && record_not_in_ram()) {
-                        io_wait_note(task);
-                    }
+                    // [cell-head] refused for cells, it is the cell head whether its bytes are in RAM or not: the read
+                    // runs while it waits, and without the reservation every later arrival took the cells it was
+                    // waiting for (lu3 14:44: 24458 short grew to 39285 over 6.5 min, no arrival ever held)
                     // [wait-event] what a refused restore for cells waits for: a seat released, cells freed, the
                     // peer epoch moving, and its own bound (read in wait_changed), never another launch's cleanup
                     task.wait_events = WAIT_EV_RELEASE | WAIT_EV_CELLS | WAIT_EV_PEER;
