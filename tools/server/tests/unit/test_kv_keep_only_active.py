@@ -177,3 +177,41 @@ def test_disabled_with_flag():
         log = f.read()
     assert "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__" not in log
     assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log
+
+
+# [mem-plan] the idle-slot valve with no RAM tier: the sequence is written from its seat to the disk tier, its cells
+# come back, and the next request for it restores from the disk
+def test_valve_without_ram_tier():
+    global server
+    server.cache_ram = 0
+    server.slot_save_path = tempfile.mkdtemp()
+    server.cache_tier_disk_mib = -1
+    server.cache_group_tokens = 32
+    server.start()
+    log = LogReader(server.log_path)
+    log.wait_for_tag("__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__")
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": LONG_PROMPT,
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    original_prompt_n = res.body["timings"]["prompt_n"]
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "The quick brown fox",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    # the tag is logged once the save took the sequence, which then gives its cells back
+    log.wait_for_tag("__TEST_TAG_CACHE_IDLE_SLOT__")
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": LONG_PROMPT,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] > 0, "the sequence did not come back from the disk tier"
+    assert res.body["timings"]["prompt_n"] < original_prompt_n
