@@ -8,6 +8,7 @@
 #include "../src/llama-ext.h"
 
 #include "fit.h"
+#include "granule-arena.h"
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"
@@ -3278,6 +3279,9 @@ struct state_buf_pool {
         static constexpr size_t G = 2ull << 20;   // granule
         uint8_t * base = nullptr;
         size_t    n_g  = 0;                       // granules
+        // [mem-static] exact: a request takes the run of granules it needs, best fit, instead of a power-of-two block
+        bool          exact = false;
+        granule_arena ga;
         std::vector<int32_t> next, prev;          // free-list links per granule index, -1 = none
         std::vector<int8_t>  free_order;          // order of a free block starting here, -1 = not a free head
         std::vector<int8_t>  used_order;          // order of an allocated block starting here, -1 = none
@@ -3309,11 +3313,12 @@ struct state_buf_pool {
             free_order[i] = -1;
         }
 
-        bool init(size_t bytes) {
+        bool init(size_t bytes, bool exact_runs) {
             n_g = bytes / G;
             if (n_g == 0) {
                 return false;
             }
+            exact = exact_runs;
             void * m = mmap(nullptr, n_g * G, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
             if (m == MAP_FAILED) {
                 n_g = 0;
@@ -3321,6 +3326,11 @@ struct state_buf_pool {
             }
             base = (uint8_t *) m;
             mlock(base, n_g * G);
+            need_at.assign(n_g, 0);
+            if (exact) {
+                ga.init((uint32_t) n_g);
+                return true;
+            }
             next.assign(n_g, -1); prev.assign(n_g, -1);
             free_order.assign(n_g, -1); used_order.assign(n_g, -1);
             need_at.assign(n_g, 0);
@@ -3340,6 +3350,15 @@ struct state_buf_pool {
 
         uint8_t * take(size_t need, size_t & cap) {
             const size_t ng = (need + G - 1) / G;
+            if (exact) {
+                const int64_t i = ga.take((uint32_t) ng);
+                if (i < 0) {
+                    return nullptr;
+                }
+                cap = ng * G;
+                note_take((size_t) i, cap, need);
+                return base + (size_t) i * G;
+            }
             int k = 0;
             while (((size_t) 1 << k) < ng) { k++; }
             int j = k;
@@ -3355,16 +3374,62 @@ struct state_buf_pool {
             }
             used_order[i] = (int8_t) k;
             cap = ((size_t) 1 << k) * G;
+            note_take((size_t) i, cap, need);
+            return base + (size_t) i * G;
+        }
+
+        void note_take(size_t i, size_t cap, size_t need) {
             used += cap;
             need_at[i] = need;
             need_total += need;
             peak_used = std::max(peak_used, used);
             peak_need = std::max(peak_need, need_total);
-            return base + (size_t) i * G;
+        }
+
+        // exact runs only: extend the block at p in place to hold `need`; false leaves it as it was
+        bool grow(uint8_t * p, size_t need, size_t & cap) {
+            if (!exact) {
+                return false;
+            }
+            const uint32_t i  = (uint32_t) ((p - base) / G);
+            const uint32_t l  = ga.len(i);
+            const size_t   ng = (need + G - 1) / G;
+            if (!ga.grow(i, (uint32_t) ng)) {
+                return false;
+            }
+            used += (ng - l) * G;
+            need_total += need - need_at[i];
+            need_at[i] = need;
+            peak_used = std::max(peak_used, used);
+            peak_need = std::max(peak_need, need_total);
+            cap = ng * G;
+            return true;
+        }
+
+        size_t largest_free() const {
+            if (base == nullptr) {
+                return 0;
+            }
+            if (exact) {
+                return (size_t) ga.largest_free() * G;
+            }
+            for (int k = (int) head.size() - 1; k >= 0; --k) {
+                if (head[k] >= 0) {
+                    return ((size_t) 1 << k) * G;
+                }
+            }
+            return 0;
         }
 
         size_t give(uint8_t * p) {
             int32_t i = (int32_t) ((p - base) / G);
+            if (exact) {
+                const size_t cap = (size_t) ga.give((uint32_t) i) * G;
+                used -= cap;
+                need_total -= need_at[i];
+                need_at[i] = 0;
+                return cap;
+            }
             int k = used_order[i];
             used_order[i] = -1;
             const size_t cap = ((size_t) 1 << k) * G;
@@ -3389,16 +3454,27 @@ struct state_buf_pool {
     std::once_flag arena_once;
     // LLAMA_STATE_BUF_ARENA_STRICT=1: a request the arena cannot place is refused (common_state_buf_full) instead
     // of mapped; the server turns it into "not now" (a skipped checkpoint, a deferred write or restore)
-    const bool arena_strict = [] {
+    bool arena_strict = [] {
         const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_STRICT");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    // LLAMA_STATE_BUF_ARENA_EXACT=1: runs of granules, best fit, instead of the buddy blocks
+    bool arena_exact = [] {
+        const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_EXACT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    size_t arena_bytes_cfg = SIZE_MAX;   // set by common_state_buf_arena_init, else the environment's
+    bool   arena_made      = false;
 
     void arena_init() {
         std::call_once(arena_once, [this] {
-            const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_MIB");
-            const size_t mib = v != nullptr ? (size_t) std::strtoull(v, nullptr, 10) : 0;
-            if (mib > 0 && arena.init(mib << 20)) {
+            arena_made = true;
+            size_t bytes = arena_bytes_cfg;
+            if (bytes == SIZE_MAX) {
+                const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_MIB");
+                bytes = (v != nullptr ? (size_t) std::strtoull(v, nullptr, 10) : 0) << 20;
+            }
+            if (bytes > 0 && arena.init(bytes, arena_exact)) {
                 locked_total += arena.n_g * arena_t::G;
                 n_fresh++;
                 b_fresh += arena.n_g * arena_t::G;
@@ -3413,6 +3489,20 @@ struct state_buf_pool {
         });
     }
     bool arena_pinned = false;
+
+    // grow an arena block in place: no second block, no copy, while the neighbour after it is free
+    bool grow(uint8_t * p, size_t need, size_t & cap) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!arena.contains(p)) {
+            return false;
+        }
+        const size_t before = arena.used;
+        if (!arena.grow(p, need, cap)) {
+            return false;
+        }
+        live_total += arena.used - before;
+        return true;
+    }
 
     // Best fit, and never a slab much bigger than the request: a small blob in a big slab sits resident behind a
     // small size() for its whole life. The slack is an eighth of the request over a floor of 2 MiB, and a deep
@@ -3660,6 +3750,29 @@ void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & pe
     peak_need = p.arena.peak_need;
 }
 
+bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict) {
+    auto & p = pool();
+    {
+        std::lock_guard<std::mutex> lk(p.mtx);
+        if (p.arena_made) {
+            return false;
+        }
+        p.arena_bytes_cfg = bytes;
+        p.arena_exact     = exact;
+        p.arena_strict    = strict;
+    }
+    p.arena_init();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    return p.arena.base != nullptr;
+}
+
+void common_state_buf_arena_frag(size_t & largest_free, bool & exact) {
+    auto & p = pool();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    largest_free = p.arena.largest_free();
+    exact        = p.arena.exact;
+}
+
 bool common_state_buf_in_arena(const void * p) {
     auto & pl = pool();
     std::lock_guard<std::mutex> lk(pl.mtx);
@@ -3712,6 +3825,12 @@ void common_state_buf::resize(size_t n, bool pin) {
         if (pin && !buf_->pinned) {
             buf_->pinned = pool().try_pin(buf_->ptr, buf_->cap);
         }
+        return;
+    }
+
+    // an exact arena block grows into the free run after it, so a buffer re-saved a little larger needs no second block
+    if (buf_ && buf_.use_count() == 1 && pool().grow(buf_->ptr, n, buf_->cap)) {
+        size_ = n;
         return;
     }
 

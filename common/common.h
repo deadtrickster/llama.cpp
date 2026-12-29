@@ -1823,6 +1823,12 @@ void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
 // the arena's requested bytes now, and the peaks of its blocks and of its requests since start
 void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & peak_need);
+// [mem-static] make the state arena now at `bytes` (2 MiB granules), not at first use from LLAMA_STATE_BUF_ARENA_MIB.
+// exact: a block is the run of granules a request needs, best fit, instead of a power-of-two block. strict: a request
+// it cannot place is refused (common_state_buf_full), never mapped on its own. False when it already exists or failed
+bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict);
+// the largest block the arena could place now, and whether it runs exact
+void common_state_buf_arena_frag(size_t & largest_free, bool & exact);
 // whether `p` lies inside the state arena's mapping (false with no arena)
 bool common_state_buf_in_arena(const void * p);
 
