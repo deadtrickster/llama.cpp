@@ -31,6 +31,7 @@ def run(tmp_path, memfd: bool, env: dict | None = None) -> tuple[list, str]:
     sp.kv_unified = True
     # a memfd pool is mapped whole at start and cannot grow: both arms run the static pool
     sp.extra_args = ["--pool-static"]
+    sp.debug = True   # the buffer sizes are logged at info
     sp.log_path = str(tmp_path / f"server-{int(memfd)}.log")
     sp.env = {"CUDA_VISIBLE_DEVICES": "", **({"LLAMA_KV_MEMFD": "1"} if memfd else {}), **(env or {})}
     sp.start()
@@ -54,6 +55,15 @@ def test_kv_in_a_memfd_answers_byte_identically(tmp_path):
     on, maps = run(tmp_path, True)
     assert "memfd:kv cache" in maps, "precondition: the KV memory was not put in a memfd"
     assert on == off
+    # the mapping holds the buffer and nothing more: views must not be counted again
+    import re
+    with open(tmp_path / "server-0.log") as f:
+        # the zero-sized lines are the dry run that sizes the compute graph
+        normal = [float(x) for x in re.findall(r"CPU (?:KV|RS) buffer size =\s*([\d.]+) MiB", f.read()) if float(x) > 0]
+    with open(tmp_path / "server-1.log") as f:
+        mapped = [float(x) for x in re.findall(r"([\d.]+) MiB of \S+ in memfd", f.read())]
+    assert normal and len(mapped) == len(normal)
+    assert sum(mapped) <= sum(normal) + 0.01 * len(normal), (mapped, normal)
 
 
 def test_a_memfd_that_would_eat_the_margin_falls_back(tmp_path):

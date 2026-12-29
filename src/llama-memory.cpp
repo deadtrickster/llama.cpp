@@ -141,7 +141,9 @@ static ggml_backend_buffer_t llama_kv_memfd_alloc(ggml_context * ctx, ggml_backe
     const size_t align = ggml_backend_buft_get_alignment(buft);
     size_t size = 0;
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-        size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
+        if (t->view_src == nullptr) {   // views share their source's bytes
+            size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
+        }
     }
     if (size == 0) {
         return nullptr;
