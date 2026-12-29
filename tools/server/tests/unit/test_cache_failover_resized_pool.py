@@ -93,16 +93,11 @@ def test_a_turn_flushed_at_stop_is_restored_at_depth_by_the_peer(tmp_path, start
 
 
 def test_a_peer_whose_records_are_on_another_key_is_named_in_the_log(tmp_path, started):
-    """A key that still differs (here the path key against the content key) is a geometry this box cannot read,
-    and the log says so instead of refreshing to "0 new records indexed" in silence."""
+    """A key that still differs (here the path key against the content key) is a geometry this box cannot read. A
+    record that lands on the peer after this box started is seen by a refresh, and the log says so instead of
+    "0 new records indexed"."""
     da = str(tmp_path / "a")
-    a = unified(da, str(tmp_path / "a.log"), SEAT)
-    a.start()
-    complete(a, FOX * 6)
-    a.stop()
-    assert records(da), f"precondition: no record in {da}"
-    theirs = key_of(da)
-
+    os.makedirs(da, exist_ok=True)
     side = Sidecar([da], str(tmp_path / "sidecar.log")).start()
     started.append(side)
 
@@ -112,11 +107,20 @@ def test_a_peer_whose_records_are_on_another_key_is_named_in_the_log(tmp_path, s
     b.kv_unified_per_slot = SEAT
     b.start()
     started.append(b)
-    complete(b, FOX * 6)
+
+    a = unified(da, str(tmp_path / "a.log"), SEAT)
+    a.start()
+    complete(a, FOX * 6)
+    a.stop()
+    assert records(da), f"precondition: no record in {da}"
+    theirs = key_of(da)
+
+    for turn in (FOX * 6, FOX * 7):
+        time.sleep(2.2)   # past the refresh rate limit
+        complete(b, turn)
     b.stop()
 
     with open(str(tmp_path / "b.log"), errors="replace") as f:
-        text = f.read()
-    said = [l for l in text.splitlines() if "peer records under another model or geometry" in l]
+        said = [l for l in f.read().splitlines() if "peer records under another model or geometry" in l]
     assert said and theirs in said[0], f"B did not name the key of the records it skipped ({theirs}): {said}"
     assert len(said) == 1, f"said on every refresh, not once: {said}"
