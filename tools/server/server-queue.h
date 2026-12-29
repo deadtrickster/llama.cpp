@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server-task.h"
+#include "server-sched-eta.h"
 
 #include <algorithm>
 #include <atomic>
@@ -345,6 +346,18 @@ public:
     // Waiting: deferred, or back in the main queue for a retry, and holding no seat (a sliced restore holds one).
     // `pos` is 0 when none of `ids` waits. A walk of the lists under the lock, nothing allocated
     void queue_position(const std::unordered_set<int> & ids, int & pos, int & depth);
+
+    // [eta] the tasks waiting for a seat, in arrival order (a sliced restore holding its seat first), into a fixed
+    // array; returns how many were written and sets n_total to how many wait. Nothing allocated
+    struct eta_waiter_in {
+        int32_t             task;
+        server_task_arrival arrival;
+        bool                holds_seat;
+        size_t              n_tokens;
+        size_t              cached;
+        uint8_t             src;
+    };
+    int eta_waiters(eta_waiter_in * out, int cap, int & n_total);
     int  n_waiting();
 
     // [queue-pos] time from arrival to seat, one observation per launched request: a fixed histogram

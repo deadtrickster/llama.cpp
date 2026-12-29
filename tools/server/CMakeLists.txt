@@ -40,6 +40,8 @@ add_library(${TARGET} STATIC
     server-rt-sched.cpp
     server-rt-sched.h
     server-backfill.cpp
+    server-sched-eta.cpp
+    server-sched-eta.h
     server-backfill.h
     server-rt-trace.cpp
     server-rt-trace.h

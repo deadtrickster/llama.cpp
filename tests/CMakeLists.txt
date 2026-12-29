@@ -243,6 +243,8 @@ target_include_directories(test-rt-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/ser
 # [backfill] the head-of-line reservation and its measured rates, no model
 llama_build_and_test(test-server-backfill.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-backfill.cpp LABEL behavior)
 target_include_directories(test-server-backfill PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+llama_build_and_test(test-server-sched-eta.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-sched-eta.cpp LABEL behavior)
+target_include_directories(test-server-sched-eta PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)

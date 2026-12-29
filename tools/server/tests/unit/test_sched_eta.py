@@ -1,0 +1,200 @@
+import http.client
+import json
+import re
+import socket
+import threading
+import time
+
+import pytest
+from utils import *
+
+# [eta] the scheduler's time to first token: GET /sched/eta for a hypothetical request, `eta_ms=` on the queue's SSE
+# comments and X-Llama-Queue-Eta-Ms on a queued stream's head, and one `[eta]` line per request at its first token
+# with the estimate made when the loop first saw it beside what it took. One seat, so every request after the first
+# waits; the model is stories260K, so the numbers are small and only their shape is checked.
+
+server: ServerProcess
+
+HOLD_N = 1000000
+ETA_LINE = re.compile(r"\[eta\] task (\d+): actual (\d+) ms, estimated (unknown|(-?\d+) ms, error [+-]\d+ ms)")
+
+
+@pytest.fixture(autouse=True)
+def create_server():
+    global server
+    server = ServerPreset.tinyllama2()
+    server.n_slots = 1
+    server.n_ctx = 2048
+    server.enable_ctx_shift = True
+    server.n_predict = None
+    server.temperature = 0.0
+    server.spec_type = "none"
+    server.server_metrics = True
+    server.n_threads = 2
+    server.log_path = server_log_path()
+    server.env = {"CUDA_VISIBLE_DEVICES": ""}
+
+
+class Stream:
+    def __init__(self, name: str, n_predict: int):
+        self.body = json.dumps({"prompt": f"Once upon a time {name}", "n_predict": n_predict, "temperature": 0.0,
+                                "ignore_eos": True, "stream": True, "cache_prompt": False})
+        self.headers = {}
+        self.lines: list[str] = []
+        self.got_headers = threading.Event()
+        self.got_data = threading.Event()
+        self.done = threading.Event()
+        self.conn = None
+        self.closed = False
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def run(self):
+        try:
+            self.conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=120)
+            self.conn.request("POST", "/completion", body=self.body, headers={"Content-Type": "application/json"})
+            resp = self.conn.getresponse()
+            self.headers = {k.lower(): v for k, v in resp.getheaders()}
+            self.got_headers.set()
+            while True:
+                raw = resp.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").rstrip("\r\n")
+                if line:
+                    self.lines.append(line)
+                    if line.startswith("data:"):
+                        self.got_data.set()
+        except (OSError, http.client.HTTPException, ValueError, AttributeError):
+            if not self.closed:
+                raise
+        finally:
+            self.got_headers.set()
+            self.done.set()
+
+    def close(self):
+        self.closed = True
+        try:
+            self.conn.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.conn.close()
+
+    def etas(self) -> list[int]:
+        out = []
+        for l in self.lines:
+            m = re.match(r"^: queued \d+/\d+ eta_ms=(-?\d+)$", l)
+            if m:
+                out.append(int(m.group(1)))
+        return out
+
+
+def wait_for(pred, timeout: float, what: str):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def eta(**q) -> dict:
+    qs = "&".join(f"{k}={v}" for k, v in q.items())
+    res = server.make_request("GET", f"/sched/eta?{qs}")
+    assert res.status_code == 200, res.body
+    return res.body
+
+
+def warm(n: int = 3):
+    # measured rates: a prefill, a turn, a release
+    for i in range(n):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": f"Once upon a time warm {i} " + "the fox ran " * 40, "n_predict": 24, "temperature": 0.0,
+            "cache_prompt": False})
+        assert res.status_code == 200, res.body
+
+
+def eta_lines() -> list[tuple[int, int, int | None]]:
+    out = []
+    for m in ETA_LINE.finditer(open(server.log_path).read()):
+        out.append((int(m.group(1)), int(m.group(2)), int(m.group(4)) if m.group(4) is not None else None))
+    return out
+
+
+def test_eta_endpoint_answers_in_a_few_ms():
+    global server
+    server.start()
+    warm()
+    body = eta(n=1000, d=0)
+    for k in ("known", "eta_ms", "wait_ms", "wait_seat_ms", "wait_cells_ms", "restore_ms", "prefill_ms", "ahead",
+              "seats", "running", "waiting", "prefill_tps", "turn_ms", "age_ms"):
+        assert k in body, body
+    assert body["known"] is True, body
+    assert body["eta_ms"] >= 0 and body["wait_ms"] == 0 and body["ahead"] == 0, body
+    # a longer prompt is never sooner
+    assert eta(n=1800)["eta_ms"] >= body["eta_ms"], body
+
+    times = []
+    conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=10)
+    for i in range(200):
+        t0 = time.perf_counter()
+        conn.request("GET", f"/sched/eta?n={1000 + i}&d=500&src=peer")
+        r = conn.getresponse()
+        r.read()
+        times.append(time.perf_counter() - t0)
+        assert r.status == 200
+    conn.close()
+    times.sort()
+    p50, p99 = times[len(times) // 2], times[int(len(times) * 0.99)]
+    print(f"/sched/eta round trip p50 {p50 * 1000:.2f} ms p99 {p99 * 1000:.2f} ms")
+    assert p50 < 0.005, times[:10]
+    assert p99 < 0.050, times[-10:]
+
+
+def test_eta_logged_against_the_first_token():
+    global server
+    server.start()
+    warm(4)
+    lines = eta_lines()
+    assert len(lines) >= 4, open(server.log_path).read()[-3000:]
+    # the first request has nothing measured; the later ones are priced
+    known = [l for l in lines[1:] if l[2] is not None]
+    assert known, lines
+    for _, actual, est in known:
+        assert actual >= 0 and est >= 0
+
+
+def test_queued_streams_carry_an_eta_that_grows_down_the_line():
+    global server
+    server.start()
+    warm()
+    a = Stream("A", HOLD_N).start()
+    assert a.got_data.wait(60), "A never started"
+    # the holder runs past a typical turn; its end is predicted from that turn
+    time.sleep(0.5)
+    b = Stream("B", 16).start()
+    assert b.got_headers.wait(10)
+    assert b.headers.get("x-llama-queue-position") == "1", b.headers
+    c = Stream("C", 16).start()
+    assert c.got_headers.wait(10)
+    assert c.headers.get("x-llama-queue-position") == "2", c.headers
+    hb = int(b.headers.get("x-llama-queue-eta-ms", "-2"))
+    hc = int(c.headers.get("x-llama-queue-eta-ms", "-2"))
+    assert hb != -2 and hc != -2, (b.headers, c.headers)
+    wait_for(lambda: b.etas() and c.etas(), 10, "eta comments")
+    eb, ec = b.etas()[-1], c.etas()[-1]
+    assert eb >= 0 and ec >= 0, (b.lines[:4], c.lines[:4])
+    assert ec >= eb, (eb, ec)
+
+    # the endpoint places a new request behind both
+    body = eta(n=50)
+    assert body["waiting"] == 2 and body["ahead"] == 2, body
+    assert body["eta_ms"] >= ec - 1000, (body, ec)
+
+    a.close()
+    assert b.done.wait(60) and c.done.wait(60)
+    lines = {t: (act, est) for t, act, est in eta_lines()}
+    assert len(lines) >= 5, lines

@@ -1,0 +1,136 @@
+#pragma once
+
+// [eta] time to a request's first token, predicted from what the scheduler holds: the seats and when each frees, the
+// pool's free cells, the line ahead, and measured restore and prefill rates. The model is a FIFO list schedule: a
+// request starts when a seat is free and its cells fit, restores its saved prefix, prefills the rest. Backfill and
+// preemption are not modelled, so the estimate errs late when they help the request and early when they hurt it.
+
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+
+constexpr int ETA_MAX_WAITERS = 64;    // listed one by one; more are placed as typical requests
+constexpr int ETA_MAX_JOBS    = 160;   // seats with work, and everything the line ahead starts
+
+enum eta_src : uint8_t {
+    ETA_SRC_NONE = 0,   // nothing saved: the whole prompt is prefilled
+    ETA_SRC_RAM,
+    ETA_SRC_DISK,
+    ETA_SRC_PEER,
+    ETA_SRC_VRAM,       // still resident: free
+    ETA_SRC_COUNT,
+};
+
+const char * eta_src_str(eta_src s);
+// none, ram, disk (or local), peer, vram; anything else is none
+eta_src eta_src_parse(const char * s, size_t n);
+
+// measured rates, 0 when not measured yet
+struct eta_rates {
+    double prefill_tps = 0.0;                   // prompt tokens per second one request sees
+    double restore_tps[ETA_SRC_COUNT] = {};     // saved tokens per second, by source
+    double turn_s      = 0.0;                   // a seat's hold from its first token to its release
+    double turn_tokens = 0.0;                   // cells a turn adds
+    double fill_s      = 0.0;                   // seat to first token of a request nothing is known about
+    double typ_tokens  = 0.0;                   // its prompt
+
+    // seconds to restore `cached` tokens from `src`: an unmeasured source is priced as local disk, then as prefill
+    double restore_s(size_t cached, eta_src src) const;
+    double prefill_s(size_t n) const;
+};
+
+// a seat's holder: frees its seat and `cells` at `end_s`, never when end_s is infinite
+struct eta_job {
+    double end_s;
+    size_t cells;
+};
+
+// where a request would land, all seconds from the snapshot
+struct eta_parts {
+    bool   known     = false;   // every rate it needs is measured and every wait ends
+    double total_s   = 0.0;     // to the first token
+    double start_s   = 0.0;     // seated with its cells
+    double seat_s    = 0.0;     // a seat alone would be free
+    double restore_s = 0.0;
+    double prefill_s = 0.0;
+    size_t cells     = 0;       // what it holds once seated
+    int    ahead     = 0;       // requests placed before it
+};
+
+// the schedule a placement reads and extends; fixed arrays, nothing allocated
+struct eta_state {
+    int     seats      = 1;
+    size_t  pool_cells = 0;
+    int64_t cells_free = 0;     // free now, less every job's cells; a job gives its cells back at its end
+    double  t_floor    = 0.0;   // FIFO: no start before the previous one
+    int     placed     = 0;
+    int     n_jobs     = 0;
+    eta_job jobs[ETA_MAX_JOBS]; // sorted by end_s
+
+    void reset(int seats, size_t pool_cells, size_t cells_free);
+    // a running holder; false when the table is full
+    bool hold(double end_s, size_t cells);
+};
+
+// place one request: when it starts, restores and prefills. Read-only: eta_commit adds it to the schedule
+eta_parts eta_place(const eta_state & st, const eta_rates & r, size_t n_tokens, size_t cached, eta_src src);
+// the same for a request whose seat-to-first-token time is known as a whole (a resume, or one nothing is known about)
+eta_parts eta_place_fill(const eta_state & st, size_t cells, double fill_s, bool rates_known);
+// the placed request holds a seat and its cells until `turn_s` past its first token; later placements start no
+// earlier. An unknown placement leaves everything after it unknown
+void eta_commit(eta_state & st, const eta_parts & p, double turn_s);
+
+// what the loop publishes after a pass: the schedule a new arrival lands in, and each listed waiter's own estimate
+struct eta_snapshot {
+    int64_t   t_ms    = 0;    // when it was taken; every time in it counts from here
+    uint64_t  seq     = 0;
+    bool      valid   = false;
+    eta_rates rates;
+    eta_state tail;           // after the whole line: where a new arrival lands
+    int       n_running = 0;
+    int       n_waiting = 0;  // every waiter placed, listed or not
+    int       n_gate    = 0;  // held at the admission gate, placed as typical requests
+    int       n_listed  = 0;
+    struct listed_t {
+        int32_t task;
+        float   eta_s;        // < 0 not known
+        float   start_s;
+        int32_t pos;          // 1-based place in the line
+    } listed[ETA_MAX_WAITERS];
+
+    // seconds to `task`'s first token from the snapshot, < 0 when it is not listed or not known
+    double eta_of(int32_t task, int32_t * pos = nullptr) const;
+};
+
+// what a probe answers beside its parts: the box as the snapshot saw it
+struct eta_meta {
+    int64_t age_ms     = 0;
+    int     seats      = 0;
+    int     n_running  = 0;
+    int     n_waiting  = 0;
+    int     n_gate     = 0;
+    int64_t cells_free = 0;
+    double  prefill_tps = 0.0;
+    double  restore_tps = 0.0;   // of the source asked about, as priced
+    double  turn_s      = 0.0;
+};
+
+// the one published snapshot: the loop writes it, HTTP threads read it, both under a short lock
+class eta_board {
+public:
+    void publish(const eta_snapshot & s);
+    // a new arrival placed behind the published line, its times counted from now_ms
+    eta_parts probe(size_t n_tokens, size_t cached, eta_src src, int64_t now_ms, eta_meta * meta) const;
+    // ms to `task`'s first token as of now_ms, -1 when not known
+    int64_t eta_ms(int32_t task, int64_t now_ms) const;
+
+private:
+    mutable std::mutex mtx_;
+    eta_snapshot       snap_;
+};
+
+eta_board & eta_board_get();
+
+// the endpoint's answer, into buf; returns its length
+int eta_format_json(char * buf, size_t n, const eta_parts & p, const eta_meta & m, size_t n_tokens, size_t cached,
+                    eta_src src);
