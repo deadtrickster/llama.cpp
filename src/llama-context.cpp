@@ -5642,6 +5642,89 @@ private:
     std::vector<uint8_t> narrowed;
 };
 
+// the bytes a host write would lay down, handed out through one buffer: full pieces as it fills, the rest at finish()
+class llama_io_write_push : public llama_io_write_i {
+public:
+    llama_io_write_push(uint8_t * buf, size_t cap, llama_state_push_fn push, void * ud)
+        : buf(buf), cap(cap), push(push), ud(ud) {}
+
+    void write(const void * src, size_t size) override {
+        const uint8_t * p = static_cast<const uint8_t *>(src);
+        while (size > 0) {
+            const size_t k = std::min(size, cap - fill);
+            memcpy(buf + fill, p, k);
+            advance(k);
+            p    += k;
+            size -= k;
+        }
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        while (size > 0) {
+            const size_t k = std::min(size, cap - fill);
+            ggml_backend_tensor_get(tensor, buf + fill, offset, k);
+            advance(k);
+            offset += k;
+            size   -= k;
+        }
+    }
+
+    void write_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
+        if (type == tensor->type) {
+            write_tensor(tensor, offset, size);
+            return;
+        }
+        // a row at a time: the narrowing is per row, so the bytes are the whole range's
+        const size_t row_in  = llama_io_row_loaded(tensor, type);
+        const size_t row_out = llama_io_row_stored(tensor, type);
+        if (row_in == 0 || size % row_in != 0) {
+            throw std::runtime_error("a narrowed range that is not whole rows");
+        }
+        row.resize(row_in);
+        narrowed.resize(row_out);
+        for (size_t at = 0; at < size; at += row_in) {
+            ggml_backend_tensor_get(tensor, row.data(), offset + at, row_in);
+            llama_io_narrow(tensor, type, row.data(), row_in, narrowed.data());
+            write(narrowed.data(), row_out);
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_written;
+    }
+
+    void finish() {
+        if (fill > 0) {
+            flush();
+        }
+    }
+
+private:
+    void advance(size_t k) {
+        fill         += k;
+        size_written += k;
+        if (fill == cap) {
+            flush();
+        }
+    }
+
+    void flush() {
+        if (!push(ud, buf, fill)) {
+            throw std::runtime_error("the reader of the state stopped");
+        }
+        fill = 0;
+    }
+
+    uint8_t *           buf;
+    size_t              cap;
+    llama_state_push_fn push;
+    void *              ud;
+    size_t              fill         = 0;
+    size_t              size_written = 0;
+    std::vector<uint8_t> row;
+    std::vector<uint8_t> narrowed;
+};
+
 class llama_io_read_file : public llama_io_read_i {
 public:
     llama_io_read_file(llama_file * f) : file(f) {}
@@ -6190,6 +6273,47 @@ size_t llama_context::state_seq_set_data_span_io(llama_seq_id seq_id, llama_io_r
         return io.n_bytes();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error restoring span state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_data_io(llama_seq_id seq_id, llama_io_write_i & io, llama_state_seq_flags flags) {
+    synchronize(); // as state_seq_get_data
+
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+
+        return state_seq_write_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_span_rows_io(llama_seq_id seq_id, const llama_state_span_rows & span, llama_io_write_i & io) {
+    synchronize(); // as state_seq_get_data_span
+
+    try {
+        llama_io_write_i * ios[1] = { &io };
+        memory->state_write_span_rows(ios, &span, 1, seq_id);
+
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error getting span state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_data_span_io(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_io_write_i & io) {
+    synchronize(); // as state_seq_get_data_span
+
+    try {
+        memory->state_write_span(io, seq_id, p0, p1);
+
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error getting span state: %s\n", __func__, err.what());
         return 0;
     }
 }
@@ -7595,6 +7719,74 @@ size_t llama_state_seq_set_data_span_pull(llama_context * ctx, uint8_t * buf, si
     llama_io_read_pull io(buf, buf_cap, pull, ud, size);
 
     return ctx->state_seq_set_data_span_io(seq_id, io);
+}
+
+size_t llama_state_seq_get_data_push(llama_context * ctx, uint8_t * buf, size_t buf_cap,
+                                     llama_state_push_fn push, void * ud, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (ctx == nullptr || buf == nullptr || buf_cap == 0 || push == nullptr || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        return 0;
+    }
+
+    ctx->synchronize();
+
+    llama_io_write_push io(buf, buf_cap, push, ud);
+
+    const size_t n = ctx->state_seq_get_data_io(seq_id, io, flags);
+    if (n == 0) {
+        return 0;
+    }
+    try {
+        io.finish();
+    } catch (const std::exception &) {
+        return 0;
+    }
+    return n;
+}
+
+size_t llama_state_seq_get_span_rows_push(llama_context * ctx, uint8_t * buf, size_t buf_cap,
+                                          llama_state_push_fn push, void * ud, llama_seq_id seq_id,
+                                          const llama_state_span_rows * span) {
+    if (ctx == nullptr || buf == nullptr || buf_cap == 0 || push == nullptr || span == nullptr) {
+        return 0;
+    }
+
+    ctx->synchronize();
+
+    llama_io_write_push io(buf, buf_cap, push, ud);
+
+    const size_t n = ctx->state_seq_get_span_rows_io(seq_id, *span, io);
+    if (n == 0) {
+        return 0;
+    }
+    try {
+        io.finish();
+    } catch (const std::exception &) {
+        return 0;
+    }
+    return n;
+}
+
+size_t llama_state_seq_get_data_span_push(llama_context * ctx, uint8_t * buf, size_t buf_cap,
+                                          llama_state_push_fn push, void * ud, llama_seq_id seq_id,
+                                          llama_pos p0, llama_pos p1) {
+    if (ctx == nullptr || buf == nullptr || buf_cap == 0 || push == nullptr) {
+        return 0;
+    }
+
+    ctx->synchronize();
+
+    llama_io_write_push io(buf, buf_cap, push, ud);
+
+    const size_t n = ctx->state_seq_get_data_span_io(seq_id, p0, p1, io);
+    if (n == 0) {
+        return 0;
+    }
+    try {
+        io.finish();
+    } catch (const std::exception &) {
+        return 0;
+    }
+    return n;
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

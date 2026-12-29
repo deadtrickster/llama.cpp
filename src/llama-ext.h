@@ -322,6 +322,20 @@ typedef size_t (*llama_state_span_pull_fn)(void * ud, uint8_t * dst, size_t n);
 LLAMA_API size_t llama_state_seq_set_data_span_pull(struct llama_context * ctx, uint8_t * buf, size_t buf_cap,
                                                     llama_state_span_pull_fn pull, void * ud, size_t size, llama_seq_id seq_id);
 
+// the bytes llama_state_seq_get_data_ext / one run of llama_state_seq_get_spans_rows would write, in order, through
+// `buf`: `push` gets every piece, each exactly `buf_cap` bytes but the last, and returns false to stop the read. No
+// buffer of the whole size is made. Returns the bytes pushed, 0 on error. LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is refused
+typedef bool (*llama_state_push_fn)(void * ud, const uint8_t * src, size_t n);
+LLAMA_API size_t llama_state_seq_get_data_push(struct llama_context * ctx, uint8_t * buf, size_t buf_cap,
+                                               llama_state_push_fn push, void * ud, llama_seq_id seq_id, llama_state_seq_flags flags);
+LLAMA_API size_t llama_state_seq_get_span_rows_push(struct llama_context * ctx, uint8_t * buf, size_t buf_cap,
+                                                    llama_state_push_fn push, void * ud, llama_seq_id seq_id,
+                                                    const struct llama_state_span_rows * span);
+// the bytes llama_state_seq_get_data_span would write for [p0, p1), the same way
+LLAMA_API size_t llama_state_seq_get_data_span_push(struct llama_context * ctx, uint8_t * buf, size_t buf_cap,
+                                                    llama_state_push_fn push, void * ud, llama_seq_id seq_id,
+                                                    llama_pos p0, llama_pos p1);
+
 // [wear] a whole-state blob of one sequence (llama_state_seq_get_data_ext, no flags) indexed so it can be split the
 // way the live sequence would have been: the same span bytes for a window, and the same PARTIAL_ONLY state. nullptr
 // when the model cannot be split (see the span functions above). The blob must outlive the index, which reads no
