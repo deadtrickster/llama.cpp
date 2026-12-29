@@ -651,7 +651,11 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
     """(e) The production shape: one seat decoding healthy while another restores a whole record and then rewinds to
     an in-record checkpoint. Three seats, a RAM tier small enough that entries shed their checkpoint states, and a
     disk budget small enough that the tier punches while this is going on. Both answers are compared with a fresh
-    prefill of the same prompt under the same seed."""
+    prefill of the same prompt under the same seed.
+
+    The disk tier trims by last use and never at shutdown, so the budget is crossed at startup: a third, older
+    conversation puts the reader over 6 MiB and the reader's trim takes it (no recent-use window) and punches its
+    checkpoint states while A and B are served."""
     cache = cache_dir_of(tmp_path, "concurrent")
     log_w = str(tmp_path / "concurrent-write.log")
     # 64 tokens: the record plus the probe plus the generation has to fit in one seat (n_ctx / --parallel). The
@@ -666,6 +670,7 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
     try:
         head_a = tok(server, HEAD, add_special=True)
         head_b = tok(server, HEAD2, add_special=True)
+        turn(server, tok(server, HEAD3, add_special=True) + tok(server, END_A))   # the oldest: what the trim takes
         rec_a = turn(server, head_a + tok(server, END_A))
         rec_b = turn(server, head_b + tok(server, END_B))
         probe_a = rec_a + tok(server, TAIL)
@@ -675,7 +680,7 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
         server.stop()
 
     log_r = str(tmp_path / "concurrent-read.log")
-    server = make_server(cache, log_r, **kw)
+    server = make_server(cache, log_r, extra_args=["--cache-tier-trim-recent-min", "0"], **kw)
     server.start()
     out = {}
 
