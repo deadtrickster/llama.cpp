@@ -1048,6 +1048,16 @@ struct server_sequence {
     // [host-ram] a write-down staged while a seat was busy: the uid of its record, the bytes stay until it lands
     uint64_t write_down_uid = 0;
 
+    // [priced-pause] a pause that could not move this task out. It is no victim again until something of its own
+    // changed (a record of it landed, a write finished, arena room for its copy), however much the pool changed
+    struct pp_refusal {
+        int      task     = -1;   // -1 none
+        int      durable  = 0;    // its write-through point then
+        size_t   need     = 0;    // its host copy, 0 with no strict arena
+        bool     on_write = false;
+        uint64_t n_landed = 0;    // the tier's landed writes then, when writes were in flight or staged
+    } pp_refused;
+
     // OFFLOADED only: the whole KV state, target and draft. A shared buffer, so a flush can hand these bytes to the
     // prompt cache instead of copying them at the one moment a process holds the most of them
     common_state_buf data_tgt;
@@ -3177,6 +3187,7 @@ private:
     std::vector<backfill_holder> pp_holders;
     std::vector<pause_candidate> pp_cands;
     std::vector<server_slot *>   pp_cand_slots;
+    std::vector<const char *>    pp_cand_why;   // why each candidate cannot leave the pool now, nullptr when it can
 
     backfill_class & bf_class_of(int lane) {
         return bf_classes[std::clamp(lane, 0, 2)];
@@ -5996,6 +6007,30 @@ private:
         }
     }
 
+    static bool move_to_disk_off() {
+        static const bool off = [] {
+            const char * v = std::getenv("LLAMA_SERVER_MOVE_TO_DISK");
+            return v != nullptr && std::atoi(v) == 0;
+        }();
+        return off;
+    }
+
+    // [move] a move can go to disk: grouped records on a disk tier
+    bool seq_disk_route() const {
+        return !move_to_disk_off() && prompt_cache != nullptr && ctx_tgt != nullptr && !prompt_cache->disk_dir.empty() &&
+               prompt_cache->groups_enabled(ctx_tgt);
+    }
+
+    // [move] a conversation another box owns would be forwarded there; the move is this box's own resume point, so
+    // the conversation is written here and this box writes it from now on, as --cache-peer-fallback makes it do
+    void seq_move_take_over(server_sequence & s) {
+        if (!prompt_cache->forward_of(s.prompt).empty()) {
+            SRV_INF("[move] task %d's conversation was owned by %s: it is written here from now on\n", s.task->id,
+                    s.prompt.owner.c_str());
+            s.prompt.owner.clear();
+        }
+    }
+
     // [move] give a yielded generation's id and cells up through the disk tier instead of a host copy: its state is
     // written as a grouped record at its tip, the cells go, and the resume installs that record the way a cached
     // prompt's restore does. The host holds no copy, so a full KV pool costs a write and a read, never a multi-GiB
@@ -6003,22 +6038,10 @@ private:
     bool seq_move_to_disk(server_sequence & s) {
         GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
 
-        static const bool off = [] {
-            const char * v = std::getenv("LLAMA_SERVER_MOVE_TO_DISK");
-            return v != nullptr && std::atoi(v) == 0;
-        }();
-        if (off || prompt_cache == nullptr || ctx_tgt == nullptr || prompt_cache->disk_dir.empty() ||
-                !prompt_cache->groups_enabled(ctx_tgt)) {
+        if (!seq_disk_route()) {
             return false;
         }
-
-        // a conversation another box owns would be forwarded there; the move is this box's own resume point, so the
-        // conversation is written here and this box writes it from now on, as --cache-peer-fallback makes it do
-        if (!prompt_cache->forward_of(s.prompt).empty()) {
-            SRV_INF("[move] task %d's conversation was owned by %s: it is written here from now on\n", s.task->id,
-                    s.prompt.owner.c_str());
-            s.prompt.owner.clear();
-        }
+        seq_move_take_over(s);
         // a conversation with media takes this rung too: its record is cut at the tip, the windows count positions
         // and an image window is written as groups of at most a window of rows
         const server_prompt & prompt = s.prompt;
@@ -6216,14 +6239,11 @@ private:
     int seq_move_to_disk_staged(server_sequence & s) {
         GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
 
-        static const bool off = [] {
-            const char * v = std::getenv("LLAMA_SERVER_MOVE_TO_DISK");
-            return v != nullptr && std::atoi(v) == 0;
-        }();
-        if (off || prompt_cache == nullptr || ctx_tgt == nullptr || prompt_cache->disk_dir.empty() ||
-                !prompt_cache->groups_enabled(ctx_tgt) || !prompt_cache->forward_of(s.prompt).empty()) {
+        if (!seq_disk_route()) {
             return 0;
         }
+        // as in seq_move_to_disk: refusing a peer's conversation leaves only the host copy, which a long one never fits
+        seq_move_take_over(s);
 
         const server_prompt & prompt = s.prompt;
         const int n = (int) prompt.tokens.size();
@@ -8754,6 +8774,62 @@ private:
         return ggml_time_ms() - pp.t_ms < 30000;
     }
 
+    // [priced-pause] LLAMA_STATE_BUF_ARENA_STRICT: a copy the arena cannot place is refused, not mapped
+    static bool pp_arena_strict() {
+        static const bool strict = [] {
+            const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_STRICT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return strict;
+    }
+
+    static bool pp_arena_present() {
+        size_t size = 0, used = 0, n_fallback = 0;
+        common_state_buf_arena_stats(size, used, n_fallback);
+        return size > 0;
+    }
+
+    // [priced-pause] why the generation on `s` cannot leave the pool now, nullptr when it can. A pause that keeps
+    // its victim seated helps no one: the route is checked before the victim is chosen, and a refused victim waits
+    // for its own state to change
+    const char * pp_unmovable(const server_slot & s) {
+        const server_sequence & q = *s.seq;
+        if (!pool_changed_since(q.move_mark)) {
+            return "its last move was refused and the pool has not changed since";
+        }
+        if (q.pp_refused.task >= 0 && q.pp_refused.task == s.task->id) {
+            const auto & m = q.pp_refused;
+            const bool changed = s.wt_n_tokens != m.durable || (m.need > 0 && pool_arena_free() >= m.need) ||
+                                 (m.on_write && prompt_cache != nullptr && prompt_cache->n_writes_landed != m.n_landed);
+            if (!changed) {
+                return "a pause could not move it and nothing of its own changed since";
+            }
+        }
+        if (seq_disk_route()) {
+            return nullptr;
+        }
+        if (s.prompt.tokens.has_media()) {
+            return "no disk route, and media is never copied whole";
+        }
+        if (pp_arena_strict() && pp_arena_present() && pool_arena_free() < seq_suspend_cost(q)) {
+            return "no disk route, and its copy does not fit the arena";
+        }
+        return nullptr;
+    }
+
+    // [priced-pause] the victim kept its seat: remember what of its own would let it leave
+    void pp_mark_refused(server_slot & slot) {
+        if (slot.seq == nullptr || !slot.task) {
+            return;
+        }
+        auto & m    = slot.seq->pp_refused;
+        m.task      = slot.task->id;
+        m.durable   = slot.wt_n_tokens;
+        m.need      = pp_arena_strict() && pp_arena_present() ? seq_suspend_cost(*slot.seq) : 0;
+        m.on_write  = prompt_cache != nullptr && (prompt_cache->writes_in_flight() || prompt_cache->wt_staged_bytes > 0);
+        m.n_landed  = prompt_cache != nullptr ? prompt_cache->n_writes_landed : 0;
+    }
+
     // [priced-pause] the head waiting for cells asks whether a running generation is paused for it: rules first (the
     // head only, one pause outstanding, the victim's floors), then the reservation and the price (pause_decide). One
     // log line per decision and an EXPLAIN record when the observer is on. nullptr: the head waits
@@ -8778,10 +8854,12 @@ private:
             pp_holders.reserve(slots.size());
             pp_cands.reserve(slots.size());
             pp_cand_slots.reserve(slots.size());
+            pp_cand_why.reserve(slots.size());
         }
         pp_holders.clear();
         pp_cands.clear();
         pp_cand_slots.clear();
+        pp_cand_why.clear();
 
         const int64_t now_us   = ggml_time_us();
         size_t        borrowed = 0;
@@ -8796,20 +8874,24 @@ private:
             }
             const double finish = pp_finish_s(s);
             pp_holders.push_back({ finish, (size_t) s.prompt.n_tokens() });
-            if (s.state != SLOT_STATE_GENERATING || s.task->is_parent() || s.task->is_child() || s.seq == nullptr ||
-                    !pool_changed_since(s.seq->move_mark)) {
+            if (s.state != SLOT_STATE_GENERATING || s.task->is_parent() || s.task->is_child() || s.seq == nullptr) {
                 continue;
             }
+            const char * why = pp_unmovable(s);
             pause_candidate c;
             c.id          = s.id;
             c.cells       = (size_t) s.prompt.n_tokens();
-            c.durable     = (size_t) std::clamp(s.wt_n_tokens, 0, s.prompt.n_tokens());
+            // a peer's conversation is written here whole when it moves: none of it is durable on this box
+            c.durable     = prompt_cache != nullptr && !prompt_cache->forward_of(s.prompt).empty()
+                          ? 0 : (size_t) std::clamp(s.wt_n_tokens, 0, s.prompt.n_tokens());
             c.n_gen       = (int64_t) s.stats.n_gen;
             c.n_gen_floor = s.n_gen_floor;
             c.seated_s    = (now_us - s.t_seated_us) / 1e6;
             c.finish_s    = finish;
+            c.movable     = why == nullptr;
             pp_cands.push_back(c);
             pp_cand_slots.push_back(&s);
+            pp_cand_why.push_back(why);
         }
         const backfill_forecast f = backfill_forecast_span(borrowed, n_more, pp_holders.data(), pp_holders.size());
 
@@ -8853,15 +8935,28 @@ private:
             return sec[i];
         };
         const server_slot * vs = d.victim >= 0 ? pp_cand_slots[d.victim] : nullptr;
+        // the first candidate pruned for its move, and why: the reason the head waits when no victim is left
+        int          un_task = -1;
+        const char * un_why  = nullptr;
+        for (size_t i = 0; i < pp_cands.size() && un_why == nullptr; ++i) {
+            if (pause_prune_of(pp_cands[i], a, rules) == PAUSE_UNMOVABLE) {
+                un_task = pp_cand_slots[i]->task ? pp_cand_slots[i]->task->id : -1;
+                un_why  = pp_cand_why[i];
+            }
+        }
+        char un_buf[160] = "";
+        if (un_why != nullptr) {
+            snprintf(un_buf, sizeof(un_buf), " (task %d: %s)", un_task, un_why);
+        }
         SRV_INF("[priced-pause] task %d, %zu cells short, waited %.2f s: %s - reservation %s, bound %s, cost %s (tail "
                 "%.2f + restore %.2f + lost %.2f), benefit %s x%d; victim %d (task %d, %d cells, %lld generated); "
-                "pruned: first tokens %d, fresh %d, turn floor %d, too small %d of %zu\n",
+                "pruned: first tokens %d, fresh %d, turn floor %d, too small %d, cannot move %d%s of %zu\n",
                 restore_asker_id, n_more, waited_s, pause_verdict_str(d.verdict), fmt_s(0, a.reserve_s),
                 fmt_s(1, d.bound_s), fmt_s(2, d.cost_s), d.tail_s, d.restore_s, d.lost_s, fmt_s(3, d.benefit_s),
                 a.n_unblocked, vs != nullptr ? vs->id : -1, vs != nullptr && vs->task ? vs->task->id : -1,
                 vs != nullptr ? vs->prompt.n_tokens() : 0, vs != nullptr ? (long long) vs->stats.n_gen : 0LL,
                 d.n_pruned[PAUSE_FIRST_TOKENS], d.n_pruned[PAUSE_FRESH], d.n_pruned[PAUSE_TURN_FLOOR],
-                d.n_pruned[PAUSE_TOO_SMALL], pp_cands.size());
+                d.n_pruned[PAUSE_TOO_SMALL], d.n_pruned[PAUSE_UNMOVABLE], un_buf, pp_cands.size());
         SRV_DBG("%s", d.verdict == PAUSE_TAKE ? "__TEST_TAG_PRICED_PAUSE_TAKE__\n" : "__TEST_TAG_PRICED_PAUSE_HOLD__\n");
 
         if (sched_obs.on()) {
@@ -9020,6 +9115,7 @@ private:
         // [pool-drop] no room to move it now: it keeps its seat and its cells, and the restore waits. [move] A staged
         // move leaves the pool when its record lands: it stays off its seat
         if (!seq_try_move_out(*s) && seq_move_staged_pending(*s)) {
+            s->pp_refused.task = -1;
             pp_note(/*left*/ true);
             slot.callback_on_release(slot.id);
             return false;
@@ -9029,10 +9125,14 @@ private:
             slot.t_seated_us = t_seated;
             n_pool_kept++;
             SLT_WRN(slot, "%s", "cannot leave the pool now: it keeps its seat\n");
+            if (priced != nullptr) {
+                pp_mark_refused(slot);
+            }
             pp_note(/*left*/ false);
             return false;
         }
         SLT_INF(slot, "suspended after %d generated tokens (sequence %d left the pool)\n", n_gen, id_seq);
+        s->pp_refused.task = -1;
         pp_note(/*left*/ true);
         slot.callback_on_release(slot.id);
         if (anti_churn_enabled()) {

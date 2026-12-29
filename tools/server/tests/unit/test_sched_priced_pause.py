@@ -347,3 +347,76 @@ def test_two_waiters_two_victims_do_not_ping_pong(tmp_path):
     finally:
         N_A, N_G, G_TOKENS, TRIGGER = saved
         sp.stop()
+
+
+
+# [priced-pause] lu2 12-29 09:53-10:03: the only victim big enough was a 242k-token generation whose move was refused
+# (no disk move for it, and its copy did not fit the state arena). It was chosen again after every pool change and
+# kept its seat each time, so the pause never helped the head. Here there is no disk tier and the strict arena of one
+# granule holds the evicted return's RAM entry, so the generation's copy cannot be placed: it is not a victim, the head
+# waits with the reason on its decision line, and it is admitted once the generation ends.
+U_POOL = 2400
+U_N_A = 700       # the returning conversation: evicted into the RAM cache as G grows
+U_N_G = 1100      # G's prompt; G peaks at 2000 cells, under the model's 2048
+U_G_TOKENS = 900
+U_TRIGGER = 640   # A returns here: A was evicted at ~590, G still has 260 tokens ahead
+
+
+def test_a_victim_that_cannot_move_is_not_chosen(tmp_path):
+    log = os.path.join(str(tmp_path), "server.log")
+    sp = _mk(log, str(tmp_path), priced=True, n_slots=3, pool=U_POOL, env={
+        "LLAMA_SERVER_ANTI_CHURN": "1",
+        "LLAMA_STATE_BUF_ARENA_MIB": "2",
+        "LLAMA_STATE_BUF_ARENA_STRICT": "1",
+    })
+    sp.slot_save_path = None   # no disk route: a move is a host copy into the arena
+    sp.cache_ram = 16
+    sp.start()
+    try:
+        pa = _prompt_of(sp, SENT_A, U_N_A)
+        pg = _prompt_of(sp, SENT_G1, U_N_G)
+        follow = pa + _gen(sp, pa, A_REPLY, cache=True)["content"] + " And what happened next? "
+
+        run = Run()
+        stop = threading.Event()
+        n_churn = [0]
+
+        def go(tag, prompt, n, cache):
+            run.sent[tag] = time.time()
+            run.out[tag] = _gen(sp, prompt, n, cache)
+            run.done[tag] = time.time()
+
+        # short requests that finish while the head waits: each release is a pool change
+        def churn():
+            while not stop.is_set():
+                _gen(sp, "Hello there, little fox.", 4, cache=False)
+                n_churn[0] += 1
+                time.sleep(0.3)
+
+        tg = threading.Thread(target=go, args=("g", pg, U_G_TOKENS, False))
+        tg.start()
+        _wait_decoded(sp, 1, U_TRIGGER)
+        ta = threading.Thread(target=go, args=("a", follow, A_REPLY, True))
+        ta.start()
+        tc = threading.Thread(target=churn)
+        tc.start()
+        ta.join(timeout=600)
+        stop.set()
+        tc.join(timeout=60)
+        tg.join(timeout=600)
+        assert "a" in run.out and "g" in run.out, "a request never finished"
+        _assert_wall(log)
+
+        text = _log(log)
+        decisions = _lines(log, "[priced-pause]", "cannot leave the pool now", "no room to copy")
+        print(f"churn requests {n_churn[0]}\n{decisions[-4000:]}")
+        kept = re.findall(r"\[priced-pause\] task (\d+) could not leave the pool now", text)
+        # at most one attempt on a victim that cannot move, never the same one again
+        assert len(kept) <= 1, f"a victim that cannot move was chosen {len(kept)} times:\n{decisions}"
+        assert re.search(r"no pause, no victim .*cannot move 1 \(task \d+: no disk route, and its copy does not fit "
+                         r"the arena\)", decisions), f"the no-victim reason never printed:\n{decisions}"
+        assert not _paused(log), f"paused a victim that cannot move:\n{decisions}"
+        assert run.done["a"] >= run.done["g"] - 1.0, "the head got in without a pause or the generation ending"
+        assert run.out["a"]["timings"].get("predicted_n", 0) == A_REPLY
+    finally:
+        sp.stop()
