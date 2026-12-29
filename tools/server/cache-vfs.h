@@ -93,6 +93,14 @@ struct cache_vfs_deadline {
 // end the down windows that have run out, so the epoch says the peer may be asked again
 void cache_vfs_expire_down();
 
+// [delta-409] a request thread that waits on the answer anyway asks a peer in its down window once: the window keeps
+// the decode loop off a hung peer, and a sidecar whose model server just died is marked down with it
+struct cache_vfs_try_down {
+    cache_vfs_try_down();
+    ~cache_vfs_try_down();
+    bool prev;
+};
+
 // [wire] byte-shuffle + zstd-1 on fetches, negotiated per request: a reader that has it on asks, a server that has
 // it on answers compressed. Disk formats do not change. False when the build has no zstd
 bool cache_vfs_set_compress(bool on);

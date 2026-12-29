@@ -25545,10 +25545,17 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::s
         out.resize(size);
         return cache_vfs_pread(path, 0, size, out.data(), err);
     };
+    cache_vfs_try_down try_down;
+    cache_vfs_deadline bound(10000);
     std::vector<std::string> dirs = ctx_server.prompt_cache->own_dirs();
-    for (const auto & base : params.cache_peer_url) {
+    for (const auto & u : params.cache_peer_url) {
+        std::string base = u;
+        while (!base.empty() && base.back() == '/') {
+            base.pop_back();
+        }
         std::string err;
-        const int n = cache_vfs_dirs(base, err);
+        // d0 is always asked: a peer that cannot say how many it serves may still serve the first
+        const int n = std::max(1, cache_vfs_dirs(base, err));
         for (int d = 0; d < n; ++d) {
             dirs.push_back(base + "/d" + std::to_string(d));
         }
@@ -25571,6 +25578,8 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::s
         }
         SRV_WRN("[delta-stub] %s: the stub in %s does not parse\n", id.c_str(), dir.c_str());
     }
+    SRV_INF("[delta-stub] %s: no stub in %zu directories, %lld ms\n", id.c_str(), dirs.size(),
+            (long long) (ggml_time_ms() - t0));
     return nullptr;
 }
 
@@ -25615,6 +25624,7 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         for (auto & p : peers) {
             threads.emplace_back([&p, &id, left_ms]() {
                 cache_vfs_deadline bound(left_ms);
+                cache_vfs_try_down try_down;
                 std::string reply, err;
                 const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
                 p.state = "unreachable";
@@ -25909,6 +25919,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 
     auto miss = [&](const std::string & reason, const std::string & message, const json & extra = json::object()) {
         auto res = create_response();
+        // a server going down mid-request answers what it is: the client goes to another box, no resend
+        if (queue_tasks.is_shutting_down()) {
+            SRV_INF("[delta] 503 instead of 409 %s while stopping: %s\n", reason.c_str(), message.c_str());
+            res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
         res->status = 409;
         res->headers["x-llama-delta-hit"] = "gone";
         json err = {
