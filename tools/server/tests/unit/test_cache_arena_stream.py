@@ -4,6 +4,7 @@ import threading
 import time
 
 import pytest
+import requests
 from utils import *
 from unit.test_cache_release_reprefill import make_server, kill, SYSTEM, FOX, SNOW
 
@@ -18,7 +19,7 @@ TOPICS = [FOX, SNOW, "A red kite circled over the barley field while the tractor
           "The tide went out past the harbour wall and left the boats leaning on the mud. "]
 
 
-def _server(tmp_path, args: list[str], env: dict | None = None) -> tuple[ServerProcess, str]:
+def _server(tmp_path, args: list[str], env: dict | None = None, **kw) -> tuple[ServerProcess, str]:
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
@@ -26,6 +27,8 @@ def _server(tmp_path, args: list[str], env: dict | None = None) -> tuple[ServerP
     sp = make_server(cache_dir, log, "--cache-tier-write-at-reply-end", "off", "--seq-max", "4", *args, env=env,
                      n_slots=4, n_ctx=8192, override_kv="qwen4exp.context_length=int:4096", cache_ram=0,
                      cache_wt_tokens=0, n_ctx_checkpoints=4, checkpoint_min_step=128)
+    for k, v in kw.items():
+        setattr(sp, k, v)
     return sp, log
 
 
@@ -182,3 +185,117 @@ def test_a_streamed_write_through_writes_the_staged_bytes(tmp_path, model):
     assert sorted(staged) == sorted(streamed), (sorted(staged), sorted(streamed))
     for n in staged:
         assert staged[n] == streamed[n], f"{n} differs ({len(staged[n])} vs {len(streamed[n])} bytes)"
+
+
+GAP_BUDGET_S = 0.5   # a CPU decode step is a few ms; a streamed pass of 200 ms per group held on the loop is seconds
+
+
+def test_a_streamed_pass_leaves_the_decode_loop_running(tmp_path):
+    """the arena fills while a generation decodes, and every streamed group takes 200 ms to land. Conversations
+    that need the generation's neighbours' sequences have their records streamed: no gap between its tokens near
+    the length of those writes"""
+    sp, log = _server(tmp_path, [], {"LLAMA_STATE_BUF_ARENA_MIB": "16", "LLAMA_STATE_BUF_ARENA_STRICT": "1",
+                                     "LLAMA_SERVER_L2_GROUP_DELAY_MS": "200"}, n_predict=None)
+    sp.start()
+    stamps = []
+    try:
+        def generate():
+            # every event stamped as it arrives: iter_lines' default 512-byte chunks would batch them
+            res = requests.post(sp.make_url("/completion"), json={
+                "prompt": "Rules 0. " + SYSTEM + "Q0. " + TOPICS[0] * 40, "n_predict": 6000, "ignore_eos": True,
+                "stream": True, "cache_prompt": True}, stream=True, timeout=600)
+            for line in res.iter_lines(chunk_size=1):
+                if line.startswith(b"data: "):
+                    stamps.append(time.time())
+
+        gen = threading.Thread(target=generate, daemon=True)
+        gen.start()
+        deadline = time.time() + 60
+        while len(stamps) < 20 and time.time() < deadline:
+            time.sleep(0.01)
+        t0 = time.time()
+        # three neighbours fill the other sequences and the arena; two more take their sequences
+        for i in range(1, 6):
+            _conv(sp, i)
+        t1 = time.time()
+    finally:
+        kill(sp)
+    text = open(log, errors="replace").read()
+
+    assert "[stream]" in text, "precondition: no pass was streamed past the full arena"
+    window = [t for t in stamps if t0 <= t <= t1]
+    assert len(window) > 5, f"precondition: the generation did not run across the takeovers ({len(window)} tokens)"
+    gaps = [b - a for a, b in zip(window, window[1:])]
+    assert max(gaps) < GAP_BUDGET_S, f"the decode loop stood still {max(gaps) * 1000:.0f} ms while a pass was streamed"
+
+
+def test_a_forwarded_record_lands_past_the_full_arena(tmp_path):
+    """four conversations a peer owns, continued here with the arena full of their checkpoint states. A fifth needs
+    one of their sequences: its record goes to the owner without staging, and the cells change hands"""
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    owner_dir = str(tmp_path / "owner")
+    os.makedirs(owner_dir)
+
+    def owner_server(log: str, extra: list[str]) -> ServerProcess:
+        o = make_server(owner_dir, log, *extra, n_slots=4, n_ctx=8192, override_kv="qwen4exp.context_length=int:4096",
+                        cache_ram=0, cache_wt_tokens=0, n_ctx_checkpoints=4, checkpoint_min_step=128)
+        return o
+
+    # the owner writes the four conversations and stops: its records are what the reader restores from
+    o = owner_server(str(tmp_path / "w.log"), ["--seq-max", "4"])
+    o.start()
+    try:
+        for i in range(4):
+            _conv(o, i)
+    finally:
+        o.stop()
+
+    o = owner_server(str(tmp_path / "owner.log"),
+                     ["--seq-max", "4", "--cache-tier-serve", f"127.0.0.1:{port}", "--cache-tier-serve-ingest"])
+    o.start()
+    try:
+        reader_dir = tmp_path / "reader"
+        sp, log = _server(reader_dir, ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward"],
+                          {"LLAMA_STATE_BUF_ARENA_MIB": "8", "LLAMA_STATE_BUF_ARENA_STRICT": "1"})
+        sp.start()
+        try:
+            restored = []
+            for i in range(4):
+                # restored from the owner, then a long next turn: the owner's conversation, its checkpoints here
+                first = _conv(sp, i)
+                restored.append(first["timings"])
+                r = sp.make_request("POST", "/v1/chat/completions", data={
+                    "messages": [{"role": "system", "content": f"Rules {i}. " + SYSTEM},
+                                 {"role": "user", "content": f"Q{i}. " + TOPICS[i % 4] * 40},
+                                 {"role": "assistant", "content": first["choices"][0]["message"]["content"]},
+                                 {"role": "user", "content": "More. " + TOPICS[(i + 1) % 4] * 25}],
+                    "n_predict": 8, "cache_prompt": True}, timeout=120)
+                assert r.status_code == 200, r.body
+            mark = len(open(log, errors="replace").read())
+            try:
+                r = sp.make_request("POST", "/v1/chat/completions", data={
+                    "messages": [{"role": "system", "content": "Other rules entirely. " + SYSTEM},
+                                 {"role": "user", "content": "Another topic. " + SNOW * 30}],
+                    "n_predict": 8, "cache_prompt": True}, timeout=30)
+                ok = r.status_code == 200
+            except requests.exceptions.ReadTimeout:
+                ok = False
+            time.sleep(1)
+            text = open(log, errors="replace").read()[mark:]
+        finally:
+            kill(sp)
+    finally:
+        o.stop()
+
+    full = open(log, errors="replace").read()
+    owner_text = open(str(tmp_path / "owner.log"), errors="replace").read()
+    assert any(t["cache_n"] > 0 for t in restored), f"precondition: nothing came from the owner: {restored}"
+    assert CANNOT_STAGE.search(full) or "[stream]" in full, "precondition: the arena never ran out"
+    assert ok, "the new conversation never got a sequence"
+    assert KEPT not in text, "a released sequence kept its cells: its forwarded record could not be staged"
+    assert "took a forwarded record" in owner_text, "no record reached the owner"
