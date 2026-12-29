@@ -39,10 +39,10 @@ what it sent.
 
 - The response id is the existing `id` (`chatcmpl-...`): the `id` of every SSE chunk, or of the
   non-streamed body. Every response, full or delta, gets a state the next turn can refer to.
-- With a disk tier, the event that carries `finish_reason` and `delta_state` is sent once the turn's record is on a
-  disk (`--delta-durable-ms`, default 30000): an id a client holds is never lost to a crash or a move. Content
-  chunks are not held. Past the bound `response_id` is `null` with `reason: not_durable`, and the next turn is a
-  full request.
+- With `--delta-durable-ms N` (default 0, off) and a disk tier, the event that carries `finish_reason` and
+  `delta_state` is sent once the turn's record is on a disk: an id a client holds survives a crash of its server.
+  Content chunks are not held. Past N ms `response_id` is `null` with `reason: not_durable`, and the next turn is a
+  full request. Off, a graceful stop still writes every seat, and a peer asked for an id writes it on demand.
 - `delta_state` (extension field) is on the SSE chunk that carries `finish_reason` (not the
   separate usage chunk), and on the non-streamed body. This is the one place to read it:
 

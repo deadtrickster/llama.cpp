@@ -11,6 +11,10 @@ from utils import *
 from test_delta_peer import HOLD_TIP, Pool, pool2  # noqa: F401 (pool2 is a fixture)
 from test_delta_turns import SYSTEM, TOOLS, Conversation, body_bytes, make_server, state_of
 
+# DELTA_DURABLE_MS sets --delta-durable-ms for the cases that need it (default 30000, the feature they test); 0 runs
+# them as production does, where the crash window stays open.
+DURABLE = {"LLAMA_ARG_DELTA_DURABLE_MS": os.environ.get("DELTA_DURABLE_MS", "30000")}
+
 # [delta-durable] zero 409s: an id a client holds is always resolvable. The final event that carries the id is sent
 # only once the turn's record is on a disk, so a crash before that point leaves the client without an id (its next
 # turn is a full request), and a crash after it leaves a record any box can find. A delta on an id whose next turn is
@@ -37,7 +41,7 @@ def ids_in(events: list) -> list:
 def test_a_crash_before_the_record_lands_leaves_the_client_without_an_id(tmp_path):
     """the server is killed after the last token and before the turn's record lands: the client got the content
     and never an id, so no delta can name a state that does not exist"""
-    srv = make_server(tmp_path, disk=True, extra_env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "4000"})
+    srv = make_server(tmp_path, disk=True, extra_env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "4000", **DURABLE})
     srv.cache_wt_tokens = 32
     srv.cache_group_tokens = 32
     srv.extra_args += HOLD_TIP
@@ -68,7 +72,7 @@ def test_a_crash_before_the_record_lands_leaves_the_client_without_an_id(tmp_pat
 def test_the_final_waits_for_the_record_and_then_carries_the_id(tmp_path):
     """the same slow disk without the crash: the final arrives once the record landed, with the id, and a delta on
     it after a restart hits the record"""
-    srv = make_server(tmp_path, disk=True, extra_env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "1000"})
+    srv = make_server(tmp_path, disk=True, extra_env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "1000", **DURABLE})
     srv.cache_wt_tokens = 32
     srv.cache_group_tokens = 32
     srv.extra_args += HOLD_TIP
@@ -285,7 +289,7 @@ def test_a_retry_after_an_answer_cut_by_a_dying_server_hits_elsewhere(tmp_path):
     """x dies in the middle of turn 3's answer: the client never got turn 3's id, so its retry names turn 2's, and it
     goes to y at once. Turn 2's id was handed out only with its record on x's disk, which x's sidecar still serves"""
     pool = Pool(tmp_path, ["x", "y"], extra={"x": HOLD_TIP, "y": HOLD_TIP},
-                env={"LLAMA_SERVER_TEST_STEP_DELAY_US": "20000"})
+                env={"LLAMA_SERVER_TEST_STEP_DELAY_US": "20000", **DURABLE})
     try:
         history = [SYSTEM, {"role": "user", "content": "Tell me a story about a server that stops."}]
         b1, h1 = plain_body(history)
@@ -312,5 +316,41 @@ def test_a_retry_after_an_answer_cut_by_a_dying_server_hits_elsewhere(tmp_path):
         b3r, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1)
         st = state_of(post_body(pool.srv("y"), b3r))
         assert st["reused"] > st["prefilled"], st
+    finally:
+        pool.stop()
+
+
+def test_a_retry_after_an_answer_cut_by_a_graceful_stop_hits_elsewhere(tmp_path):
+    """production's setting (--delta-durable-ms 0): x is stopped in the middle of turn 2's answer. Its shutdown flush
+    writes the seat, which still carries turn 1's id, and the retry on y names that id"""
+    pool = Pool(tmp_path, ["x", "y"], extra={"x": HOLD_TIP, "y": HOLD_TIP},
+                env={"LLAMA_SERVER_TEST_STEP_DELAY_US": "20000", "LLAMA_ARG_DELTA_DURABLE_MS": "0"})
+    try:
+        history = [SYSTEM, {"role": "user", "content": "Tell me a story about a server that stops."}]
+        b1, h1 = plain_body(history)
+        r1 = post_body(pool.srv("x"), b1)
+        id1 = state_of(r1)["response_id"]
+        reply1 = {"role": "assistant", "content": r1.json()["choices"][0]["message"]["content"]}
+
+        tail = [reply1, {"role": "user", "content": "Go on, at length."}]
+        b2, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1, max_tokens=300, ignore_eos=True,
+                           stream=True)
+        events, done = [], threading.Event()
+        t = threading.Thread(target=stream_chat, args=(pool.srv("x"), b2, events, done))
+        t.start()
+        deadline = time.time() + 60
+        while time.time() < deadline and len(events) < 5:
+            time.sleep(0.02)
+        assert len(events) >= 5, "precondition: the answer never started streaming"
+        stopper = threading.Thread(target=pool.srv("x").stop)
+        stopper.start()
+        done.wait(timeout=60)
+        assert not [i for i in ids_in(events) if i], "precondition: the cut answer handed out an id"
+
+        # the retry goes out as soon as the stream broke, while x may still be flushing
+        b2r, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1)
+        st = state_of(post_body(pool.srv("y"), b2r))
+        assert st["reused"] > st["prefilled"], st
+        stopper.join(timeout=120)
     finally:
         pool.stop()

@@ -1041,6 +1041,26 @@ struct server_prompt_cache {
     std::vector<int>      fwd_fallback_seqs;
     // [delta-durable] sequences whose forward the owner did not take (refused, down, timed out), whatever the fallback flag
     std::vector<int>      fwd_refused_seqs;
+
+    // [release-retry] a release the old owner did not take (restarting, down) is asked again from a thread of its own,
+    // with a backoff, for an hour: otherwise its record stays behind as an orphan on that box
+    struct release_retry_entry {
+        std::string owner;
+        std::string name;
+        int64_t     next_us = 0;
+        int64_t     first_us = 0;
+        int         tries   = 0;
+    };
+    std::mutex                       release_retry_mtx;
+    std::condition_variable          release_retry_cv;
+    std::vector<release_retry_entry> release_retry;
+    std::thread                      release_retry_thr;
+    bool                             release_retry_stop = false;
+    void release_retry_add(const std::string & owner, const std::string & name);
+
+    // [delta-c] the request's shared prefix with the RAM entry load() installs: below the entry's end the request is
+    // another conversation, and the entry stays (-1: unknown, the entry moves into the seat as before)
+    int commit_lcp = -1;
     std::vector<uint64_t> fwd_fallback_uids;
     std::map<int, int>    fwd_conflicts;   // 409s in a row per seat: one is a resend, two is a fallback
 

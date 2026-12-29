@@ -6715,8 +6715,9 @@ void server_prompt_cache::l2_worker() {
                         SRV_INF(" - L2: took over %d tokens; %s released %s\n", job->n_tokens,
                                 job->release.owner.c_str(), rname.c_str());
                     } else {
-                        SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s)\n", job->n_tokens,
-                                job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
+                        SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s): asked again later\n",
+                                job->n_tokens, job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
+                        release_retry_add(job->release.owner, rname);
                     }
                 }
             }
@@ -9722,6 +9723,12 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
             cache_vfs_mark_use(it->spill_path);
             it->t_use_mark = (int64_t) time(nullptr);
         }
+    } else if (commit_lcp >= 0 && commit_lcp < (int) it->prompt.tokens.size() && it->prompt.delta &&
+               it->prompt.delta->get()) {
+        // [delta-c] another conversation shares this one's prefix: it takes a copy, and the entry, this conversation's
+        // only copy, stays where its next turn finds it
+        prompt.assign(it->prompt);
+        it->t_last_used = ggml_time_us();
     } else {
         prompt = std::move(it->prompt);
 
@@ -12466,7 +12473,63 @@ server_prompt_cache::server_prompt_cache(int32_t limit_size_mib, size_t limit_to
     this->limit_disk   = 1024ull*1024ull*(limit_disk_mib < 0 ? 0 : (size_t) limit_disk_mib);
 }
 
+void server_prompt_cache::release_retry_add(const std::string & owner, const std::string & name) {
+    std::lock_guard<std::mutex> lk(release_retry_mtx);
+    const int64_t now = ggml_time_us();
+    release_retry.push_back({ owner, name, now + 5ll * 1000 * 1000, now, 0 });
+    if (!release_retry_thr.joinable()) {
+        release_retry_thr = std::thread([this]() {
+            std::unique_lock<std::mutex> lk(release_retry_mtx);
+            while (!release_retry_stop) {
+                const int64_t t = ggml_time_us();
+                for (auto it = release_retry.begin(); it != release_retry.end();) {
+                    if (it->next_us > t) {
+                        ++it;
+                        continue;
+                    }
+                    const release_retry_entry e = *it;
+                    lk.unlock();
+                    int         status = 0;
+                    std::string reply, err;
+                    const std::vector<std::pair<const void *, size_t>> body = { { e.name.data(), e.name.size() } };
+                    const bool ok = cache_vfs_post(cache_vfs_base(e.owner), "/cache/v1/release", body, status, reply, err) &&
+                                    status == 200;
+                    lk.lock();
+                    if (ok || t - e.first_us > 3600ll * 1000 * 1000) {
+                        SRV_INF(" - L2: %s %s %s after %d retries\n", e.owner.c_str(), ok ? "released" : "never released",
+                                e.name.c_str(), e.tries + 1);
+                        it = std::find_if(release_retry.begin(), release_retry.end(), [&](const release_retry_entry & r) {
+                            return r.owner == e.owner && r.name == e.name;
+                        });
+                        if (it != release_retry.end()) {
+                            it = release_retry.erase(it);
+                        }
+                        continue;
+                    }
+                    it = std::find_if(release_retry.begin(), release_retry.end(), [&](const release_retry_entry & r) {
+                        return r.owner == e.owner && r.name == e.name;
+                    });
+                    if (it != release_retry.end()) {
+                        it->tries++;
+                        it->next_us = t + std::min<int64_t>(60, 5ll << std::min(it->tries, 4)) * 1000 * 1000;
+                        ++it;
+                    }
+                }
+                release_retry_cv.wait_for(lk, std::chrono::seconds(5));
+            }
+        });
+    }
+}
+
 server_prompt_cache::~server_prompt_cache() {
+    if (release_retry_thr.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(release_retry_mtx);
+            release_retry_stop = true;
+        }
+        release_retry_cv.notify_all();
+        release_retry_thr.join();
+    }
     // let the writes in flight land, then stop the writer
     if (l2_thread.joinable()) {
         wait_writes();
@@ -13557,7 +13620,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             }
         }
 
+        commit_lcp = lcp_best;
         install_commit_entry(it_best, prompt);
+        commit_lcp = -1;
 
         // [mover] the staged bytes are installed: the job has done its work and its buffers can go. The file
         // stays, as it does after a live read
