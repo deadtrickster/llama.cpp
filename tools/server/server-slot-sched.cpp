@@ -3977,9 +3977,66 @@ struct l2_ckpt_hash_scope {
     l2_ckpt_hash_scope & operator=(const l2_ckpt_hash_scope &) = delete;
 };
 
+// [tip-resume] a record whose states all sit at its tip, or that names none, cannot serve a request that ends there:
+// a recurrent state resumes only where it was written. On by default, --no-cache-tier-tip-resume turns it off
+static bool l2_tip_resume = true;
+void server_prompt_cache_set_tip_resume(bool on) {
+    l2_tip_resume = on;
+}
+// set by a writer whose record is not at the conversation's tip (a window boundary mid-prefill): nothing ends there
+static thread_local bool l2_tip_resume_skip = false;
+
+static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & prompt, size_t budget, int max_ckpt,
+        cache_pack_store * store, int ckpt_tokens, int recorded_depth, int * chosen_depth, bool carry_missing,
+        int band_tokens, bool interval_names);
+
+// the selection below, then one resume point under the tip whatever the interval gate decided: the newest state
+// below the record's last token, carried when the store lacks it. A request that ends at the tip (an identical
+// resend, a prefill-only extension asked again) resumes there and computes only the tokens above it
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr,
         bool carry_missing = false, int band_tokens = 0, bool interval_names = false) {
+    std::vector<uint64_t> sizes = l2_select_ckpt_state_gated(prompt, budget, max_ckpt, store, ckpt_tokens, recorded_depth,
+                                                             chosen_depth, carry_missing, band_tokens, interval_names);
+    if (!l2_tip_resume || l2_tip_resume_skip || budget == 0 || max_ckpt <= 0 || sizes.empty()) {
+        return sizes;
+    }
+    const int64_t tip = (int64_t) prompt.tokens.size();
+    size_t i = 0;
+    size_t best = sizes.size();
+    size_t used = 0;
+    int    carried = 0;
+    for (const auto & c : prompt.checkpoints) {
+        if (sizes[i] != 0) {
+            used += sizes[i];
+            carried++;
+            if ((int64_t) c->n_tokens < tip) {
+                return sizes;   // the record has a resume point below its tip already
+            }
+        }
+        if (!c->data_tgt.empty() && (int64_t) c->n_tokens < tip &&
+                (best == sizes.size() || c->n_tokens > std::next(prompt.checkpoints.begin(), best)->get()->n_tokens)) {
+            best = i;
+        }
+        i++;
+    }
+    if (best == sizes.size()) {
+        return sizes;
+    }
+    const size_t n = std::next(prompt.checkpoints.begin(), best)->get()->data_tgt.size();
+    if (carried >= max_ckpt || used + n > budget) {
+        return sizes;
+    }
+    sizes[best] = n;
+    if (chosen_depth != nullptr) {
+        *chosen_depth = std::max<int>(*chosen_depth, (int) std::next(prompt.checkpoints.begin(), best)->get()->n_tokens);
+    }
+    return sizes;
+}
+
+static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & prompt, size_t budget, int max_ckpt,
+        cache_pack_store * store, int ckpt_tokens, int recorded_depth, int * chosen_depth, bool carry_missing,
+        int band_tokens, bool interval_names) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
     std::vector<const common_prompt_checkpoint *> ckpts;
@@ -4951,9 +5008,11 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     const std::string forward    = peer_whole ? forward_of(prompt) : std::string();
     cache_pack_store * ckpt_dedup = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? peer_store(true) : nullptr);
 
+    l2_tip_resume_skip = n_tokens < (int) prompt.tokens.size();
     auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_dedup,
                                                    ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                    ckpt_interval_names);
+    l2_tip_resume_skip = false;
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
 
     // [shutdown-flush] the disk tier has no room for a record this size: say so, the flush reports it
@@ -5406,9 +5465,11 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const bool ckpt_gate = ckpt_tokens > 0 && packs_ckpt != nullptr;
     const int  ckpt_from = ckpt_gate ? std::max(recorded_ckpt, stored_ckpt_depth(prefix)) : recorded_ckpt;
     cache_pack_store * ckpt_store = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? fwd_ckpt : nullptr);
+    l2_tip_resume_skip = !tail;
     auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_store,
                                                   ckpt_tokens, ckpt_from, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
+    l2_tip_resume_skip = false;
 
     pre_lap(prof.pre_sel);
 

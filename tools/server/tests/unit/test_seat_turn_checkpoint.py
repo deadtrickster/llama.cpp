@@ -1,5 +1,6 @@
 import os
 import re
+import time
 
 import pytest
 from utils import *
@@ -114,3 +115,52 @@ def test_a_resend_waits_for_its_own_sequence_when_its_save_is_refused(tmp_path):
     assert kept, "precondition: the seat marked no checkpoint at the start of the last user turn"
     assert out["timings"]["cache_n"] >= kept[0], \
         f"the resend resumed at {out['timings']['cache_n']}, below the last user turn's start {kept[0]}"
+
+
+def test_an_identical_resend_resumes_from_the_record_after_a_restart(tmp_path):
+    """A conversation's records are written with the checkpoint interval closed, so the second one carries no state
+    of its own. After a restart the same prompt is sent again: the record holds a recurrent state only at its tip,
+    which a request ending there cannot resume from. Every record keeps one state below its tip, so the resend
+    resumes there and computes only the tokens above it (production: a 31,379-token resend prefilled from 0)"""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    def server(log: str) -> ServerProcess:
+        sp = make_server(log)
+        sp.slot_save_path = cache_dir
+        sp.cache_tier_disk_mib = 256
+        sp.cache_wt_tokens = 32
+        sp.cache_group_tokens = 32
+        # production's record flags: tip records at each reply end, states taken only every N tokens
+        sp.extra_args = ["--cache-tier-ckpt-tokens", "100000", "--no-cache-tier-ckpt-interval-names",
+                         "--cache-tier-tip-records"]
+        return sp
+
+    first = "Q. " + FOX * 20
+    second = first + " Then the fox ran into the woods and found a small stream full of fish. " * 3
+
+    sp = server(str(tmp_path / "seed.log"))
+    sp.start()
+    try:
+        for p in (first, second):
+            res = sp.make_request("POST", "/completion", data={"prompt": p, "n_predict": 0, "cache_prompt": True})
+            assert res.status_code == 200, res.body
+        time.sleep(1)   # the records land
+        sp.process.kill()
+        sp.process.wait()
+    finally:
+        sp.stop()
+
+    sp = server(str(tmp_path / "again.log"))
+    sp.start()
+    try:
+        res = sp.make_request("POST", "/completion", data={"prompt": second, "n_predict": 4, "cache_prompt": True})
+        assert res.status_code == 200, res.body
+        n_prompt = res.body["timings"]["prompt_n"] + res.body["timings"]["cache_n"]
+        cached = res.body["timings"]["cache_n"]
+    finally:
+        sp.stop()
+
+    text = open(str(tmp_path / "again.log"), errors="replace").read()
+    assert "no position below the tip to resume at" not in text, "the record was refused for having no state below its tip"
+    assert cached >= n_prompt - 64, f"the resend computed {n_prompt - cached} of {n_prompt} tokens"
