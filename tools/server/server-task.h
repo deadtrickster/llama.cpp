@@ -281,6 +281,10 @@ struct server_task {
 
     // [delta] SERVER_TASK_TYPE_CACHE_PROBE: find the record of this response id in every tier instead of probing
     std::string delta_lookup_id;
+    // [delta-peer] list the peers before the lookup, past their rate limit
+    bool        delta_lookup_refresh = false;
+    // [delta-peer] a peer was sent this id: write the state that carries it, answer where it is
+    std::string delta_flush_id;
 
     // [delta] the record of this task's response: the seat takes it when the response finishes
     std::shared_ptr<server_delta_link> delta_link;
@@ -934,6 +938,8 @@ struct server_task_result_cache_probe : server_task_result {
 
     // [delta] the record a delta_lookup_id asked for, with its tokens; nullptr when no tier holds it
     std::shared_ptr<server_delta_record> delta;
+    // [delta-peer] the measured prompt rate, tokens/s (0: none yet): what a full resend would cost
+    double pp_tps = 0.0;
 
     virtual json to_json() override;
 };
