@@ -324,11 +324,12 @@ public:
 
     // [stream] a group whose `n` bytes are produced in pieces straight into one direct-write buffer: `fill` writes into
     // `buf` (`cap` bytes) and hands each piece to `put`, every one `cap` bytes but the last. The file holds what
-    // append_groups writes for the same bytes. False with `busy` set: no direct-write buffer was free, nothing placed
+    // append_groups writes for the same bytes. `valid`, when set, is asked once the bytes are written and before the
+    // group is indexed: false leaves them dead space. False with `busy` set: no direct-write buffer was free
     using stream_put  = std::function<bool(const uint8_t * p, size_t n)>;
     using stream_fill = std::function<bool(uint8_t * buf, size_t cap, const stream_put & put)>;
     bool append_stream(const cache_group_id & id, size_t n, const stream_fill & fill, bool & deduped, bool & busy,
-                       std::string & err);
+                       std::string & err, const std::function<bool()> & valid = nullptr);
 
     bool exists(const cache_group_id & id) const;
 
@@ -782,7 +783,7 @@ private:
     bool write_at(const pack & p, const cache_group_id & id, const void * data, size_t n, uint64_t offset,
                   uint64_t padded, std::string & why);
     bool write_stream_at(const pack & p, const cache_group_id & id, size_t n, uint64_t offset, uint64_t padded,
-                         const stream_fill & fill, uint8_t * buf, std::string & why);
+                         const stream_fill & fill, uint8_t * buf, const std::function<bool()> & valid, std::string & why);
     bool journal_group(const pack & p, const cache_group_id & id, uint64_t offset, size_t n, std::string & why);
     // walk a journal into the index, from byte `from`, giving entries the pack slot `pack_index`. `quiet` is a tail
     // another process is still writing: a short record there is expected and is read again by the next refresh

@@ -1750,7 +1750,8 @@ bool cache_pack_store::journal_group(const pack & p, const cache_group_id & id, 
 // [stream] the payload as `fill` produces it, through `buf`: O_DIRECT in whole blocks where the file takes it, else
 // buffered. The bytes and the zero padding up to `padded` are the ones pack_write_direct lays down
 bool cache_pack_store::write_stream_at(const pack & p, const cache_group_id & id, size_t n, uint64_t offset,
-                                       uint64_t padded, const stream_fill & fill, uint8_t * buf, std::string & why) {
+                                       uint64_t padded, const stream_fill & fill, uint8_t * buf,
+                                       const std::function<bool()> & valid, std::string & why) {
     const size_t CAP = CACHE_DIRECT_BUF_CAP;
 
     const auto fail = [&](const std::string & reason) {
@@ -1775,7 +1776,7 @@ bool cache_pack_store::write_stream_at(const pack & p, const cache_group_id & id
     }
 
 #if defined(_WIN32)
-    (void) id; (void) n; (void) fill; (void) buf; (void) CAP;
+    (void) id; (void) n; (void) fill; (void) buf; (void) CAP; (void) valid;
     return fail("streamed group writes need POSIX I/O");
 #else
     bool direct = false;
@@ -1858,13 +1859,21 @@ bool cache_pack_store::write_stream_at(const pack & p, const cache_group_id & id
     if (!ok) {
         return fail(err.empty() ? "the group's bytes did not come out whole (" + p.path + ")" : err + " (" + p.path + ")");
     }
+    // test hook: a slow device, a group at a time, as append_groups has it
+    if (const char * delay = std::getenv("LLAMA_SERVER_L2_GROUP_DELAY_MS")) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(delay)));
+    }
+    if (valid && !valid()) {
+        why = "the source changed under the read";
+        return false;   // the bytes are a dead tail: nothing indexes them
+    }
 
     return journal_group(p, id, offset, n, why);
 #endif
 }
 
 bool cache_pack_store::append_stream(const cache_group_id & id, size_t n, const stream_fill & fill, bool & deduped,
-                                     bool & busy, std::string & err) {
+                                     bool & busy, std::string & err, const std::function<bool()> & valid) {
     deduped = false;
     busy    = false;
 
@@ -1928,12 +1937,16 @@ bool cache_pack_store::append_stream(const cache_group_id & id, size_t n, const 
     {
         // as append_groups: nothing punches or truncates the packs while a payload is being written
         std::lock_guard<std::mutex> io(io_mtx_);
-        ok = write_stream_at(at, key, n, offset, padded, fill, buf, why);
+        ok = write_stream_at(at, key, n, offset, padded, fill, buf, valid, why);
     }
     cache_direct_buf_give(buf);
 
     std::lock_guard<std::mutex> lock(mtx_);
     inflight_[dir] -= std::min(inflight_[dir], padded - offset);
+    if (!ok && why == "the source changed under the read") {
+        err = why;      // the device is fine: only this group's bytes went stale
+        return false;
+    }
     if (!ok) {
         dir_refused(dir, why);
         if (offset == 0) {
