@@ -4106,6 +4106,12 @@ void common_state_buf_arena_frag(size_t & largest_free, bool & exact) {
     exact        = p.arena.exact;
 }
 
+bool common_state_buf_arena_strict() {
+    auto & p = pool();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    return p.arena_strict;
+}
+
 bool common_state_buf_in_arena(const void * p) {
     auto & pl = pool();
     std::lock_guard<std::mutex> lk(pl.mtx);

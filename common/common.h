@@ -1865,6 +1865,8 @@ bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict);
 void common_state_buf_arena_frag(size_t & largest_free, bool & exact);
 // whether `p` lies inside the state arena's mapping (false with no arena)
 bool common_state_buf_in_arena(const void * p);
+// whether a request the arena cannot place is refused (common_state_buf_full) rather than mapped on its own
+bool common_state_buf_arena_strict();
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

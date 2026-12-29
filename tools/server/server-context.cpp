@@ -15868,6 +15868,66 @@ private:
         return v;
     }
 
+    // [arena] the strict arena refused a request since the last pass: the least recently used idle conversation gives
+    // up the checkpoint states its landed record carries. They read back from the record; nothing else frees them,
+    // and a restore or a checkpoint waiting for that room would wait forever. One conversation per refusing pass
+    size_t arena_fail_seen = 0;
+    uint64_t n_arena_shed = 0, bytes_arena_shed = 0;
+
+    void arena_shed_recorded_ckpts() {
+        size_t size = 0, used = 0, n_fail = 0;
+        common_state_buf_arena_stats(size, used, n_fail);
+        if (size == 0 || n_fail == arena_fail_seen || !prompt_cache || !common_state_buf_arena_strict()) {
+            return;
+        }
+        arena_fail_seen = n_fail;
+
+        // an idle seat's prompt or a waiting conversation's: the candidates, oldest first
+        server_prompt * best   = nullptr;
+        int64_t         best_t = INT64_MAX;
+        const auto consider = [&](server_prompt & p, int64_t t_used) {
+            if (t_used >= best_t || p.checkpoints.empty()) {
+                return;
+            }
+            for (const auto & c : p.checkpoints) {
+                if (prompt_cache->ckpt_carried(p, c->n_tokens)) {
+                    best   = &p;
+                    best_t = t_used;
+                    return;
+                }
+            }
+        };
+        for (auto & slot : slots) {
+            if (!slot.is_processing() && !slot.installing_restore) {
+                consider(slot.prompt, slot.t_last_used);
+            }
+        }
+        for (auto & s : seqs) {
+            if (s.slot == nullptr && !s.mid_flight() && !seq_installing(s)) {
+                consider(s.prompt, s.t_last_used);
+            }
+        }
+        if (best == nullptr) {
+            return;
+        }
+
+        size_t n_live0 = 0, live0 = 0, n_live1 = 0, live1 = 0;
+        common_state_buf_live_stats(n_live0, live0);
+        size_t n = 0;
+        best->checkpoints.remove_if([&](const auto & c) {
+            const bool go = prompt_cache->ckpt_carried(*best, c->n_tokens);
+            n += go ? 1 : 0;
+            return go;
+        });
+        common_state_buf_live_stats(n_live1, live1);
+        const size_t freed = live0 > live1 ? live0 - live1 : 0;
+        n_arena_shed++;
+        bytes_arena_shed += freed;
+        SRV_INF("[arena] the state arena refused %zu request(s) so far, %zu of %zu MiB in use: %zu checkpoint state(s) "
+                "of an idle conversation (%zu tokens) went, its landed record carries them (%.1f MiB freed)\n", n_fail,
+                used >> 20, size >> 20, n, best->tokens.size(), freed / (1024.0 * 1024.0));
+    }
+
     void prompt_release_drain() {
         if (!prompt_cache) {
             return;
@@ -17380,6 +17440,9 @@ private:
         // whole length, is written down once it has been idle long enough
         prompt_idle_write();
 
+        // [arena] checkpoint states a landed record carries give the strict arena its room back
+        arena_shed_recorded_ckpts();
+
         // [release] the pieces of a record over the stage cap, on idle passes too
         prompt_release_drain();
 
@@ -17688,6 +17751,13 @@ private:
                             (unsigned long long) prompt_cache->reserve_uses.load(std::memory_order_relaxed),
                             (unsigned long long) rp.n_not_now,
                             (unsigned long long) prompt_cache->n_reserve_oversize.load(std::memory_order_relaxed));
+                }
+                if (prompt_cache) {
+                    SRV_INF("[mem] past the full arena: %llu write-throughs streamed (%.1f MiB), %llu not now for a busy "
+                            "writer | %llu idle conversations gave up recorded checkpoint states (%.1f MiB)\n",
+                            (unsigned long long) prompt_cache->n_wt_streamed, prompt_cache->bytes_wt_streamed / (1024.0 * 1024.0),
+                            (unsigned long long) prompt_cache->n_wt_stream_busy, (unsigned long long) n_arena_shed,
+                            bytes_arena_shed / (1024.0 * 1024.0));
                 }
                 {
                     uint64_t nb = 0, bb = 0;

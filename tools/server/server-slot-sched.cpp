@@ -6494,6 +6494,21 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
 // what the records on disk already hold of this conversation, longest first: a release that finds one writes only
 // what is past it, and nothing at all when it reaches the prompt's tip. Only a record a restore can read counts -
 // one whose file is there, whose rows the store still holds, and which was written for this same conversation
+bool server_prompt_cache::ckpt_carried(const server_prompt & prompt, int64_t n_tokens) const {
+    for (const auto & state : states) {
+        if (state.dropped || state.resident || state.writing || state.broken || state.from_peer || state.salvaged ||
+                !state.spilled() || state.spill_bytes == 0 || (int64_t) state.prompt.tokens.size() < n_tokens ||
+                state.prompt.tokens.size() > prompt.tokens.size() || !are_lora_equal(state.prompt.lora, prompt.lora)) {
+            continue;
+        }
+        if (l2_ckpt_is_carried(state, n_tokens) &&
+                state.prompt.tokens.get_common_prefix(prompt.tokens) == state.prompt.tokens.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool server_prompt_cache::record_holds(const server_prompt & prompt, bool count_writing) const {
     const size_t n = prompt.tokens.size();
 
