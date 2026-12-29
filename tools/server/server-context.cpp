@@ -24640,6 +24640,7 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         std::string base;
         int         status = 0;
         std::string state;
+        bool        seen   = false;   // it answered once: a later failure is a box going down, not one that was down
     };
     std::vector<asked> peers;
     for (const auto & u : params.cache_peer_url) {
@@ -24649,7 +24650,8 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         }
         peers.push_back({ base });
     }
-    int64_t t_active = ggml_time_ms();
+    int64_t t_active   = ggml_time_ms();
+    int64_t t_stopping = 0;
     const auto ask = [&]() {
         std::vector<std::thread> threads;
         for (auto & p : peers) {
@@ -24657,9 +24659,18 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
                 std::string reply, err;
                 const std::vector<std::pair<const void *, size_t>> body = { { id.data(), id.size() } };
                 p.state = "unreachable";
-                if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err) ||
-                        (p.status != 200 && p.status != 404)) {
-                    return;   // down, or a sidecar whose model server is not up: what it wrote is in its listing
+                if (!cache_vfs_post(p.base, "/cache/v1/flush", body, p.status, reply, err)) {
+                    if (p.seen) {
+                        p.state = "stopping";   // it answered a moment ago: it is going down, its stop is landing
+                    }
+                    return;   // the box is down: what it wrote is in its listing, if it is listed at all
+                }
+                p.seen = true;
+                if (p.status != 200 && p.status != 404) {
+                    // the sidecar answers for a model server that is not up: stopping (its flush is landing) or
+                    // restarting. Its listing gets the records the stop writes
+                    p.state = "stopping";
+                    return;
                 }
                 try {
                     p.state = json_value(json::parse(reply), "state", std::string("none"));
@@ -24678,6 +24689,17 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
             said += (said.empty() ? "" : ", ") + p.base + " " + p.state;
             pending = pending || p.state == "disk" || p.state == "writing" || p.state == "busy";
             active  = active || p.state == "writing" || p.state == "busy";
+            // a stopping peer is waited for as long as a graceful stop's flush takes, not longer: a crashed server
+            // answers the same 503 and has nothing coming
+            if (p.state == "stopping") {
+                if (t_stopping == 0) {
+                    t_stopping = ggml_time_ms();
+                }
+                if (ggml_time_ms() - t_stopping < 30000) {
+                    pending = true;
+                    active  = true;
+                }
+            }
         }
         extra["peer"] = said;
         if (active) {
