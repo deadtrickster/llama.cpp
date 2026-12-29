@@ -17529,6 +17529,22 @@ private:
                     // first) - never another yielded generation's, that would only move the problem along. Past the
                     // deadline, a running generation's (RULE 1).
                     llama_seq_id id = seq_id_acquire(/*allow_offload*/ false, "resuming a suspended generation", /*urgent*/ force);
+                    // test only: the victim's first resumes with no seat running find no id, as a save told "not
+                    // now" left them on lu3 (the write of the release that freed the id still in flight)
+                    {
+                        static int fail_left = [] {
+                            const char * e = std::getenv("LLAMA_SERVER_TEST_RESUME_ID_FAIL_IDLE");
+                            return e != nullptr ? std::atoi(e) : 0;
+                        }();
+                        bool any_running = false;
+                        for (const auto & sl : slots) {
+                            any_running = any_running || sl.is_processing();
+                        }
+                        if (fail_left > 0 && pp_reserved && !any_running && id >= 0) {
+                            fail_left--;
+                            id = -1;   // an id is only taken when a sequence is bound to it: dropping it gives it back
+                        }
+                    }
                     if (id < 0 && force) {
                         taken = pool_preempt_running(/*offload*/ true, s, "is past its suspension deadline and needs an id");
                         if (taken != nullptr) {
