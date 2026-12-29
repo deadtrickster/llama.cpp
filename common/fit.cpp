@@ -95,6 +95,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         dmd.compute_shareable = llama_get_compute_shareable(ctx);
     }
     ret.back().graph_keep = llama_get_graph_keep_info(ctx);
+    ret.back().host_struct = llama_memory_host_bytes(llama_get_memory(ctx));
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
@@ -279,6 +280,7 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].graph_keep_capped = impl[i].graph_keep.capped;
         ret[i].graph_meta        = impl[i].graph_keep.meta_bytes;
         ret[i].graph_nodes       = impl[i].graph_keep.n_nodes;
+        ret[i].host_struct       = impl[i].host_struct;
     }
     return ret;
 }

@@ -361,6 +361,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+size_t llama_memory_hybrid_idx::memory_host_bytes() const {
+    size_t n = llama_memory_hybrid::memory_host_bytes();
+    if (mem_idx) {
+        n += mem_idx->memory_host_bytes();
+    }
+    return n;
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 

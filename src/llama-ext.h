@@ -140,9 +140,14 @@ struct llama_device_memory_data {
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
     bool compute_shareable = false; // see llama_get_compute_shareable
     llama_graph_keep_info graph_keep; // see llama_get_graph_keep_info (host entry only)
+    size_t host_struct = 0; // [mem-plan] heap the memory module holds beside its buffers (the cells' bookkeeping), per cell
 };
 
 LLAMA_API llama_graph_keep_info llama_get_graph_keep_info(const struct llama_context * ctx);
+
+// [mem-plan] the heap a memory module holds beside its buffers: the bookkeeping of its cells, a few hundred bytes
+// per cell, which a plan that sizes a pool from memory counts as the cells' host cost
+LLAMA_API size_t llama_memory_host_bytes(llama_memory_t mem);
 
 // [mem-plan] host bytes the PLE row prefetch (LLAMA_PLE_PREFETCH_NEXT) holds at most when one announce covers up to
 // n_tokens positions, 0 when the model has none

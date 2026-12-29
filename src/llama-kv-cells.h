@@ -132,10 +132,17 @@ public:
         bump_end  = nullptr;
         free_head = nullptr;
         hint      = n_nodes_hint;
+        bytes     = 0;
     }
 
     size_t get_hint() const {
         return hint;
+    }
+
+    // [mem-plan] the slab as it stands now, for a memory plan that counts what a pool costs beside its buffers.
+    // A pool that has not handed out a node yet holds nothing and will take hint nodes at its first one
+    size_t get_bytes() const {
+        return bytes;
     }
 
 private:
@@ -143,12 +150,14 @@ private:
         const size_t n = chunks.empty() ? std::max<size_t>(hint, 64) : std::max<size_t>(hint/8, 1024);
 
         chunks.emplace_back(new std::byte[n*node_size]);
+        bytes      += n*node_size;
         bump     = chunks.back().get();
         bump_end = bump + n*node_size;
     }
 
     size_t hint      = 0;
     size_t node_size = 0;
+    size_t bytes     = 0;   // every chunk together
 
     std::vector<std::unique_ptr<std::byte[]>> chunks;
 
@@ -261,6 +270,16 @@ public:
         pool->release(n_cells);
     }
 
+    // [mem-plan] the slab: what it holds, or one node per cell it is sized for (a set node: three pointers, a
+    // colour and the value, to the alignment of a pointer)
+    size_t bytes() const {
+        if (pool->get_bytes() > 0) {
+            return pool->get_bytes();
+        }
+        const size_t node = (3 * sizeof(void *) + sizeof(int32_t) + sizeof(value_t) + sizeof(void *) - 1) / sizeof(void *) * sizeof(void *);
+        return pool->get_hint() * node;
+    }
+
 private:
     // declared before the sets, so the sets return their nodes before the slab goes away
     std::unique_ptr<llama_kv_node_pool> pool;
@@ -341,6 +360,17 @@ public:
         }
 
         reset();
+    }
+
+    // [mem-plan] the heap this holds beside the cells' buffers, a few hundred bytes per cell: the plan that sizes a
+    // pool from memory counts them as the cells' host cost
+    size_t bytes() const {
+        return pos.capacity() * sizeof(llama_pos)
+             + ext.capacity() * sizeof(llama_kv_cell_ext)
+             + shift.capacity() * sizeof(llama_pos)
+             + seq.capacity() * sizeof(seq_set_t)
+             + used_bits.capacity() * sizeof(uint64_t)
+             + seq_pos.bytes();
     }
 
     bool is_empty(uint32_t i) const {

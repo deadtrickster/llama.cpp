@@ -108,6 +108,7 @@ struct common_device_memory_data {
     bool     graph_keep_capped = true;
     size_t   graph_meta        = 0;
     uint32_t graph_nodes       = 0;
+    size_t   host_struct       = 0; // [mem-plan] heap the memory module holds beside its buffers (the cells' bookkeeping), per cell
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;

@@ -73,6 +73,7 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    size_t memory_host_bytes() const override;
 
     // the elastic pool and the memory fitter resize and bound the caches through the base class,
     // which knows its own indexer and not this one: every one of these must reach mem_idx too, or

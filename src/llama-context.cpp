@@ -7753,6 +7753,10 @@ llama_graph_keep_info llama_get_graph_keep_info(const struct llama_context * ctx
     return ctx->graph_keep_info();
 }
 
+size_t llama_memory_host_bytes(llama_memory_t mem) {
+    return mem != nullptr ? mem->memory_host_bytes() : 0;
+}
+
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }

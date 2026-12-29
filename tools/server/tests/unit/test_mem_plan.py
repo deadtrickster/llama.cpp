@@ -147,6 +147,29 @@ def test_plan_counts_the_kept_graphs(tmp_path):
 
 
 HEAP_LINE = re.compile(r"\[mem-plan\]  - request path growth \(arenas, stacks\) +([\d.]+) MiB")
+CELLS_LINE = re.compile(r"\[mem-plan\]  - KV cells' bookkeeping, host +([\d.]+) MiB \((\d+) B per cell, ([\d.]+) fixed\)")
+
+
+def test_plan_counts_the_cells_bookkeeping(tmp_path):
+    """the heap the KV cells' bookkeeping holds (position, sequence set, the position sets' slab: tens of bytes per
+    cell) is a line of the plan, measured by the dry runs with the cells they were given: so many bytes per cell and
+    a fixed part, and the per-cell figure times the cells is what the line says"""
+    avail = _mem_available_mib()
+    log = str(tmp_path / "cells.log")
+    sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", str(max(0, avail - 6144)), "--state-arena-mib", "16",
+                   "--read-buf-mib", "8"], n_ctx=10_000_000)
+    try:
+        sp.start(timeout_seconds=120)
+    finally:
+        sp.stop()
+    text = _log(log)
+    c, line = PLAN_C.search(text), CELLS_LINE.search(text)
+    assert c, "no plan line"
+    assert line, "no line for the KV cells' bookkeeping"
+    total, per_cell, fixed = float(line.group(1)), int(line.group(2)), float(line.group(3))
+    cells = int(c.group(1))
+    assert per_cell >= 32, f"{per_cell} B per cell of bookkeeping: less than a position, a sequence set and a node"
+    assert abs(per_cell * cells / 1048576.0 + fixed - total) <= 1.0, line.group(0)
 
 
 def test_plan_counts_the_request_path(tmp_path):

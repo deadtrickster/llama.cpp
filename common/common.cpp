@@ -1968,6 +1968,7 @@ struct common_mem_plan_cost {
     std::vector<int64_t>            dev;      // per device: context + compute
     int64_t                         host = 0; // context + compute in host buffers
     int64_t                         dft_model = 0;
+    int64_t                         host_struct = 0; // the memory modules' own heap (the cells' bookkeeping), target and draft
     // the graphs each context keeps by shape: the target first, then the draft or MTP context
     struct graphs {
         const char * name;
@@ -2000,6 +2001,7 @@ static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, comm
             compute[i] = (int64_t) mem[i].compute;
         }
         out.host = (int64_t) (mem.back().context + mem.back().compute);
+        out.host_struct = (int64_t) mem.back().host_struct;
         out.ctx_graphs.push_back({ "target", mem.back().graph_keep_n, mem.back().graph_keep_capped,
                                    mem.back().graph_meta, mem.back().graph_nodes });
         if (has_draft || spec_mtp) {
@@ -2029,6 +2031,7 @@ static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, comm
                 }
             }
             out.host      += (int64_t) (mem_dft.back().context + mem_dft.back().compute);
+            out.host_struct += (int64_t) mem_dft.back().host_struct;
             out.ctx_graphs.push_back({ spec_mtp ? "mtp" : "draft", mem_dft.back().graph_keep_n,
                                        mem_dft.back().graph_keep_capped, mem_dft.back().graph_meta,
                                        mem_dft.back().graph_nodes });
@@ -2100,6 +2103,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     }
     const double host_pc = (double) (m2.host - m1.host) / (c2 - c1);
     const double host_fx = m1.host - host_pc * c1;
+    // the cells' bookkeeping on the host (a few hundred bytes per cell): the dry runs made the memory modules with
+    // the cells they were given, so their heap is measured like the buffers, and only a positive slope is a cell's cost
+    const double struct_pc = (double) (m2.host_struct - m1.host_struct) / (c2 - c1);
+    const double struct_fx = (double) m1.host_struct - struct_pc * c1;
     // the device memory the warm-up grew (pools and the graphs it captured) when measured, else 1280 MiB
     const bool pools_meas = params.mem_plan_pools_mib < 0 && nd > 0 && have_meas && meas.dev_warm >= 0;
     const int64_t pools  = params.mem_plan_pools_mib >= 0 ? (int64_t) params.mem_plan_pools_mib << 20
@@ -2170,8 +2177,8 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     const int64_t heap = (int64_t) std::max(0, params.mem_plan_heap_mib) << 20;
 
     // the RAM: every host buffer, and on an integrated GPU every device buffer too
-    double ram_pc = host_pc;
-    double ram_fx = host_fx + srv_host + m1.dft_model + kept_host + map_host + ple + heap;
+    double ram_pc = host_pc + std::max(0.0, struct_pc);
+    double ram_fx = host_fx + std::max(0.0, struct_fx) + srv_host + m1.dft_model + kept_host + map_host + ple + heap;
     for (size_t i = 0; i < nd; i++) {
         if (ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             ram_pc += dev_pc[i];
@@ -2213,6 +2220,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
         "left out)\n", avail / MiB, cma / MiB);
     b += string_format("[mem-plan]  - margin (--mem-plan-margin-mib)                  %10.1f MiB\n", margin / MiB);
     b += string_format("[mem-plan]  - context, fixed, host (compute, outputs)         %10.1f MiB\n", host_fx / MiB);
+    if (std::max(0.0, struct_fx) + std::max(0.0, struct_pc) * cells > 0) {
+        b += string_format("[mem-plan]  - KV cells' bookkeeping, host                   %10.1f MiB (%.0f B per cell, %.0f fixed)\n",
+            (std::max(0.0, struct_fx) + std::max(0.0, struct_pc) * cells) / MiB, std::max(0.0, struct_pc), std::max(0.0, struct_fx) / MiB);
+    }
     for (size_t i = 0; i < nd; i++) {
         b += string_format("[mem-plan]  - context, fixed, %-8s (%s) %10.1f MiB%s\n", ggml_backend_dev_name(m1.devs[i]),
             ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "RAM " : "own ", dev_fx[i] / MiB,
