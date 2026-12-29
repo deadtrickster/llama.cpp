@@ -29,6 +29,8 @@ eta_src eta_src_parse(const char * s, size_t n);
 // measured rates, 0 when not measured yet
 struct eta_rates {
     double prefill_tps = 0.0;                   // prompt tokens per second one request sees
+    double prefill_tps_busy[5] = {};            // the same with 0, 1, 2, 3, 4+ other seats decoding beside it
+    int    busy        = 0;                     // seats decoding now: which of those prices a prefill
     double restore_tps[ETA_SRC_COUNT] = {};     // saved tokens per second, by source
     double turn_s      = 0.0;                   // a seat's hold from its first token to its release
     double turn_tokens = 0.0;                   // cells a turn adds
@@ -119,6 +121,7 @@ struct eta_snapshot {
     struct held_t {
         uint64_t key;
         uint32_t depth;
+        uint32_t ck;      // its newest checkpoint: where a prompt that does not extend it resumes
         uint8_t  src;     // ETA_SRC_VRAM or ETA_SRC_RAM
     } held[ETA_MAX_HELD];
 
@@ -127,6 +130,22 @@ struct eta_snapshot {
 };
 
 uint64_t eta_key_hash(const char * s, size_t n);
+
+// what a held conversation is worth to a prompt of n tokens: its cells when the prompt extends them (depth <= n),
+// else its newest checkpoint when that is inside the prompt, else nothing - the caller's restore path stands
+bool eta_held_reuse(const eta_snapshot::held_t & h, size_t n_tokens, size_t & cached);
+
+// [eta] the lengths finished turns ran to, in log2 bins with a slow decay: what a generation that has made n tokens
+// still has ahead of it, E[L - n | L > n], instead of one typical turn for every holder
+struct eta_turns {
+    static constexpr int N_BINS = 24;   // [2^i, 2^(i+1)) tokens
+    double w[N_BINS] = {};
+    double total     = 0.0;
+
+    void add(double tokens);
+    // < 0 when nothing finished past n yet; never more than budget_left when that is >= 0
+    double expected_left(double n_gen, double budget_left) const;
+};
 
 // what a probe answers beside its parts: the box as the snapshot saw it
 struct eta_meta {

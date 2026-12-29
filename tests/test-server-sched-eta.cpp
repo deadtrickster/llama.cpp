@@ -187,6 +187,46 @@ static void test_backfill() {
     CHECK(near(eta_place(full, r, 1000, 0, ETA_SRC_NONE).start_s, 30.0));
 }
 
+// a held conversation counts only where the launch would reuse it: its cells when the prompt extends them, its
+// newest checkpoint when the prompt diverges inside its last turn, else nothing
+static void test_held_reuse() {
+    size_t c = 0;
+    CHECK(eta_held_reuse({ 1, 800, 700, ETA_SRC_VRAM }, 1000, c) && c == 800);
+    CHECK(eta_held_reuse({ 1, 1200, 900, ETA_SRC_VRAM }, 1000, c) && c == 900);
+    CHECK(!eta_held_reuse({ 1, 1200, 1100, ETA_SRC_VRAM }, 1000, c));
+    CHECK(!eta_held_reuse({ 1, 1200, 0, ETA_SRC_VRAM }, 1000, c));
+}
+
+// a holder's end from the turns that finished: what is left past n tokens, capped by its budget
+static void test_turns() {
+    eta_turns t;
+    CHECK(t.expected_left(0, -1) < 0.0);
+    for (int i = 0; i < 100; ++i) {
+        t.add(1000.0);   // bin [512, 1024)
+    }
+    CHECK(near(t.expected_left(0, -1), 768.0, 1e-6));
+    CHECK(near(t.expected_left(800, -1), 112.0, 1e-6));
+    CHECK(t.expected_left(2000, -1) < 0.0);
+    CHECK(near(t.expected_left(0, 50), 50.0));
+    for (int i = 0; i < 100; ++i) {
+        t.add(10000.0);  // bin [8192, 16384)
+    }
+    // past the short turns, only the long ones are left: far more ahead than one typical turn says
+    CHECK(t.expected_left(1100, -1) > 10000.0);
+}
+
+// the prefill rate is the one measured beside as many decoding seats as there are now
+static void test_prefill_busy() {
+    eta_rates r = rates();
+    r.prefill_tps_busy[3] = 100.0;
+    r.busy = 3;
+    CHECK(near(r.prefill_s(1000), 10.0));
+    r.busy = 0;
+    CHECK(near(r.prefill_s(1000), 1.0));
+    r.busy = 9;
+    CHECK(near(r.prefill_s(1000), 1.0));
+}
+
 // rates not measured: nothing is known, and an unknown placement leaves everything behind it unknown
 static void test_cold() {
     eta_rates r;
@@ -224,7 +264,7 @@ static void test_board() {
     // a conversation this box holds in memory is priced from there, whatever the caller said
     eta_snapshot h = s;
     h.n_held  = 1;
-    h.held[0] = { eta_key_hash("conv-1", 6), 800, ETA_SRC_VRAM };
+    h.held[0] = { eta_key_hash("conv-1", 6), 800, 0, ETA_SRC_VRAM };
     b.publish(h);
     size_t  d_used = 0;
     eta_src s_used = ETA_SRC_NONE;
@@ -283,6 +323,9 @@ int main() {
     test_n_waiters();
     test_cell_shortfall();
     test_backfill();
+    test_held_reuse();
+    test_turns();
+    test_prefill_busy();
     test_cold();
     test_board();
     test_cost();

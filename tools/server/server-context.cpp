@@ -3190,6 +3190,8 @@ private:
     backfill_rate eta_turn_s;        // first token to release
     backfill_rate eta_typ_tokens;    // a request's prompt
     backfill_rate eta_fixed_s;       // what a request that waited for nothing took beyond its restore and prefill
+    backfill_rate eta_prefill_busy[5];   // eta_prefill_tps beside 0, 1, 2, 3, 4+ decoding seats
+    eta_turns     eta_turn_hist;     // the lengths finished turns ran to
     eta_snapshot  eta_snap;
     server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
     int64_t       eta_built_ms = 0;
@@ -7934,6 +7936,7 @@ private:
             // [priced-pause] what a turn generates, for requests that name no budget, and its wall-clock rate
             eta_dirty = true;
             if (slot.stats.n_gen > 0 && slot.task && !slot.task->is_child()) {
+                eta_turn_hist.add((double) slot.stats.n_gen);
                 if (slot.stats.t_prompt_last > 0 && slot.stats.n_gen >= 16) {
                     eta_turn_s.add((ggml_time_us() - slot.stats.t_prompt_last) / 1e6);
                 }
@@ -15851,12 +15854,43 @@ private:
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
+    // [eta] when a running seat gives its seat and cells back: its own decode rate, and what the finished turns say a
+    // generation that has made this many tokens still has ahead (capped by its budget); a typical turn only until a
+    // turn has finished. Separate from pp_finish_s, which prices the pause and must not move with the estimate
+    double eta_finish_s(const server_slot & s) const {
+        const double gen = pp_seq_tps(&s);
+        if (gen <= 0.0) {
+            return BACKFILL_NEVER;
+        }
+        const int32_t rem  = s.n_remaining();
+        double        left = eta_turn_hist.expected_left((double) s.stats.n_gen, rem >= 0 ? (double) rem : -1.0);
+        if (left < 0.0) {
+            left = pp_tokens_left(s);
+        }
+        if (left < 0.0) {
+            return BACKFILL_NEVER;
+        }
+        double fin = left / gen;
+        if (s.state != SLOT_STATE_GENERATING && s.task) {
+            const double  pp          = eta_prefill_tps.set ? eta_prefill_tps.value : 0.0;
+            const int32_t prompt_left = std::max(0, s.task->n_tokens() - s.prompt.n_tokens());
+            fin = prompt_left == 0 ? fin : pp > 0.0 ? fin + prompt_left / pp : BACKFILL_NEVER;
+        }
+        return fin;
+    }
+
     // [eta] the rates the schedule is priced at, each measured on real requests: a prefill of 512 tokens or more, a
     // turn of 16 tokens or more, a restore. Until then an estimate that needs it is not known, rather than priced off
     // a health check's few tokens
     eta_rates eta_rates_now() const {
         eta_rates r;
         r.prefill_tps = eta_prefill_tps.set ? eta_prefill_tps.value : 0.0;
+        for (int i = 0; i < 5; ++i) {
+            r.prefill_tps_busy[i] = eta_prefill_busy[i].set ? eta_prefill_busy[i].value : 0.0;
+        }
+        for (const auto & o : slots) {
+            r.busy += o.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
         if (prompt_cache) {
             const double local = prompt_cache->restore_cps_src[0] > 0.0 ? prompt_cache->restore_cps_src[0]
                                : prompt_cache->restore_cps_set ? prompt_cache->restore_cps : 0.0;
@@ -15885,7 +15919,7 @@ private:
     // the file's own schema. Rates measured on any other shape do not price this one
     std::string eta_rates_key() const {
         char k[96];
-        snprintf(k, sizeof(k), "eta-rates-v1 ub=%d nmax=%d ctx=%u seats=%u model=", (int) llama_n_ubatch(ctx_tgt),
+        snprintf(k, sizeof(k), "eta-rates-v2 ub=%d nmax=%d ctx=%u seats=%u model=", (int) llama_n_ubatch(ctx_tgt),
                  common_speculative_n_max(&params_base.speculative), (unsigned) llama_n_ctx(ctx_tgt),
                  (unsigned) seat_cap());
         std::string key = k;
@@ -15911,8 +15945,10 @@ private:
         if (path.empty()) {
             return;
         }
-        backfill_rate * rs[] = { &eta_prefill_tps, &eta_fill_s, &eta_turn_s, &eta_typ_tokens, &eta_fixed_s, &bf_turn_tokens };
-        double src[2] = { 0.0, 0.0 };
+        backfill_rate * rs[] = { &eta_prefill_tps, &eta_fill_s, &eta_turn_s, &eta_typ_tokens, &eta_fixed_s, &bf_turn_tokens,
+                                 &eta_prefill_busy[0], &eta_prefill_busy[1], &eta_prefill_busy[2], &eta_prefill_busy[3],
+                                 &eta_prefill_busy[4] };
+        constexpr int n_rs = (int) (sizeof(rs) / sizeof(rs[0]));
         if (first) {
             FILE * f = fopen(path.c_str(), "r");
             if (f == nullptr) {
@@ -15925,38 +15961,48 @@ private:
             while (!have.empty() && (have.back() == '\n' || have.back() == '\r')) {
                 have.pop_back();
             }
-            double v[8] = {};
-            const int n = have == want
-                ? fscanf(f, "%lf %lf %lf %lf %lf %lf %lf %lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) : 0;
-            fclose(f);
             if (have != want) {
+                fclose(f);
                 SRV_INF("[eta] rates in %s are for another shape (%s), not this one (%s): not used\n", path.c_str(),
                         have.c_str(), want.c_str());
                 return;
             }
-            if (n != 8) {
+            double v[n_rs + 2 + eta_turns::N_BINS + 1] = {};
+            int n = 0;
+            while (n < (int) (sizeof(v) / sizeof(v[0])) && fscanf(f, "%lf", &v[n]) == 1) {
+                n++;
+            }
+            fclose(f);
+            if (n < n_rs + 2) {
                 return;
             }
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < n_rs; ++i) {
                 if (!rs[i]->set) {
                     rs[i]->add(v[i]);
                 }
             }
             if (prompt_cache) {
                 for (int i = 0; i < 2; ++i) {
-                    if (prompt_cache->restore_cps_src[i] <= 0.0 && v[6 + i] > 0.0) {
-                        prompt_cache->restore_cps_src[i] = v[6 + i];
+                    if (prompt_cache->restore_cps_src[i] <= 0.0 && v[n_rs + i] > 0.0) {
+                        prompt_cache->restore_cps_src[i] = v[n_rs + i];
                     }
                 }
             }
-            SRV_INF("[eta] rates read from %s: prefill %.0f t/s, turn %.1f s, fixed %.2f s, restore %.0f/%.0f t/s\n",
-                    path.c_str(), v[0], v[2], v[4], v[6], v[7]);
+            if (n == n_rs + 2 + eta_turns::N_BINS + 1 && eta_turn_hist.total <= 0.0) {
+                for (int i = 0; i < eta_turns::N_BINS; ++i) {
+                    eta_turn_hist.w[i] = v[n_rs + 2 + i];
+                }
+                eta_turn_hist.total = v[n_rs + 2 + eta_turns::N_BINS];
+            }
+            SRV_INF("[eta] rates read from %s: prefill %.0f t/s, turn %.1f s, fixed %.2f s, restore %.0f/%.0f t/s, "
+                    "%.0f turns\n", path.c_str(), v[0], v[2], v[4], v[n_rs], v[n_rs + 1], eta_turn_hist.total);
             eta_dirty = true;
             return;
         }
         if (!eta_prefill_tps.set) {
             return;
         }
+        double src[2] = { 0.0, 0.0 };
         if (prompt_cache) {
             src[0] = prompt_cache->restore_cps_src[0];
             src[1] = prompt_cache->restore_cps_src[1];
@@ -15971,6 +16017,10 @@ private:
             fprintf(f, "%.6f ", r->set ? r->value : 0.0);
         }
         fprintf(f, "%.6f %.6f\n", src[0], src[1]);
+        for (const double w : eta_turn_hist.w) {
+            fprintf(f, "%.6f ", w);
+        }
+        fprintf(f, "%.6f\n", eta_turn_hist.total);
         fclose(f);
         std::rename(tmp.c_str(), path.c_str());
     }
@@ -16010,7 +16060,7 @@ private:
         s.tail.reset(std::max(seats, n_run), pool, free_cells);
         for (const auto & sl : slots) {
             if (sl.is_processing() && sl.task) {
-                s.tail.hold(pp_finish_s(sl), (size_t) sl.prompt.n_tokens());
+                s.tail.hold(eta_finish_s(sl), (size_t) sl.prompt.n_tokens());
             }
         }
 
@@ -16059,11 +16109,16 @@ private:
         s.n_held = 0;
         for (const auto & sq : seqs) {
             const auto & pr = seq_prompt(sq);
-            if (pr.tokens.empty()) {
+            // a sequence a turn is running on is not there for the next one
+            if (pr.tokens.empty() || seq_running(sq) || sq.mid_flight()) {
                 continue;
             }
+            uint32_t ck = 0;
+            for (const auto & c : pr.checkpoints) {
+                ck = std::max(ck, (uint32_t) c->n_tokens);
+            }
             for (const auto & id : pr.sessions) {
-                eta_snapshot::held_t h = { eta_key_hash(id.data(), id.size()), (uint32_t) pr.tokens.size(),
+                eta_snapshot::held_t h = { eta_key_hash(id.data(), id.size()), (uint32_t) pr.tokens.size(), ck,
                                            (uint8_t) (sq.offloaded() ? ETA_SRC_RAM : ETA_SRC_VRAM) };
                 if (s.n_held < ETA_MAX_HELD) {
                     s.held[s.n_held++] = h;
@@ -16167,8 +16222,14 @@ private:
         const double  wait_ms = slot.t_seated_us > tk.t_arrive_us ? (slot.t_seated_us - tk.t_arrive_us) / 1000.0 : 0.0;
         const double  fill_ms = std::max(0.0, act_ms - wait_ms);
         const double  pms     = st.t_prompt_ms();
+        int busy = 0;   // seats decoding beside this prefill as it ends
+        for (const auto & o : slots) {
+            busy += &o != &slot && o.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
         if (st.n_prompt_processed >= 512 && pms > 0.0) {
-            eta_prefill_tps.add(st.n_prompt_processed / (pms / 1000.0));
+            const double tps = st.n_prompt_processed / (pms / 1000.0);
+            eta_prefill_tps.add(tps);
+            eta_prefill_busy[std::min(busy, 4)].add(tps);
         }
         eta_fill_s.add(fill_ms / 1000.0);
         // a request estimated to start at once: what it took beyond the model is the fixed part every request pays
@@ -16185,11 +16246,11 @@ private:
         }
         SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
                 "prefill %.0f, fixed %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
-                "prefilled %llu, restored %lld%s; lookup %d us\n",
+                "prefilled %llu, restored %lld%s; lookup %d us; busy %d\n",
                 tk.id, act_ms, est, tk.eta_start_ms, tk.eta_seat_ms, tk.eta_restore_ms, eta_src_str((eta_src) tk.eta_src),
                 tk.eta_cached, tk.eta_prefill_ms, tk.eta_fixed_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
                 (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed,
-                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us);
+                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us, busy);
     }
 
     void publish_live() {

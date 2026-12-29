@@ -55,7 +55,54 @@ double eta_rates::prefill_s(size_t n) const {
     if (n == 0) {
         return 0.0;
     }
-    return prefill_tps > 0.0 ? n / prefill_tps : ETA_INF;
+    const double b   = prefill_tps_busy[std::clamp(busy, 0, 4)];
+    const double tps = b > 0.0 ? b : prefill_tps;
+    return tps > 0.0 ? n / tps : ETA_INF;
+}
+
+bool eta_held_reuse(const eta_snapshot::held_t & h, size_t n_tokens, size_t & cached) {
+    if (h.depth > 0 && h.depth <= n_tokens) {
+        cached = h.depth;
+        return true;
+    }
+    if (h.ck > 0 && h.ck <= n_tokens) {
+        cached = h.ck;
+        return true;
+    }
+    return false;
+}
+
+void eta_turns::add(double tokens) {
+    if (!(tokens >= 1.0)) {
+        return;
+    }
+    for (double & x : w) {
+        x *= 0.995;
+    }
+    total *= 0.995;
+    const int i = std::clamp((int) std::floor(std::log2(tokens)), 0, N_BINS - 1);
+    w[i] += 1.0;
+    total += 1.0;
+}
+
+double eta_turns::expected_left(double n_gen, double budget_left) const {
+    double sw = 0.0, s = 0.0;
+    for (int i = 0; i < N_BINS; ++i) {
+        const double lo = std::ldexp(1.0, i), hi = std::ldexp(1.0, i + 1);
+        if (w[i] <= 0.0 || hi <= n_gen) {
+            continue;
+        }
+        // the part of the bin past n, at its middle
+        const double from = std::max(lo, n_gen);
+        const double frac = (hi - from) / (hi - lo);
+        sw += w[i] * frac;
+        s  += w[i] * frac * ((from + hi) / 2.0 - n_gen);
+    }
+    if (sw <= 1e-9) {
+        return -1.0;
+    }
+    const double left = s / sw;
+    return budget_left >= 0.0 ? std::min(left, budget_left) : left;
 }
 
 void eta_state::reset(int seats_, size_t pool_cells_, size_t cells_free_) {
@@ -238,8 +285,9 @@ eta_parts eta_board::probe(size_t n_tokens, size_t cached, eta_src src, int64_t 
     eta_parts p;
     if (key != 0) {
         for (int i = 0; i < snap_.n_held; ++i) {
-            if (snap_.held[i].key == key) {
-                cached = std::min(n_tokens, (size_t) snap_.held[i].depth);
+            size_t c = 0;
+            if (snap_.held[i].key == key && eta_held_reuse(snap_.held[i], n_tokens, c)) {
+                cached = c;
                 src    = (eta_src) snap_.held[i].src;
                 break;
             }
@@ -270,7 +318,8 @@ eta_parts eta_board::probe(size_t n_tokens, size_t cached, eta_src src, int64_t 
         meta->n_waiting   = snap_.n_waiting;
         meta->n_gate      = snap_.n_gate;
         meta->cells_free  = snap_.tail.cells_free;
-        meta->prefill_tps = snap_.rates.prefill_tps;
+        meta->prefill_tps = snap_.rates.prefill_tps_busy[std::clamp(snap_.rates.busy, 0, 4)] > 0.0
+                          ? snap_.rates.prefill_tps_busy[std::clamp(snap_.rates.busy, 0, 4)] : snap_.rates.prefill_tps;
         meta->turn_s      = snap_.rates.turn_s;
         const double rs   = snap_.rates.restore_s(1000000, src == ETA_SRC_NONE ? ETA_SRC_DISK : src);
         meta->restore_tps = src == ETA_SRC_VRAM ? 0.0 : std::isfinite(rs) && rs > 0.0 ? 1000000 / rs : 0.0;
