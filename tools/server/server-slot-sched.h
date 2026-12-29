@@ -1176,6 +1176,7 @@ struct server_prompt_cache {
     std::atomic<bool> peer_ckpt_ok {false};
     // the peers' pack files as they looked at the last open, by path: a store sees the packs of the moment it was opened, so a change here says its index is behind the peer
     std::map<std::string, uint64_t> peer_pack_sizes;
+    std::string                     peer_stranger_keys; // the foreign keys the last peer listing held, as logged
     // when the peer directories were last listed, in monotonic us (0 = never)
     int64_t peer_listed_us = 0;
 
