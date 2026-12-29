@@ -1722,13 +1722,17 @@ struct server_prompt_cache {
     // priced at before a resume of its own was measured
     double restore_cps     = 0.0;
     bool   restore_cps_set = false;
-    void   note_restore_rate(int64_t n_tokens, double t_ms) {
+    // [eta] the same by source: a restore read on this box, and one read from a peer
+    double restore_cps_src[2] = { 0.0, 0.0 };
+    void   note_restore_rate(int64_t n_tokens, double t_ms, bool peer = false) {
         if (n_tokens <= 0 || t_ms <= 0.0) {
             return;
         }
         const double x = n_tokens / (t_ms / 1000.0);
         restore_cps     = restore_cps_set ? restore_cps + 0.2 * (x - restore_cps) : x;
         restore_cps_set = true;
+        double & r = restore_cps_src[peer ? 1 : 0];
+        r = r > 0.0 ? r + 0.2 * (x - r) : x;
     }
 
     // [restore-priced-exit] end an install at its price with what landed kept: the sequence holds the record's

@@ -1,0 +1,278 @@
+#include "server-sched-eta.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+
+static constexpr double ETA_INF = std::numeric_limits<double>::infinity();
+
+const char * eta_src_str(eta_src s) {
+    switch (s) {
+        case ETA_SRC_NONE:  return "none";
+        case ETA_SRC_RAM:   return "ram";
+        case ETA_SRC_DISK:  return "disk";
+        case ETA_SRC_PEER:  return "peer";
+        case ETA_SRC_VRAM:  return "vram";
+        case ETA_SRC_COUNT: break;
+    }
+    return "?";
+}
+
+eta_src eta_src_parse(const char * s, size_t n) {
+    const auto is = [&](const char * w) { return std::strlen(w) == n && std::memcmp(s, w, n) == 0; };
+    if (s == nullptr) {
+        return ETA_SRC_NONE;
+    }
+    if (is("ram")) {
+        return ETA_SRC_RAM;
+    }
+    if (is("disk") || is("local")) {
+        return ETA_SRC_DISK;
+    }
+    if (is("peer")) {
+        return ETA_SRC_PEER;
+    }
+    if (is("vram")) {
+        return ETA_SRC_VRAM;
+    }
+    return ETA_SRC_NONE;
+}
+
+double eta_rates::restore_s(size_t cached, eta_src src) const {
+    if (cached == 0 || src == ETA_SRC_NONE || src == ETA_SRC_VRAM) {
+        return 0.0;
+    }
+    double tps = restore_tps[src];
+    if (tps <= 0.0) {
+        tps = restore_tps[ETA_SRC_DISK];
+    }
+    if (tps <= 0.0) {
+        tps = prefill_tps;
+    }
+    return tps > 0.0 ? cached / tps : ETA_INF;
+}
+
+double eta_rates::prefill_s(size_t n) const {
+    if (n == 0) {
+        return 0.0;
+    }
+    return prefill_tps > 0.0 ? n / prefill_tps : ETA_INF;
+}
+
+void eta_state::reset(int seats_, size_t pool_cells_, size_t cells_free_) {
+    seats      = std::max(1, seats_);
+    pool_cells = pool_cells_;
+    cells_free = (int64_t) cells_free_;
+    t_floor    = 0.0;
+    placed     = 0;
+    n_jobs     = 0;
+}
+
+bool eta_state::hold(double end_s, size_t cells) {
+    if (n_jobs >= ETA_MAX_JOBS) {
+        return false;
+    }
+    int i = n_jobs++;
+    while (i > 0 && jobs[i - 1].end_s > end_s) {
+        jobs[i] = jobs[i - 1];
+        --i;
+    }
+    jobs[i] = { end_s, cells };
+    return true;
+}
+
+// the earliest time from t_floor at which a seat is free and `need` cells are; a seat alone into *seat_s
+static double eta_start(const eta_state & st, size_t need, double * seat_s) {
+    if (!std::isfinite(st.t_floor)) {
+        *seat_s = ETA_INF;
+        return ETA_INF;
+    }
+    if (st.pool_cells > 0) {
+        need = std::min(need, st.pool_cells);
+    }
+    double  t        = st.t_floor;
+    int     k        = 0;
+    int64_t released = 0;
+    while (k < st.n_jobs && st.jobs[k].end_s <= t) {
+        released += (int64_t) st.jobs[k].cells;
+        k++;
+    }
+    *seat_s = ETA_INF;
+    for (;;) {
+        const bool seat = st.n_jobs - k < st.seats;
+        if (seat && !std::isfinite(*seat_s)) {
+            *seat_s = t;
+        }
+        if (seat && st.cells_free + released >= (int64_t) need) {
+            return t;
+        }
+        if (k >= st.n_jobs || !std::isfinite(st.jobs[k].end_s)) {
+            return ETA_INF;
+        }
+        t = st.jobs[k].end_s;
+        while (k < st.n_jobs && st.jobs[k].end_s <= t) {
+            released += (int64_t) st.jobs[k].cells;
+            k++;
+        }
+    }
+}
+
+eta_parts eta_place_fill(const eta_state & st, size_t cells, double fill_s, bool rates_known) {
+    eta_parts p;
+    p.cells   = st.pool_cells > 0 ? std::min(cells, st.pool_cells) : cells;
+    p.ahead   = st.placed;
+    p.start_s = eta_start(st, p.cells, &p.seat_s);
+    p.total_s = p.start_s + fill_s;
+    p.known   = rates_known && std::isfinite(p.total_s);
+    return p;
+}
+
+eta_parts eta_place(const eta_state & st, const eta_rates & r, size_t n_tokens, size_t cached, eta_src src) {
+    cached = std::min(cached, n_tokens);
+    const double restore = r.restore_s(cached, src);
+    const double prefill = r.prefill_s(n_tokens - cached);
+    const size_t cells   = n_tokens + (size_t) std::max(0.0, r.turn_tokens);
+    eta_parts p = eta_place_fill(st, cells, restore + prefill, r.prefill_tps > 0.0 && r.turn_s > 0.0);
+    p.restore_s = restore;
+    p.prefill_s = prefill;
+    return p;
+}
+
+void eta_commit(eta_state & st, const eta_parts & p, double turn_s) {
+    st.placed++;
+    if (!std::isfinite(p.start_s) || !std::isfinite(p.total_s)) {
+        st.t_floor = ETA_INF;   // a line that never moves: nothing behind it is known
+        return;
+    }
+    st.cells_free -= (int64_t) p.cells;
+    st.t_floor = std::max(st.t_floor, p.start_s);
+    // holders that ended before the floor gave their cells back for good: no later placement looks earlier
+    int k = 0;
+    while (k < st.n_jobs && st.jobs[k].end_s <= st.t_floor) {
+        st.cells_free += (int64_t) st.jobs[k].cells;
+        k++;
+    }
+    if (k > 0) {
+        std::memmove(st.jobs, st.jobs + k, (size_t) (st.n_jobs - k) * sizeof(eta_job));
+        st.n_jobs -= k;
+    }
+    if (!st.hold(p.total_s + std::max(0.0, turn_s), p.cells)) {
+        st.t_floor = ETA_INF;   // past the table: not modelled
+    }
+}
+
+double eta_snapshot::eta_of(int32_t task, int32_t * pos) const {
+    for (int i = 0; i < n_listed; ++i) {
+        if (listed[i].task == task) {
+            if (pos != nullptr) {
+                *pos = listed[i].pos;
+            }
+            return listed[i].eta_s;
+        }
+    }
+    return -1.0;
+}
+
+void eta_board::publish(const eta_snapshot & s) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    const uint64_t seq = snap_.seq + 1;
+    snap_       = s;
+    snap_.seq   = seq;
+    snap_.valid = true;
+}
+
+uint64_t eta_key_hash(const char * s, size_t n) {
+    uint64_t h = 1469598103934665603ULL;   // FNV-1a
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint8_t) s[i];
+        h *= 1099511628211ULL;
+    }
+    return h == 0 ? 1 : h;
+}
+
+eta_parts eta_board::probe(size_t n_tokens, size_t cached, eta_src src, int64_t now_ms, eta_meta * meta,
+                           uint64_t key, size_t * cached_out, eta_src * src_out) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    eta_parts p;
+    if (key != 0) {
+        for (int i = 0; i < snap_.n_held; ++i) {
+            if (snap_.held[i].key == key) {
+                cached = std::min(n_tokens, (size_t) snap_.held[i].depth);
+                src    = (eta_src) snap_.held[i].src;
+                break;
+            }
+        }
+    }
+    if (cached_out != nullptr) {
+        *cached_out = cached;
+    }
+    if (src_out != nullptr) {
+        *src_out = src;
+    }
+    if (!snap_.valid) {
+        return p;
+    }
+    p = eta_place(snap_.tail, snap_.rates, n_tokens, cached, src);
+    const double age = std::max<int64_t>(0, now_ms - snap_.t_ms) / 1000.0;
+    if (std::isfinite(p.start_s)) {
+        p.start_s = std::max(0.0, p.start_s - age);
+        p.total_s = p.start_s + p.restore_s + p.prefill_s;
+    }
+    if (std::isfinite(p.seat_s)) {
+        p.seat_s = std::max(0.0, p.seat_s - age);
+    }
+    if (meta != nullptr) {
+        meta->age_ms      = std::max<int64_t>(0, now_ms - snap_.t_ms);
+        meta->seats       = snap_.tail.seats;
+        meta->n_running   = snap_.n_running;
+        meta->n_waiting   = snap_.n_waiting;
+        meta->n_gate      = snap_.n_gate;
+        meta->cells_free  = snap_.tail.cells_free;
+        meta->prefill_tps = snap_.rates.prefill_tps;
+        meta->turn_s      = snap_.rates.turn_s;
+        const double rs   = snap_.rates.restore_s(1000000, src == ETA_SRC_NONE ? ETA_SRC_DISK : src);
+        meta->restore_tps = src == ETA_SRC_VRAM ? 0.0 : std::isfinite(rs) && rs > 0.0 ? 1000000 / rs : 0.0;
+    }
+    return p;
+}
+
+int64_t eta_board::eta_ms(int32_t task, int64_t now_ms) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!snap_.valid) {
+        return -1;
+    }
+    const double e = snap_.eta_of(task);
+    if (e < 0.0 || !std::isfinite(e)) {
+        return -1;
+    }
+    return std::max<int64_t>(0, (int64_t) std::llround(e * 1000.0) - std::max<int64_t>(0, now_ms - snap_.t_ms));
+}
+
+eta_board & eta_board_get() {
+    static eta_board b;
+    return b;
+}
+
+static long long eta_ms_or_neg(double s) {
+    return std::isfinite(s) ? (long long) std::llround(s * 1000.0) : -1LL;
+}
+
+int eta_format_json(char * buf, size_t n, const eta_parts & p, const eta_meta & m, size_t n_tokens, size_t cached,
+                    eta_src src) {
+    const double seat  = std::isfinite(p.seat_s) ? p.seat_s : -1.0;
+    const double cells = std::isfinite(p.start_s) && std::isfinite(p.seat_s) ? p.start_s - p.seat_s : -1.0;
+    const int r = snprintf(buf, n,
+        "{\"known\":%s,\"eta_ms\":%lld,\"wait_ms\":%lld,\"wait_seat_ms\":%lld,\"wait_cells_ms\":%lld,"
+        "\"restore_ms\":%lld,\"prefill_ms\":%lld,\"ahead\":%d,\"n\":%zu,\"d\":%zu,\"src\":\"%s\","
+        "\"seats\":%d,\"running\":%d,\"waiting\":%d,\"gate\":%d,\"cells_free\":%lld,\"prefill_tps\":%.1f,"
+        "\"restore_tps\":%.1f,\"turn_ms\":%lld,\"age_ms\":%lld}",
+        p.known ? "true" : "false", eta_ms_or_neg(p.total_s), eta_ms_or_neg(p.start_s),
+        seat >= 0.0 ? (long long) std::llround(seat * 1000.0) : -1LL,
+        cells >= 0.0 ? (long long) std::llround(cells * 1000.0) : -1LL, eta_ms_or_neg(p.restore_s),
+        eta_ms_or_neg(p.prefill_s), p.ahead, n_tokens, cached, eta_src_str(src), m.seats, m.n_running, m.n_waiting,
+        m.n_gate, (long long) m.cells_free, m.prefill_tps, m.restore_tps, eta_ms_or_neg(m.turn_s),
+        (long long) m.age_ms);
+    return r < 0 ? 0 : std::min(r, (int) n - 1);
+}

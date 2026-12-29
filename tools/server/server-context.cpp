@@ -17,6 +17,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-backfill.h"
+#include "server-sched-eta.h"
 #include "server-rt-trace.h"
 #include "server-loop-guard.h"
 #include "server-sched-observe.h"
@@ -3183,6 +3184,16 @@ private:
     int64_t  pp_recheck_ms = 0;   // a wait decision's bound: when the head asks again on its own
     uint64_t n_pp_verdict[5] = {};   // per pause_verdict
     uint64_t n_pp_resumed = 0, n_pp_kept = 0;
+    // [eta] measured from what requests saw at their first token, and the schedule rebuilt in place every publish
+    backfill_rate eta_prefill_tps;   // prompt tokens per second of one request's own prefill
+    backfill_rate eta_fill_s;        // seat to first token
+    backfill_rate eta_turn_s;        // first token to release
+    backfill_rate eta_typ_tokens;    // a request's prompt
+    eta_snapshot  eta_snap;
+    server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
+    int64_t       eta_built_ms = 0;
+    bool          eta_dirty    = true;   // a seat, the line or a rate changed since the last publish
+
     // reserved once, so a decision allocates nothing
     std::vector<backfill_holder> pp_holders;
     std::vector<pause_candidate> pp_cands;
@@ -7910,7 +7921,11 @@ private:
                 bf_class_of(slot.backfill_lane).finished_in_time();
             }
             // [priced-pause] what a turn generates, for requests that name no budget, and its wall-clock rate
+            eta_dirty = true;
             if (slot.stats.n_gen > 0 && slot.task && !slot.task->is_child()) {
+                if (slot.stats.t_prompt_last > 0) {
+                    eta_turn_s.add((ggml_time_us() - slot.stats.t_prompt_last) / 1e6);
+                }
                 bf_turn_tokens.add((double) slot.stats.n_gen);
                 if (slot.stats.n_gen >= 16) {
                     bf_turn_tps.add(slot.stats.n_gen_tps());
@@ -11832,6 +11847,7 @@ private:
             send_partial_response(slot, {}, false, true);
         }
         slot.t_seated_us = ggml_time_us();
+        eta_dirty = true;
 
         // [queue-pos] the wait ends here: the timings carry it, the histogram counts it, the stream says so
         slot.stats.t_gate_us = slot.task->t_gate_us;
@@ -13318,6 +13334,7 @@ private:
         if (prefetch) {
             anti_churn_touch_waiting();
         }
+        eta_dirty = true;
         queue_tasks.defer(std::move(task));
     }
 
@@ -13388,6 +13405,11 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    if (task.eta_t_us == 0 && !task.is_child() &&
+                            (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)) {
+                        eta_first_sight(task);
+                    }
 
                     // selects the seat and binds a sequence to it. the prompt cache is NOT consulted here:
                     // every check below can still defer this task, and a restore before them installs the
@@ -15632,7 +15654,233 @@ private:
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
+    // [eta] the rates the schedule is priced at: a request's own, else the loop's batch rates
+    eta_rates eta_rates_now() const {
+        eta_rates r;
+        r.prefill_tps = eta_prefill_tps.set ? eta_prefill_tps.value : bf_prompt_tps.set ? bf_prompt_tps.value : 0.0;
+        if (prompt_cache) {
+            const double local = prompt_cache->restore_cps_src[0] > 0.0 ? prompt_cache->restore_cps_src[0]
+                               : prompt_cache->restore_cps_set ? prompt_cache->restore_cps : 0.0;
+            r.restore_tps[ETA_SRC_DISK] = local;
+            r.restore_tps[ETA_SRC_PEER] = prompt_cache->restore_cps_src[1];
+        }
+        r.turn_tokens = bf_turn_tokens.set ? bf_turn_tokens.value : 0.0;
+        const double gen = pp_seq_tps(nullptr);
+        r.turn_s     = eta_turn_s.set ? eta_turn_s.value : r.turn_tokens > 0.0 && gen > 0.0 ? r.turn_tokens / gen : 0.0;
+        r.fill_s     = eta_fill_s.set ? eta_fill_s.value : 0.0;
+        r.typ_tokens = eta_typ_tokens.set ? eta_typ_tokens.value : 0.0;
+        return r;
+    }
+
+    // [eta] the schedule as the loop holds it, priced and published for the HTTP threads: the running seats with
+    // their predicted ends, the paused generations, the line in arrival order, then the admission gate. After a pass
+    // that changed a seat, the line or a rate, else every 100 ms, from fixed arrays: nothing allocated
+    void eta_publish() {
+        const int64_t now = ggml_time_ms();
+        if (!eta_dirty && now - eta_built_ms < 100) {
+            return;
+        }
+        eta_dirty    = false;
+        eta_built_ms = now;
+        eta_snapshot & s = eta_snap;
+        s.t_ms  = now;
+        s.rates = eta_rates_now();
+        const eta_rates & r = s.rates;
+
+        int n_run = 0;
+        for (const auto & sl : slots) {
+            n_run += sl.is_processing() && sl.task ? 1 : 0;
+        }
+        // finished conversations nobody decodes are a restore's first rung: their cells count as free
+        size_t pool = 0, free_cells = std::numeric_limits<size_t>::max() / 4;
+        if (params_base.kv_unified) {
+            size_t evictable = 0;
+            for (auto & sq : seqs) {
+                if (sq.offloaded() || sq.mid_flight() || seq_running(sq) || seq_installing(sq)) {
+                    continue;
+                }
+                evictable += seq_prompt(sq).tokens.size();
+            }
+            pool       = pool_size();
+            free_cells = pool_cells_free() + evictable;
+        }
+        // a unified pool grows its seats up to the cap; fixed slots are what they are
+        const int seats = params_base.kv_unified ? (int) seat_cap() : (int) slots.size();
+        s.tail.reset(std::max(seats, n_run), pool, free_cells);
+        for (const auto & sl : slots) {
+            if (sl.is_processing() && sl.task) {
+                s.tail.hold(pp_finish_s(sl), (size_t) sl.prompt.n_tokens());
+            }
+        }
+
+        // paused generations come back before new work, at the measured resume rate
+        int n_paused = 0;
+        for (auto & sq : seqs) {
+            if (!sq.mid_flight() || sq.seated()) {
+                continue;
+            }
+            const size_t cells = seq_prompt(sq).tokens.size();
+            const double back  = bf_resume_cps.set ? cells / bf_resume_cps.value : r.restore_s(cells, ETA_SRC_DISK);
+            const eta_parts p  = eta_place_fill(s.tail, cells + (size_t) r.turn_tokens, back, r.turn_s > 0.0);
+            eta_commit(s.tail, p, r.turn_s);
+            n_paused++;
+        }
+
+        int n_total = 0;
+        const int n_in = queue_tasks.eta_waiters(eta_in, ETA_MAX_WAITERS, n_total);
+        s.n_listed = 0;
+        for (int i = 0; i < n_in; ++i) {
+            const auto & w = eta_in[i];
+            const eta_parts p = eta_place(s.tail, r, w.n_tokens, w.cached, (eta_src) w.src);
+            eta_commit(s.tail, p, r.turn_s);
+            s.listed[s.n_listed++] = { w.task, p.known ? (float) p.total_s : -1.0f, (float) p.start_s,
+                                       n_paused + i + 1 };
+        }
+
+        // past the list, and held at the admission gate: requests nothing is known about yet
+        int n_gate_in = 0, n_gate = 0;
+        size_t b_in = 0, b_wait = 0;
+        server_http_admit_stats(n_gate_in, b_in, n_gate, b_wait);
+        const int    n_typ = (n_total - n_in) + n_gate;
+        const size_t typ   = (size_t) (r.typ_tokens + r.turn_tokens);
+        for (int i = 0; i < n_typ; ++i) {
+            const eta_parts p = eta_place_fill(s.tail, typ, r.fill_s, r.fill_s > 0.0);
+            eta_commit(s.tail, p, r.turn_s);
+        }
+        s.n_running = n_run;
+        s.n_waiting = n_paused + n_total;
+        s.n_gate    = n_gate;
+
+        // conversations still in memory, deepest first kept when there are more than the table holds
+        s.n_held = 0;
+        for (const auto & sq : seqs) {
+            const auto & pr = seq_prompt(sq);
+            if (pr.tokens.empty()) {
+                continue;
+            }
+            for (const auto & id : pr.sessions) {
+                eta_snapshot::held_t h = { eta_key_hash(id.data(), id.size()), (uint32_t) pr.tokens.size(),
+                                           (uint8_t) (sq.offloaded() ? ETA_SRC_RAM : ETA_SRC_VRAM) };
+                if (s.n_held < ETA_MAX_HELD) {
+                    s.held[s.n_held++] = h;
+                } else {
+                    int lo = 0;
+                    for (int i = 1; i < s.n_held; ++i) {
+                        lo = s.held[i].depth < s.held[lo].depth ? i : lo;
+                    }
+                    if (s.held[lo].depth < h.depth) {
+                        s.held[lo] = h;
+                    }
+                }
+            }
+        }
+        eta_board_get().publish(s);
+    }
+
+    // [eta] the deepest saved state a launch could resume this prompt from, and where it is: a resident or
+    // offloaded sequence, else the prompt cache's best entry. What the router knows of a peer is not seen here
+    void eta_lookup(const server_task & task, size_t & cached, eta_src & src) {
+        cached = 0;
+        src    = ETA_SRC_NONE;
+        const server_tokens & tokens = task.tokens;
+        if (tokens.empty()) {
+            return;
+        }
+        const auto depth_of = [&](const server_tokens & p, const auto & checkpoints) {
+            const int lcp = (int) p.get_common_prefix(tokens);
+            int depth = std::min(lcp, (int) p.size());
+            if (ctx_tgt_has_recurrent_state && lcp < (int) p.size()) {
+                depth = 0;
+                for (const auto & ck : checkpoints) {
+                    if ((int) ck->n_tokens <= lcp && (int) ck->n_tokens > depth) {
+                        depth = (int) ck->n_tokens;
+                    }
+                }
+            }
+            return (size_t) std::max(0, depth);
+        };
+        for (const auto & sq : seqs) {
+            const auto & p = seq_prompt(sq);
+            if (p.tokens.empty()) {
+                continue;
+            }
+            const size_t d = depth_of(p.tokens, p.checkpoints);
+            if (d > cached) {
+                cached = d;
+                src    = sq.offloaded() ? ETA_SRC_RAM : ETA_SRC_VRAM;
+            }
+        }
+        if (prompt_cache) {
+            const auto * st = prompt_cache->best_for(tokens, get_task_lora(task));
+            if (st != nullptr) {
+                const int    lcp = (int) st->prompt.tokens.get_common_prefix(tokens);
+                const size_t d   = (size_t) std::max(0, prompt_cache->restorable_depth(*st, lcp));
+                if (d > cached) {
+                    cached = d;
+                    src    = st->from_peer ? ETA_SRC_PEER : st->spilled() ? ETA_SRC_DISK : ETA_SRC_RAM;
+                }
+            }
+        }
+    }
+
+    // [eta] the estimate a request is held to: made when the loop first sees it, behind the published line
+    void eta_first_sight(server_task & task) {
+        eta_dirty = true;
+        const int64_t t0 = ggml_time_us();
+        size_t  cached = 0;
+        eta_src src    = ETA_SRC_NONE;
+        eta_lookup(task, cached, src);
+        task.eta_t_us   = ggml_time_us();
+        task.eta_cached = (int32_t) cached;
+        task.eta_src    = (uint8_t) src;
+        const eta_parts p = eta_board_get().probe((size_t) std::max(0, task.n_tokens()), cached, src,
+                                                   ggml_time_ms(), nullptr);
+        const double since = task.t_arrive_us > 0 ? std::max<int64_t>(0, t0 - task.t_arrive_us) / 1000.0 : 0.0;
+        task.eta_ms         = p.known ? (float) (since + p.total_s * 1000.0) : -1.0f;
+        task.eta_start_ms   = (float) (since + p.start_s * 1000.0);
+        task.eta_seat_ms    = (float) (since + p.seat_s * 1000.0);
+        task.eta_restore_ms = (float) (p.restore_s * 1000.0);
+        task.eta_prefill_ms = (float) (p.prefill_s * 1000.0);
+        task.eta_ahead      = p.ahead;
+        SRV_DBG("[eta] task %d first seen: %zu of %d tokens cached (%s), lookup %lld us, estimate %.0f ms\n", task.id,
+                cached, task.n_tokens(), eta_src_str(src), (long long) (task.eta_t_us - t0), task.eta_ms);
+    }
+
+    // [eta] the estimate against the first token: one line per request, and the rates the next estimates use
+    void eta_first_token(const server_slot & slot) {
+        eta_dirty = true;
+        if (!slot.task || slot.task->is_child() || slot.task->eta_t_us == 0 || slot.task->t_arrive_us <= 0) {
+            return;
+        }
+        const server_task & tk = *slot.task;
+        const auto &  st      = slot.stats;
+        const int64_t now     = ggml_time_us();
+        const double  act_ms  = (now - tk.t_arrive_us) / 1000.0;
+        const double  wait_ms = slot.t_seated_us > tk.t_arrive_us ? (slot.t_seated_us - tk.t_arrive_us) / 1000.0 : 0.0;
+        const double  fill_ms = std::max(0.0, act_ms - wait_ms);
+        const double  pms     = st.t_prompt_ms();
+        if (st.n_prompt_processed >= 512 && pms > 0.0) {
+            eta_prefill_tps.add(st.n_prompt_processed / (pms / 1000.0));
+        }
+        eta_fill_s.add(fill_ms / 1000.0);
+        eta_typ_tokens.add((double) tk.n_tokens());
+        char est[48];
+        if (tk.eta_ms >= 0.0f) {
+            snprintf(est, sizeof(est), "%.0f ms, error %+.0f ms", tk.eta_ms, tk.eta_ms - act_ms);
+        } else {
+            snprintf(est, sizeof(est), "unknown");
+        }
+        SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
+                "prefill %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
+                "prefilled %llu, restored %lld%s\n",
+                tk.id, act_ms, est, tk.eta_start_ms, tk.eta_seat_ms, tk.eta_restore_ms, eta_src_str((eta_src) tk.eta_src),
+                tk.eta_cached, tk.eta_prefill_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
+                (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed,
+                (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "");
+    }
+
     void publish_live() {
+        eta_publish();
         {
             int n_proc = 0;
             int n_run  = 0;
@@ -20052,6 +20300,7 @@ private:
                 if (rt_trace) {
                     rt_trace_req(slot, "ft");
                 }
+                eta_first_token(slot);
             }
 
             slot.stats.update_gen_last();
@@ -21403,7 +21652,30 @@ struct server_queue_feed {
     int64_t t_sent_ms = 0;
     int64_t t_restore_ms  = 0;   // when this request's restore was first seen, and how far it was then
     int64_t done_restore0 = 0;
+    int64_t eta_ms        = -1;  // [eta] the last time to first token sent
 };
+
+// [eta] ms to the first token of the earliest of these tasks, as the loop last published it; -1 not known
+static int64_t eta_of_tasks(const std::unordered_set<int> & ids) {
+    int64_t best = -1;
+    const int64_t now = ggml_time_ms();
+    for (const int id : ids) {
+        const int64_t e = eta_board_get().eta_ms(id, now);
+        if (e >= 0 && (best < 0 || e < best)) {
+            best = e;
+        }
+    }
+    return best;
+}
+
+// [eta] a new estimate is worth a comment when it moved by a second and a fifth
+static bool eta_moved(int64_t prev, int64_t cur) {
+    if ((prev < 0) != (cur < 0)) {
+        return true;
+    }
+    const int64_t d = cur > prev ? cur - prev : prev - cur;
+    return d >= 1000 && d * 5 >= std::max<int64_t>(prev, cur);
+}
 
 // [queue-pos] tokens a restore moves per ms, measured over every restore a stream watched: the ETA of a restore that
 // has not moved yet. 0 until one has been measured
@@ -21771,11 +22043,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         if (first_result == nullptr && qf.active && !req.should_stop()) {
             res->status       = 200;
             res->content_type = "text/event-stream";
+            qf.eta_ms = eta_of_tasks(rd.id_tasks);
             res->headers["X-Llama-Queue-Position"] = std::to_string(qf.pos);
             res->headers["X-Llama-Queue-Depth"]    = std::to_string(qf.depth);
+            res->headers["X-Llama-Queue-Eta-Ms"]   = std::to_string(qf.eta_ms);
             res->data.clear();
             if (qf.pos > 0) {
-                sse_comment(res->data, ": queued %d/%d\n\n", qf.pos, qf.depth);
+                sse_comment(res->data, ": queued %d/%d eta_ms=%lld\n\n", qf.pos, qf.depth, (long long) qf.eta_ms);
             }
             if (qf.watch->phase.load(std::memory_order_acquire) == SERVER_TASK_PHASE_RESTORING) {
                 qf.done = qf.watch->done.load(std::memory_order_relaxed);
@@ -21871,10 +22145,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         rd.queue_tasks.queue_position(rd.id_tasks, pos, depth);
                         depth += http_gate_waiting();
                         const bool restoring = phase == SERVER_TASK_PHASE_RESTORING;
-                        if (pos > 0 && (pos != qf.pos || depth != qf.depth)) {
-                            qf.pos   = pos;
-                            qf.depth = depth;
-                            sse_comment(output, ": queued %d/%d\n\n", pos, depth);
+                        const int64_t eta = pos > 0 ? eta_of_tasks(rd.id_tasks) : -1;
+                        if (pos > 0 && (pos != qf.pos || depth != qf.depth || eta_moved(qf.eta_ms, eta))) {
+                            qf.pos    = pos;
+                            qf.depth  = depth;
+                            qf.eta_ms = eta;
+                            sse_comment(output, ": queued %d/%d eta_ms=%lld\n\n", pos, depth, (long long) eta);
                         }
                         if (restoring) {
                             const int64_t done = qf.watch->done.load(std::memory_order_relaxed);
@@ -21888,7 +22164,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             }
                         }
                         if (due && output.empty() && qf.pos > 0) {
-                            sse_comment(output, ": queued %d/%d\n\n", qf.pos, qf.depth);
+                            qf.eta_ms = eta_of_tasks(rd.id_tasks);
+                            sse_comment(output, ": queued %d/%d eta_ms=%lld\n\n", qf.pos, qf.depth, (long long) qf.eta_ms);
                         }
                         if (!output.empty()) {
                             qf.t_sent_ms = now;

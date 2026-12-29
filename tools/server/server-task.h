@@ -319,6 +319,17 @@ struct server_task {
     // queue until that read is done, so the task that was popped is the task whose bytes arrived
     uint64_t fetch_key    = 0;
 
+    // [eta] the time to first token predicted when the loop first saw this task, and what it was priced from
+    int64_t eta_t_us      = 0;       // when, 0 not yet
+    float   eta_ms        = -1.0f;   // from arrival; < 0 not known
+    float   eta_start_ms  = 0.0f;    // seated with its cells
+    float   eta_seat_ms   = 0.0f;    // a seat alone
+    float   eta_restore_ms = 0.0f;
+    float   eta_prefill_ms = 0.0f;
+    int32_t eta_ahead     = 0;
+    int32_t eta_cached    = 0;       // tokens it restores
+    uint8_t eta_src       = 0;       // eta_src
+
     // [pool-restore-wait] absolute ms until which a launch refused pool cells waits for them (0 = not waiting).
     // The queue retries it when the bound passes: restore if the pool has room by then, prefill if it has not
     // (see --pool-restore-wait-ms)
