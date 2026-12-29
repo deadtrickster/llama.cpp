@@ -3168,6 +3168,53 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_MARGIN_MIB"));
     add_opt(common_arg(
+        {"--mem-static"},
+        "[mem-static] make every speed buffer once at load, at its cap, prefaulted and locked: the state arena "
+        "(exact runs, strict), the shared group-read buffers, the row prefetch arena, and the device pools through a "
+        "full-ubatch warmup. A full buffer is \"not now\" (a skipped checkpoint, a waiting restore, a deferred read), "
+        "never an allocation. Needs --pool-static and --seq-max: the cells and the sequence ids are paid for at load "
+        "(default: off)",
+        [](common_params & params) {
+            params.mem_static = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_STATIC"));
+    add_opt(common_arg(
+        {"--state-arena-mib"}, "N",
+        "[mem-static] the state arena in MiB (checkpoints, cache entries, write staging, restore states). "
+        "-1 = LLAMA_STATE_BUF_ARENA_MIB (default: -1)",
+        [](common_params & params, int value) {
+            params.state_arena_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_STATE_ARENA_MIB"));
+    add_opt(common_arg(
+        {"--read-buf-mib"}, "N",
+        "[mem-static] the shared group-read buffers in MiB, one region. -1 = the readers' cap, LLAMA_SERVER_L2_RINGS x "
+        "LLAMA_SERVER_L2_RING_MIB (default: -1)",
+        [](common_params & params, int value) {
+            params.read_buf_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_READ_BUF_MIB"));
+    add_opt(common_arg(
+        {"--mem-plan"},
+        "[mem-plan] size the KV pool from memory: after the weights are in and the fixed buffers are made, -c is "
+        "MemAvailable less --mem-plan-margin-mib, the context's fixed cost and the server's capped buffers, divided by "
+        "the bytes per cell, in steps of 4096 and capped by the device's free memory. A -c given is a ceiling. The "
+        "plan is logged as one block; a start whose plan does not hold the fixed seats (--parallel) at the per-slot "
+        "cap is refused. Implies --mem-static (default: off)",
+        [](common_params & params) {
+            params.mem_plan   = true;
+            params.mem_static = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN"));
+    add_opt(common_arg(
+        {"--mem-plan-pools-mib"}, "N",
+        "[mem-plan] device pools the first ubatches grow (scratch, MoE f16, BLAS workspace), which a dry run does not "
+        "see. -1 = 1280 with a GPU, 0 without (default: -1)",
+        [](common_params & params, int value) {
+            params.mem_plan_pools_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_PLAN_POOLS_MIB"));
+    add_opt(common_arg(
         {"--restore-peer-wait-ms"}, "N",
         "[peer-wait] a sliced restore whose peer stops answering mid-read keeps the rows it installed and waits up to N "
         "ms for the peer to answer again, capped by the priced exit's bound when there is one. 0 = the restore is rolled "

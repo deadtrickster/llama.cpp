@@ -1,5 +1,7 @@
 #pragma once
 
+#include "granule-arena.h"
+
 #include "llama.h" // llama_pos
 
 #include <cstddef>
@@ -105,6 +107,10 @@ public:
     // [l2-reserve] a fixed pool: `n` buffers of `cap` bytes made now, nothing allocated later, any idle buffer at least
     // as large as an ask serves it. What the two restore paths that cannot yield read through
     cache_buf_pool(size_t n, size_t cap);
+    // [mem-static] one region of `bytes` mapped now, prefaulted and locked; an ask takes the exact run of 4 KiB
+    // pages it needs out of it and a full region is "not now". Nothing is allocated after construction
+    struct region_t {};
+    cache_buf_pool(region_t, size_t bytes);
     ~cache_buf_pool();
 
     cache_buf_pool(const cache_buf_pool &) = delete;
@@ -112,10 +118,17 @@ public:
 
     // the process's pool, capped by LLAMA_SERVER_L2_BUF_POOL_MIB. Never destroyed: a store may free into it at exit
     static cache_buf_pool & shared();
+    // [mem-static] make the shared pool a region of `bytes` before its first use; false when it already exists or the
+    // mapping failed
+    static bool make_shared_static(size_t bytes);
+    // the region's bytes, 0 for a pool that allocates its buffers
+    size_t region_bytes() const { return region_bytes_; }
 
     // [l2-ring] the bytes one restore ring may hold in flight (LLAMA_SERVER_L2_RING_MIB, default 64). The readers'
     // cap is a whole number of these (LLAMA_SERVER_L2_RINGS, default 8) unless LLAMA_SERVER_L2_BUF_OUT_MIB names it
     static size_t ring_bytes();
+    // the readers' cap a shared pool gets: LLAMA_SERVER_L2_RINGS x ring_bytes(), or LLAMA_SERVER_L2_BUF_OUT_MIB/BYTES
+    static size_t readers_cap();
 
     // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed, or "not
     // now" (`*not_now` set) when a fresh allocation would take the bytes readers hold past the readers' cap: the
@@ -158,11 +171,22 @@ private:
     mutable std::mutex      mtx_;
     std::condition_variable cv_out_; // a give_back, for a reader told "not now"
     std::vector<item>       idle_; // oldest first: an over-cap give_back frees from the front
-    const size_t            max_idle_;
+    size_t                  max_idle_;
+    uint8_t *               region_base_  = nullptr;
+    size_t                  region_bytes_ = 0;
+    granule_arena           region_;
     size_t                  max_out_ = 0; // 0 = no cap
     bool                    fixed_   = false; // [l2-reserve] the buffers made at construction are all there is
     counters                c_;
 };
+
+// [direct] CACHE_DIRECT_BUF_CAP bytes, cache_pack_store::ALIGN aligned, shared by every direct writer: one is made
+// per writer that runs at the same time, then they are reused. nullptr when the first allocation failed
+constexpr size_t CACHE_DIRECT_BUF_CAP = 8u << 20;
+uint8_t * cache_direct_buf_take();
+// [mem-static] make `n` buffers now; from then on a take waits up to 2 s for one and never allocates
+bool      cache_direct_buf_make_static(size_t n);
+void      cache_direct_buf_give(uint8_t * b);
 
 // the bytes of one group on their way out of a pack, aligned to ALIGN so a direct read can land in them: the
 // restore's own memory is then the only copy, and nothing memcpy's a pack out of the page cache. `size()` is what

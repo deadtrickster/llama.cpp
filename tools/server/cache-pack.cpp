@@ -20,6 +20,10 @@
 #include <sstream>
 #include <thread>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
+
 #if defined(_WIN32)
 #  include <io.h>
 #  include <malloc.h>
@@ -95,22 +99,26 @@ static void l2_aligned_free(uint8_t * p) {
 #endif
 }
 
-cache_buf_pool::cache_buf_pool(size_t max_idle_bytes) : max_idle_(max_idle_bytes) {
-    idle_.reserve(256); // the list itself must not be what allocates in steady state
-
+size_t cache_buf_pool::readers_cap() {
     // [l2-ring] what readers may hold at once: a whole number of restore rings, never a whole record per restore
     size_t rings = 8;
     if (const char * env = std::getenv("LLAMA_SERVER_L2_RINGS"); env != nullptr && *env != '\0') {
         rings = (size_t) std::max(1LL, std::atoll(env));
     }
-    max_out_ = rings * ring_bytes();
+    size_t cap = rings * ring_bytes();
     if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_OUT_MIB"); env != nullptr && *env != '\0') {
-        max_out_ = (size_t) std::max(0LL, std::atoll(env)) << 20;
+        cap = (size_t) std::max(0LL, std::atoll(env)) << 20;
     }
     // test hook: the cap in bytes, small enough to fill with a test model's groups
     if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_OUT_BYTES"); env != nullptr && *env != '\0') {
-        max_out_ = (size_t) std::max(0LL, std::atoll(env));
+        cap = (size_t) std::max(0LL, std::atoll(env));
     }
+    return cap;
+}
+
+cache_buf_pool::cache_buf_pool(size_t max_idle_bytes) : max_idle_(max_idle_bytes) {
+    idle_.reserve(256); // the list itself must not be what allocates in steady state
+    max_out_ = readers_cap();
 }
 
 cache_buf_pool::cache_buf_pool(size_t n, size_t cap) : max_idle_(n * size_class(cap)) {
@@ -131,26 +139,71 @@ cache_buf_pool::cache_buf_pool(size_t n, size_t cap) : max_idle_(n * size_class(
     fixed_   = true;
 }
 
+cache_buf_pool::cache_buf_pool(region_t, size_t bytes) : max_idle_(0) {
+    fixed_ = true;
+    const size_t n = bytes / cache_pack_store::ALIGN;
+    if (n == 0) {
+        return;
+    }
+#if defined(_WIN32)
+    region_base_ = l2_aligned_alloc(n * cache_pack_store::ALIGN);
+#else
+    void * m = mmap(nullptr, n * cache_pack_store::ALIGN, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+    region_base_ = m == MAP_FAILED ? nullptr : static_cast<uint8_t *>(m);
+    if (region_base_ != nullptr) {
+        mlock(region_base_, n * cache_pack_store::ALIGN);
+    }
+#endif
+    if (region_base_ == nullptr) {
+        return;
+    }
+    region_bytes_ = n * cache_pack_store::ALIGN;
+    region_.init((uint32_t) n);
+    max_idle_     = region_bytes_;
+    max_out_      = region_bytes_;
+    c_.bytes_idle = region_bytes_;
+}
+
 cache_buf_pool::~cache_buf_pool() {
     for (const auto & it : idle_) {
         l2_aligned_free(it.p);
     }
+    if (region_base_ != nullptr) {
+#if defined(_WIN32)
+        l2_aligned_free(region_base_);
+#else
+        munmap(region_base_, region_bytes_);
+#endif
+    }
 }
+
+static std::once_flag    g_shared_once;
+static cache_buf_pool *  g_shared = nullptr;
 
 cache_buf_pool & cache_buf_pool::shared() {
     // idle buffers are resident memory: keep about three restore streams' rings (9 x 4.25 MiB each); a storm frees
     // what it took beyond that when it ends
-    static cache_buf_pool * pool = [] {
+    std::call_once(g_shared_once, [] {
         size_t mib = 128;
 
         if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_POOL_MIB"); env != nullptr && *env != '\0') {
             mib = (size_t) std::max(0LL, std::atoll(env));
         }
 
-        return new cache_buf_pool(mib << 20);
-    }();
+        g_shared = new cache_buf_pool(mib << 20);
+    });
 
-    return *pool;
+    return *g_shared;
+}
+
+bool cache_buf_pool::make_shared_static(size_t bytes) {
+    bool made = false;
+    std::call_once(g_shared_once, [&] {
+        g_shared = new cache_buf_pool(region_t{}, bytes);
+        made     = g_shared->region_bytes() > 0;
+    });
+    return made;
 }
 
 size_t cache_buf_pool::ring_bytes() {
@@ -190,6 +243,28 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
 
     if (cap == 0) {
         return nullptr;
+    }
+
+    if (region_base_ != nullptr) {
+        const size_t want = (size_t) cache_pack_store::align_up(cap);
+        if (want > region_bytes_) {
+            return nullptr; // larger than the whole region: no give_back could make room
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        const int64_t i = region_.take((uint32_t) (want / cache_pack_store::ALIGN));
+        if (i < 0) {
+            c_.n_not_now++;
+            if (not_now != nullptr) {
+                *not_now = true;
+            }
+            return nullptr;
+        }
+        c_.n_reuse++;
+        c_.bytes_out  += want;
+        c_.bytes_idle -= want;
+        c_.peak_out    = std::max(c_.peak_out, c_.bytes_out);
+        got = want;
+        return region_base_ + (size_t) i * cache_pack_store::ALIGN;
     }
 
     {
@@ -269,6 +344,19 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
 
 void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
     if (p == nullptr) {
+        return;
+    }
+
+    if (region_base_ != nullptr) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            const size_t len = (size_t) region_.give((uint32_t) ((p - region_base_) / cache_pack_store::ALIGN))
+                             * cache_pack_store::ALIGN;
+            c_.bytes_out  -= std::min(c_.bytes_out, len);
+            c_.bytes_idle += len;
+            (void) cap;
+        }
+        cv_out_.notify_all();
         return;
     }
 
@@ -1422,17 +1510,28 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
 // pages. false with `refused` set: this file or range cannot take a direct write, and the caller writes buffered
 namespace {
 struct pack_direct_bufs {
-    static constexpr size_t CAP = 8u << 20;
-    std::mutex             mtx;
-    std::vector<uint8_t *> free;
+    static constexpr size_t CAP = CACHE_DIRECT_BUF_CAP;
+    std::mutex              mtx;
+    std::condition_variable cv;
+    std::vector<uint8_t *>  free;
+    bool                    fixed = false; // [mem-static] the buffers made at load are all there is
+
+    pack_direct_bufs() { free.reserve(64); } // giving a buffer back must not allocate
 
     uint8_t * take() {
         {
-            std::lock_guard<std::mutex> lk(mtx);
+            std::unique_lock<std::mutex> lk(mtx);
+            // [mem-static] none free is "not now": wait for one, then nullptr, which every caller takes as buffered
+            if (fixed) {
+                cv.wait_for(lk, std::chrono::seconds(2), [&] { return !free.empty(); });
+            }
             if (!free.empty()) {
                 uint8_t * b = free.back();
                 free.pop_back();
                 return b;
+            }
+            if (fixed) {
+                return nullptr;
             }
         }
         void * b = nullptr;
@@ -1440,8 +1539,11 @@ struct pack_direct_bufs {
     }
 
     void give(uint8_t * b) {
-        std::lock_guard<std::mutex> lk(mtx);
-        free.push_back(b);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            free.push_back(b);
+        }
+        cv.notify_one();
     }
 };
 
@@ -1449,6 +1551,34 @@ pack_direct_bufs & direct_bufs() {
     static pack_direct_bufs * b = new pack_direct_bufs(); // never destroyed: writers may run at exit
     return *b;
 }
+}
+
+bool cache_direct_buf_make_static(size_t n) {
+    auto & d = direct_bufs();
+    std::lock_guard<std::mutex> lk(d.mtx);
+    if (d.fixed || n == 0 || n > d.free.capacity()) {
+        return false;
+    }
+    while (d.free.size() < n) {
+        void * b = nullptr;
+        if (::posix_memalign(&b, cache_pack_store::ALIGN, pack_direct_bufs::CAP) != 0) {
+            return false;
+        }
+        std::memset(b, 0, pack_direct_bufs::CAP); // prefault
+        d.free.push_back((uint8_t *) b);
+    }
+    d.fixed = true;
+    return true;
+}
+
+uint8_t * cache_direct_buf_take() {
+    return direct_bufs().take();
+}
+
+void cache_direct_buf_give(uint8_t * b) {
+    if (b != nullptr) {
+        direct_bufs().give(b);
+    }
 }
 
 static bool pack_write_direct(const std::string & path, const void * data, size_t n, uint64_t offset, uint64_t padded,
