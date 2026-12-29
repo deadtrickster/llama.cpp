@@ -11945,6 +11945,7 @@ bool server_prompt_cache::refresh_peers(bool force) {
 
     std::map<std::string, uint64_t> pack_sizes;
     std::set<std::string>           indexed;
+    std::map<std::string, size_t>   strangers;
 
     // what this listing can see, per directory it completed: a view of a file the peer reaped under a deeper
     // record keeps winning the match, and every request that takes it pays a read that cannot land
@@ -11977,6 +11978,13 @@ bool server_prompt_cache::refresh_peers(bool force) {
             }
 
             if (l2_record_prefix(name, prefix).empty() || name.size() < 6 || name.compare(name.size() - 6, 6, ".spill") != 0) {
+                // l2p-<key>-<n_tokens>-<hash>.spill
+                const size_t hash_at = name.rfind('-');
+                const size_t n_at    = hash_at == std::string::npos || hash_at == 0 ? std::string::npos : name.rfind('-', hash_at - 1);
+                if (name.rfind(L2_SPILL_PREFIX, 0) == 0 && n_at != std::string::npos && n_at > strlen(L2_SPILL_PREFIX) &&
+                        name.compare(name.size() - 6, 6, ".spill") == 0) {
+                    strangers[name.substr(strlen(L2_SPILL_PREFIX), n_at - strlen(L2_SPILL_PREFIX))]++;
+                }
                 continue;
             }
 
@@ -11995,6 +12003,24 @@ bool server_prompt_cache::refresh_peers(bool force) {
 
         if (ok) {
             listed_dirs.insert(std::filesystem::path(dir).lexically_normal().string());
+        }
+    }
+
+    // a peer on another key is silent otherwise: every conversation moved from it re-prefills and nothing says why.
+    // Said when the set of keys changes, not on every refresh
+    {
+        std::string keys;
+        std::string which;
+        for (const auto & [key, count] : strangers) {
+            keys  += key + ",";
+            which += (which.empty() ? "" : ", ") + key + " (" + std::to_string(count) + ")";
+        }
+        if (keys != peer_stranger_keys) {
+            peer_stranger_keys = keys;
+            if (!strangers.empty()) {
+                SRV_WRN(" - L2: peer records under another model or geometry: not read (%s; this box reads %s)\n",
+                        which.c_str(), model_key.c_str());
+            }
         }
     }
 
