@@ -416,6 +416,8 @@ struct server_task {
     // [shard] X-Cache-Owner: the base URL of the box the router says holds this conversation. A local miss lists
     // that peer at once instead of waiting out --cache-tier-peer-refresh-ms
     std::string cache_owner;
+    // [eta-data] X-Llama-Req-Id: the router's id of this request, the dataset's join key with requests.jsonl
+    std::string router_req;
     // [shard] X-Cache-Takeover: 1 - become the writer of the conversation restored from that owner
     bool cache_takeover = false;
 
