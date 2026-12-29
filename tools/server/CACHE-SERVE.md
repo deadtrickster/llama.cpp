@@ -23,6 +23,8 @@ in-process endpoint has, byte for byte (`test-cache-serve-uring` compares the tw
 - **A record reaped mid-read is a miss.** Every response is tied to the inode it was opened on. The name stops
   naming it (reaped, superseded, replaced) and the body ends short there; a short body is a miss on the reader,
   never a range stitched out of two files. A range past the end of a file is `416`, as it always was.
+- **`POST /cache/v1/flush` is forwarded too.** The body is a delta response id; the model server writes the state
+  that carries it and answers `{"state", "n_tokens"}` once the record landed (`disk`), or `writing`, `busy`, `none`.
 - **The two write routes are not this process's.** `POST /cache/v1/ingest` and `/cache/v1/release` are streamed to
   llama-server when `--forward` names it (a bounded 16 MiB queue between the two, so a forwarded record of any
   size costs the same). With no server behind it (a restart, or no `--forward`) they answer `503` and the

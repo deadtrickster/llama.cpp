@@ -1297,6 +1297,7 @@ struct cache_vfs_server::impl {
     accept_fn                                    accept;
     ingest_fn                                    ingest;
     release_fn                                   release;
+    flush_fn                                     flush;
     std::vector<std::unique_ptr<vfs_http_server>> servers;
     std::vector<std::thread>                     threads;
 
@@ -1605,6 +1606,14 @@ struct cache_vfs_server::impl {
             });
         }
 
+        if (flush) {
+            s.Post("/cache/v1/flush", [this](const httplib::Request & req, httplib::Response & res) {
+                std::string reply;
+                res.status = flush(req.body, reply);
+                res.set_content(reply, "application/json");
+            });
+        }
+
         if (ingest) {
             s.Post("/cache/v1/ingest", [this](const httplib::Request &, httplib::Response & res,
                                               const httplib::ContentReader & reader) {
@@ -1622,9 +1631,10 @@ struct cache_vfs_server::impl {
 };
 
 cache_vfs_server::cache_vfs_server(std::vector<std::string> dirs, accept_fn accept, ingest_fn ingest,
-                                   release_fn release)
+                                   release_fn release, flush_fn flush)
     : p(std::make_unique<impl>()) {
     p->release = std::move(release);
+    p->flush   = std::move(flush);
     p->dirs   = std::move(dirs);
     p->accept = std::move(accept);
     p->ingest = std::move(ingest);

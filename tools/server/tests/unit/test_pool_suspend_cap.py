@@ -342,6 +342,8 @@ def test_a_write_down_the_disk_already_covers_keeps_the_copy(tmp_path):
             f"conversation {i} diverged after a write-down was refused and its copy kept")
 
 
+# TODO: a parked record is protected from the trim since 46c861a04f, so this scenario no longer loses it and fails on
+# its own guard. Lose the record by deleting the file instead (record-gone -> re-prefill path).
 def test_a_state_whose_record_is_gone_is_prefilled_again(tmp_path):
     """--cache-tier-disk-mib 1 drops the record the write-down just wrote, so the sequence's uid names an entry that is no
     longer in the tier when the pool has room for it again. Nothing can be installed under the id: the prompt is

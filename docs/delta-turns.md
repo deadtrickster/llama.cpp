@@ -89,7 +89,10 @@ what it sent.
   `cause`: `evicted` (this process finished the response and its state left every tier), `cancelled` (this process
   made the id and the response never finished), `restarted` (an earlier process of
   this backend made it and no record of it survived), `other_backend` (another host or port made it and no peer
-  record carries it), `never_seen`. `full_hits_prefix` says whether the
+  record carries it), `never_seen`. Before answering it, a server with `--cache-tier-peer-url` asks its peers
+  (`POST /cache/v1/flush`): the one holding the id in a seat or its RAM tier writes it, and the request waits up to
+  `--delta-peer-wait-ms` (default 20000, never longer than a full prefill of it) for the record. `peer` in the error
+  says what each peer answered. `full_hits_prefix` says whether the
   full body that follows will start from the previous turn's bytes on this server (the ingest path holds them for
   this `X-Session-Id`).
 - `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected: the

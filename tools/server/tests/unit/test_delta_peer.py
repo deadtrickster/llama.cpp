@@ -1,0 +1,226 @@
+import os
+import re
+import subprocess
+import time
+
+import pytest
+import requests
+from utils import *
+
+from test_delta_turns import Conversation, error_of, make_server, state_of
+
+# [delta-peer] a delta id is resolvable across the pool. The router moves a conversation about a second after its
+# answer ends, before its state reaches the box it moved to (A), or sends the next turn back to a box that holds an
+# older state (B). The box that gets the delta asks its peers, the one holding the id writes it, and the request
+# waits for the record instead of answering 409. Every box runs as production does: llama-server writes, its sidecar
+# (llama-cache-serve) serves the directory and forwards the write routes, and a conversation restored from a peer
+# keeps that peer as its writer (--cache-tier-peer-forward).
+
+
+def sidecar_bin() -> str:
+    path = os.environ.get("LLAMA_CACHE_SERVE_BIN_PATH")
+    if path:
+        return path
+    server = os.environ.get("LLAMA_SERVER_BIN_PATH")
+    if server:
+        return os.path.join(os.path.dirname(server), "llama-cache-serve")
+    return "../../../build/bin/llama-cache-serve"
+
+
+class Sidecar:
+    def __init__(self, cache_dir: str, log: str, forward_port: int):
+        self.bin = sidecar_bin()
+        if not os.path.exists(self.bin):
+            pytest.skip(f"llama-cache-serve is not built: {self.bin}")
+        self.cache_dir = cache_dir
+        self.log_path = log
+        self.forward = f"http://127.0.0.1:{forward_port}"
+        self.port = 0
+        self.base = ""
+        self.proc = None
+        self.log = None
+
+    def start(self) -> "Sidecar":
+        for _ in range(20):
+            self.port = claim_port()
+            self.base = f"http://127.0.0.1:{self.port}"
+            self.log = open(self.log_path, "w")
+            self.proc = subprocess.Popen([self.bin, "--dir", self.cache_dir, "--listen", f"127.0.0.1:{self.port}",
+                                          "--forward", self.forward], stdout=self.log, stderr=self.log)
+            deadline = time.time() + 20
+            while time.time() < deadline and self.proc.poll() is None:
+                try:
+                    if requests.get(self.base + "/cache/v1/dirs", timeout=2).status_code == 200:
+                        return self
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+            self.log.close()
+            self.log = None
+        pytest.fail(f"llama-cache-serve did not start: {self.log_path}")
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        release_port(self.port)
+
+
+class Pool:
+    """boxes that read each other through their sidecars, each the only writer of its own directory"""
+
+    def __init__(self, tmp_path, names: list[str], *, extra: dict | None = None, env: dict | None = None):
+        self.boxes = {}
+        for name in names:
+            d = tmp_path / name
+            os.makedirs(d / "cache", exist_ok=True)
+            write_port = claim_port()
+            side = Sidecar(str(d / "cache"), str(d / "sidecar.log"), write_port).start()
+            self.boxes[name] = {"dir": str(d / "cache"), "write_port": write_port, "side": side, "srv": None,
+                                "tmp": d}
+        for name in names:
+            b = self.boxes[name]
+            srv = make_server(b["tmp"], disk=True, extra_env=env)
+            srv.slot_save_path = b["dir"]
+            srv.cache_wt_tokens = 32
+            srv.cache_group_tokens = 32
+            srv.extra_args += ["--cache-tier-serve", f"127.0.0.1:{b['write_port']}", "--cache-tier-serve-ingest",
+                               "--cache-tier-serve-advertise", b["side"].base, "--cache-tier-peer-forward"]
+            for other in names:
+                if other != name:
+                    srv.extra_args += ["--cache-tier-peer-url", self.boxes[other]["side"].base]
+            srv.extra_args += (extra or {}).get(name, [])
+            b["srv"] = srv
+        for name in names:
+            self.boxes[name]["srv"].start()
+
+    def srv(self, name: str) -> ServerProcess:
+        return self.boxes[name]["srv"]
+
+    def log(self, name: str) -> str:
+        with open(self.boxes[name]["srv"].log_path, errors="replace") as f:
+            return f.read()
+
+    def stop(self) -> None:
+        for b in self.boxes.values():
+            if b["srv"] is not None:
+                b["srv"].stop()
+        for b in self.boxes.values():
+            b["side"].stop()
+            release_port(b["write_port"])
+
+
+# the reply-end record is not written (production writes it under a budget, or not at all): the state that answered
+# is in the seat only, which is what a move a second after the answer finds
+HOLD_TIP = ["--cache-tier-hold-tip"]
+
+
+@pytest.fixture
+def pool2(tmp_path):
+    pools = []
+
+    def make(**kw) -> Pool:
+        p = Pool(tmp_path, ["x", "y"], **kw)
+        pools.append(p)
+        return p
+
+    yield make
+    for p in pools:
+        p.stop()
+
+
+def test_a_move_right_after_the_answer_hits_the_peer(pool2):
+    """class A: x answers, y gets the delta at once. y has no state of it and x has written none: y asks, x writes
+    the seat's state, y waits for the record and restores from it"""
+    pool = pool2(extra={"x": HOLD_TIP, "y": HOLD_TIP})
+    a = Conversation(pool.srv("x"), "A")
+    state_of(a.turn())
+    a.add_user("Continue the story.")
+    state_of(a.turn())
+
+    a.server = pool.srv("y")
+    a.add_user("And then?")
+    res = a.turn()
+    st = state_of(res)
+    assert st["hit"] in ("peer", "disk"), st
+    assert st["reused"] > st["prefilled"], st
+    assert "[delta-peer]" in pool.log("y") and "flush of" in pool.log("x")
+
+
+def test_back_to_the_old_box_after_a_move_hits(pool2):
+    """class B: turn 2 moved to y, turn 3 goes back to x, which holds turn 1's state and not turn 2's id"""
+    pool = pool2(extra={"x": HOLD_TIP, "y": HOLD_TIP})
+    a = Conversation(pool.srv("x"), "B")
+    state_of(a.turn())
+
+    a.server = pool.srv("y")
+    a.add_user("Continue the story.")
+    res = a.turn()
+    if res.status_code == 409:   # the client's rule: resend the whole conversation once
+        res = a.turn(delta=False)
+    state_of(res)
+
+    a.server = pool.srv("x")
+    a.add_user("And then?")
+    st = state_of(a.turn())
+    assert st["hit"] in ("peer", "disk", "seat", "ram"), st
+    assert st["reused"] > st["prefilled"], st
+
+
+def test_an_id_that_exists_nowhere_is_a_clean_409(pool2):
+    """no regression: nothing in the pool carries the id, every peer says so, and the answer is 409 unknown_id
+    without a wait"""
+    pool = pool2(extra={"x": HOLD_TIP, "y": HOLD_TIP})
+    a = Conversation(pool.srv("x"), "N")
+    state_of(a.turn())
+    a.prev_id = "chatcmpl-" + "Z" * 32
+    a.add_user("Continue the story.")
+    t0 = time.time()
+    err = error_of(a.turn())
+    assert err["reason"] == "unknown_id", err
+    assert time.time() - t0 < 5, "a miss everywhere waited for a record nobody writes"
+
+
+def test_a_seat_taken_while_its_save_is_refused_keeps_the_conversation(pool2):
+    """class C: y continues a conversation x owns, so its records are forwarded to x. Its turn adds more windows than
+    one stage holds, nothing is written at the reply end, and the RAM tier is too small for it. Another conversation
+    then wants y's only seat: the save is refused ("not now"), and the seat must not change hands until the state is
+    on a disk somewhere. The delta that follows hits"""
+    tight = ["--cache-tier-wt-stage-mib", "1", "--cache-ram", "1", "--cache-tier-wt-tokens", "0"]
+    pool = pool2(extra={"x": [], "y": HOLD_TIP + tight})
+    a = Conversation(pool.srv("x"), "C")
+    state_of(a.turn())
+    a.add_user("Continue the story.")
+    state_of(a.turn())
+    # x's record lands at its reply end (no hold-tip there); y restores the conversation from it and forwards to x
+    time.sleep(3)
+
+    a.server = pool.srv("y")
+    a.add_user("Here is a long note to keep in mind. " + "The quick brown fox jumps over the lazy dog. " * 60)
+    res = a.turn()
+    if res.status_code == 409:
+        res = a.turn(delta=False)
+    st = state_of(res)
+    assert st["reused"] > 0, f"precondition: y did not restore the conversation from x: {st}"
+
+    b = Conversation(pool.srv("y"), "Other")
+    state_of(b.turn())
+
+    a.add_user("What happened next?")
+    res = a.turn()
+    assert "conversation lost" not in pool.log("y")
+    st = state_of(res)
+    assert st["hit"] in ("peer", "disk", "seat", "ram"), st
+    # the depth the delta found is the whole turn y answered, not x's older record. Which entry the restore then
+    # installs is find_better's choice (on an attention-only model a shorter pure prefix can win on f_keep)
+    depths = [int(m) for m in re.findall(r"\[delta\] \S+ -> \S+: hit \w+ depth (\d+)", pool.log("y"))]
+    assert depths and depths[-1] > 1500, depths

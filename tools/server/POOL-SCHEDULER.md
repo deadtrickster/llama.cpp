@@ -157,12 +157,16 @@ Rules, applied before any price:
 - one pause outstanding: no pause while an earlier victim has not resumed
 - a victim is a running generation, not a parent or child task, past its first
   `LLAMA_SERVER_PRICED_PAUSE_MIN_GEN` tokens (256), seated, restored or resumed more than
-  `LLAMA_SERVER_PRICED_PAUSE_MIN_SEATED_MS` ago (30 s), past a resumed generation's turn floor, whose
-  refused move saw a pool change since, and which frees the shortfall alone
+  `LLAMA_SERVER_PRICED_PAUSE_MIN_SEATED_MS` ago (30 s), past a resumed generation's turn floor, which
+  frees the shortfall alone, and which can leave the pool now
+- can leave: a disk route exists (a peer's conversation is taken over and written here), or its host copy fits a
+  strict arena. A victim that kept its seat is not one again until something of its own changed - a record of it
+  landed, a write finished, arena room for its copy - however much the pool changed. With no victim left the head
+  waits; the decision line counts `cannot move` and names the first such task and why
 
 Cost model, per surviving victim, in seconds:
 
-    tail    = (cells - durable cells) / write rate     write-through keeps most of it durable
+    tail    = (cells - durable cells) / write rate     write-through keeps most of it durable; a peer's, none
     restore = cells / read rate                         measured resumes, else measured restores
     lost    = min(R, head turn)                         the victim waits for the head's turn at most
     cost    = tail + restore + lost

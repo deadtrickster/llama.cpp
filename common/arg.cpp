@@ -5720,6 +5720,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DELTA_TURNS_MIB"));
     add_opt(common_arg(
+        {"--delta-peer-wait-ms"}, "N",
+        string_format("[delta-peer] a delta id this box holds no state for is asked of the --cache-tier-peer-url boxes: the "
+            "one holding it writes its state, and the request waits up to N ms for the record, never longer than a full "
+            "prefill of it would take. 0 = answer 409 unknown_id at once (default: %d)", params.delta_peer_wait_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--delta-peer-wait-ms must be non-negative");
+            }
+            params.delta_peer_wait_ms = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DELTA_PEER_WAIT_MS"));
+    add_opt(common_arg(
         {"--slot-save-path"}, "PATH",
         "path to save slot kv cache (default: disabled)",
         [](common_params & params, const std::string & value) {

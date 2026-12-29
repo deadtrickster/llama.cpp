@@ -360,7 +360,16 @@ int main(int argc, char ** argv) {
             return status;
         };
 
-        srv = std::make_unique<cache_vfs_server>(cfg.dirs, accept, ingest, release);
+        // [delta-peer] a peer asks the model server to write the state of a delta id it was sent; nothing is written here
+        cache_vfs_server::flush_fn flush = [forward](const std::string & body, std::string & reply) {
+            if (forward.empty()) {
+                reply = "{\"state\":\"none\"}";
+                return 503;
+            }
+            return fwd_small(forward, "/cache/v1/flush", body, reply);
+        };
+
+        srv = std::make_unique<cache_vfs_server>(cfg.dirs, accept, ingest, release, flush);
 
         int bound = 0;
         for (const auto & addr : cfg.listen) {

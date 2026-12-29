@@ -1100,6 +1100,9 @@ struct common_params {
     bool endpoint_slots   = true;
     bool    delta_turns     = true;  // [delta] previous_response_id + new messages, docs/delta-turns.md
     int32_t delta_turns_mib = 512;
+    // [delta-peer] an id this box does not hold is asked of the --cache-tier-peer-url boxes, which write its state;
+    // the request waits up to N ms for the record, never longer than a full prefill would take (0 = off)
+    int32_t delta_peer_wait_ms = 20000;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
 
