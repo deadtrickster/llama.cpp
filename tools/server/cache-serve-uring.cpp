@@ -115,7 +115,7 @@ enum cstate : uint8_t {
     C_SPLICE,    // a range spliced from the page cache through a pipe of the pool
 };
 
-enum route : uint8_t { R_NONE, R_DIRS, R_LIST, R_STAT, R_FILE, R_INGEST, R_RELEASE, R_STATS };
+enum route : uint8_t { R_NONE, R_DIRS, R_LIST, R_STAT, R_FILE, R_INGEST, R_RELEASE, R_STATS, R_FLUSH };
 
 // SL_NOTIF: sent, and the kernel still reads the buffer (a zero-copy send whose notification has not come)
 enum slot_state : uint8_t { SL_IDLE, SL_READING, SL_READY, SL_SENDING, SL_NOTIF };
@@ -1180,6 +1180,9 @@ struct cache_serve_uring::impl {
         } else if (post && exact("/cache/v1/release")) {
             c.rt = R_RELEASE;
             route_forward(c);
+        } else if (post && exact("/cache/v1/flush")) {
+            c.rt = R_FLUSH;
+            route_forward(c);
         } else {
             if (post) {
                 discard_body_or_close(c);
@@ -1469,7 +1472,8 @@ struct cache_serve_uring::impl {
                 break;
             case R_LIST:    start_list(c); break;
             case R_INGEST:
-            case R_RELEASE: start_proxy(c); break;
+            case R_RELEASE:
+            case R_FLUSH:   start_proxy(c); break;
             default:        close_conn(c); break;
         }
     }
@@ -1946,6 +1950,10 @@ struct cache_serve_uring::impl {
     // the write routes: streamed to the model server on this loop
     //
 
+    static const char * fwd_route(const conn & c) {
+        return c.rt == R_INGEST ? "/cache/v1/ingest" : c.rt == R_FLUSH ? "/cache/v1/flush" : "/cache/v1/release";
+    }
+
     void route_forward(conn & c) {
         if (!has_fwd) {
             discard_body_or_close(c);
@@ -1997,7 +2005,7 @@ struct cache_serve_uring::impl {
             proxy_fail(c, res == -ECANCELED ? -ETIMEDOUT : res);
             return;
         }
-        const char * route = c.rt == R_INGEST ? "/cache/v1/ingest" : "/cache/v1/release";
+        const char * route = fwd_route(c);
         c.out_len = (uint32_t) snprintf(c.out, OUT_CAP,
                                         "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\n"
                                         "Content-Length: %llu\r\nConnection: close\r\n\r\n",
@@ -2090,7 +2098,7 @@ struct cache_serve_uring::impl {
         ::close(c.up_fd);
         c.up_fd = -1;
         if (code != 200) {
-            note("%s: the model server answered %d: %.*s", c.rt == R_INGEST ? "ingest" : "release", code,
+            note("%s: the model server answered %d: %.*s", fwd_route(c) + 10, code,
                  (int) std::min<size_t>(blen, 300), he);
         }
         if (c.body_left > 0) {
@@ -2106,7 +2114,7 @@ struct cache_serve_uring::impl {
         }
         char * b = buf_ptr(c.sl[0].buf);
         const int n = snprintf(b, 1024, "llama-cache-serve: no answer from %s (%s)", fwd_base.c_str(), strerror(-err));
-        note("%s: %.*s", c.rt == R_INGEST ? "ingest" : "release", n, b);
+        note("%s: %.*s", fwd_route(c) + 10, n, b);
         if (c.body_left > 0) {
             c.keep_alive = false;
         }

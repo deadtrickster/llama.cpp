@@ -511,6 +511,9 @@ int main() {
             res.status = 409;
             res.set_content("not mine: " + req.body, "text/plain");
         });
+        up.Post("/cache/v1/flush", [](const httplib::Request & req, httplib::Response & res) {
+            res.set_content("{\"state\":\"disk\",\"n_tokens\":" + std::to_string(req.body.size()) + "}", "application/json");
+        });
         const int upport = up.bind_to_any_port("127.0.0.1");
         std::thread upt([&] { up.listen_after_bind(); });
         up.wait_until_ready();
@@ -544,6 +547,13 @@ int main() {
         CHECK(cache_vfs_post(fbase, "/cache/v1/release", { { name.data(), name.size() } }, status, reply, err),
               "release: %s", err.c_str());
         CHECK(status == 409 && reply == "not mine: " + name, "a release was answered %d: %s", status, reply.c_str());
+
+        // [delta-peer] a peer's flush of a delta id reaches the model server and its JSON comes back
+        const std::string id = "chatcmpl-delta-0123";
+        CHECK(cache_vfs_post(fbase, "/cache/v1/flush", { { id.data(), id.size() } }, status, reply, err),
+              "flush: %s", err.c_str());
+        CHECK(status == 200 && reply == "{\"state\":\"disk\",\"n_tokens\":" + std::to_string(id.size()) + "}",
+              "a flush was answered %d: %s", status, reply.c_str());
 
         fsrv.stop();
         up.stop();
