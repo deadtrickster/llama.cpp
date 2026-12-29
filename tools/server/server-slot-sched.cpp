@@ -8457,8 +8457,15 @@ struct server_prompt_cache::l2_install_job {
     // with the record: the restore is asked again, cut before that group, instead of prefilling in full
     bool        ladder_retry       = false;
 
-    int64_t     failed_ms          = 0;     // when it failed: the test hook's claim delay counts from here
-    bool        retry_woken        = false; // the test hook's delayed claim has been posted as a wake
+    // [install-cells] a group that found no cells waits in the stream's held slot for the next pass: the span
+    // left nothing behind, so the groups before it stay and the same bytes go in once the pool gives cells back
+    bool             held_view          = false;
+    size_t           held_i             = 0;
+    cache_group_view held_buf;
+    int64_t          cells_wait_since_ms = 0;
+
+    int64_t          failed_ms          = 0;     // when it failed: the test hook's claim delay counts from here
+    bool             retry_woken        = false; // the test hook's delayed claim has been posted as a wake
 };
 
 // [peer-wait] a read that failed because the peer did not answer, not because it answered no: a restart, a link
@@ -8604,6 +8611,50 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
         job.failed_ms = ggml_time_ms();
     };
 
+    // [install-cells] a group that found no cells waits for them, bounded by the price of the prefill the install
+    // replaces. The span undid itself, so what landed before it stays. Any other failure goes to the ladder
+    const auto install_cells_wait = [&](size_t at) -> bool {
+        const int64_t free = llama_memory_n_cells_free(mem);
+        const int     wsz  = at < job.it->groups.size() ? job.it->groups[at].key.n_window : 0;
+
+        if (free < 0 || wsz <= 0 || free >= wsz || job.priced_deadline_ms <= 0) {
+            return false;
+        }
+
+        const int64_t now = ggml_time_ms();
+
+        if (job.cells_wait_since_ms == 0) {
+            job.cells_wait_since_ms = now;
+            n_install_cell_waits.fetch_add(1, std::memory_order_relaxed);
+            SRV_WRN(" - L2: [install-cells] row group %zu of %zu found %lld free cells for its %d: the install keeps "
+                    "its %zu groups and waits for cells, up to %lld ms\n", at, job.it->groups.size(), (long long) free,
+                    wsz, job.next, (long long) std::max<int64_t>(0, job.priced_deadline_ms - now));
+            SRV_DBG("%s", "__TEST_TAG_INSTALL_CELLS_WAIT__\n");
+        }
+
+        return now < job.priced_deadline_ms;
+    };
+
+    // [ladder] a group that did not go in leaves the groups before it: rung 4 keeps them down to the deepest
+    // checkpoint read with the record. Without one, a record still on disk is asked again through the room check
+    const auto install_short_span = [&](size_t at) {
+        if (job.key != 0 && job.next > 0) {
+            SRV_WRN(" - L2: [ladder] row group %zu of %zu did not install: rung 4 at the %zu groups before it\n", at,
+                    job.it->groups.size(), job.next);
+            if (install_salvage_commit(job)) {
+                return;
+            }
+        }
+
+        job.ladder_retry = job.key != 0 && job.it->spilled() && job.it->n_short_retries == 0 && !job.it->groups.empty() &&
+                         job.it->groups[0].key.pos_lo == 0 && !job.it->prompt.tokens.has_media();
+        if (job.ladder_retry) {
+            job.it->n_short_retries++;
+        }
+
+        rollback("a group of rows did not install");
+    };
+
     // the state a span does not carry. for a pure attention model this is a handful of framing bytes and the
     // read is a no-op inside the cache; for a hybrid it is the recurrent state, which has no position to be a
     // group of
@@ -8647,8 +8698,16 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             cache_group_view  buf;
             std::string       why;
 
+            const bool held = job.held_view;
+            if (held) {
+                // the stream still holds this group's slot: nothing asked it for the next one since
+                i             = job.held_i;
+                buf           = job.held_buf;
+                job.held_view = false;
+            }
+
             // [peer-wait] the peer is away: ask again once a second, from the group the install stopped at
-            if (job.rows == nullptr) {
+            if (!held && job.rows == nullptr) {
                 const int64_t now = ggml_time_ms();
 
                 if (now >= job.peer_wait_until_ms) {
@@ -8694,14 +8753,17 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             }
 
             // [shard] sliced, the loop does not wait for a group still on its way: the next pass installs it
-            if (deadline_us != nullptr && !job.rows->wait_ready(200)) {
+            if (!held && deadline_us != nullptr && !job.rows->wait_ready(200)) {
                 return false;
             }
 
-            bool got = job.rows->next(i, buf, why);
-            if (got && l2_install_test_fail_group(job.stream_base + i)) {
-                got = false;
-                why = "test: row group " + std::to_string(job.stream_base + i) + " does not hash";
+            bool got = held;
+            if (!held) {
+                got = job.rows->next(i, buf, why);
+                if (got && l2_install_test_fail_group(job.stream_base + i)) {
+                    got = false;
+                    why = "test: row group " + std::to_string(job.stream_base + i) + " does not hash";
+                }
             }
 
             if (!got) {
@@ -8801,10 +8863,27 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             job.install_us += ggml_time_us() - t_inst;
 
             if (n_inst != buf.size()) {
+                const size_t at = job.stream_base + i;
+
+                if (deadline_us != nullptr && install_cells_wait(at)) {
+                    job.held_view = true;
+                    job.held_i    = i;
+                    job.held_buf  = buf;
+
+                    return false;
+                }
+
                 job.rows->cancel();
-                rollback("a group of rows did not install");
+                install_short_span(at);
 
                 return true;
+            }
+
+            if (job.cells_wait_since_ms != 0) {
+                SRV_INF(" - L2: [install-cells] row group %zu of %zu went in after %lld ms waiting for cells\n",
+                        job.stream_base + i, job.it->groups.size(),
+                        (long long) (ggml_time_ms() - job.cells_wait_since_ms));
+                job.cells_wait_since_ms = 0;
             }
 
             job.n_fetched++;
@@ -8884,7 +8963,12 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     job.install_us += ggml_time_us() - t_inst;
 
                     if (n_inst != buf.size()) {
-                        rollback("a group of rows did not install");
+                        // the buffers stay the job's, so a group short of cells is installed again next pass
+                        if (deadline_us != nullptr && install_cells_wait(job.next)) {
+                            return false;
+                        }
+
+                        install_short_span(job.next);
 
                         return true;
                     }
@@ -9684,6 +9768,15 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
             loaded_no_draft = true;
         }
 
+        // a cut install leaves a prefix in the sequence, and this caller can only take the whole record
+        if (job.stage == L2_INSTALL_DONE && job.partial_tokens > 0) {
+            llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+            if (ctx_dft != nullptr) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            }
+            return false;
+        }
+
         return job.stage == L2_INSTALL_DONE;
     }
 
@@ -10262,15 +10355,18 @@ bool server_prompt_cache::install_ready(uint64_t key) const {
 // itself and there is no per-span counter to drift. A job whose sequence holds more than the claim (the seat's
 // previous conversation, until the partial read empties it in the first slice) reserves nothing beyond it: the
 // cells come back to the pool with that read and the spans take them from the grant. Done and failed jobs hold
-// nothing - their sequence is committed or rolled back - and every end path (claim, give up, seat lost, cancel,
-// teardown) erases the job from the list, which is the release
+// nothing - their sequence is committed or rolled back - except a failed job its task asks again, which holds its
+// claim until that claim. Every end path (claim, give up, seat lost, cancel, teardown) erases the job from the
+// list, which is the release
 size_t server_prompt_cache::install_reserved_cells(size_t * tgt, size_t * dft) const {
     size_t reserved = 0;
     size_t sum_t    = 0;
     size_t sum_d    = 0;
 
     for (const auto & job : install_live) {
-        if (job->stage == L2_INSTALL_DONE || job->stage == L2_INSTALL_FAILED) {
+        // [ladder] a failed job its task asks again keeps the room it was granted until that claim: released at the
+        // failure, it goes to another restore, and the retry installs into the cells that restore still needs
+        if (job->stage == L2_INSTALL_DONE || (job->stage == L2_INSTALL_FAILED && !job->ladder_retry)) {
             continue;
         }
 
@@ -12899,9 +12995,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // under it. A view of that file must not cost the whole prompt - drop it, re-list past the rate limit, and
     // let the record that superseded it, or the next best entry, answer. Own records keep the
     // discard-and-prefill behaviour
-    load_arena_refused = false;
-    load_peer_down     = false;
+    load_arena_refused   = false;
+    load_peer_down       = false;
+    load_ladder_relaunch = false;
     bool ladder_retried = false;
+    // a claim of an install that ran across passes: its grant is as old as the install
+    const bool resumed = fetch_key != nullptr && (*fetch_key & install_key_bit) != 0;
     for (int attempt = 0; attempt < 3; ++attempt) {
         bool peer_dead = false;
 
@@ -12910,7 +13009,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // only a retry is capped by the cells free right now: the entry the caller priced decides the first
         // attempt exactly as it did before
         const bool untouched = load_once(prompt, tokens_new, lora_new, ctx_tgt, ctx_dft, id_slot, not_ready, fetch_key, &peer_dead,
-                                         attempt == 0 ? 0 : cells_avail, n_seqs);
+                                         attempt == 0 && !ladder_retried ? 0 : cells_avail, n_seqs);
 
         // [ladder] the install stopped at a group its peer answered no for, with no state to resume below it: the
         // seat's sequence is empty, and the restore is asked again from the top, cut before that group
@@ -12926,6 +13025,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
             n_ladder_retries++;
             SRV_DBG("%s", "__TEST_TAG_RESTORE_LADDER_RETRY__\n");
+            // the retry is a new restore: the caller prices its room again rather than installing into cells
+            // that were granted before the install began
+            if (resumed) {
+                load_ladder_relaunch = true;
+                return false;
+            }
             attempt--;
             continue;
         }

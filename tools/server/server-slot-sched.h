@@ -263,6 +263,10 @@ struct server_prompt_cache_state {
     // without this was written and thrown away: the counter of those is the measure of what the write bought
     bool                        read_by_restore = false;
 
+    // [install-cells] restores of this record asked again after a group did not install: one, so a record whose
+    // span cannot go in does not loop through reads
+    int                         n_short_retries = 0;
+
     // an erase() that found it held: the entry is wanted gone and cannot leave while a caller holds it. Swept
     // once the last hold is given back, and never picked for a restore in between
     bool                        dropped = false;
@@ -1534,6 +1538,8 @@ struct server_prompt_cache {
     bool load_arena_refused = false;
     bool load_peer_down     = false;   // [peer-wait] the record's peer did not answer: the caller waits for it
     bool load_ladder_retry  = false;   // [ladder] a claim failed on a group answered no for: load() asks again, cut before it
+    // [ladder] the retry a resumed install asked for goes back to the caller's room check: time passed since its grant
+    bool load_ladder_relaunch = false;
     uint64_t n_ladder_retries = 0;   // [ladder] restores asked again below a bad group instead of prefilling
     uint64_t n_writes_landed = 0;   // write results applied: each can give state arena room back
     bool unspill_meta_inner(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt);
@@ -1679,6 +1685,7 @@ struct server_prompt_cache {
     void prune_row_prefetches();
     std::atomic<uint64_t> n_peer_waits{0};
     std::atomic<uint64_t> n_ladder_salvaged{0};
+    std::atomic<uint64_t> n_install_cell_waits{0};   // [install-cells] installs that waited in place for cells
     std::atomic<uint64_t> n_groups_installed{0};
     // [stall] row groups installed, progress for /health
 
