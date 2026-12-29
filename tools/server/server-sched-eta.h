@@ -33,6 +33,8 @@ struct eta_rates {
     double turn_s      = 0.0;                   // a seat's hold from its first token to its release
     double turn_tokens = 0.0;                   // cells a turn adds
     double fill_s      = 0.0;                   // seat to first token of a request nothing is known about
+    double fixed_s     = 0.0;                   // what every request pays beyond its wait, restore and prefill:
+                                                // the pass it lands in, its first step
     double typ_tokens  = 0.0;                   // its prompt
 
     // seconds to restore `cached` tokens from `src`: an unmeasured source is priced as local disk, and with no restore
@@ -55,6 +57,7 @@ struct eta_parts {
     double seat_s    = 0.0;     // a seat alone would be free
     double restore_s = 0.0;
     double prefill_s = 0.0;
+    double fixed_s   = 0.0;
     size_t cells     = 0;       // what it holds once seated
     int    ahead     = 0;       // requests placed before it
 };

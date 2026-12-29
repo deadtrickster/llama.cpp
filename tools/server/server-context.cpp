@@ -3189,6 +3189,7 @@ private:
     backfill_rate eta_fill_s;        // seat to first token
     backfill_rate eta_turn_s;        // first token to release
     backfill_rate eta_typ_tokens;    // a request's prompt
+    backfill_rate eta_fixed_s;       // what a request that waited for nothing took beyond its restore and prefill
     eta_snapshot  eta_snap;
     server_queue::eta_waiter_in eta_in[ETA_MAX_WAITERS];
     int64_t       eta_built_ms = 0;
@@ -15767,6 +15768,7 @@ private:
         r.turn_s     = eta_turn_s.set ? eta_turn_s.value : 0.0;
         r.fill_s     = eta_fill_s.set ? eta_fill_s.value : 0.0;
         r.typ_tokens = eta_typ_tokens.set ? eta_typ_tokens.value : 0.0;
+        r.fixed_s    = eta_fixed_s.set ? eta_fixed_s.value : 0.0;
         return r;
     }
 
@@ -15908,7 +15910,9 @@ private:
                 src    = sq.offloaded() ? ETA_SRC_RAM : ETA_SRC_VRAM;
             }
         }
-        if (prompt_cache) {
+        // a sequence in memory that covers all but a short prefill leaves the cache nothing worth its lookup, which
+        // walks every entry (measured 4-20 ms of loop time on lu2)
+        if (prompt_cache && cached + 8192 < tokens.size()) {
             const auto * st = prompt_cache->best_for(tokens, get_task_lora(task));
             if (st != nullptr) {
                 const int    lcp = (int) st->prompt.tokens.get_common_prefix(tokens);
@@ -15940,6 +15944,7 @@ private:
         task.eta_seat_ms    = (float) (since + p.seat_s * 1000.0);
         task.eta_restore_ms = (float) (p.restore_s * 1000.0);
         task.eta_prefill_ms = (float) (p.prefill_s * 1000.0);
+        task.eta_fixed_ms   = (float) (p.fixed_s * 1000.0);
         task.eta_ahead      = p.ahead;
         SRV_DBG("[eta] task %d first seen: %zu of %d tokens cached (%s), lookup %lld us, estimate %.0f ms\n", task.id,
                 cached, task.n_tokens(), eta_src_str(src), (long long) (task.eta_t_us - t0), task.eta_ms);
@@ -15962,6 +15967,11 @@ private:
             eta_prefill_tps.add(st.n_prompt_processed / (pms / 1000.0));
         }
         eta_fill_s.add(fill_ms / 1000.0);
+        // a request estimated to start at once: what it took beyond the model is the fixed part every request pays
+        if (tk.eta_ms >= 0.0f && tk.eta_start_ms < 1000.0f) {
+            const double rest = act_ms - (tk.eta_ms - tk.eta_fixed_ms);
+            eta_fixed_s.add(std::clamp(rest, 1.0, 5000.0) / 1000.0);
+        }
         eta_typ_tokens.add((double) tk.n_tokens());
         char est[48];
         if (tk.eta_ms >= 0.0f) {
@@ -15970,10 +15980,10 @@ private:
             snprintf(est, sizeof(est), "unknown");
         }
         SRV_INF("[eta] task %d: actual %.0f ms, estimated %s; estimate: start %.0f (seat %.0f), restore %.0f (%s %d), "
-                "prefill %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
+                "prefill %.0f, fixed %.0f, %d ahead; actual: wait %.0f, seat to first token %.0f; prompt %d, cached %llu, "
                 "prefilled %llu, restored %lld%s; lookup %d us\n",
                 tk.id, act_ms, est, tk.eta_start_ms, tk.eta_seat_ms, tk.eta_restore_ms, eta_src_str((eta_src) tk.eta_src),
-                tk.eta_cached, tk.eta_prefill_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
+                tk.eta_cached, tk.eta_prefill_ms, tk.eta_fixed_ms, tk.eta_ahead, wait_ms, fill_ms, tk.n_tokens(),
                 (unsigned long long) st.n_prompt_cached, (unsigned long long) st.n_prompt_processed,
                 (long long) slot.tr_restored, slot.tr_peer ? " from a peer" : "", tk.eta_lookup_us);
     }
