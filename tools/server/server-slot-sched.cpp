@@ -12056,6 +12056,26 @@ std::string server_prompt_cache::record_dir() {
             }
         }
 
+        if (best < n) {
+            // [dir-caps] a difference smaller than a sixteenth of the best device's cap is not a verdict: a pack or
+            // one record already moves the rooms by that much, and reading such a difference as "this device has
+            // the most room" pinned every record of a run on one device. Within the slack the cursor decides, so
+            // the records spread as the round-robin above says they should
+            const int64_t slack = dir_caps[best] / 16;
+
+            for (size_t k = 0; k < n; ++k) {
+                const size_t d = (record_cursor_ + k) % n;
+
+                if (dir_room_[d] == cache_pack_store::ROOM_READ_ONLY || (packs != nullptr && !packs->dir_takes_writes(d))) {
+                    continue;
+                }
+                if (dir_room_[best] - dir_room_[d] <= slack) {
+                    best = d;
+                    break;
+                }
+            }
+        }
+
         if (best == n) {
             // every writable device refused the bytes: the first writable one, and its write says so
             for (best = 0; best < n && dir_caps[best] == 0; ++best) {
