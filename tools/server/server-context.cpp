@@ -15451,10 +15451,18 @@ private:
                 prompt_cache->next_release = { slot.takeover_owner, slot.takeover_record };
             }
 
+            // [wear] a record written at the conversation's tip is one the release can adopt a second later
+            // instead of writing the same state again. A hybrid's always is (see at_tip): the release used to
+            // write the same 0.17 MiB record twice a turn. A media record keeps the path it had
+            const bool tip_adopt = !media && at_tip;
+            prompt_cache->next_tip_adoptable = tip_adopt;
+
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, slot.spec_off ? nullptr : ctx_dft, slot.seq_id, groups,
                 /*tail*/ at_tip, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec,
                 tip_now ? L2_WEAR_TIP : L2_WEAR_PER_TURN, prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
+
+            prompt_cache->next_tip_adoptable = false;
 
             if (staged > 0 && chosen_ckpt > 0) {
                 slot.wt_ckpt_depth = chosen_ckpt;   // the interval counts from the state that went in
@@ -15471,7 +15479,7 @@ private:
                 slot.wt_draft_groups = std::move(draft_groups);
                 if (rec.written) {
                     slot.wt_n_recorded = rec.n_recorded;
-                    if (takeover) {
+                    if (takeover || tip_adopt) {
                         slot.wt_tip_at = rec.n_recorded;
                     }
                 } else if (at_tip && slot.seq != nullptr) {
@@ -15491,6 +15499,12 @@ private:
                                                  /*from_seat*/ whole_takeover);
             if (staged > 0 && chosen_ckpt > 0) {
                 slot.wt_ckpt_depth = chosen_ckpt;
+            }
+
+            // [wear] the same record a release can adopt instead of writing again, in the whole-state shape
+            if (staged > 0 && at_tip && !media) {
+                slot.wt_n_recorded = n_snap;
+                slot.wt_tip_at     = n_snap;
             }
 
             if (whole_takeover) {

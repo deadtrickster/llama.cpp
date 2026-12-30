@@ -29,9 +29,11 @@ SENTENCE = "The quick brown fox jumps over the lazy dog near the river bank whil
 
 RESTORED = re.compile(r"L2: restored\s+(\d+) tokens")
 REPREFILL = re.compile(r"full re-prefill: shared prefix (\d+), cached (\d+), pos_min (-?\d+), pos_next (-?\d+)")
+# a record that landed: the writer's completion line, not the server thread's submit line
+WROTE = re.compile(r"L2: wrote through\s+(\d+) tokens")
 
 
-def make_server(cache_dir: str, log: str) -> ServerProcess:
+def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
 
@@ -60,6 +62,8 @@ def make_server(cache_dir: str, log: str) -> ServerProcess:
     sp.cache_hold_tip = True
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    for k, v in kw.items():
+        setattr(sp, k, v)
     return sp
 
 
@@ -150,3 +154,42 @@ def test_a_record_of_a_recurrent_model_states_where_its_state_is(tmp_path):
         f"of: {second['timings']}"
     assert second["content"] == first["content"], \
         f"a conversation resumed from its own record answers differently: {second['content']!r} != {first['content']!r}"
+
+
+def test_a_hybrid_writes_one_record_a_turn(tmp_path):
+    """The record a reply ends with is the record the release adopts, not one it writes again.
+
+    A hybrid's reply-end record covers the tip, so the release a second later saved the same state a second
+    time under the same name - 0.17 MiB a turn of a 38-minute production write budget. The claim is the count:
+    one landed record per turn. Before, a window-aligned reply-end record and a tip record from the release were
+    two.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "turns.log")
+
+    # no mid-prefill snapshot (--cache-tier-wt-tokens 0): the reply-end record and the release's save are the
+    # only two writers in play, which is what makes the count a count of this
+    server = make_server(cache_dir, log, cache_hold_tip=False, cache_wt_tokens=0, cache_ram=2, n_predict=16)
+    server.start()
+    turns = 4
+    prompt = SENTENCE * 5
+    tips = []
+    try:
+        for turn in range(turns):
+            body = complete(server, prompt, n_predict=16)
+            tips.append(body["tokens_cached"])   # the seat's tip when the reply ended
+            prompt = prompt + body["content"] + f" Filler for turn {turn}, the river went on and a boat passed by."
+        time.sleep(0.8)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    wrote = sorted(int(x) for x in WROTE.findall(text))
+    assert len(wrote) == turns, \
+        f"{len(wrote)} records landed over {turns} turns, one a turn is the claim: {wrote}\n" \
+        f"{lines(text, 'L2: wrote through', 'adopted', 'superseded')}"
+    # and each of them is at the tip the turn ended at, not at the last whole window below it
+    assert wrote == sorted(tips), \
+        f"the records do not sit where the turns' tips were: records {wrote}, tips {sorted(tips)}\n" \
+        f"{lines(text, 'L2: wrote through', 'adopted', 'superseded')}"
