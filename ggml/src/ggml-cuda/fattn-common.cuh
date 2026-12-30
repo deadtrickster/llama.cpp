@@ -1057,7 +1057,9 @@ void launch_fattn(
         }
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
-            dst_tmp_meta.alloc(ggml_cuda_attn_stream_k_meta_elems(int(blocks_num.x), ncols, DV));
+            // the fixup meta is sized for the most blocks a wave can hold, once, not for this launch's count
+            const int blocks_alloc = std::max<int>(int(blocks_num.x), max_blocks_per_sm * nsm);
+            dst_tmp_meta.alloc(ggml_cuda_attn_stream_k_meta_elems(blocks_alloc, ncols, DV));
         }
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:
@@ -1089,9 +1091,9 @@ void launch_fattn(
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
 
-        if (parallel_blocks > 1) {
-            const int blocks_alloc = ggml_cuda_attn_parallel_blocks_max(attn_lim, parallel_blocks, ntiles_dst,
-                    max_blocks_per_sm * nsm, max_blocks_per_sm, nbatch_fa);
+        const int blocks_alloc = ggml_cuda_attn_parallel_blocks_max(attn_lim, parallel_blocks, ntiles_dst,
+                max_blocks_per_sm * nsm, max_blocks_per_sm, nbatch_fa);
+        if (blocks_alloc > 1) {
             dst_tmp.alloc(ggml_cuda_attn_dst_tmp_elems(blocks_alloc, ggml_nelements(KQV)));
             dst_tmp_meta.alloc(ggml_cuda_attn_dst_tmp_meta_elems(blocks_alloc, ggml_nrows(KQV)));
         }
