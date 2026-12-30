@@ -16850,8 +16850,13 @@ void server_prompt_cache::poll_release() {
                 add(it->prompt.delta->parent());
                 add(it->prompt.delta->prev());
                 for (const auto & r : cand) {
+                    // [delta-lazy] a record indexed from a cache file carries no window: a stub written from it would
+                    // resolve to nothing, so its window is read back first
+                    if (r->window_lazy && !hydrate_delta(it->spill_path, r)) {
+                        continue;
+                    }
                     const auto rec = server_delta_resolve(r, it->prompt.tokens);
-                    if (rec && rec->tokens && !dir.empty()) {
+                    if (rec && !rec->window_lazy && rec->tokens && !dir.empty()) {
                         server_delta_stub_write(dir, model_key, *rec, sess);
                     }
                 }
