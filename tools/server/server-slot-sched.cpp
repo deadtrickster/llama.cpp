@@ -16834,6 +16834,28 @@ void server_prompt_cache::poll_release() {
                 }
             }
             released.emplace_back(now, it->prompt.tokens.clone());
+            // [delta] the state and its record go on the release: the ids they named would go with them, so their
+            // stubs are written here for the new owner and every peer to resolve the next delta on
+            if (it->prompt.delta) {
+                const auto own = own_dirs();
+                const std::string dir = own.empty() ? std::string() : own.front();
+                const std::string sess = it->sessions.size() == 1 && it->sessions[0] != "*" ? it->sessions[0] : "";
+                std::vector<server_delta_record_ptr> cand;
+                const auto add = [&](const server_delta_record_ptr & r) {
+                    if (r && std::none_of(cand.begin(), cand.end(), [&](const auto & c) { return c->id == r->id; })) {
+                        cand.push_back(r);
+                    }
+                };
+                add(it->prompt.delta->get());
+                add(it->prompt.delta->parent());
+                add(it->prompt.delta->prev());
+                for (const auto & r : cand) {
+                    const auto rec = server_delta_resolve(r, it->prompt.tokens);
+                    if (rec && rec->tokens && !dir.empty()) {
+                        server_delta_stub_write(dir, model_key, *rec, sess);
+                    }
+                }
+            }
             erase(it);
             break;
         }

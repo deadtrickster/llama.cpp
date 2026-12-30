@@ -121,6 +121,10 @@ struct server_delta_stub {
 };
 // `session`: the X-Session-Id of the request, so a session release drops its stubs
 server_delta_stub       server_delta_stub_encode(const server_delta_record & rec, const std::string & session);
+// write the stub of `rec` and its window into `dir`; the store is kept under LLAMA_DELTA_STUB_MIB, oldest first
+bool                    server_delta_stub_write(const std::string & dir, const std::string & key,
+                                                const server_delta_record & rec, const std::string & session);
+bool                    server_delta_stub_id_ok(const std::string & id);
 // the window hash a stub names, "" when it is not a stub; the session it was written for
 std::string             server_delta_stub_window_hash(const std::string & bytes);
 std::string             server_delta_stub_session(const std::string & bytes);

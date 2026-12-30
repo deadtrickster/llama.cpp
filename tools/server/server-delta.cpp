@@ -1,9 +1,14 @@
 #include "server-delta.h"
 
+#include <atomic>
 #include <chrono>
-#include <unordered_set>
+#include <cstdlib>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <unordered_set>
+#include <vector>
 
 #include "hash/hash.h"
 #include "hash/xxhash/xxhash.h"
@@ -353,6 +358,112 @@ server_delta_stub server_delta_stub_encode(const server_delta_record & rec, cons
     out.bytes.append(session);
     out.bytes.append(blob);
     return out;
+}
+
+bool server_delta_stub_id_ok(const std::string & id) {
+    return !id.empty() && id.size() <= 128 &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
+}
+
+static uint64_t delta_stub_cap_bytes() {
+    static const uint64_t v = [] {
+        const char * e = getenv("LLAMA_DELTA_STUB_MIB");
+        return (uint64_t) (e != nullptr ? std::max(0LL, atoll(e)) : 1024LL) << 20;
+    }();
+    return v;
+}
+
+static bool delta_stub_put(const std::string & path, const std::string & bytes) {
+    const std::string tmp = path + ".w";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f || !f.write(bytes.data(), (std::streamsize) bytes.size())) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    return !ec;
+}
+
+// the oldest stubs and windows go first once they hold more than the cap; a window is touched whenever a stub names
+// it, so it outlives the stubs that need it
+static void delta_stub_trim(const std::string & dir, const std::string & key) {
+    struct f { std::filesystem::file_time_type t; uint64_t n; std::filesystem::path p; };
+    std::vector<f> all;
+    uint64_t total = 0;
+    std::error_code ec;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind("dls-" + key + "-", 0) != 0 && fn.rfind("dlw-" + key + "-", 0) != 0) {
+            continue;
+        }
+        std::error_code ec2;
+        const uint64_t n = e.file_size(ec2);
+        const auto     t = e.last_write_time(ec2);
+        if (!ec2) {
+            all.push_back({ t, n, e.path() });
+            total += n;
+        }
+    }
+    if (total <= delta_stub_cap_bytes()) {
+        return;
+    }
+    std::sort(all.begin(), all.end(), [](const f & a, const f & b) { return a.t < b.t; });
+    size_t removed = 0;
+    for (const auto & x : all) {
+        if (total <= delta_stub_cap_bytes() / 10 * 8) {
+            break;
+        }
+        std::error_code ec2;
+        if (std::filesystem::remove(x.p, ec2)) {
+            total -= x.n;
+            removed++;
+        }
+    }
+    LOG_INF("srv  %12.*s: [delta-stub] trimmed %zu files, %.1f MiB left\n", 12, __func__, removed,
+            total / 1048576.0);
+}
+
+bool server_delta_stub_write(const std::string & dir, const std::string & key, const server_delta_record & rec,
+                             const std::string & session) {
+    static std::atomic<uint64_t> n_written{0}, bytes_written{0};
+    if (dir.empty() || !rec.tokens || !server_delta_stub_id_ok(rec.id)) {
+        return false;
+    }
+    const server_delta_stub stub = server_delta_stub_encode(rec, session);
+    if (stub.bytes.empty()) {
+        return false;
+    }
+    const int64_t t0 = ggml_time_us();
+    const std::string wpath = dir + "/dlw-" + key + "-" + stub.window_hash + ".json";
+    size_t wnew = 0;
+    std::error_code ec;
+    if (std::filesystem::exists(wpath, ec)) {
+        std::filesystem::last_write_time(wpath, std::filesystem::file_time_type::clock::now(), ec);
+    } else if (delta_stub_put(wpath, stub.window)) {
+        wnew = stub.window.size();
+    } else {
+        LOG_WRN("srv  %12.*s: [delta-stub] %s: the window could not be written to %s\n", 12, __func__,
+                rec.id.c_str(), dir.c_str());
+        return false;
+    }
+    if (!delta_stub_put(dir + "/dls-" + key + "-" + rec.id + ".bin", stub.bytes)) {
+        LOG_WRN("srv  %12.*s: [delta-stub] %s: the stub could not be written to %s\n", 12, __func__,
+                rec.id.c_str(), dir.c_str());
+        return false;
+    }
+    const uint64_t n   = ++n_written;
+    const uint64_t tot = bytes_written += stub.bytes.size() + wnew;
+    LOG_INF("srv  %12.*s: [delta-stub] %s: %zu tokens, %zu bytes, window %zu bytes%s, %.1f ms; %llu stubs, %.1f MiB written\n",
+            12, __func__, rec.id.c_str(), rec.tokens->size(), stub.bytes.size(), stub.window.size(), wnew ? " (new)" : "",
+            (ggml_time_us() - t0) / 1000.0, (unsigned long long) n, tot / 1048576.0);
+    if (n % 64 == 1) {
+        delta_stub_trim(dir, key);
+    }
+    return true;
 }
 
 std::string server_delta_stub_window_hash(const std::string & bytes) {

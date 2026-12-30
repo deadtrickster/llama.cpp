@@ -13430,7 +13430,8 @@ private:
         // our own record, or one forwarded to the conversation's owner and taken there: the asker lists it. A record
         // that continued the id carries it as its parent, and resolves it as well
         for (const auto & st : prompt_cache->states) {
-            if (st.dropped || st.broken || !st.spilled() || st.writing || !st.prompt.delta) {
+            if (st.dropped || st.broken || !st.spilled() || st.writing || !st.prompt.delta ||
+                    st.from_peer || prompt_cache->is_released(st.prompt)) {
                 continue;
             }
             const auto par = st.prompt.delta->parent();
@@ -13445,6 +13446,9 @@ private:
         }
         for (auto & s : seqs) {
             const auto & prompt = seq_prompt(s);
+            if (prompt_cache->is_released(prompt)) {
+                continue;   // [shard] another box writes it now: this box must not promise a write it refuses
+            }
             if (!delta_link_is(prompt.delta, id)) {
                 if (s.slot != nullptr && seq_running(s) && s.slot->task && s.slot->task->delta_link) {
                     const auto par = s.slot->task->delta_link->prev();
@@ -13471,7 +13475,7 @@ private:
             return answer("writing", prompt.tokens.size());
         }
         for (auto & st : prompt_cache->states) {
-            if (st.dropped || st.broken || !delta_link_is(st.prompt.delta, id)) {
+            if (st.dropped || st.broken || !delta_link_is(st.prompt.delta, id) || prompt_cache->is_released(st.prompt)) {
                 continue;
             }
             if (st.from_peer && !st.writing) {
@@ -13500,7 +13504,8 @@ private:
         for (auto it = delta_flush_seqs.begin(); it != delta_flush_seqs.end();) {
             server_sequence * s = seq_by_id(it->first);
             if (s == nullptr || s->offloaded() || !delta_link_is(seq_prompt(*s).delta, it->second) ||
-                    seq_prompt(*s).tokens.has_media() || seq_prompt(*s).lora != prompt_cache->disk_lora ||
+                    prompt_cache->is_released(seq_prompt(*s)) || seq_prompt(*s).tokens.has_media() ||
+                    seq_prompt(*s).lora != prompt_cache->disk_lora ||
                     delta_durable(it->second)) {
                 it = delta_flush_seqs.erase(it);
                 continue;
@@ -26499,111 +26504,15 @@ std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_ht
     return probe != nullptr ? probe->delta : nullptr;
 }
 
-static bool delta_stub_id_ok(const std::string & id) {
-    return !id.empty() && id.size() <= 128 &&
-           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
-}
-
-static uint64_t delta_stub_cap_bytes() {
-    static const uint64_t v = [] {
-        const char * e = getenv("LLAMA_DELTA_STUB_MIB");
-        return (uint64_t) (e != nullptr ? std::max(0LL, atoll(e)) : 1024LL) << 20;
-    }();
-    return v;
-}
-
-static bool delta_stub_put(const std::string & path, const std::string & bytes) {
-    const std::string tmp = path + ".w";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f || !f.write(bytes.data(), (std::streamsize) bytes.size())) {
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    return !ec;
-}
-
-// the oldest stubs and windows go first once they hold more than the cap; a window is touched whenever a stub names
-// it, so it outlives the stubs that need it
-static void delta_stub_trim(const std::string & dir, const std::string & key) {
-    struct f { std::filesystem::file_time_type t; uint64_t n; std::filesystem::path p; };
-    std::vector<f> all;
-    uint64_t total = 0;
-    std::error_code ec;
-    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
-        const std::string fn = e.path().filename().string();
-        if (fn.rfind("dls-" + key + "-", 0) != 0 && fn.rfind("dlw-" + key + "-", 0) != 0) {
-            continue;
-        }
-        std::error_code ec2;
-        const uint64_t n = e.file_size(ec2);
-        const auto     t = e.last_write_time(ec2);
-        if (!ec2) {
-            all.push_back({ t, n, e.path() });
-            total += n;
-        }
-    }
-    if (total <= delta_stub_cap_bytes()) {
-        return;
-    }
-    std::sort(all.begin(), all.end(), [](const f & a, const f & b) { return a.t < b.t; });
-    size_t removed = 0;
-    for (const auto & x : all) {
-        if (total <= delta_stub_cap_bytes() / 10 * 8) {
-            break;
-        }
-        std::error_code ec2;
-        if (std::filesystem::remove(x.p, ec2)) {
-            total -= x.n;
-            removed++;
-        }
-    }
-    SRV_INF("[delta-stub] trimmed %zu files, %.1f MiB left\n", removed, total / 1048576.0);
-}
-
 void server_routes::delta_stub_write(const std::shared_ptr<server_delta_record> & rec, const std::string & session) const {
-    static std::atomic<uint64_t> n_written{0}, bytes_written{0};
-    if (!rec || !ctx_server.prompt_cache || !delta_stub_id_ok(rec->id)) {
+    if (!rec || !ctx_server.prompt_cache) {
         return;
     }
-    // the disk tier's first directory: the one its sidecar serves as d0
-    const std::string dir = ctx_server.prompt_cache->own_dirs().front();
-    if (dir.empty()) {
+    const auto dirs = ctx_server.prompt_cache->own_dirs();
+    if (dirs.empty() || dirs.front().empty()) {
         return;
     }
-    const std::string & key = ctx_server.prompt_cache->model_key;
-    const server_delta_stub stub = server_delta_stub_encode(*rec, session);
-    if (stub.bytes.empty()) {
-        return;
-    }
-    const int64_t t0 = ggml_time_us();
-    const std::string wpath = dir + "/dlw-" + key + "-" + stub.window_hash + ".json";
-    size_t wnew = 0;
-    std::error_code ec;
-    if (std::filesystem::exists(wpath, ec)) {
-        std::filesystem::last_write_time(wpath, std::filesystem::file_time_type::clock::now(), ec);
-    } else if (delta_stub_put(wpath, stub.window)) {
-        wnew = stub.window.size();
-    } else {
-        SRV_WRN("[delta-stub] %s: the window could not be written to %s\n", rec->id.c_str(), dir.c_str());
-        return;
-    }
-    if (!delta_stub_put(dir + "/dls-" + key + "-" + rec->id + ".bin", stub.bytes)) {
-        SRV_WRN("[delta-stub] %s: the stub could not be written to %s\n", rec->id.c_str(), dir.c_str());
-        return;
-    }
-    const uint64_t n   = ++n_written;
-    const uint64_t tot = bytes_written += stub.bytes.size() + wnew;
-    SRV_INF("[delta-stub] %s: %zu tokens, %zu bytes, window %zu bytes%s, %.1f ms; %llu stubs, %.1f MiB written\n",
-            rec->id.c_str(), rec->tokens->size(), stub.bytes.size(), stub.window.size(), wnew ? " (new)" : "",
-            (ggml_time_us() - t0) / 1000.0, (unsigned long long) n, tot / 1048576.0);
-    if (n % 64 == 1) {
-        delta_stub_trim(dir, key);
-    }
+    server_delta_stub_write(dirs.front(), ctx_server.prompt_cache->model_key, *rec, session);
 }
 
 int server_routes::delta_stub_drop_session(const std::string & session) const {
@@ -26637,7 +26546,7 @@ int server_routes::delta_stub_drop_session(const std::string & session) const {
 }
 
 std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::string & id) const {
-    if (!ctx_server.prompt_cache || !delta_stub_id_ok(id)) {
+    if (!ctx_server.prompt_cache || !server_delta_stub_id_ok(id)) {
         return nullptr;
     }
     const std::string & key = ctx_server.prompt_cache->model_key;
@@ -27066,17 +26975,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     server_delta_req dreq;
     dreq.cmpl_id = server_delta_new_id(delta_backend);
     dreq.state   = std::make_shared<json>(json::object());
-    // [delta-stub] with the final chunk, before the client has the id
-    {
-        std::string session;
-        for (const auto & [k, v] : req.headers) {
-            if (k.size() == 12 && strcasecmp(k.c_str(), "x-session-id") == 0) {
-                session = v;
-            }
+    // [delta-stub] the request's session, so a session release drops its stubs
+    std::string stub_session;
+    for (const auto & [k, v] : req.headers) {
+        if (k.size() == 12 && strcasecmp(k.c_str(), "x-session-id") == 0) {
+            stub_session = v;
         }
-        *dreq.on_final = [this, link = dreq.link, session]() {
-            delta_stub_write(link->get(), session);
-        };
     }
 
     const bool is_delta = maybe_delta && body.contains("previous_response_id") && !body.at("previous_response_id").is_null();
@@ -27096,6 +27000,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             // the id is usable once the response finished and the seat carries it: a cancelled extension leaves the
             // lineage where it was
             dreq.link->set_record(rec);
+            // [delta-stub] written when the record is made, so an id whose stream is cut before the final chunk still
+            // resolves
+            delta_stub_write(rec, stub_session);
         } else {
             SRV_DBG("[delta] %s gets no record: %s\n", dreq.cmpl_id.c_str(), why.c_str());
         }
