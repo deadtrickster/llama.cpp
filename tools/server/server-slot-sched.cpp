@@ -15582,24 +15582,19 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
     static constexpr size_t META_MAX  = 4096;
 
     // [ingest-shrink] both buffers take the size of the largest frame or record this server ever staged, and were
-    // held for the process life: one forwarded record of 100+ MiB pinned that. They are this body's alone (one body
-    // at a time under ingest_run_mtx), so what grew past the stage's baseline goes back when the body is done:
-    // the stage is released whenever it grew, the record buffer always - only a body needs it
+    // held for the process life: one forwarded record of 100+ MiB pinned that, and a box that took a single
+    // forward kept a 64 MiB stage for good. They are this body's alone (one body at a time under ingest_run_mtx),
+    // so they go back when it is done and the next body stages into fresh ones
     struct shrink_at_exit {
         server_prompt_cache * c;
-        size_t                stage_min;
 
         ~shrink_at_exit() {
-            if (c->ingest_stage_cap > stage_min) {
-                c->ingest_stage.reset();
-                c->ingest_stage_cap = 0;
-            }
-            if (c->ingest_rec_cap > 0) {
-                c->ingest_rec.reset();
-                c->ingest_rec_cap = 0;
-            }
+            c->ingest_stage.reset();
+            c->ingest_stage_cap = 0;
+            c->ingest_rec.reset();
+            c->ingest_rec_cap = 0;
         }
-    } shrink_guard { this, STAGE_MIN };
+    } shrink_guard { this };
 
     if (ingest_stage_cap < STAGE_MIN) {
         ingest_stage.reset(new char[STAGE_MIN]);
