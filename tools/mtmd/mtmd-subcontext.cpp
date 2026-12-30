@@ -360,10 +360,13 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch, bool run_graph)
         }
     }
 
-    // the vision graph runs once at the warm-up shape: the backend's device pool classes, BLAS workspace and
-    // kernel code objects are made at load, not at the first image's patch count. The projectors below build
-    // a host n_pos^2 mask in encode(), or assert on the dummy shape, so their reservation above only sizes them
-    const bool warmup_run_safe = model.proj_type != PROJECTOR_TYPE_QWEN25VL &&
+    // the vision graph runs once at the warm-up shape on an accelerated backend: the device pool classes, BLAS
+    // workspace and kernel code objects are made at load, not at the first image's patch count. A CPU backend has
+    // none of those, and the reservation above already sized its compute buffer. The projectors below build a
+    // host n_pos^2 mask in encode(), or assert on the dummy shape, so their reservation above only sizes them
+    const bool warmup_run_accel = backends.backend != backends.backend_cpu || std::getenv("MTMD_WARMUP_RUN") != nullptr;
+    const bool warmup_run_safe = warmup_run_accel &&
+                                 model.proj_type != PROJECTOR_TYPE_QWEN25VL &&
                                  model.proj_type != PROJECTOR_TYPE_EXAONE4_5 &&
                                  model.proj_type != PROJECTOR_TYPE_YOUTUVL &&
                                  model.proj_type != PROJECTOR_TYPE_MIMOVL &&

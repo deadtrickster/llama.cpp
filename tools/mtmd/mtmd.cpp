@@ -1070,11 +1070,12 @@ struct mtmd_context {
         }
         if (ctx_v && !no_alloc) {
             const auto & hp = ctx_v->model.hparams;
-            LOG_WRN("%s: vision compute %.2f MiB, output %.2f MiB, cap %d patches, warm-up %dx%d = %d patches ran %d time(s)\n",
+            const bool accel = backends->backend != backends->backend_cpu;
+            LOG_WRN("%s: vision compute %.2f MiB, output %.2f MiB, cap %d patches, warm-up %dx%d = %d patches ran %d time(s)%s\n",
                     __func__, backends->compute_bytes() / 1048576.0,
                     backends->output_buf ? backends->output_size / 1048576.0 : 0.0,
                     hp.image_max_patches(), ctx_v->warmup_image_w, ctx_v->warmup_image_h,
-                    ctx_v->warmup_patches, ctx_v->warmup_runs);
+                    ctx_v->warmup_patches, ctx_v->warmup_runs, accel ? "" : " (CPU backend: reserved only)");
         }
     }
 
