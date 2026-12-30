@@ -1186,9 +1186,14 @@ static uint64_t l2_view_block_hash(const server_tokens & t, size_t from, size_t 
         feed(&tok, sizeof(tok));
 
         if (t.has_mtmd && tok == LLAMA_TOKEN_NULL) {
-            const auto &   chunk = t.find_chunk(i);
-            const char *   id    = mtmd_input_chunk_get_id(chunk.get());
-            const uint64_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
+            // a chunk's interior tokens are LLAMA_TOKEN_NULL as well: only its first one names it, and the hash
+            // reads the chunk there (find_chunk() throws on an interior token)
+            const server_media_ref * chunk = t.find_chunk_at(i);
+            if (chunk == nullptr) {
+                continue;
+            }
+            const char *   id    = mtmd_input_chunk_get_id(chunk->get());
+            const uint64_t n_tok = mtmd_input_chunk_get_n_tokens(chunk->get());
             feed(&n_tok, sizeof(n_tok));
             if (id != nullptr) {
                 feed(id, strlen(id));

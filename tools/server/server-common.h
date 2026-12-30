@@ -323,6 +323,10 @@ public:
 
     const server_media_ref & find_chunk(size_t idx) const;
 
+    // the chunk that starts at idx, or null: a token inside a chunk is LLAMA_TOKEN_NULL too, and find_chunk()
+    // throws on it
+    const server_media_ref * find_chunk_at(size_t idx) const;
+
     size_t n_media() const { return map_idx_to_media.size(); }
 
     // find next media chunk after idx

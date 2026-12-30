@@ -853,6 +853,11 @@ const server_media_ref & server_tokens::find_chunk(size_t idx) const {
     throw std::runtime_error("Chunk not found");
 }
 
+const server_media_ref * server_tokens::find_chunk_at(size_t idx) const {
+    auto it = map_idx_to_media.find(idx);
+    return it != map_idx_to_media.end() ? &it->second : nullptr;
+}
+
 std::pair<const server_media_ref *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
     auto it = map_idx_to_media.upper_bound(idx);
     if (it != map_idx_to_media.end()) {
