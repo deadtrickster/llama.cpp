@@ -251,6 +251,8 @@ def test_a_delta_after_disk_gc_is_prefilled_from_its_stub(tmp_path):
     server = make_server(tmp_path, slots=1, cache_ram=1, disk=True, disk_mib=1)
     server.start()
     a = Conversation(server, "A")
+    # long enough that the preamble a seat shares with another conversation stays under the 90% floor
+    a.history[1]["content"] += " " + "Some context here. " * 220
     state_of(a.turn())
     probe = push_until(server, a, "gone", limit=24)
     assert probe.get("tier") == "gone", f"the disk tier kept the state: {probe}"

@@ -13,8 +13,10 @@ from test_delta_turns import SYSTEM, body_bytes, error_of, make_server, post, st
 
 # the reply-end record is not written: the state that answered is in the seat only
 HOLD_TIP = ["--cache-tier-hold-tip"]
-# write-through every 256 tokens: a prompt of ~450 tokens leaves its records well below 90% of it
+# write-through every 256 tokens: the records of a prompt of ~1500 tokens stay below 90% of the next one
 GROUPS = ["--cache-tier-wt-tokens", "256", "--cache-tier-group-tokens", "256"]
+# the next user turn is long enough that the previous prompt is under 90% of the delta's, on any template
+LONG_TAIL = "And then? " + "More detail here. " * 60
 
 
 def make_disk_server(tmp_path, env: dict | None = None, extra: list | None = None) -> ServerProcess:
@@ -26,7 +28,8 @@ def make_disk_server(tmp_path, env: dict | None = None, extra: list | None = Non
 
 
 def first_turn(server: ServerProcess, session: str | None = None):
-    history = [SYSTEM, {"role": "user", "content": "Tell me about a box that dies. " + "Some context here. " * 60}]
+    # long enough that a mid-prefill write-through record leaves a gap over the 90% floor, on any template
+    history = [SYSTEM, {"role": "user", "content": "Tell me about a box that dies. " + "Some context here. " * 220}]
     headers = {"X-Session-Id": session} if session else None
     b1, h1 = body_bytes(history)
     r1 = post(server, b1, headers)
@@ -61,7 +64,7 @@ def test_a_delta_after_its_owner_was_killed_runs_partial_and_answers_like_the_fu
         server.stop()
     server.start()
     try:
-        tail = [reply1, {"role": "user", "content": "And then?"}]
+        tail = [reply1, {"role": "user", "content": LONG_TAIL}]
         b2, _ = body_bytes(tail, None, previous_response_id=id1, conversation_hash=h1)
         r2 = post(server, b2)
         st = state_of(r2)
@@ -137,7 +140,7 @@ def test_min_reuse_is_opt_in_and_restores_the_409(tmp_path):
         server.stop()
     server.start()
     try:
-        b2, _ = body_bytes([reply1, {"role": "user", "content": "And then?"}], None, previous_response_id=id1,
+        b2, _ = body_bytes([reply1, {"role": "user", "content": LONG_TAIL}], None, previous_response_id=id1,
                            conversation_hash=h1)
         assert error_of(post(server, b2))["reason"] == "gone"
     finally:
