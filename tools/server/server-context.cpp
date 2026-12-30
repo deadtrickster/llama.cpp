@@ -1040,6 +1040,11 @@ struct server_sequence {
     bool    release_owed            = false;
     int64_t t_release_stall_log_ms = 0;
 
+    // [release] the write of this state was given up: nothing waits for it and an eviction hands its cells over.
+    // Holds for the prompt it was decided on; a turn that changes the prompt makes a new state of it
+    int         given_up_n_prompt = -1;
+    llama_token given_up_tail[2]  = { LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL };
+
     // [move] a move to disk staged while a seat was busy: the record of `move_n` tokens being written (its uid, once
     // the record itself is staged), and the windows already staged before it. The cells stay until the record lands
     uint64_t                    move_uid   = 0;
@@ -3365,7 +3370,7 @@ private:
     uint64_t n_restore_arena_waits = 0;   // [arena] restores that waited for room in the state arena
     uint64_t n_restore_wait_unchanged = 0; // [wait-event] relaunches of a waiting restore skipped: its event did not move
     // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
-    uint64_t n_release_waits = 0, n_release_abandoned = 0;
+    uint64_t n_release_waits = 0, n_release_abandoned = 0, n_release_given_up = 0;
     // [release] forced evictions told "not now" for a busy seat, and the times a landed record asked the deferred again
     uint64_t n_release_not_now = 0, n_release_woken = 0;
     // [move] moves and write-downs staged for a busy seat, and how many of them completed on their landing
@@ -6327,9 +6332,10 @@ private:
                     SRV_INF("%s %d: a record holds all %zu tokens and their states, the eviction writes nothing\n",
                             where, which, nt);
                 }
-                const bool saved = held || prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
-                                                      seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force,
-                                                      prompt_cache->ckpt_tokens, 0, wait_pieces);
+                // a state whose write was given up is not saved again: its cells go to the asker
+                const bool saved = held || (!seq_write_given_up(s) && prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
+                                                                 seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force,
+                                                                 prompt_cache->ckpt_tokens, 0, wait_pieces));
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -6339,6 +6345,9 @@ private:
                 }
                 if (saved || prompt_cache->contains(prompt)) {
                     SRV_WRN("purging %s %d with %zu tokens (saved to the prompt cache, %s)\n", where, which, nt, why);
+                } else if (seq_under_one_window(s) || seq_write_given_up(s)) {
+                    SRV_INF("purging %s %d with %zu tokens (%s: re-prefilled when it returns, %s)\n", where, which, nt,
+                            seq_under_one_window(s) ? "no whole window of rows to record" : "its write was given up", why);
                 } else if (!force) {
                     SRV_WRN("%s %d: state exceeds the prompt cache limit - keeping its context instead of purging it\n", where, which);
                     // written in pieces on the passes that follow, so a later eviction finds it on disk
@@ -11584,6 +11593,11 @@ private:
                         lcp_len * 2 < tokens.size()) {
                     continue;
                 }
+                // [release] its write is owed and this request is not its own next turn (it keeps under nine tenths):
+                // a launch on it waits for a record that has staged nothing so far. Its own turn waits for the write
+                if (s.release_owed && lcp_len * 10 < tokens.size() * 9) {
+                    continue;
+                }
                 const float f_sim_cur = float(lcp_len) / task.tokens.size();
 
                 SRV_TRC(" - sequence %d: checking sim = %.3f (%zu/%zu) > %.3f\n", s.seq_id, f_sim_cur, lcp_len, task.tokens.size(), params_base.slot_prompt_similarity);
@@ -12095,6 +12109,13 @@ private:
                     }
                     slot.seq->release_owed           = false;
                     slot.seq->t_release_stall_log_ms = 0;
+                }
+                // a takeover that finds no record can hold the seat's state re-prefills what it discards: said once per
+                // launch, since nothing else tells a reader why nobody waited for a state that is on no disk
+                if (!saved && !own && slot.seq != nullptr && seq_under_one_window(*slot.seq)) {
+                    SLT_INF(slot, "sequence %d holds %d tokens over %d position(s), under one window of %d: no record can hold "
+                            "them, the task re-prefills what it discards\n", slot.seq->seq_id, slot.prompt.n_tokens(),
+                            wt_pos_of(slot.prompt.tokens, seq_kv_tokens(*slot.seq)), prompt_cache->group_tokens);
                 }
                 if (!saved && !own && !prompt_cache->contains(slot.prompt) &&
                         !prompt_cache->keep_refused_save && slot.seq != nullptr &&
@@ -16076,10 +16097,31 @@ private:
         if (prompt.tokens.empty() || prompt.lora != prompt_cache->disk_lora) {
             return false;
         }
-        if (seq_gate_refused(s)) {
+        if (seq_gate_refused(s) || seq_under_one_window(s) || seq_write_given_up(s)) {
             return false;
         }
         return prompt_cache->released.empty() || !prompt_cache->is_released(prompt);
+    }
+
+    // a record is cut from whole windows and carries only the rows past the last one: a state that spans fewer
+    // positions than a window names no group, so no record of it can be staged at any length
+    bool seq_under_one_window(const server_sequence & s) const {
+        return prompt_cache != nullptr && ctx_tgt != nullptr && s.seq_id >= 0 && prompt_cache->groups_enabled(ctx_tgt) &&
+               wt_pos_of(seq_prompt(s).tokens, seq_kv_tokens(s)) < prompt_cache->group_tokens;
+    }
+
+    // [release] the write of the state `s` holds now was given up by its drain (prompt_release_drain)
+    bool seq_write_given_up(const server_sequence & s) const {
+        const auto & tokens = seq_prompt(s).tokens;
+        const size_t n = tokens.size();
+        return n > 0 && s.given_up_n_prompt == (int) n && s.given_up_tail[0] == tokens[n - 1] &&
+               (n < 2 || s.given_up_tail[1] == tokens[n - 2]);
+    }
+
+    // what a re-prefill of `s` costs at the measured prompt rate, in seconds; -1 when no prompt was timed
+    double seq_re_prefill_s(const server_sequence & s) const {
+        const double tps = metrics.prompt.time > 0 ? (double) metrics.prompt.count / metrics.prompt.time * 1e6 : 0.0;
+        return tps > 0 ? (double) seq_prompt(s).n_tokens() / tps : -1.0;
     }
 
     // [spill-cost] the gates refuse every write of this sequence: its re-prefill costs less than a write is worth
@@ -16191,6 +16233,17 @@ private:
         static const int64_t v = [] {
             const char * e = std::getenv("LLAMA_SERVER_RELEASE_STALL_MS");
             return e != nullptr && std::atoll(e) > 0 ? (int64_t) std::atoll(e) : (int64_t) 60000;
+        }();
+        return v;
+    }
+
+    // [release] how long a drain that stages nothing keeps a state at most before its write is given up and the state
+    // is dropped to a re-prefill; 0 = never. A state whose re-prefill costs less than the wait so far goes at its
+    // first report (test: LLAMA_SERVER_RELEASE_DROP_MAX_MS)
+    static int64_t release_drop_max_ms() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SERVER_RELEASE_DROP_MAX_MS");
+            return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 600000;
         }();
         return v;
     }
@@ -16359,9 +16412,29 @@ private:
                 s.t_release_stall_log_ms = now;
                 n_release_abandoned++;
                 wake = true;
+                const int64_t  stalled_ms = now - s.t_release_moved_ms;
+                const double   re_prefill = seq_re_prefill_s(s);
+                // a re-prefill that costs less than the wait already paid is the cheaper way out, and the bound ends any wait
+                const bool over = release_drop_max_ms() > 0 &&
+                                  (stalled_ms >= release_drop_max_ms() || (re_prefill >= 0.0 && re_prefill * 1000.0 <= (double) stalled_ms));
+                if (over) {
+                    const auto & tokens = seq_prompt(s).tokens;
+                    n_release_given_up++;
+                    s.release_owed           = false;
+                    s.pieces_owed            = false;
+                    s.t_release_stall_log_ms = 0;
+                    s.given_up_n_prompt      = (int) tokens.size();
+                    s.given_up_tail[0]       = tokens.empty() ? LLAMA_TOKEN_NULL : tokens[tokens.size() - 1];
+                    s.given_up_tail[1]       = tokens.size() < 2 ? LLAMA_TOKEN_NULL : tokens[tokens.size() - 2];
+                    SRV_ERR("[release] sequence %d (%d tokens): nothing of its record could be staged for %lld s, the bound (a "
+                            "re-prefill takes %s). The write is given up: the deferred tasks are asked again and its cells "
+                            "may go\n", s.seq_id, (int) tokens.size(), (long long) (stalled_ms / 1000),
+                            re_prefill >= 0.0 ? string_format("~%.1f s", re_prefill).c_str() : "not timed yet");
+                    continue;
+                }
                 SRV_ERR("[release] sequence %d (%d tokens): nothing of its record could be staged for %lld s. Its state "
                         "is on no disk, so its cells are kept and the eviction stays not now\n", s.seq_id,
-                        seq_prompt(s).n_tokens(), (long long) ((now - s.t_release_moved_ms) / 1000));
+                        seq_prompt(s).n_tokens(), (long long) (stalled_ms / 1000));
             }
 
             if (why != nullptr) {
@@ -18041,10 +18114,11 @@ private:
                         (unsigned long long) n_ladder_relaunches,
                         (unsigned long long) (prompt_cache ? prompt_cache->n_install_cell_waits.load() : 0));
                 SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains stalled (cells kept): %llu, "
-                        "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
+                        "drains given up (a re-prefill): %llu, evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
                         "tier waits skipped for a busy seat: %llu, moves staged %llu (completed %llu), write-downs staged "
                         "%llu (landed %llu)\n",
                         (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned,
+                        (unsigned long long) n_release_given_up,
                         (unsigned long long) n_release_not_now, (unsigned long long) n_release_woken,
                         (unsigned long long) (prompt_cache ? prompt_cache->n_room_wait_skipped : 0),
                         (unsigned long long) n_move_staged_waits, (unsigned long long) n_move_staged,
