@@ -272,7 +272,9 @@ static void test_prompt_cache_unspill_keeps_install_hold(testing & t) {
         server_prompt_cache::entry_release(*it);
         cache.install_commit_entry(it, seat);
         t.assert_equal("the seat took the conversation", (size_t) 64, seat.tokens.size());
-        t.assert_equal("the entry stays as the file's index", (size_t) 64, it->prompt.tokens.size());
+        // [index-view] the index keeps the record's length and its hashes, not the token list: a disk-only entry
+        // is a view now, ours as well as a peer's
+        t.assert_equal("the entry stays as the file's index", (size_t) 64, (size_t) it->n_tokens_indexed());
 
         cache.sweep_dropped();
         t.assert_equal("swept once the install let go", (size_t) 0, cache.states.size());
