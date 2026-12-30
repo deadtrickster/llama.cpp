@@ -11,6 +11,7 @@
 #include "ggml-cuda/p2p-probe.cuh"
 #include "ggml-cuda/longterm-pin.h"
 #include "ggml-cuda/graph-cache.h"
+#include "ggml-cuda/pool-leg.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -701,155 +702,108 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 // #define DEBUG_CUDA_MALLOC
 
-// buffer pool for cuda (legacy)
-struct ggml_cuda_pool_leg : public ggml_cuda_pool {
-    static const int MAX_BUFFERS = 256;
+// buffer pool for cuda (legacy): the policy is plain C++ (pool-leg.h) so the CPU tests can hold it to
+// the bound; the runtime hookups are here
+#ifdef USE_CUDA_GRAPH
+// captured graphs can still use a freed buffer, so a graph whose capture named ptr goes before the free
+static void ggml_cuda_drop_graphs_with_pool_ref(ggml_backend_cuda_context & ctx, void * ptr) {
+    if (ctx.cuda_graphs.empty()) {
+        return;
+    }
+    int n_captured = 0;
+    for (const auto & [key, graph] : ctx.cuda_graphs) {
+        n_captured += graph->instances.size();
+    }
+    if (n_captured > 0) {
+        GGML_LOG_DEBUG(GGML_CUDA_NAME ": pool buffer freed, all %d captured CUDA graphs must be captured again\n", n_captured);
+    }
+    (void) ptr;
+    ctx.cuda_graphs.clear();
+}
+#else
+static void ggml_cuda_drop_graphs_with_pool_ref(ggml_backend_cuda_context & ctx, void * ptr) {
+    (void) ctx;
+    (void) ptr;
+}
+#endif // USE_CUDA_GRAPH
 
+struct ggml_cuda_pool_leg : public ggml_cuda_pool, public ggml_cuda_leg_pool_runtime {
     ggml_backend_cuda_context & ctx;
-    int device;
-    struct ggml_cuda_buffer {
-        void * ptr = nullptr;
-        size_t size = 0;
-    };
-
-    ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
-    size_t pool_size = 0;
-    static inline int n_pools = 0;
-    int    id;
+    int     device;
+    int     id;
     int64_t t_create;
+    size_t  pool_size = 0; // device bytes this pool holds (cached and live)
+    ggml_cuda_leg_pool policy;
+
+    static inline int n_pools = 0;
 
     ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device) :
         ctx(ctx),
         device(device),
         id(++n_pools),
-        t_create(ggml_time_ms()) {
+        t_create(ggml_time_ms()),
+        policy(*this) {
     }
 
-    ~ggml_cuda_pool_leg() {
-        clear_pool();
-        GGML_ASSERT(pool_size == 0);
-    }
-
-    void clear_pool() {
+    ~ggml_cuda_pool_leg() override {
         ggml_cuda_set_device(device);
         const size_t freed = pool_size;
-        for (int i = 0; i < MAX_BUFFERS; ++i) {
-            ggml_cuda_buffer & b = buffer_pool[i];
-            if (b.ptr != nullptr) {
-                CUDA_CHECK(cudaFree(b.ptr));
-                pool_size -= b.size;
-                b.ptr  = nullptr;
-                b.size = 0;
-            }
-        }
+        policy.clear(/*notify =*/ false);
         if (freed > 0) {
             char site[96];
             snprintf(site, sizeof site, "pool %d cleared", id);
             ggml_cuda_runtime_alloc_log(site, device, 0, freed, &ctx);
         }
-    }
-
-    // captured CUDA graphs can still use freed buffers, so they must be captured again
-    void invalidate_cuda_graphs() {
-#ifdef USE_CUDA_GRAPH
-        int n_captured = 0;
-        for (const auto & [key, graph] : ctx.cuda_graphs) {
-            n_captured += graph->instances.size();
-        }
-        if (n_captured > 0) {
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
-        }
-        ctx.cuda_graphs.clear();
-#endif // USE_CUDA_GRAPH
+        GGML_ASSERT(pool_size == 0);
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
-#ifdef DEBUG_CUDA_MALLOC
-        int nnz = 0;
-        size_t max_size = 0;
-#endif
-        size_t best_diff = 1ull << 36;
-        int ibest = -1;
-        for (int i = 0; i < MAX_BUFFERS; ++i) {
-            ggml_cuda_buffer& b = buffer_pool[i];
-            if (b.ptr != nullptr) {
-#ifdef DEBUG_CUDA_MALLOC
-                ++nnz;
-                if (b.size > max_size) max_size = b.size;
-#endif
-                if (b.size >= size) {
-                    size_t diff = b.size - size;
-                    if (diff < best_diff) {
-                        best_diff = diff;
-                        ibest = i;
-                        if (!best_diff) {
-                            void * ptr = b.ptr;
-                            *actual_size = b.size;
-                            b.ptr = nullptr;
-                            b.size = 0;
-                            return ptr;
-                        }
-                    }
-                }
-            }
-        }
-        if (ibest >= 0) {
-            ggml_cuda_buffer& b = buffer_pool[ibest];
-            void * ptr = b.ptr;
-            *actual_size = b.size;
-            b.ptr = nullptr;
-            b.size = 0;
-            return ptr;
-        }
-        void * ptr;
-        size_t look_ahead_size = (size_t) (1.05 * size);
-        look_ahead_size = 256 * ((look_ahead_size + 255)/256);
-        ggml_cuda_set_device(device);
-        cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
-        if (err == cudaErrorMemoryAllocation) {
-            (void)cudaGetLastError();
-            const size_t cached_bytes = pool_size;
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
-                           device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
-            CUDA_CHECK(cudaDeviceSynchronize());
-            clear_pool();
-            invalidate_cuda_graphs();
-            err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
-            if (err == cudaSuccess) {
-                GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
-            }
-        }
-        CUDA_CHECK(err);
-        *actual_size = look_ahead_size;
-        pool_size += look_ahead_size;
-        char site[96];
-        snprintf(site, sizeof site, "pool %d, %.1f MiB after it (age %.0f s)", id, pool_size / 1024.0 / 1024.0,
-                 (ggml_time_ms() - t_create) / 1000.0);
-        ggml_cuda_runtime_alloc_log(site, device, look_ahead_size, 0, &ctx);
-#ifdef DEBUG_CUDA_MALLOC
-        GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
-                           (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
-#endif
-        return ptr;
+        return policy.alloc(size, actual_size);
     }
 
     void free(void * ptr, size_t size) override {
-        for (int i = 0; i < MAX_BUFFERS; ++i) {
-            ggml_cuda_buffer& b = buffer_pool[i];
-            if (b.ptr == nullptr) {
-                b.ptr = ptr;
-                b.size = size;
-                return;
-            }
+        policy.free(ptr, size);
+    }
+
+    void * device_malloc(size_t size) override {
+        ggml_cuda_set_device(device);
+        void * ptr = nullptr;
+        cudaError_t err = ggml_cuda_device_malloc(&ptr, size, device);
+        if (err == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
+                           device, size / 1024.0 / 1024.0, pool_size / 1024.0 / 1024.0);
+            return nullptr;
         }
-        GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
+        CUDA_CHECK(err);
+        pool_size += size;
+        char site[96];
+        snprintf(site, sizeof site, "pool %d, %.1f MiB after it (age %.0f s)", id, pool_size / 1024.0 / 1024.0,
+                 (ggml_time_ms() - t_create) / 1000.0);
+        ggml_cuda_runtime_alloc_log(site, device, size, 0, &ctx);
+        return ptr;
+    }
+
+    void device_free(void * ptr, size_t size) override {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+    }
+
+    void on_released(void * ptr, size_t size) override {
+        ggml_cuda_drop_graphs_with_pool_ref(ctx, ptr);
         char site[96];
-        snprintf(site, sizeof site, "pool %d, full: buffer freed", id);
+        snprintf(site, sizeof site, "pool %d, buffer freed", id);
         ggml_cuda_runtime_alloc_log(site, device, 0, size, &ctx);
-        invalidate_cuda_graphs();
+    }
+
+    void prepare_retry() override {
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
+    void out_of_memory(size_t size) override {
+        GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry of %.2f MiB failed\n", device, size / 1024.0 / 1024.0);
+        CUDA_CHECK(cudaErrorMemoryAllocation);
     }
 };
 
