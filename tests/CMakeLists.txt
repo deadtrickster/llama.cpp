@@ -198,6 +198,7 @@ llama_build_and_test(test-loop-guard.cpp LABEL behavior)
 llama_build_and_test(test-cuda-p2p-probe.cpp LABEL behavior)
 llama_build_and_test(test-longterm-pin.cpp LABEL behavior)
 llama_build_and_test(test-cuda-graph-cache.cpp LABEL behavior)
+llama_build_and_test(test-cuda-graph-bytes.cpp LABEL behavior)
 # [indexer-rows] needs a CUDA device, so it is built and not registered: run it by hand in a GPU window
 llama_build(test-cuda-indexer-rows.cpp)
 llama_build_and_test(test-cuda-graph-spares.cpp LABEL behavior)

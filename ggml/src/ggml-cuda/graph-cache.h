@@ -18,6 +18,7 @@ struct ggml_graph_cache_limits {
     size_t  max_entries;      // 0 = no cap
     size_t  max_uncaptured;   // entries without a captured instance, 0 = no cap
     size_t  spare_bytes;      // node property buffers kept from evicted entries
+    size_t  max_bytes;        // node property bytes the map's entries may hold, 0 = no cap
 };
 
 inline int64_t ggml_graph_cache_env(const char * name, int64_t def) {
@@ -139,6 +140,10 @@ struct ggml_graph_cache_spares {
 // GGML_CUDA_GRAPH_KEEP_S=<s>: how long an unused graph is kept (default 10). A long prefill runs no decode graph,
 // so at 10 s every verify width is captured again after each long prompt.
 // GGML_CUDA_GRAPH_MAX (default 64) and GGML_CUDA_GRAPH_MAX_UNCAPTURED (default 16): entries kept per context, 0 = no cap
+// GGML_CUDA_GRAPH_MAX_MB (default 64): node property bytes the entries may hold together, 0 = no cap. An entry is
+// one graph's size, so the map's bytes are capped at this plus the largest entry in use even when the number of
+// samplers or graph nodes grows after start (node_props and the execs scale with it; the execs are ~20x the 16 B
+// per node of node_props, so capping the properties caps the map)
 // GGML_CUDA_GRAPH_SPARE_MB (default 64): node property buffers of evicted entries kept for reuse
 inline ggml_graph_cache_limits ggml_graph_cache_limits_env() {
     return {
@@ -146,6 +151,7 @@ inline ggml_graph_cache_limits ggml_graph_cache_limits_env() {
         /*.max_entries    =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_MAX", 64),
         /*.max_uncaptured =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_MAX_UNCAPTURED", 16),
         /*.spare_bytes    =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_SPARE_MB", 64) << 20,
+        /*.max_bytes      =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_MAX_MB", 64) << 20,
     };
 }
 
@@ -199,6 +205,17 @@ bool ggml_graph_cache_evict_lru(Map & graphs, const Key & key, bool only_uncaptu
     return true;
 }
 
+// the node property bytes the map's entries hold (their vector capacity, which is what the heap holds)
+template <typename Map>
+inline size_t ggml_graph_cache_bytes(const Map & graphs) {
+    using V = decltype(std::declval<typename Map::mapped_type::element_type>().node_props);
+    size_t bytes = 0;
+    for (const auto & kv : graphs) {
+        bytes += kv.second->node_props.capacity() * sizeof(typename V::value_type);
+    }
+    return bytes;
+}
+
 // the entry for key, created if missing. Entries carry last_used_time, instances (empty until captured) and
 // node_props. next_sweep and last_use are the context's eviction clock; spares, if given, keeps evicted node_props.
 template <typename Map, typename Key>
@@ -247,6 +264,14 @@ typename Map::mapped_type::element_type * ggml_graph_cache_get(Map & graphs, con
         }
         while (lim.max_entries > 0 && graphs.size() > lim.max_entries && ggml_graph_cache_evict_lru(graphs, key, false, spares)) {}
         it = graphs.find(key);
+    }
+    // the map is capped in bytes as well as entries: an entry grows with its graph's node count and the node
+    // property buffers are what the heap holds. The entry being served stays even when it alone is over the cap.
+    if (lim.max_bytes > 0 && graphs.size() > 1) {
+        size_t bytes = ggml_graph_cache_bytes(graphs);
+        while (bytes > lim.max_bytes && ggml_graph_cache_evict_lru(graphs, key, false, spares)) {
+            bytes = ggml_graph_cache_bytes(graphs);
+        }
     }
     it->second->last_used_time = now;
     return it->second.get();
