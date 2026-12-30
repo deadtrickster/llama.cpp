@@ -653,13 +653,33 @@ MTMD_API mtmd_input_chunks * mtmd_test_create_input_chunks(void);
 #ifdef __cplusplus
 struct mtmd_memory_usage {
     std::map<ggml_backend_dev_t, size_t> backend_mem_usage;
+    // the share of backend_mem_usage that is the vision encoder's compute buffers
+    std::map<ggml_backend_dev_t, size_t> backend_compute_usage;
     // for models that use non-causal attention, max_tokens must not exceed n_ubatch of llama_context
     int image_max_tokens;
+    // the encoder patch cap every accepted image is held to, -1 if the model has none
+    int image_max_patches;
     bool use_non_causal;
 };
 MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
     const char * mmproj_fname,
     struct mtmd_context_params ctx_params);
+
+// the vision memory a loaded context holds: its compute and output buffers, the patch cap and the warm-up
+struct mtmd_vision_info {
+    size_t  compute_bytes      = 0; // the vision scheduler's compute buffers (host + device)
+    size_t  compute_peak_bytes = 0; // the largest they have been since load
+    size_t  output_bytes       = 0; // the embeddings output buffer, device builds only
+    int64_t compute_grows      = 0; // reserves that grew the compute buffer after load
+    int64_t image_max_patches  = 0; // every accepted image is clamped to this patch count
+    int64_t warmup_patches     = 0; // patches of the warm-up image
+    int64_t warmup_image_w     = 0;
+    int64_t warmup_image_h     = 0;
+    int64_t warmup_runs        = 0; // times the warm-up graph ran at load (its pools and kernels are made there)
+    int64_t images_encoded     = 0;
+    int64_t images_clamped     = 0; // images whose patch count was above the cap and were downscaled
+};
+MTMD_API struct mtmd_vision_info mtmd_get_vision_info(const struct mtmd_context * ctx);
 #endif
 
 //

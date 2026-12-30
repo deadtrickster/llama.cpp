@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, const mtmd_image_u8 & img, bool normalized) {
@@ -2299,6 +2300,67 @@ mtmd_image_preproc_out mtmd_image_preprocessor_inkling2v::preprocess(const mtmd_
     mtmd_image_preproc_out result;
     result.append(hparams, padded, false);
     return result;
+}
+
+// bilinear resample of an interleaved RGB f32 image, normalized or raw; only the over-cap clamp uses it
+static mtmd_image_f32 mtmd_image_f32_resize_bilinear(const mtmd_image_f32 & src, mtmd_image_size size) {
+    const mtmd_image_size s = src.get_size();
+    mtmd_image_f32 dst;
+    dst.set_size(size, src.is_placeholder(), false);
+    if (src.is_placeholder()) {
+        return dst;
+    }
+    const auto & in = src.get_ro_buf();
+    std::vector<float> out((size_t) size.width * (size_t) size.height * 3);
+    for (int y = 0; y < size.height; y++) {
+        const float fy = (y + 0.5f) * (float) s.height / size.height - 0.5f;
+        const int   y0 = std::max(0, std::min(s.height - 1, (int) std::floor(fy)));
+        const int   y1 = std::max(0, std::min(s.height - 1, y0 + 1));
+        const float wy = std::max(0.0f, std::min(1.0f, fy - y0));
+        for (int x = 0; x < size.width; x++) {
+            const float fx = (x + 0.5f) * (float) s.width / size.width - 0.5f;
+            const int   x0 = std::max(0, std::min(s.width - 1, (int) std::floor(fx)));
+            const int   x1 = std::max(0, std::min(s.width - 1, x0 + 1));
+            const float wx = std::max(0.0f, std::min(1.0f, fx - x0));
+            for (int c = 0; c < 3; c++) {
+                const float v00 = in[((size_t) y0 * s.width + x0) * 3 + c];
+                const float v01 = in[((size_t) y0 * s.width + x1) * 3 + c];
+                const float v10 = in[((size_t) y1 * s.width + x0) * 3 + c];
+                const float v11 = in[((size_t) y1 * s.width + x1) * 3 + c];
+                out[((size_t) y * size.width + x) * 3 + c] =
+                    (v00 * (1.0f - wx) + v01 * wx) * (1.0f - wy) + (v10 * (1.0f - wx) + v11 * wx) * wy;
+            }
+        }
+    }
+    dst.cpy_buf(out);
+    return dst;
+}
+
+bool mtmd_image_f32_clamp_patches(const mtmd_hparams & hparams, mtmd_image_f32 & img, int32_t max_patches) {
+    const int ps = hparams.patch_size;
+    if (max_patches <= 0 || ps <= 0 || img.is_placeholder()) {
+        return false;
+    }
+    const int nx = img.nx();
+    const int ny = img.ny();
+    if (nx <= 0 || ny <= 0) {
+        return false;
+    }
+    if ((int64_t) (nx / ps) * (ny / ps) <= max_patches) {
+        return false;
+    }
+    img_tool::calc_size_opt opts;
+    opts.align_size = ps * std::max(1, hparams.n_merge);
+    opts.max_pixels = (int) std::min<int64_t>((int64_t) max_patches * ps * ps, std::numeric_limits<int>::max());
+    const mtmd_image_size target = img_tool::calc_size_preserved_ratio({nx, ny}, opts);
+    if (target.width < opts.align_size || target.height < opts.align_size) {
+        return false;
+    }
+    if ((int64_t) (target.width / ps) * (target.height / ps) > max_patches) {
+        return false;
+    }
+    img = mtmd_image_f32_resize_bilinear(img, target);
+    return true;
 }
 
 //#define MTMD_DEBUG_FUNCTIONS

@@ -1,5 +1,6 @@
 #include "mtmd-subcontext.h"
 #include "mtmd-graph.h"
+#include "mtmd-image.h"
 #include "models/models.h"
 #include "mtmd-audio.h"
 
@@ -95,13 +96,14 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
         LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(backend));
         ptrs.push_back(backend);
         bufts.push_back(ggml_backend_get_default_buffer_type(backend));
+        ptrs.push_back(backend_cpu);
+        bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
     } else {
         backend = backend_cpu;
         LOG_INF("%s: using CPU backend\n", __func__);
+        ptrs.push_back(backend_cpu);
+        bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
     }
-
-    ptrs.push_back(backend_cpu);
-    bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
     sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
     ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
@@ -143,11 +145,36 @@ static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
     return sig;
 }
 
+size_t mtmd_backends::compute_bytes() const {
+    size_t total = 0;
+    for (ggml_backend_t b : ptrs) {
+        total += ggml_backend_sched_get_buffer_size(sched.get(), b);
+    }
+    return total;
+}
+
+bool mtmd_backends::reserve(ggml_cgraph * gf, const char * what) {
+    const size_t before = compute_bytes();
+    if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+        return false;
+    }
+    const size_t after = compute_bytes();
+    if (after > compute_bytes_peak) {
+        compute_bytes_peak = after;
+    }
+    if (before > 0 && after > before) {
+        compute_grows++;
+        LOG_WRN("%s: compute buffer grew %.2f -> %.2f MiB (%s)\n", __func__, before / 1048576.0, after / 1048576.0, what);
+    }
+    last_graph_sig = 0;
+    return true;
+}
+
 ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> & build) {
     ggml_cgraph * gf = build();
     const uint64_t sig = mtmd_graph_signature(gf);
     if (sig != last_graph_sig) {
-        if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+        if (!reserve(gf, "new graph")) {
             return nullptr;
         }
         last_graph_sig = sig;
@@ -207,12 +234,20 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
     buf_compute_meta.resize(max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false));
 
     auto batch = get_dummy_batch();
+    if (params.warmup && model.modality == MTMD_MODALITY_VISION && !batch.entries.empty() &&
+            model.hparams.patch_size > 0) {
+        const int ps = model.hparams.patch_size;
+        warmup_image_w = batch.entries[0].nx();
+        warmup_image_h = batch.entries[0].ny();
+        warmup_patches = (warmup_image_w / ps) * (warmup_image_h / ps);
+    }
+    warmup_execute = params.warmup_run;
     if (model.modality != MTMD_MODALITY_GEN_AUDIO) {
         // check batching support
         support_batch = mtmd_get_graph_builder(this, batch)->support_batch();
     }
     if (params.warmup) {
-        warmup(batch);
+        warmup(batch, params.warmup_run);
     }
 }
 
@@ -260,7 +295,7 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
     return batch;
 }
 
-void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
+void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch, bool run_graph) {
     support_info_graph info;
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
@@ -324,11 +359,33 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
             LOG_WRN("%s: *****************************************************************\n", __func__);
         }
     }
+
+    // the vision graph runs once at the warm-up shape on an accelerated backend: the device pool classes, BLAS
+    // workspace and kernel code objects are made at load, not at the first image's patch count. A CPU backend has
+    // none of those, and the reservation above already sized its compute buffer. The projectors below build a
+    // host n_pos^2 mask in encode(), or assert on the dummy shape, so their reservation above only sizes them
+    const bool warmup_run_accel = backends.backend != backends.backend_cpu || std::getenv("MTMD_WARMUP_RUN") != nullptr;
+    const bool warmup_run_safe = warmup_run_accel &&
+                                 model.proj_type != PROJECTOR_TYPE_QWEN25VL &&
+                                 model.proj_type != PROJECTOR_TYPE_EXAONE4_5 &&
+                                 model.proj_type != PROJECTOR_TYPE_YOUTUVL &&
+                                 model.proj_type != PROJECTOR_TYPE_MIMOVL &&
+                                 model.proj_type != PROJECTOR_TYPE_DEEPSEEKOCR &&
+                                 model.proj_type != PROJECTOR_TYPE_DEEPSEEKOCR2;
+    if (model.modality == MTMD_MODALITY_VISION && warmup_execute && run_graph && warmup_run_safe && !batch.entries.empty()) {
+        mtmd_subctx_encode_params wp;
+        wp.n_threads = 1;
+        wp.imgs      = &batch;
+        if (encode(&wp)) {
+            warmup_runs++;
+        } else {
+            LOG_WRN("%s: warm-up encode failed\n", __func__);
+        }
+    }
 }
 
 void mtmd_subcontext::reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params) {
-    ggml_backend_sched_reserve(backends.sched.get(), mtmd_get_graph_builder(this, imgs, &params)->build());
-    backends.last_graph_sig = 0;
+    backends.reserve(mtmd_get_graph_builder(this, imgs, &params)->build(), "reserve step");
 }
 
 void mtmd_subcontext::warmup_steps() {
@@ -641,8 +698,9 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
             backends.output_size = std::max(backends.output_size, ggml_backend_buft_get_alloc_size(backends.bufts.front(), out));
         }
     }
-    ggml_backend_sched_reserve(backends.sched.get(), gf);
-    backends.last_graph_sig = 0;
+    if (!backends.reserve(gf, "warm-up")) {
+        throw std::runtime_error(mtmd_format("%s: failed to reserve the warm-up graph\n", __func__));
+    }
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
     const int n_nodes  = ggml_graph_n_nodes(gf);
@@ -1214,7 +1272,32 @@ bool mtmd_subcontext::encode_gen_wav_pieces(mtmd_subctx_encode_params * params, 
 }
 
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
-    const mtmd_image_f32_batch & imgs = *params->imgs;
+    // clamp an over-cap image to the model's patch budget; an image within the cap is used as is
+    mtmd_image_f32_batch clamped_imgs;
+    bool have_clamped = false;
+    if (model.modality == MTMD_MODALITY_VISION) {
+        const int32_t max_patches = model.hparams.image_max_patches();
+        const int     ps          = model.hparams.patch_size;
+        bool          over_cap    = false;
+        if (max_patches > 0 && ps > 0) {
+            for (const auto & e : params->imgs->entries) {
+                if (!e.is_placeholder() && (int64_t) (e.nx() / ps) * (e.ny() / ps) > max_patches) {
+                    over_cap = true;
+                    break;
+                }
+            }
+        }
+        if (over_cap) {
+            clamped_imgs = params->imgs->clone();
+            for (auto & e : clamped_imgs.entries) {
+                if (mtmd_image_f32_clamp_patches(model.hparams, e, max_patches)) {
+                    images_clamped++;
+                }
+            }
+            have_clamped = true;
+        }
+    }
+    const mtmd_image_f32_batch & imgs = have_clamped ? clamped_imgs : *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
     // [QWEN_VIDEO] for video models, the batch dimension is used as temporal dimension for merged frames
@@ -3278,6 +3361,14 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
+    }
+
+    if (model.modality == MTMD_MODALITY_VISION) {
+        images_encoded++;
+        LOG_INF("%s: image %dx%d (%d patches), compute %.2f MiB (peak %.2f, grows %d, clamped %d)\n",
+                __func__, image_size_width, image_size_height, num_patches,
+                backends.compute_bytes() / 1048576.0, backends.compute_bytes_peak / 1048576.0,
+                backends.compute_grows, images_clamped);
     }
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
