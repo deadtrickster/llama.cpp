@@ -4856,6 +4856,10 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
         return 0;
     }
 
+    if (state.from_peer) {
+        return 0;   // a peer's record is not ours to write, and a view holds no tokens to name one with
+    }
+
     if (state.main_is_partial) {
         // this entry's rows are in the packs and data.main is only the state a span cannot carry. Writing it
         // out as a v4 record would put that partial behind a header that promises the whole KV, a wrong answer
@@ -8959,7 +8963,7 @@ server_prompt_cache::l2_record_meta server_prompt_cache::l2_record_meta::of(cons
     l2_record_meta m;
     m.spill_path        = st.spill_path;
     m.spill_bytes       = st.spill_bytes;
-    m.n_tokens          = (int) st.prompt.n_tokens();
+    m.n_tokens          = st.n_tokens_indexed();
     m.salvaged          = st.salvaged;
     m.has_mtmd          = st.prompt.tokens.has_mtmd;
     m.spilled_tail      = st.spilled_tail;
@@ -8974,7 +8978,7 @@ server_prompt_cache::l2_record_meta server_prompt_cache::l2_record_meta::of(cons
 }
 
 bool server_prompt_cache::l2_record_meta::same_record(const server_prompt_cache_state & st) const {
-    return spill_path == st.spill_path && n_tokens == (int) st.prompt.n_tokens() && groups == st.groups;
+    return spill_path == st.spill_path && n_tokens == st.n_tokens_indexed() && groups == st.groups;
 }
 
 void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out) {
@@ -10351,7 +10355,11 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
 
         // the index lives as long as the file: a buffer more than twice its tokens is given back for an exact one
         server_prompt & stub = it->prompt;
-        if (stub.tokens.capacity() <= 2 * prompt.tokens.size()) {
+        if (it->peer_indexed()) {
+            // [peer-index] a view keeps its block hashes and not the tokens: the seat holds them now, and the
+            // record's header has them for the next restore
+            stub.tokens = server_tokens();
+        } else if (stub.tokens.capacity() <= 2 * prompt.tokens.size()) {
             stub.tokens.assign(prompt.tokens);
         } else {
             stub.tokens = prompt.tokens.clone();
@@ -12344,6 +12352,67 @@ std::vector<l2_near_superseded_dir> l2_report_near_superseded(const std::vector<
     return out;
 }
 
+// [peer-index] the tokens of one block of a peer view's prefix index. A view of a peer's record holds these and
+// not the record's token list: at 140k tokens the list is 0.68 MiB with its group ids, and the index of a thousand
+// such records is RAM no budget of this tier ever saw. The hash covers the token ids, and a media chunk's id where
+// one starts - get_common_prefix() compares media by id, and two different images are both LLAMA_TOKEN_NULL
+//
+// The block is the smallest granularity at or above 8 tokens that keeps the index at 512 hashes (4 KiB) whatever the
+// record's length: a 40-token record hashes every 8 tokens, a 140k one every 274. A view's match is exact for a
+// record the request covers whole and rounded down to a block otherwise, which is a lower bound
+static size_t l2_peer_block_for(size_t n) {
+    const size_t b = (n + 511) / 512;
+    return b < 8 ? 8 : b;
+}
+
+static uint64_t l2_peer_block_hash(const server_tokens & t, size_t from, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+
+    const auto feed = [&h](const void * p, size_t len) {
+        const uint8_t * b = (const uint8_t *) p;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= b[i];
+            h *= 0x100000001b3ull;
+        }
+    };
+
+    const uint64_t len = n;
+    feed(&len, sizeof(len));
+
+    const llama_tokens & toks = t.get_tokens();
+    const size_t         end  = std::min(from + n, (size_t) toks.size());
+
+    for (size_t i = from; i < end; ++i) {
+        feed(&toks[i], sizeof(toks[i]));
+
+        if (t.has_mtmd && toks[i] == LLAMA_TOKEN_NULL) {
+            const auto &   chunk = t.find_chunk(i);
+            const char *   id    = mtmd_input_chunk_get_id(chunk.get());
+            const uint64_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
+            feed(&n_tok, sizeof(n_tok));
+            if (id != nullptr) {
+                feed(id, strlen(id));
+            }
+        }
+    }
+
+    return h;
+}
+
+// [peer-index] the blocks of a whole prompt: one hash per block of tokens, and the tail's over what is left
+static void l2_peer_hash(const server_tokens & t, std::vector<uint64_t> & blocks, uint64_t & tail, size_t & block) {
+    const size_t n  = t.size();
+    block = l2_peer_block_for(n);
+    const size_t nb = n / block;
+
+    blocks.resize(nb);
+    for (size_t b = 0; b < nb; ++b) {
+        blocks[b] = l2_peer_block_hash(t, b * block, block);
+    }
+
+    tail = n % block != 0 ? l2_peer_block_hash(t, nb * block, n % block) : 0;
+}
+
 void server_prompt_cache::index_disk() {
     if (disk_dir.empty()) {
         return;
@@ -12719,7 +12788,18 @@ void server_prompt_cache::index_disk() {
         // comes back with its final state only; the header keeps their metadata for a reader, and a v4 file
         // carries the state of the newest ones - kept below
         server_prompt_cache_state state;
-        state.prompt.tokens     = std::move(c.idx->tokens);
+
+        if (c.from_peer) {
+            // [peer-index] a peer's record is a view, whether the peer listing at startup or a later refresh found
+            // it: a hash per block of its tokens and their number, not the token list - 0.68 MiB per record at 140k
+            // tokens, held for every record the other boxes have. materialize_peer() reads the tokens back when the
+            // entry is picked for a restore
+            state.peer_tokens = (int) c.idx->tokens.size();
+            l2_peer_hash(c.idx->tokens, state.peer_blocks, state.peer_tail, state.peer_block);
+        } else {
+            state.prompt.tokens = std::move(c.idx->tokens);
+        }
+
         state.prompt.deep_reuse = c.idx->deep_reuse;
         state.prompt.delta      = c.idx->delta;
         state.prompt.lora       = c.idx->lora;
@@ -12776,11 +12856,15 @@ void server_prompt_cache::index_disk() {
         }
 
         n_bytes          += c.bytes;
-        n_tokens_indexed += state.prompt.n_tokens();
+        n_tokens_indexed += state.n_tokens_indexed();
         n_indexed++;
 
         states.push_back(std::move(state));
     }
+
+    // [peer-index] the views the cap allows: a peer's directory is listed here in full, and only the cap decides how
+    // many of those records this replica keeps in RAM
+    trim_peer_index();
 
     if (found.empty()) {
         return;
@@ -12793,6 +12877,102 @@ void server_prompt_cache::index_disk() {
 
     load_preamble_list();
     load_sessions_log();
+}
+
+// [peer-index] the request's own blocks, built once per lookup and only if a peer view is compared: a lookup over
+// our own entries reads no hashes at all. One vector per block size, since a view's block is its record's
+struct l2_peer_probe {
+    const server_tokens *                    t        = nullptr;
+    size_t                                   n_tokens = 0;
+    std::map<size_t, std::vector<uint64_t>>  cache;
+
+    void build(const server_tokens & toks) {
+        t        = &toks;
+        n_tokens = toks.size();
+    }
+
+    const std::vector<uint64_t> & blocks(size_t block) {
+        const auto it = cache.find(block);
+
+        if (it != cache.end()) {
+            return it->second;
+        }
+
+        const size_t          nb = n_tokens / block;
+        std::vector<uint64_t> out(nb);
+
+        for (size_t b = 0; b < nb; ++b) {
+            out[b] = l2_peer_block_hash(*t, b * block, block);
+        }
+
+        return cache.emplace(block, std::move(out)).first->second;
+    }
+};
+
+// [peer-index] the prefix an entry shares with a request. A view is compared on its blocks: the answer is exact for
+// a record the request covers whole - the case a restore is made of - and rounded down to a block otherwise, which
+// is a lower bound. The entry is materialized before anything is installed, and its lcp is recomputed from the
+// tokens then, so a restore never takes rows for tokens the request does not have
+static int l2_entry_lcp(const server_prompt_cache_state & st, const server_tokens & tokens, l2_peer_probe & probe) {
+    if (!st.peer_indexed()) {
+        return (int) st.prompt.tokens.get_common_prefix(tokens);
+    }
+
+    if (probe.t == nullptr) {
+        probe.build(tokens);
+    }
+
+    const size_t        block = st.peer_block != 0 ? st.peer_block : l2_peer_block_for(st.peer_tokens);
+    const auto &        pb    = probe.blocks(block);
+    const size_t        nb    = st.peer_blocks.size();
+    size_t              k     = 0;
+
+    while (k < nb && k < pb.size() && st.peer_blocks[k] == pb[k]) {
+        k++;
+    }
+
+    if (k == nb) {
+        const size_t r = (size_t) st.peer_tokens % block;
+
+        if (r == 0) {
+            return std::min(st.peer_tokens, (int) probe.n_tokens);   // exact: the record is whole blocks and all of them matched
+        }
+
+        if (probe.n_tokens >= (size_t) st.peer_tokens &&
+                l2_peer_block_hash(tokens, nb * block, r) == st.peer_tail) {
+            return st.peer_tokens;   // exact: the record is a prefix of the request
+        }
+
+        return (int) (nb * block);
+    }
+
+    return (int) (k * block);
+}
+
+// [peer-index] the prefix an entry shares with a request: block-exact for a peer view, whose tokens are not in RAM
+int server_prompt_cache::entry_lcp(const server_prompt_cache_state & st, const server_tokens & tokens) const {
+    l2_peer_probe probe;
+    return l2_entry_lcp(st, tokens, probe);
+}
+
+// [peer-index] what one view costs: the state object and the vectors it owns. The RAM budget sees mapped slabs only,
+// so this is the figure its own cap is held against
+static size_t l2_peer_state_bytes(const server_prompt_cache_state & st) {
+    size_t b = sizeof(server_prompt_cache_state);
+
+    b += st.peer_blocks.capacity() * sizeof(uint64_t);
+    b += st.prompt.tokens.capacity() * sizeof(llama_token);
+    b += (st.groups.capacity() + st.draft_groups.capacity()) * sizeof(cache_group_id);
+    b += st.spilled_ckpt_named.capacity() * sizeof(cache_group_id);
+    b += st.spilled_checkpoints.capacity() * sizeof(common_prompt_checkpoint);
+    b += st.spilled_ckpt_bytes.capacity() * sizeof(uint64_t);
+    b += st.spill_path.capacity() + st.prompt.owner.capacity();
+
+    for (const auto & s : st.sessions) {
+        b += s.capacity() + sizeof(std::string);
+    }
+
+    return b;
 }
 
 // adopt a peer's record into the index, as the scan at startup would have: the header names the tokens and the groups, and the entry holds those and the peer's path. Nothing is read past the header, and nothing is written
@@ -12836,7 +13016,12 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 
     server_prompt_cache_state state;
 
-    state.prompt.tokens     = std::move(idx.tokens);
+    // [peer-index] the record's token list is not kept: a view holds a hash per block of tokens and the length, and
+    // materialize_peer() reads the list back out of the header when the entry is picked. The bytes of a token list
+    // were the whole of this index's memory (0.68 MiB at 140k tokens) and nothing of this tier budgeted them
+    state.peer_tokens       = (int) idx.tokens.size();
+    l2_peer_hash(idx.tokens, state.peer_blocks, state.peer_tail, state.peer_block);
+
     state.prompt.deep_reuse = idx.deep_reuse;
     state.prompt.delta      = idx.delta;
     state.prompt.lora       = idx.lora;
@@ -12860,6 +13045,124 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
     states.push_back(std::move(state));
 
     return true;
+}
+
+// [peer-index] read a view's record header back into it. The index holds no tokens, and a restore needs them: the
+// seat takes the record's prompt as its own, and the decision to restore is made on the real shared prefix. False
+// when the record cannot be read now, or is no longer the one that was indexed
+bool server_prompt_cache::materialize_peer(server_prompt_cache_state & st) {
+    if (!st.peer_indexed() || !st.prompt.tokens.empty()) {
+        return true;
+    }
+
+    const auto     fp = cache_vfs_istream(st.spill_path);
+    std::istream & f  = *fp;
+    uint32_t       version = 0;
+
+    l2_spill_index_entry idx;
+
+    if (!f || !l2_read_header(f, st.spill_path, has_mtmd, &idx, &version, nullptr)) {
+        return false;
+    }
+
+    // the record must still be the one the index was built from: the name carries the tokens' hash, and the blocks
+    // say the same thing a second time
+    if ((int) idx.tokens.size() != st.peer_tokens) {
+        return false;
+    }
+
+    {
+        std::vector<uint64_t> blocks;
+        uint64_t              tail  = 0;
+        size_t                block = 0;
+
+        l2_peer_hash(idx.tokens, blocks, tail, block);
+
+        if (block != st.peer_block || tail != st.peer_tail || blocks != st.peer_blocks) {
+            return false;
+        }
+    }
+
+    // the record must still be finished: the manifest is its last word. A salvaged entry has none - the scan kept
+    // the whole windows the store still held, and its tokens are the header's either way
+    if (version >= L2_SPILL_VERSION_SECTIONS && !st.salvaged) {
+        uint64_t record_bytes = 0;
+
+        if (!l2_read_manifest(f, st.spill_path, version, idx.sections, record_bytes)) {
+            return false;
+        }
+    }
+
+    if (grouped_record(idx) && peer_store(false) == nullptr) {
+        return false;
+    }
+
+    // the entry's tail flags were decided when it was indexed; what a restore takes from the header is the tokens
+    st.prompt.tokens = std::move(idx.tokens);
+
+    return true;
+}
+
+// [peer-index] what the peers' views hold, in bytes. Read by the [mem] line and by the cap that evicts them
+size_t server_prompt_cache::peer_index_bytes() const {
+    size_t total = 0;
+
+    for (const auto & st : states) {
+        if (st.from_peer || st.peer_indexed()) {
+            total += l2_peer_state_bytes(st);
+        }
+    }
+
+    return total;
+}
+
+// [peer-index] hold the views under peer_index_cap, least recently used out. A view is not pinned to anything: its
+// file is the peer's, and the seat that restored it holds the tokens it took. The path is remembered with the
+// record's size, so the next listing does not index the same file again - a view is re-indexed only when the peer
+// rewrites the record
+void server_prompt_cache::trim_peer_index() {
+    // test hook: the cap in bytes, so a test with records of a few hundred tokens can reach it
+    static const size_t bytes_override = [] {
+        const char * e = std::getenv("LLAMA_CACHE_PEER_INDEX_BYTES");
+        return e != nullptr ? (size_t) std::strtoull(e, nullptr, 10) : (size_t) 0;
+    }();
+
+    const size_t cap = bytes_override != 0 ? bytes_override : peer_index_cap;
+
+    if (cap == 0) {
+        return;
+    }
+
+    size_t total = peer_index_bytes();
+
+    while (total > cap) {
+        auto victim = states.end();
+
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (!it->from_peer || it->loading || it->dropped) {
+                continue;
+            }
+
+            if (victim == states.end() || it->t_last_used < victim->t_last_used) {
+                victim = it;
+            }
+        }
+
+        if (victim == states.end()) {
+            break;   // every view is held by a restore in flight: the next pass takes one
+        }
+
+        const std::string path         = victim->spill_path;
+        const size_t      record_bytes = victim->spill_bytes;
+        const int         n_tokens     = victim->peer_tokens;
+
+        SRV_INF(" - L2: peer index over its cap (%.1f / %.1f MiB): dropping the view of %s (%d tokens)\n",
+                total / (1024.0 * 1024.0), cap / (1024.0 * 1024.0), path.c_str(), n_tokens);
+
+        peer_evicted[path] = record_bytes;
+        erase(victim);
+        total = peer_index_bytes();
+    }
 }
 
 bool server_prompt_cache::refresh_peers(bool force) {
@@ -12952,6 +13255,16 @@ bool server_prompt_cache::refresh_peers(bool force) {
                 continue;
             }
 
+            // [peer-index] a view the cap dropped is not indexed again while the record is the one it was: the
+            // peer rewriting it - a new size under the same name - makes it a candidate again
+            const auto ev = peer_evicted.find(path);
+            if (ev != peer_evicted.end()) {
+                if (ev->second == (uint64_t) entry.size) {
+                    continue;
+                }
+                peer_evicted.erase(ev);
+            }
+
             candidate c;
             c.path  = path;
             c.bytes = (size_t) entry.size;
@@ -13004,6 +13317,19 @@ bool server_prompt_cache::refresh_peers(bool force) {
         n_gone++;
     }
 
+    // [peer-index] an evicted record the peer removed leaves the mark too: a mark of a file that is gone would
+    // grow with every record the peer ever wrote, and nothing would ever clear it
+    for (auto it = peer_evicted.begin(); it != peer_evicted.end();) {
+        const std::string dir_of = std::filesystem::path(it->first).parent_path().lexically_normal().string();
+
+        if (listed_dirs.count(dir_of) != 0 && peer_present.count(it->first) == 0) {
+            it = peer_evicted.erase(it);
+            continue;
+        }
+
+        ++it;
+    }
+
     // the packs first: a record indexed below names groups, and the store has to be able to read them
     bool   packs_changed = false;
     size_t n_groups      = 0;
@@ -13031,6 +13357,9 @@ bool server_prompt_cache::refresh_peers(bool force) {
             n_unreadable++;
         }
     }
+
+    // [peer-index] the views the cap allows: the rest go, least recently used first
+    trim_peer_index();
 
     // [serve-pending] a record indexed above was written after the packs were snapshotted: a box flushing on its way
     // down writes the rows and the checkpoint states first and the record last, and the read of the record waits for
@@ -13080,12 +13409,15 @@ void server_prompt_cache::refresh_peers_for(const server_tokens & tokens_new, co
     // the cheap question, without the scoring and the lines find_better() logs: how far does the best entry here reach into the request
     int lcp_best = 0;
 
+    // [peer-index] the request's blocks, only if a peer view is compared
+    l2_peer_probe probe;
+
     for (const auto & state : states) {
         if (state.dropped || state.broken) {
             continue;
         }
 
-        lcp_best = std::max(lcp_best, (int) state.prompt.tokens.get_common_prefix(tokens_new));
+        lcp_best = std::max(lcp_best, l2_entry_lcp(state, tokens_new, probe));
     }
 
     const int window    = group_tokens > 0 ? group_tokens : 1;
@@ -13479,9 +13811,11 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt, std:
             continue;
         }
 
+        // a peer's view has no tokens to compare: this save never supersedes one, the record is the peer's to keep
+        // and its index is not this conversation's copy
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+        if (len == it->n_tokens_indexed() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             if (sessions_out != nullptr) {
                 server_sessions_union(*sessions_out, it->sessions);
             }
@@ -13587,7 +13921,7 @@ void server_prompt_cache::pop_oldest() {
 // for per-token-row models every prefix is a state; for a recurrent or hybrid one the state lives at ONE
 // position, so an entry the request has not passed resumes only at a checkpoint whose bytes are there
 static int l2_restorable_depth(const server_prompt_cache_state & st, int lcp, bool state_recurrent) {
-    if (!state_recurrent || lcp >= (int) st.prompt.tokens.size()) {
+    if (!state_recurrent || lcp >= st.n_tokens_indexed()) {
         return lcp; // the request reaches (or passes) the tip: the entry's own state is the resume point
     }
 
@@ -13666,10 +14000,13 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     size_t n_closest    = 0;
     int    lcp_closest  = -1;
 
+    // [peer-index] the request's own blocks, built the first time a peer view is compared and not before
+    l2_peer_probe probe;
+
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (it->dropped || lora_should_clear_cache(it->prompt.lora, lora_new)) {
-            SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+            SRV_TRC("   - prompt with length %7d, skipping, other lora config\n", it->n_tokens_indexed());
             continue;
         }
 
@@ -13689,22 +14026,22 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const int lcp_cur = l2_entry_lcp(*it, tokens_new, probe);
 
         if (lcp_cur > lcp_closest) {
             lcp_closest = lcp_cur;
-            n_closest   = it->prompt.tokens.size();
+            n_closest   = it->n_tokens_indexed();
         }
 
-        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
+        const float f_keep_cur = float(lcp_cur) / it->n_tokens_indexed();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
         const int restorable_cur = l2_restorable_depth(*it, lcp_cur, state_recurrent);
 
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, resume = %7d, f_keep = %.3f, f_sim = %.3f\n",
-                it->prompt.tokens.size(), lcp_cur, restorable_cur, f_keep_cur, f_sim_cur);
+        SRV_TRC("   - prompt with length %7d, lcp = %7d, resume = %7d, f_keep = %.3f, f_sim = %.3f\n",
+                it->n_tokens_indexed(), lcp_cur, restorable_cur, f_keep_cur, f_sim_cur);
 
-        if (!l2_keep_candidate(it->prompt.tokens.size(), lcp_cur, restorable_cur, state_recurrent)) {
+        if (!l2_keep_candidate(it->n_tokens_indexed(), lcp_cur, restorable_cur, state_recurrent)) {
             continue;
         }
 
@@ -13718,8 +14055,8 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             // the wider overlap wins, so two pure prefixes of different lengths still resolve to the longer one
             // on equal depth among entries the smaller install wins: a 224k conversation with a checkpoint at the
             // same depth as a short entry's tip resumes alike and reads many times the bytes
-            const bool smaller = it_best != states.cend() && it->prompt.tokens.size() < it_best->prompt.tokens.size();
-            const bool same    = it_best == states.cend() || it->prompt.tokens.size() == it_best->prompt.tokens.size();
+            const bool smaller = it_best != states.cend() && it->n_tokens_indexed() < it_best->n_tokens_indexed();
+            const bool same    = it_best == states.cend() || it->n_tokens_indexed() == it_best->n_tokens_indexed();
 
             if (restorable_cur > restorable_best
                     || (restorable_cur == restorable_best && !best_is_seat && (smaller || (same && f_sim_best < f_sim_cur)))) {
@@ -13766,7 +14103,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     if (out != nullptr) {
         if (it_best != states.cend()) {
             out->taken        = true;
-            out->entry_tokens = (int) it_best->prompt.tokens.size();
+            out->entry_tokens = it_best->n_tokens_indexed();
             out->lcp          = lcp;
             out->reuse        = l2_restorable_depth(*it_best, lcp, state_recurrent);
             out->f_keep       = f_keep_best;
@@ -13815,15 +14152,18 @@ bool server_prompt_cache::touch_for(const server_tokens & tokens_new, const serv
     int   restorable_best = -1;
     auto  best            = states.end();
 
+    // [peer-index] the request's blocks, only if a peer view is compared
+    l2_peer_probe probe;
+
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (it->dropped || it->broken || it->loading || lora_should_clear_cache(it->prompt.lora, lora_new)) {
             continue;
         }
-        const int   lcp        = it->prompt.tokens.get_common_prefix(tokens_new);
-        const float f_keep_cur = float(lcp) / it->prompt.tokens.size();
+        const int   lcp        = l2_entry_lcp(*it, tokens_new, probe);
+        const float f_keep_cur = float(lcp) / it->n_tokens_indexed();
         const float f_sim_cur  = float(lcp) / tokens_new.size();
         const int   restorable = l2_restorable_depth(*it, lcp, state_recurrent);
-        if (!l2_keep_candidate(it->prompt.tokens.size(), lcp, restorable, state_recurrent) ||
+        if (!l2_keep_candidate(it->n_tokens_indexed(), lcp, restorable, state_recurrent) ||
                 restorable < restore_min_tokens) {
             continue;
         }
@@ -13870,7 +14210,7 @@ server_prompt_cache::l2_choice server_prompt_cache::probe_choice(const server_to
         // has no position for a request that stops short of it. Mirror it here, or a probe would promise
         // a restore that the loader then declines (see the refusal's own line in load_once)
         const bool tip_only = it->spilled() && it->prompt.checkpoints.empty() && it->spilled_checkpoints.empty()
-                && tokens.size() <= it->prompt.tokens.size()
+                && tokens.size() <= (size_t) it->n_tokens_indexed()
                 && l2_state_is_recurrent(ctx_tgt);
 
         out.would_restore = !tip_only && out.reuse > 0;
@@ -13976,9 +14316,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         // a retry can pick the deeper record that superseded the dead view; it installs only if the cells free
         // right now hold it by the room check's own formula (entry + 1 + one per sequence), else it is kept for
         // a turn that prices it and this one prefills
-        if (cells_avail > 0 && it_best->prompt.tokens.size() + 1 + n_seqs > cells_avail) {
+        if (cells_avail > 0 && (size_t) it_best->n_tokens_indexed() + 1 + n_seqs > cells_avail) {
             SRV_INF(" - L2: restore refused: the entry needs %zu cells and %zu are free - the entry is kept and the prompt is processed in full\n",
-                    it_best->prompt.tokens.size() + 1 + n_seqs, cells_avail);
+                    (size_t) it_best->n_tokens_indexed() + 1 + n_seqs, cells_avail);
             return true;
         }
 
@@ -13986,12 +14326,42 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         // at the entry's tip, and a request that does not go past it has no position to resume at (an earlier
         // token would consume the tip twice). An entry whose file carries checkpoint states has a depth below the tip
         if (it_best->spilled() && it_best->prompt.checkpoints.empty() && it_best->spilled_checkpoints.empty()
-                && tokens_new.size() <= it_best->prompt.tokens.size()
+                && tokens_new.size() <= (size_t) it_best->n_tokens_indexed()
                 && l2_state_is_recurrent(ctx_tgt)) {
-            SRV_INF(" - L2: restore refused: the entry holds a recurrent state at the end of %zu tokens and the request is %zu, so there is no position below the tip to resume at - the entry is kept and the prompt is processed in full\n",
-                    it_best->prompt.tokens.size(), tokens_new.size());
+            SRV_INF(" - L2: restore refused: the entry holds a recurrent state at the end of %d tokens and the request is %zu, so there is no position below the tip to resume at - the entry is kept and the prompt is processed in full\n",
+                    it_best->n_tokens_indexed(), tokens_new.size());
 
             return true; // nothing read and nothing taken: the entry stays for a request that goes past its tip
+        }
+
+        // [peer-index] a view of a peer's record holds no token list: its header is read back now that it is the
+        // entry chosen. The seat takes the record's prompt for its own, and the decision below is made on the real
+        // shared prefix - the index only ever gave a lower bound of it
+        if (it_best->peer_indexed() && it_best->prompt.tokens.empty()) {
+            if (!materialize_peer(*it_best)) {
+                SRV_WRN(" - L2: %s could not be read back for its tokens - the view is dropped, this turn prefills\n",
+                        it_best->spill_path.c_str());
+
+                if (peer_dead != nullptr) {
+                    std::error_code ec_gone;
+                    *peer_dead = !std::filesystem::exists(it_best->spill_path, ec_gone);
+                }
+
+                erase(it_best);
+                return true; // a record this process cannot read is not a match: the next listing indexes it anew
+            }
+
+            lcp_best = (int) it_best->prompt.tokens.get_common_prefix(tokens_new);
+
+            // the same thresholds find_better() applied, on the exact prefix: a record whose blocks matched but whose
+            // tokens do not share enough is left for a request that shares more
+            const int   n_entry    = (int) it_best->prompt.tokens.size();
+            const int   restorable = l2_restorable_depth(*it_best, lcp_best, state_recurrent);
+            if (!l2_keep_candidate(n_entry, lcp_best, restorable, state_recurrent) || restorable < restore_min_tokens) {
+                SRV_INF(" - L2: %s of %d tokens shares %d with this request: not a match, it stays for one that shares more\n",
+                        it_best->spill_path.c_str(), n_entry, lcp_best);
+                return true;
+            }
         }
 
         // [l2-spill] the winning entry may have its bulk on disk.
@@ -15211,6 +15581,21 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
     static constexpr size_t FRAME_MAX = 4ull << 30;
     static constexpr size_t META_MAX  = 4096;
 
+    // [ingest-shrink] both buffers take the size of the largest frame or record this server ever staged, and were
+    // held for the process life: one forwarded record of 100+ MiB pinned that, and a box that took a single
+    // forward kept a 64 MiB stage for good. They are this body's alone (one body at a time under ingest_run_mtx),
+    // so they go back when it is done and the next body stages into fresh ones
+    struct shrink_at_exit {
+        server_prompt_cache * c;
+
+        ~shrink_at_exit() {
+            c->ingest_stage.reset();
+            c->ingest_stage_cap = 0;
+            c->ingest_rec.reset();
+            c->ingest_rec_cap = 0;
+        }
+    } shrink_guard { this };
+
     if (ingest_stage_cap < STAGE_MIN) {
         ingest_stage.reset(new char[STAGE_MIN]);
         ingest_stage_cap = STAGE_MIN;
@@ -15775,6 +16160,26 @@ void server_prompt_cache::poll_release() {
             erase(it);
             break;
         }
+    }
+
+    // [released-cap] the list is a token prefix per released conversation for up to an hour: bounded in bytes so a
+    // box that releases many conversations does not hold their token lists for the hour, oldest out first. One
+    // whose prefix was dropped is simply not recognized as released here, and this box writes it again if it
+    // comes back
+    static const size_t released_cap = [] {
+        if (const char * e = std::getenv("LLAMA_CACHE_RELEASED_BYTES")) {
+            return (size_t) std::strtoull(e, nullptr, 10);
+        }
+        return (size_t) 8 << 20;
+    }();
+
+    size_t released_bytes = 0;
+    for (const auto & r : released) {
+        released_bytes += r.second.size() * sizeof(llama_token);
+    }
+    while (released.size() > 1 && released_bytes > released_cap) {
+        released_bytes -= released.front().second.size() * sizeof(llama_token);
+        released.erase(released.begin());
     }
 }
 
