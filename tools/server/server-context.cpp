@@ -885,9 +885,9 @@ struct server_sequence {
     int64_t t_release_moved_ms = 0;   // when its pieces last staged something
 
     // a conversation wants these cells and this one is not on disk yet: it is written in pieces, and the deferred
-    // launch is retried once its record has landed. `release_free`: a drain that made no progress gave up
-    bool release_owed = false;
-    bool release_free = false;
+    // launch is retried once its record has landed. A drain that cannot progress keeps the cells and says so
+    bool    release_owed            = false;
+    int64_t t_release_stall_log_ms = 0;
 
     // OFFLOADED only: the whole KV state, target and draft. A shared buffer, so a flush can hand these bytes to the
     // prompt cache instead of copying them at the one moment a process holds the most of them
@@ -2963,7 +2963,7 @@ private:
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
-    // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
+    // [release] launches that waited for the sequence they take over to reach the disk, and drains that stalled
     uint64_t n_release_waits = 0, n_release_abandoned = 0;
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
@@ -9614,7 +9614,7 @@ private:
                 // tier cannot take now (arena, permit, a record over the stage cap) is "not now": the task waits for
                 // its seat while the sequence is written in pieces, and nothing is dropped
                 if (!slot.prompt_save(*prompt_cache, /*must_save*/ true) && !prompt_cache->contains(slot.prompt) &&
-                        slot.seq != nullptr && !slot.seq->release_free && seq_drain_possible(*slot.seq)) {
+                        slot.seq != nullptr && seq_drain_possible(*slot.seq)) {
                     server_sequence & owed = *slot.seq;
                     if (!owed.release_owed) {
                         owed.release_owed        = true;
@@ -12998,6 +12998,15 @@ private:
 
     // [release] the sequences owed the rest of a split record: a piece each per pass, until a record covers them. A
     // drain that stages nothing for a minute stops. One a deferred launch waits for wakes the deferred tasks when done
+    // [release] how long a drain may stage nothing before it is reported, and reported again (test: LLAMA_SERVER_RELEASE_STALL_MS)
+    static int64_t release_stall_ms() {
+        static const int64_t v = [] {
+            const char * e = std::getenv("LLAMA_SERVER_RELEASE_STALL_MS");
+            return e != nullptr && std::atoll(e) > 0 ? (int64_t) std::atoll(e) : (int64_t) 60000;
+        }();
+        return v;
+    }
+
     void prompt_release_drain() {
         if (!prompt_cache) {
             return;
@@ -13027,27 +13036,32 @@ private:
                 continue;
             }
 
-            const char * why       = nullptr;
-            bool         abandoned = false;
+            const char * why = nullptr;
             if (seq_running(s) || s.offloaded() || s.mid_flight() || seq_installing(s) || !seq_drain_possible(s)) {
                 why = "it is no longer waiting to be written";
             } else if (seq_drain_done(s)) {
                 why = "a record covers it";
             } else if (seq_drain_step(s)) {
                 s.t_release_moved_ms = now;
-            } else if (now - s.t_release_moved_ms > 60000) {
-                why       = "nothing could be staged for 60 s, the cells are let go";
-                abandoned = true;
+            } else if (now - s.t_release_moved_ms > release_stall_ms() &&
+                       now - s.t_release_stall_log_ms >= release_stall_ms()) {
+                // [release] the state is on no disk: its cells stay, whatever waits for them. Once per interval this
+                // is said loudly and the deferred tasks are asked again, so they can plan around the cells, not on them
+                s.t_release_stall_log_ms = now;
                 n_release_abandoned++;
+                wake = true;
+                SRV_ERR("[release] sequence %d (%d tokens): nothing of its record could be staged for %lld s. Its state "
+                        "is on no disk, so its cells are kept and the eviction stays not now\n", s.seq_id,
+                        seq_prompt(s).n_tokens(), (long long) ((now - s.t_release_moved_ms) / 1000));
             }
 
             if (why != nullptr) {
                 SRV_INF("[release] sequence %d (%d tokens): %s, the deferred tasks are asked again\n", s.seq_id,
                         seq_prompt(s).n_tokens(), why);
-                s.release_owed = false;
-                s.pieces_owed  = false;
-                s.release_free = abandoned;
-                wake           = true;
+                s.release_owed           = false;
+                s.pieces_owed            = false;
+                s.t_release_stall_log_ms = 0;
+                wake                     = true;
             }
         }
 
@@ -14066,7 +14080,7 @@ private:
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
                         (unsigned long long) n_install_lost);
-                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu\n",
+                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains stalled (cells kept): %llu\n",
                         (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned);
                 SRV_INF("[mem] full pool: moves refused %llu, retries waiting for a change %llu, victims kept their seat "
                         "%llu, dropped for a re-prefill %llu prefills + %llu generations, launches without an id %llu, "
