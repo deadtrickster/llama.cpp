@@ -1,6 +1,7 @@
 import glob
 import http.client
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,11 +10,15 @@ from urllib.parse import urlparse
 import pytest
 from utils import *
 
+from test_cache_arena_stream import _conv, _server
 from test_cache_probe import _mk, _probe, _spill, _turn
+from test_cache_release_reprefill import make_server
 from test_cache_serve_sidecar import Sidecar
 
 # [idle-progress] a restore that reads its record from a peer at a slow but steady rate: nothing runs, the task waits on
 # the read, and bytes keep arriving. That is progress, and the idle watchdog must not force a release under it.
+# A restore the state arena refuses is the other case: its bytes land nowhere, the idle rescan reads them again every
+# second, and the watchdog must still force the release path.
 
 SECONDS = 4.0   # the throttled read of the record, against a 1 s stuck bound
 
@@ -112,3 +117,74 @@ def test_a_slow_peer_read_is_progress_for_the_idle_watchdog(tmp_path):
         f"precondition: the peer read was not slow ({proxy.throttled} bytes throttled, {took:.1f} s)"
     assert "[sched] idle with" in text, "precondition: the idle watch never saw the waiting restore"
     assert "__TEST_TAG_IDLE_FORCED__" not in text, "the watchdog fired while the peer was sending bytes"
+
+
+REFUSED = "no room in the state arena to read the record now - keeping it, the turn waits"
+FORCED_S = 10.0   # the stuck bound is 1 s and the watch looks once a second
+NAMED = re.compile(r"wrote through\s+\d+ tokens \([^)]*checkpoints [\d.]+ in [1-9]")
+
+
+def _log_text(log: str) -> str:
+    with open(log, errors="replace") as f:
+        return f.read()
+
+
+@pytest.mark.parametrize("source", ["disk", "peer"])
+def test_a_read_the_arena_refuses_is_not_progress_for_the_idle_watchdog(tmp_path, source):
+    """nothing runs and a restore finds no room in the state arena: the task waits, and the idle rescan asks again every
+    second. Each asking reads the record again - the main section, in units - before the first checkpoint state asks
+    for room, and those units and bytes land nowhere. They are not progress: with a 1 s stuck bound the watchdog forces
+    the release path anyway. The arena-stream case of 2026-12-29: four conversations a peer owns, the arena full of
+    their checkpoint states, a turn's restore refused, and 118 askings with the release path never forced"""
+    reader_dir = tmp_path / "cache"                       # _server's directory: a restart on the writer's own tier
+    writer_dir = reader_dir if source == "disk" else tmp_path / "owner" / "cache"
+    os.makedirs(writer_dir)
+    wlog = str(tmp_path / "w.log")
+    o = make_server(str(writer_dir), wlog, "--seq-max", "4", n_slots=4, n_ctx=8192,
+                    override_kv="qwen4exp.context_length=int:4096", cache_ram=0, cache_wt_tokens=0,
+                    n_ctx_checkpoints=4, checkpoint_min_step=128)
+    o.start()
+    try:
+        _conv(o, 0)
+    finally:
+        o.stop()                                          # a clean stop lands the record and its checkpoint states
+    assert NAMED.search(_log_text(wlog)), "precondition: the record names no checkpoint state"
+
+    side = None
+    args = []
+    if source == "peer":
+        side = Sidecar([str(writer_dir)], str(tmp_path / "sidecar.log")).start()
+        args = ["--cache-tier-peer-url", side.base]
+    # a strict arena of one 2 MiB granule: the main section takes it, and the first checkpoint state is refused
+    sp, log = _server(tmp_path, args, {"LLAMA_STATE_BUF_ARENA_MIB": "2", "LLAMA_STATE_BUF_ARENA_STRICT": "1",
+                                       "LLAMA_SERVER_IDLE_STUCK_MS": "1000", "LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768"})
+    sp.debug = True                                      # the force is a debug line
+    sp.start()
+    forced = False
+    try:
+        def ask():
+            try:
+                _conv(sp, 0)
+            except Exception:
+                pass   # the server stops under the request: the log is the evidence
+
+        threading.Thread(target=ask, daemon=True).start()
+        deadline = time.time() + FORCED_S
+        while time.time() < deadline:
+            text = _log_text(log)
+            forced = text.count(REFUSED) >= 2 and "__TEST_TAG_IDLE_FORCED__" in text
+            if forced:
+                break
+            time.sleep(0.1)
+    finally:
+        sp.stop()
+        if side is not None:
+            side.stop()
+    text = _log_text(log)
+
+    assert "[restore-wait] no room in the state arena for the record" in text, "precondition: the restore was never refused"
+    assert text.count(REFUSED) >= 2, "precondition: the refused restore was never asked again"
+    assert "[sched] idle with" in text, "precondition: the idle watch never saw the waiting restore"
+    assert re.search(r"- L2: restored\s+\d+ tokens", text) is None, "precondition: a later asking restored the record after all"
+    assert forced, f"the watchdog never forced the release path in {FORCED_S:.0f} s: {text.count(REFUSED)} refused reads " \
+                   "counted as progress"

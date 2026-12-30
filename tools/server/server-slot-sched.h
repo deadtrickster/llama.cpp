@@ -541,6 +541,12 @@ void l2_forward_record_test(const std::string & header, const std::vector<char> 
                             bool zero_copy, const std::function<void()> & before, const std::function<void()> & after,
                             std::string & sent, std::string & file);
 
+// test hook: a v7+ record of these sections written to `path_staged` from the job's buffers and to `path_streamed`
+// from producers that hand the same bytes over in direct-buffer pieces; before and after bracket the streamed write
+bool l2_stream_record_test(const std::string & header, const std::vector<char> & main, const std::vector<char> & tail,
+                           const std::string & path_staged, const std::string & path_streamed,
+                           const std::function<void()> & before, const std::function<void()> & after);
+
 struct server_prompt_cache {
     // out of line with the destructor: `install_live` holds unique_ptrs to a job type that is only complete in
     // server-slot-sched.cpp, and an inline body here would need its deleter
@@ -696,6 +702,12 @@ struct server_prompt_cache {
     bool l2_split(l2_write_job & job);
     bool l2_split_inner(l2_write_job & job);
     void l2_append_rows(l2_write_job & job);
+    // the checkpoint states a job carries go to their store; a failure fails the job
+    void l2_append_ckpt(l2_write_job & job);
+    // [stream] a pass planned on the server thread, named, written or forwarded here on the writer thread
+    void l2_stream_job(l2_write_job & job);
+    bool l2_stream_forward_rows(l2_write_job & job);
+    void l2_stream_forward_record(l2_write_job & job);
 
     // [shard] the writer thread's sends for a job whose conversation another box owns
     void l2_forward_rows(l2_write_job & job);
@@ -1079,6 +1091,25 @@ struct server_prompt_cache {
     size_t      fwd_batch_bytes = 0;
     // [mem-static] a forwarded record goes out as pieces of the job's own buffers, never copied whole
     bool        fwd_zero_copy = false;
+    // [stream] grouped write-throughs the strict state arena could not stage, written from the sequence to the disk
+    // through the direct-write buffers instead; and the ones told not now because the writer still had work
+    uint64_t    n_wt_streamed     = 0;
+    uint64_t    bytes_wt_streamed = 0;
+    std::atomic<uint64_t> n_wt_stream_busy{0};   // writer passes that found no direct-write buffer
+    // [stream] a pass may be read on the writer thread, of a sequence nothing decodes into
+    bool                                wt_stream_ok = false;
+    std::function<bool(llama_seq_id)>   seq_idle;
+    std::set<llama_seq_id>              wt_stream_seqs;   // a pass on its way: the next waits for its landing
+    struct wt_stream_landing {
+        llama_seq_id                seq = -1;
+        server_tokens               tokens;      // the prefix it covers
+        std::vector<cache_group_id> groups;
+        std::vector<cache_group_id> draft_groups;
+        bool                        record = false;
+        int                         n_snap = 0;
+        int                         ckpt_depth = 0;
+    };
+    std::vector<wt_stream_landing>      wt_stream_landed;
     // [shard] this box's first --cache-tier-serve URL: what X-Cache-Owner-Now names
     std::string serve_url;
 
@@ -1372,6 +1403,9 @@ struct server_prompt_cache {
     // a landed record of exactly these tokens that carries every checkpoint state the prompt holds: writing the prompt
     // again would add no row and no state
     bool record_holds(const server_prompt & prompt, bool count_writing = false) const;
+    // [arena] whether a landed record of this conversation (its tokens a prefix of the prompt's) carries the state of
+    // the checkpoint at `n_tokens`: the RAM copy is then a second one, and a restore reads it back from the record
+    bool ckpt_carried(const server_prompt & prompt, int64_t n_tokens) const;
 
     // what restoring this entry would read: its payload plus the row groups it names (sizes from the pack
     // index, nothing is read). spill_bytes is 0 for a RAM-tier entry and misses grouped rows

@@ -31,6 +31,11 @@
 
 std::atomic<uint64_t> g_cache_read_units{0};
 std::atomic<uint64_t> g_cache_peer_bytes_in{0};
+std::atomic<uint64_t> g_cache_read_refused{0};
+
+uint64_t cache_read_counted() {
+    return g_cache_read_units.load(std::memory_order_relaxed) + g_cache_peer_bytes_in.load(std::memory_order_relaxed);
+}
 
 #if !defined(_WIN32)
 #  include <fcntl.h>
@@ -1351,6 +1356,92 @@ bool cache_vfs_post(const std::string & base, const std::string & route,
         err = url + route + ": " + httplib::to_string(res.error());
         if (res.error() == httplib::Error::Connection || res.error() == httplib::Error::ConnectionTimeout ||
                 res.error() == httplib::Error::Read) {
+            vfs_mark_down(url);
+        }
+        cache_vfs_stats().failures++;
+        return false;
+    }
+
+    status = res->status;
+    reply  = res->body;
+
+    cache_vfs_stats().bytes_sent += total;
+    cache_vfs_stats().us += (uint64_t) (vfs_now_us() - t0);
+
+    return true;
+}
+
+bool cache_vfs_post_parts(const std::string & base, const std::string & route, const std::vector<cache_vfs_part> & parts,
+                          int & status, std::string & reply, std::string & err) {
+    std::string url;
+    for (const auto & u : vfs_urls(base)) {
+        if (!vfs_is_down(u)) {
+            url = u;
+            break;
+        }
+    }
+    if (url.empty()) {
+        err = base + " is down";
+        return false;
+    }
+
+    size_t total = 0;
+    for (const auto & p : parts) {
+        total += p.n;
+    }
+
+    std::string why;
+    // the whole body in the first call: a producer reads its source once and cannot be asked to start over
+    auto provider = [&](size_t offset, size_t, httplib::DataSink & sink) {
+        if (offset != 0) {
+            why = "the send restarted";
+            return false;
+        }
+        for (const auto & p : parts) {
+            if (!p.produce) {
+                for (size_t at = 0; at < p.n;) {
+                    const size_t k = std::min<size_t>(p.n - at, 8u << 20);
+                    if (!sink.write(static_cast<const char *>(p.p) + at, k)) {
+                        return false;
+                    }
+                    at += k;
+                }
+                continue;
+            }
+            size_t got = 0;
+            const bool ok = p.produce([&](const void * src, size_t k) {
+                if (got + k > p.n || !sink.write(static_cast<const char *>(src), k)) {
+                    return false;
+                }
+                got += k;
+                return true;
+            });
+            if (!ok || got != p.n) {
+                why = "a part did not come out whole";
+                return false;
+            }
+        }
+        return true;
+    };
+
+    vfs_rate_wait(total);
+
+    const int64_t t0     = vfs_now_us();
+    const int64_t budget = vfs_budget_us();
+    if (budget < 0) {
+        err = url + route + ": the caller's deadline passed";
+        return false;
+    }
+    httplib::Result res;
+    {
+        vfs_bound b(vfs_client(url), budget);
+        res = vfs_client(url).Post(route, total, provider, "application/octet-stream");
+    }
+
+    if (!res) {
+        err = url + route + ": " + httplib::to_string(res.error()) + (why.empty() ? "" : " (" + why + ")");
+        if (why.empty() && (res.error() == httplib::Error::Connection || res.error() == httplib::Error::ConnectionTimeout ||
+                res.error() == httplib::Error::Read)) {
             vfs_mark_down(url);
         }
         cache_vfs_stats().failures++;
