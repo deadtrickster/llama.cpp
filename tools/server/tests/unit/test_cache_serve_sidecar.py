@@ -704,23 +704,32 @@ def test_a_record_whose_rows_never_land_is_a_miss_after_the_window(tmp_path, sid
 
 
 def test_a_peer_read_during_the_shutdown_flush_gets_the_record(tmp_path, sidecar_of):
-    """SIGTERM with a conversation on the seat: the flush writes its record over the next seconds, and a peer
-    reading this box in that window must get it rather than re-prefill the whole conversation.
+    """SIGTERM with a conversation on the seat: the flush writes its record over the next fraction of a second, and a
+    peer reading this box in that window must get it rather than re-prefill the whole conversation.
 
     The serve has to outlive the writer, so this is the sidecar: another llama-server over the same directory is a
     second writer, and its own reclaim punched the groups out from under the read."""
     d = str(tmp_path / "cache")
     writer = make_server(d, str(tmp_path / "writer.log"))
     writer.cache_wt_tokens = None                 # no write-through: the conversation lives on the seat
-    writer.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_L2_WRITE_STALL_MS": "1500"}
+    # the record write stalls, so the flush's write is a window a peer can read across; it stays under the 300 ms a
+    # peer fetch waits for a record that is still a .tmp, or the read would give the window up as a miss
+    writer.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_L2_WRITE_STALL_MS": "200"}
     writer.start()
     try:
         complete(writer, PROMPT)
         serve = sidecar_of([d], str(tmp_path / "sidecar.log"))
 
-        # what a restart is asked for: no record on disk for this conversation yet (the turn-end write is the same
+        # what a restart is asked for: no record on disk for this conversation (the turn-end record is the same
         # record the flush writes, so removing it leaves the state where a conversation that has not been written
-        # down is: on the seat)
+        # down is: on the seat). A hybrid's reply-end record reaches the tip, so it is exactly the record the flush
+        # would adopt instead of writing one: it is waited for here and removed, which is what leaves the flush a
+        # record of its own to write
+        deadline = time.time() + 20
+        while time.time() < deadline and not records(d):
+            time.sleep(0.005)
+        assert records(d), f"precondition: the turn-end record never landed: {sorted(os.listdir(d))}"
+
         for r in records(d):
             os.unlink(r)
         assert not records(d), f"precondition: a record is on disk: {records(d)}"
