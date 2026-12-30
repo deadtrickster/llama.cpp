@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -151,6 +152,13 @@ struct ingest_conv {
     int32_t              first_user_pos = -1;
     int32_t              last_user_idx  = -1;
     int32_t              last_user_pos  = -1;
+
+    // [ingest-cap] bytes this conversation keeps for the next turn, under cap: the stub DOM and the pre-fields
+    // are walked at commit and counted here (their vector capacities alone would miss the tree); est mirrors the
+    // whole estimate for the stats route, which reads it without the conversation's lock
+    size_t             est_stubs = 0;
+    size_t             est_pre   = 0;
+    std::atomic_size_t est       = 0;
 };
 
 struct ingest_stats {
@@ -232,6 +240,9 @@ struct ingest_config {
     size_t ring_bytes = 0;
     int    n_rings   = 0;
     int    n_convs   = 0;
+    // [ingest-cap] what one conversation may keep for its next turn, in bytes (LLAMA_SERVER_INGEST_CONV_BYTES,
+    // default 2 rings): a commit past it keeps nothing, so the table is n_convs caps and never unbounded
+    size_t conv_cap_bytes = 0;
 };
 
 const ingest_config & ingest_get_config();
@@ -270,6 +281,26 @@ void          ingest_release_slot(ingest_slot * s);
 void          ingest_release_slot_if(ingest_slot * s, uint64_t lease);
 uint64_t      ingest_slot_lease(ingest_slot * s);
 
+// RAII for an acquired slot: every exit between the acquire and the handler's release gives the slot back,
+// and with it the conversation lock the request took (ingest_request::release drops it). The lease counter
+// keeps the late release a no-op once the handler released the slot through posted()
+struct ingest_slot_guard {
+    ingest_slot * slot  = nullptr;
+    uint64_t      lease = 0;
+
+    explicit ingest_slot_guard(ingest_slot * s);
+    ingest_slot_guard(const ingest_slot_guard &) = delete;
+    ingest_slot_guard & operator=(const ingest_slot_guard &) = delete;
+    ~ingest_slot_guard();
+
+    ingest_slot * get() const { return slot; }
+    explicit operator bool() const { return slot != nullptr; }
+    // give it back now: a second release() and the destructor do nothing
+    void release();
+    // hand the slot to the caller: this guard stops owning it
+    ingest_slot * dismiss();
+};
+
 // the conversation for a key, found or recycled (LRU), returned locked
 ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mutex> & lock);
 
@@ -282,6 +313,17 @@ bool ingest_forget_conv(const std::string & key);
 
 // chunk hashes and message ends of the request's body, kept for the next turn
 void ingest_commit_bytes(ingest_request & r);
+
+// [ingest-cap] what a conversation keeps for its next turn, in bytes: vector capacities plus the walked stub
+// and pre-fields DOMs (est_stubs, est_pre). A commit past conv_cap_bytes keeps nothing ("not now"), and a
+// recycled or forgotten conversation gives its buffers back instead of holding them at the high-water mark
+size_t ingest_conv_retained(const ingest_conv & c);
+void   ingest_conv_free_state(ingest_conv & c);
+// rough heap bytes of a parsed JSON tree, for those estimates
+size_t ingest_json_est(const common_json & v);
+// the table's kept bytes summed over the conversations; on /ingest/stats only with LLAMA_SERVER_INGEST_CONV_STATS
+size_t ingest_conv_bytes();
+bool   ingest_conv_stats_on();
 
 ingest_stats ingest_get_stats();
 void         ingest_set_last(bool hit, uint64_t us, uint64_t allocs);

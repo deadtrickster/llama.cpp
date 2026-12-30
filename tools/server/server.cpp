@@ -238,7 +238,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/ingest/stats",             ex_wrapper([](const server_http_req &) {
         const ingest_stats st = ingest_get_stats();
         auto res = std::make_unique<server_http_res>();
-        res->data = safe_json_to_str({
+        json j {
             {"enabled",       ingest_get_config().enabled},
             {"requests",      st.requests},
             {"hits",          st.hits},
@@ -254,7 +254,14 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
             {"last_hit",      st.last_hit},
             {"last_us",       st.last_us},
             {"last_allocs",   st.last_allocs},
-        });
+        };
+        // [ingest-cap] what the conversation table keeps for the next turns, in bytes; off by default, the
+        // same bytes as before without LLAMA_SERVER_INGEST_CONV_STATS
+        if (ingest_conv_stats_on()) {
+            j["conv_bytes"] = (uint64_t) ingest_conv_bytes();
+            j["conv_cap"]   = (uint64_t) ingest_get_config().conv_cap_bytes;
+        }
+        res->data = safe_json_to_str(j);
         return res;
     }));
     // [sched] the last scheduling decisions (EXPLAIN) and the measured rates; 501 unless --sched-explain/--sched-stats

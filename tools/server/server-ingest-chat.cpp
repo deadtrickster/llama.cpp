@@ -303,6 +303,7 @@ json ingest_chat_run(const ingest_chat_ctx & c, ingest_slot & slot, std::vector<
                 const std::string key = json::parse(std::string(ir.view(f.key.start, f.key.end))).get<std::string>();
                 conv->pre_fields[key] = json::parse(std::string(ir.view(f.val.start, f.val.end)));
             }
+            conv->est_pre = ingest_json_est(conv->pre_fields);
         }
         const std::vector<json> & added = hit ? msgs_new : msgs_all;
         const size_t keep_msgs = hit ? ir.match_msgs : (ir.snap > 0 ? ir.match_msgs : 0);
@@ -310,11 +311,20 @@ json ingest_chat_run(const ingest_chat_ctx & c, ingest_slot & slot, std::vector<
         const size_t skip = hit ? 0 : keep_msgs;
         if (added.size() - skip == ir.msgs.size()) {
             ingest_commit_bytes(ir);
+            // [ingest-cap] the stub estimate follows the vector: dropped tails subtract, pushed stubs add
+            const size_t stubs_old = conv->stubs.size();
+            for (size_t i = keep_msgs; i < stubs_old; i++) {
+                conv->est_stubs -= ingest_json_est(conv->stubs[i]);
+            }
             conv->stubs.resize(keep_msgs);
+            if (keep_msgs > stubs_old) {
+                conv->est_stubs += (keep_msgs - stubs_old) * ingest_json_est(json());
+            }
             conv->has_media.resize(keep_msgs);
             for (size_t i = skip; i < added.size(); i++) {
                 bool media = false;
                 conv->stubs.push_back(ingest_stub_message(added[i], conv->stubs.size(), media));
+                conv->est_stubs += ingest_json_est(conv->stubs.back());
                 conv->has_media.push_back(media ? 1 : 0);
             }
             std::swap(conv->parts, slot.tok.parts);
@@ -328,6 +338,14 @@ json ingest_chat_run(const ingest_chat_ctx & c, ingest_slot & slot, std::vector<
             conv->first_user_pos = spans.spans.empty() ? -1 : (int32_t) spans.spans.front().pos;
             conv->last_user_pos  = spans.spans.empty() ? -1 : (int32_t) spans.spans.back().pos;
             conv->valid = true;
+            // [ingest-cap] past the conversation's byte cap, keep nothing: the next turn takes the full path.
+            // The table is n_convs caps by construction, so no conversation grows it without bound
+            const size_t kept = ingest_conv_retained(*conv);
+            if (kept > ingest_get_config().conv_cap_bytes) {
+                ingest_conv_free_state(*conv);
+            } else {
+                conv->est = kept;
+            }
         } else {
             conv->valid = false;
         }
