@@ -244,12 +244,14 @@ def test_a_peer_pack_the_peer_removed_leaves_the_store(tmp_path):
     assert int(m.group(1)) > 0, f"a pack the peer removed left its groups in the index: {gone[0]}"
 
 
-def rss_kib(pid: int) -> int:
+def vmsize_kib(pid: int) -> int:
+    """VmSize, not VmRSS: a staged frame is allocated and only written as its bytes arrive, so a buffer held for a
+    body that declared 96 MiB is 96 MiB of address space the kernel never faulted in - RSS sees none of it"""
     with open(f"/proc/{pid}/status") as f:
         for line in f:
-            if line.startswith("VmRSS:"):
+            if line.startswith("VmSize:"):
                 return int(line.split()[1])
-    raise AssertionError(f"no VmRSS for pid {pid}")
+    raise AssertionError(f"no VmSize for pid {pid}")
 
 
 def test_an_ingest_body_does_not_pin_its_record_buffer(tmp_path):
@@ -272,7 +274,7 @@ def test_an_ingest_body_does_not_pin_its_record_buffer(tmp_path):
         # settle the process's own allocations first: the delta of the request below is what is measured
         complete(server, PROMPTS[0], n_predict=1)
         time.sleep(0.5)
-        before = rss_kib(server.process.pid)
+        before = vmsize_kib(server.process.pid)
 
         # a record frame that declares 96 MiB and delivers none of it: the staging buffer is made for the frame
         # before a byte of it is read, and the body then ends short
@@ -282,12 +284,12 @@ def test_an_ingest_body_does_not_pin_its_record_buffer(tmp_path):
         assert res.status_code == 400, f"a short frame was answered {res.status_code}: {res.text}"
 
         time.sleep(0.5)
-        after = rss_kib(server.process.pid)
+        after = vmsize_kib(server.process.pid)
         restarted = complete(server, PROMPTS[0], n_predict=1)
     finally:
         server.stop()
 
     assert restarted["timings"]["prompt_n"] > 0, "precondition: the server did not work after the short body"
     assert after - before < 48 * 1024, (
-        f"a 96 MiB frame that never arrived left {after - before} KiB resident (rss {before} -> {after} KiB): the "
-        f"staging buffer of a forwarded record is held past the body it was sized for")
+        f"a 96 MiB frame that never arrived left {after - before} KiB of address space held (VmSize {before} -> {after} "
+        f"KiB): the staging buffer of a forwarded record is held past the body it was sized for")
