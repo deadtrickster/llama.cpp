@@ -214,6 +214,9 @@ struct ggml_backend_cuda_context {
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
+    // the graph node being dispatched, for the device pool's line on a new buffer; null outside a compute
+    const ggml_tensor * op_node = nullptr;
+
     // at the producer: nrows rows of type were written to the scratch
     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);

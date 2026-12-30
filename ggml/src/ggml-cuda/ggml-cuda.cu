@@ -811,6 +811,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        // the pool keeps its peak, so each new buffer is device memory for good: one line says what asked for it
+        char what[192] = "";
+        if (ctx.op_node != nullptr) {
+            const ggml_tensor * n = ctx.op_node;
+            snprintf(what, sizeof what, " for %s %s [%lld,%lld,%lld]", ggml_op_name(n->op), n->name,
+                     (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2]);
+        }
+        GGML_LOG_INFO(GGML_CUDA_NAME " pool[%d]: new device buffer %.2f MiB%s, pool %.1f MiB, t %.1f s\n", device,
+                       look_ahead_size / 1024.0 / 1024.0, what, pool_size / 1024.0 / 1024.0, ggml_time_ms() / 1000.0);
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -3636,6 +3645,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                cuda_ctx->op_node = node;
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
@@ -4110,6 +4120,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
     cuda_ctx->q8_1_cache_clear();
+    cuda_ctx->op_node = nullptr;
 
     if (stats_on) {
         size_t n_captured = 0;
