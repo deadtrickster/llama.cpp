@@ -63,6 +63,9 @@ struct ggml_cuda_graph {
         uint64_t h1;
     };
     std::vector<node_properties> node_props;
+    // the pool buffers (scratch of the ops) the captured kernels name: recorded while the capture was open, and
+    // only the graph that names a released buffer goes when the pool gives it back to the device
+    std::vector<const void *> pool_refs;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);

@@ -102,6 +102,9 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+
+    // give back what the pool held back while a graph capture was open
+    virtual void flush() {}
 };
 
 template<typename T>
@@ -255,6 +258,9 @@ struct ggml_backend_cuda_context {
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
+    // the graph a capture is open for; the pool notes in it the buffers its kernels name, and holds releases
+    ggml_cuda_graph * capturing_graph = nullptr;
+
     // defined in ggml-cuda.cu, which includes graph.cuh
     ggml_cuda_graph * cuda_graph(ggml_cuda_graph_key key, int64_t time_now = ggml_time_us());
 
@@ -351,6 +357,22 @@ struct ggml_backend_cuda_context {
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
 
     static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
+
+    // after a capture closed: the pools give back the buffers they deferred while it was open
+    void pools_flush() {
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+                if (pools[d][s] != nullptr) {
+                    pools[d][s]->flush();
+                }
+            }
+        }
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            if (q8_1_pools[s] != nullptr) {
+                q8_1_pools[s]->flush();
+            }
+        }
+    }
 
     ggml_cuda_pool & pool(int device) {
         if (pools[device][curr_stream_no] == nullptr) {

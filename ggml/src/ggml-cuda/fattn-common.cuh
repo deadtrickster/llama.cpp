@@ -1,5 +1,6 @@
 #pragma once
 
+#include "attn-scratch.h"
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -10,6 +11,7 @@
 #include "mma.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 
 #define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
@@ -811,6 +813,12 @@ void launch_fattn(
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
 
+    // the deepest KV this cache tensor can ever show: its capacity (n_ctx per sequence), not this launch's depth
+    const ggml_cuda_attn_limits attn_lim = {
+        /*.kv_depth     =*/ K->ne[1],
+        /*.kv_depth_max =*/ K->view_src ? std::max<int64_t>(K->ne[1], K->view_src->ne[1]) : K->ne[1],
+    };
+
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
@@ -844,7 +852,15 @@ void launch_fattn(
         // the split scan needs the per-chunk counts alongside the per-list counts
         const int32_t n_chunks = ggml_cuda_sparse_scan_chunks(mask, ncols1, Q->ne[1]);
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists*(1 + (n_chunks - 1)));
+#ifdef GGML_USE_MUSA
+        const int32_t n_chunks_alloc = 1; // ggml_cuda_sparse_scan_chunks returns 1 on MUSA
+#else
+        const char * scan_env = getenv("GGML_CUDA_SPARSE_SCAN_CHUNKS");
+        const int32_t n_chunks_alloc = ggml_cuda_attn_scan_chunks_for(attn_lim,
+                scan_env != nullptr ? atoi(scan_env) : 1, mask->ne[0], Q->ne[1]);
+#endif
+        KV_max.alloc(ggml_cuda_attn_kv_max_elems(ggml_cuda_attn_kv_max_rows(attn_lim, n_kv_max_query, ncols1),
+                n_lists, n_chunks_alloc));
         int32_t * counts = KV_max.ptr + size_t(n_kv_max)*n_lists;
         // a one-query tile of a top-k selection has its list in the selection's own ids, and the mask
         // rows then hold nothing the attention needs: swap them for a null row, so it reads no mask
@@ -1041,7 +1057,9 @@ void launch_fattn(
         }
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
-            dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+            // the fixup meta is sized for the most blocks a wave can hold, once, not for this launch's count
+            const int blocks_alloc = std::max<int>(int(blocks_num.x), max_blocks_per_sm * nsm);
+            dst_tmp_meta.alloc(ggml_cuda_attn_stream_k_meta_elems(blocks_alloc, ncols, DV));
         }
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:
@@ -1073,9 +1091,11 @@ void launch_fattn(
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
 
-        if (parallel_blocks > 1) {
-            dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
-            dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
+        const int blocks_alloc = ggml_cuda_attn_parallel_blocks_max(attn_lim, parallel_blocks, ntiles_dst,
+                max_blocks_per_sm * nsm, max_blocks_per_sm, nbatch_fa);
+        if (blocks_alloc > 1) {
+            dst_tmp.alloc(ggml_cuda_attn_dst_tmp_elems(blocks_alloc, ggml_nelements(KQV)));
+            dst_tmp_meta.alloc(ggml_cuda_attn_dst_tmp_meta_elems(blocks_alloc, ggml_nrows(KQV)));
         }
     }
 
