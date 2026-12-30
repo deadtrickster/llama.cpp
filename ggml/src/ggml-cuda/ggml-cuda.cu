@@ -5758,6 +5758,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+    if (strcmp(name, "ggml_backend_cuda_runtime_bytes") == 0) {
+        return (void *)ggml_cuda_runtime_bytes;
+    }
     return nullptr;
 }
 

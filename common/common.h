@@ -1879,12 +1879,13 @@ int64_t common_mem_device_used();
 // [mem-plan] what the last warm-up of the same shape measured, under --slot-save-path or --mem-plan-measured; -1 = not measured
 struct common_mem_plan_measured {
     int64_t kept_graph_host = -1; // host bytes per kept target graph, touched pages
-    int64_t dev_warm        = -1; // device bytes the load-time and the graph warm-ups grew: pools and the graphs captured
-    int64_t dev_pools       = -1; // the part of dev_warm the load-time warmup grew (the pools)
+    int64_t dev_warm        = -1; // legacy: device bytes the load time and the graph warm-ups grew, pools and graphs together
+    int64_t dev_pools       = -1; // device bytes the runtime alloc sites hold after the warm-up: pools and scratches
+    int64_t dev_graph       = -1; // device bytes one captured target graph holds in the device graph map
     int32_t dev_graphs      = 0;  // device graphs the graph warm-up captured
 };
 // read: false when there is no file or it was measured for another shape.
-// write: a field the warm-up could not measure (kept_graph_host <= 0, dev_warm < 0) keeps the file's own value
+// write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0) keeps the file's own value
 bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
 void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
 std::string common_mem_plan_measured_path(const common_params & params);
