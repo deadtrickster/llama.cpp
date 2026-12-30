@@ -110,13 +110,9 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
-// a llama_sampler built inside common_sampler_init is owned by one of these until the chain or the common_sampler
-// takes it, so a throw past the first allocation frees the chain, the compiled grammar and the samplers already made
-struct llama_sampler_deleter {
-    void operator ()(llama_sampler * smpl) const { llama_sampler_free(smpl); }
-};
-using llama_sampler_ptr = std::unique_ptr<llama_sampler, llama_sampler_deleter>;
-
+// llama_sampler_ptr (llama-cpp.h): a sampler built inside common_sampler_init is owned by one of these until the
+// chain or the common_sampler takes it, so a throw past the first allocation frees the chain, the compiled grammar
+// and the samplers already made
 struct common_sampler {
     // shared with every clone and snapshot: the params a sampler was built with never change afterwards
     std::shared_ptr<const common_params_sampling> params;
