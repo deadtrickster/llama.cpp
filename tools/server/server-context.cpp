@@ -15704,9 +15704,11 @@ private:
         // tokens between - installed, its pos_min is past the prefix it was matched with and the seat re-prefills
         // everything it just read (production: `restored 59392 tokens as 232 row groups` then `full re-prefill:
         // shared prefix 59392, cached 59392, pos_min 59492, 0 checkpoint(s)`, 94 s to the first token). The record
-        // reaches that position, tail rows and all
-        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover || (media && force) ||
-                            ctx_tgt_has_recurrent_state;
+        // reaches that position, tail rows and all. With --cache-tier-tip-records that reach is the budget's to
+        // grant: a refused tip leaves the record below the recurrent state, which the writer then refuses to
+        // write at all - the idle clock writes the tip once the window has room (test_cache_shard's idle seat)
+        const bool recr_tip = ctx_tgt_has_recurrent_state && (!prompt_cache->tip_records || tip_now);
+        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover || (media && force) || recr_tip;
 
         if (media && force && !takeover && slot.wt_n_recorded >= n) {
             return;

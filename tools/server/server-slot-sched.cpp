@@ -6634,6 +6634,16 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
             return false;
         }
 
+        // the entry names a file that is not there any more: nothing of this conversation is on the disk, so it
+        // cannot be adopted as this prompt's record. The caller writes it out again (a shutdown flush that finds
+        // the record gone is the last chance this conversation has of reaching the tier)
+        {
+            std::error_code ec_gone;
+            if (it->spill_path.empty() || !std::filesystem::exists(it->spill_path, ec_gone)) {
+                return false;
+            }
+        }
+
         // the seat's checkpoints are not copied in: the file carries the depths it was written with, and the entry
         // names those. A depth the file does not carry is not a resume point of it, so a copy here is RAM the tier
         // would count and no rung could ever take back - the ladder's own shed only gives back what a record holds
