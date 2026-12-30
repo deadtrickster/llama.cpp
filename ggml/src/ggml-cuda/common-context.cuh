@@ -240,6 +240,10 @@ struct ggml_backend_cuda_context {
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
+    // a captured graph of this context pointed into memory that was freed during one of its captures: the graphs
+    // are dropped at the next compute, see ggml_cuda_invalidate_graphs
+    bool cuda_graphs_stale = false;
+
     // defined in ggml-cuda.cu, which includes graph.cuh
     ggml_cuda_graph * cuda_graph(ggml_cuda_graph_key key, int64_t time_now = ggml_time_us());
 
