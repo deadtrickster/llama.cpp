@@ -432,6 +432,15 @@ foreach(resize_model qwen35-dense)
     set_tests_properties(test-kv-resize-tensor-${resize_model} PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 
+# a device buffer freed under captured graphs drops them, on every context of the device: each graph captures again
+# instead of updating an executable that may keep the freed address (the KV pool of a resize). Needs a CUDA or HIP device
+llama_build(test-cuda-graph-free.cpp)
+llama_test(
+    test-cuda-graph-free
+    LABEL behavior
+)
+set_tests_properties(test-cuda-graph-free PROPERTIES SKIP_RETURN_CODE 77)
+
 # the sequence ceiling of a live context: raised, lowered, refused without a throw (recurrent and hybrid)
 foreach(seq_max_model mamba-dense qwen35-dense)
     llama_test(

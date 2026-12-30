@@ -703,22 +703,8 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 // #define DEBUG_CUDA_MALLOC
 
 // captured CUDA graphs embed the device pointers their kernels ran with, so anything that frees such a buffer must
-// drop them first. A grown ctx scratch (one slot per context and tag, growing to its max once) drops the whole map;
-// the pool frees far more often and drops only the graphs whose capture named the buffer (pool_refs, below)
-void ggml_cuda_ctx_invalidate_graphs(ggml_backend_cuda_context & ctx) {
-#ifdef USE_CUDA_GRAPH
-    int n_captured = 0;
-    for (const auto & [key, graph] : ctx.cuda_graphs) {
-        n_captured += graph->instances.size();
-    }
-    if (n_captured > 0) {
-        GGML_LOG_DEBUG(GGML_CUDA_NAME " ctx[%d]: scratch grown, %d captured CUDA graphs must be captured again\n", ctx.device, n_captured);
-    }
-    ctx.cuda_graphs.clear();
-#else
-    GGML_UNUSED(ctx);
-#endif
-}
+// drop them first: the pool frees far more often and drops only the graphs whose capture named the buffer
+// (pool_refs, below); a freed device buffer and a grown ctx scratch drop the device's maps (ggml_cuda_invalidate_graphs)
 
 // buffer pool for cuda (legacy): the policy is plain C++ (pool-leg.h) so the CPU tests can hold it to
 // the bound; the runtime hookups are here
@@ -1088,6 +1074,22 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
 }
 
+// destroying a cuBLAS handle while a graph is being captured in a different thread can result in a CUDA error
+// this lock is used to ensure that no cuBLAS handle is destroyed while a graph is being captured
+
+static std::mutex ggml_cuda_lock;
+static std::condition_variable ggml_cuda_lock_cv;
+static std::atomic<int> ggml_cuda_lock_counter;
+
+#ifdef USE_CUDA_GRAPH
+// the depth of the stream capture this thread is in (0: none), see ggml_cuda_invalidate_graphs
+static thread_local int ggml_cuda_capture_depth = 0;
+
+// the live backend contexts of each device, guarded by ggml_cuda_lock: a captured graph bakes the device addresses
+// of its tensors, and memory returned to the driver may be behind a graph of any context of the device
+static std::vector<ggml_backend_cuda_context *> ggml_cuda_ctx_live[GGML_CUDA_MAX_DEVICES];
+#endif
+
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
@@ -1095,6 +1097,10 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     internal_async(std::make_unique<ggml_cuda_internal_async>()) {
 #ifdef USE_CUDA_GRAPH
     cuda_graph_spares = std::make_unique<ggml_cuda_graph_spares>();
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+        ggml_cuda_ctx_live[device].push_back(this);
+    }
 #endif
 }
 
@@ -1203,16 +1209,16 @@ bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
 }
 #endif // defined(GGML_CUDA_USE_PDL)
 
-// destroying a cuBLAS handle while a graph is being captured in a different thread can result in a CUDA error
-// this lock is used to ensure that no cuBLAS handle is destroyed while a graph is being captured
-
-static std::mutex ggml_cuda_lock;
-static std::condition_variable ggml_cuda_lock_cv;
-static std::atomic<int> ggml_cuda_lock_counter;
-
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+#ifdef USE_CUDA_GRAPH
+    {
+        auto & live = ggml_cuda_ctx_live[device];
+        live.erase(std::remove(live.begin(), live.end(), this), live.end());
+    }
+#endif
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -1245,6 +1251,16 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 
 // cuda buffer
+
+#ifdef USE_CUDA_GRAPH
+// the captured graphs of every context of the device are dropped: each captures again at its next compute
+static void ggml_cuda_invalidate_graphs(int device, const char * why);
+#else
+static inline void ggml_cuda_invalidate_graphs(int device, const char * why) {
+    GGML_UNUSED(device);
+    GGML_UNUSED(why);
+}
+#endif
 
 struct ggml_backend_cuda_buffer_context {
     int device;
@@ -1379,6 +1395,9 @@ struct ggml_backend_cuda_buffer_context {
 #endif // GGML_USE_HIP
         if (reserved == 0) {
             CUDA_CHECK(cudaFree(dev_ptr));
+            // a graph captured on this device may read or write this memory: the captured graphs are dropped and
+            // each captures again at its next compute (the legacy pool does the same when it frees to the driver)
+            ggml_cuda_invalidate_graphs(device, "a device buffer was freed");
             return;
         }
 
@@ -1387,6 +1406,7 @@ struct ggml_backend_cuda_buffer_context {
             CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr, mapped));
         }
         CU_CHECK(cuMemAddressFree((CUdeviceptr) dev_ptr, reserved));
+        ggml_cuda_invalidate_graphs(device, "a reserved buffer was released");
     }
 };
 
@@ -1684,6 +1704,8 @@ static bool ggml_backend_cuda_buffer_set_size(ggml_backend_buffer_t buffer, size
         ggml_cuda_set_device(ctx->device);
         CU_CHECK(cuMemUnmap((CUdeviceptr) ((char *) ctx->dev_ptr + keep), ctx->mapped - keep));
         ctx->mapped = keep;
+        // a captured graph may still reach into the pages just unmapped
+        ggml_cuda_invalidate_graphs(ctx->device, "a reserved buffer shrank");
     }
 
     return true;
@@ -3072,6 +3094,51 @@ static bool ggml_cuda_graph_debug_enabled() {
     return enabled;
 }
 
+#ifdef USE_CUDA_GRAPH
+// the captured graphs of every context of the device are dropped
+//
+// A captured graph bakes the device addresses of its tensors, so memory returned to the driver may be behind a
+// graph that is replayed or updated long after. Dropping the graphs makes each one capture again at its next
+// compute; the legacy pool clears its own context for the same reason. A capture holds its graph by pointer until
+// it ends: a capture on another thread is waited for, the thread that captures only marks the maps (see below)
+static void ggml_cuda_invalidate_graphs(int device, const char * why) {
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+
+    if (ggml_cuda_capture_depth > 0) {
+        // the thread that captures holds a graph of the map by pointer until the capture ends
+        for (ggml_backend_cuda_context * ctx : ggml_cuda_ctx_live[device]) {
+            ctx->cuda_graphs_stale = true;
+        }
+        return;
+    }
+
+    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    size_t n = 0;
+    for (ggml_backend_cuda_context * ctx : ggml_cuda_ctx_live[device]) {
+        for (const auto & [key, graph] : ctx->cuda_graphs) {
+            n += graph->instances.size();
+        }
+    }
+    if (n == 0) {
+        return;
+    }
+
+    // an executable is destroyed by the runtime once the launch it is running completes: that launch ends here
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    for (ggml_backend_cuda_context * ctx : ggml_cuda_ctx_live[device]) {
+        ctx->cuda_graphs.clear();
+        ctx->cuda_graphs_stale = false;
+    }
+
+    if (ggml_cuda_graph_debug_enabled()) {
+        GGML_LOG_DEBUG(GGML_CUDA_NAME " graphs: %zu captured on device %d dropped: %s\n", n, device, why);
+    }
+}
+#endif // USE_CUDA_GRAPH
+
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
@@ -3389,6 +3456,13 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     ggml_cuda_internal_async_serve(*cuda_ctx);
 }
 #endif // USE_CUDA_GRAPH
+
+// a ctx scratch slot grows once per tag to its max; the captured graphs of the device go with the buffer it replaces.
+// The one drop mechanism: a capture still open holds its map by pointer (marked stale above) and the graphs go at its
+// next compute; the pool's own frees take the targeted path (ggml_cuda_drop_graphs_with_pool_ref)
+void ggml_cuda_ctx_invalidate_graphs(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_invalidate_graphs(ctx.device, "a ctx scratch was grown");
+}
 
 // GGML_HIP_NODE_TIMING=1: per-node GPU timing via events recorded on the compute stream and
 // aggregated per op, printed to stderr every 3 s. In-process replacement for external
@@ -3934,6 +4008,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
                 ggml_cuda_lock_cv.notify_all();
             }
+#ifdef USE_CUDA_GRAPH
+            ggml_cuda_capture_depth--;
+#endif
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
@@ -4053,6 +4130,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+#ifdef USE_CUDA_GRAPH
+    // memory that a graph of this context pointed into was freed during an earlier capture of it: the launches
+    // of that capture are done before the graphs go
+    if (cuda_ctx->cuda_graphs_stale) {
+        std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+        ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+        CUDA_CHECK(cudaDeviceSynchronize());
+        cuda_ctx->cuda_graphs.clear();
+        cuda_ctx->cuda_graphs_stale = false;
+    }
+#endif
+
     // [TAG_Q8_1_CACHE] quantized activations live for one compute
     cuda_ctx->q8_1_cache_clear();
 
@@ -4138,6 +4227,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+#ifdef USE_CUDA_GRAPH
+            ggml_cuda_capture_depth++;
+#endif
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
@@ -5757,8 +5849,26 @@ static void ggml_backend_cuda_f32_skinny_mmvf(ggml_backend_t backend, bool on) {
     }
 }
 
+#ifdef USE_CUDA_GRAPH
+// for the tests: the executable graphs the context of this backend holds
+static size_t ggml_backend_cuda_captured_graph_count(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+    size_t n = 0;
+    for (const auto & [key, graph] : cuda_ctx->cuda_graphs) {
+        n += graph->instances.size();
+    }
+    return n;
+}
+#endif // USE_CUDA_GRAPH
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#ifdef USE_CUDA_GRAPH
+    if (strcmp(name, "ggml_backend_cuda_captured_graph_count") == 0) {
+        return (void *)ggml_backend_cuda_captured_graph_count;
+    }
+#endif
     if (strcmp(name, "ggml_backend_f32_skinny_mmvf") == 0) {
         return (void *)ggml_backend_cuda_f32_skinny_mmvf;
     }
