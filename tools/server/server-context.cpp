@@ -9440,12 +9440,13 @@ private:
     // nothing launched for 40 s+. Launches and resumes are counted; nothing running, work waiting and none of either
     // for LLAMA_SERVER_IDLE_STUCK_MS (3000) is a stall whatever the sources say, and the release path is forced
     uint64_t n_progress          = 0;   // seats launched or resumed
-    uint64_t idle_progress_seen  = 0;
-    // seats launched or resumed, record units read, peer bytes received, groups installed and bytes written: an install or a read that is
-    // still moving bytes is progress, and the watchdog fires only when none of it moved
+    uint64_t idle_progress_seen  = 0;   // at the last look: a refused read takes bytes back, and what it took is not seen
+    // seats launched or resumed, record units read, peer bytes received, groups installed and bytes written, less what
+    // reads the state arena refused took back: an install or a read that is still moving bytes is progress, and the
+    // watchdog fires only when none of it moved
     uint64_t idle_progress_now() const {
-        uint64_t p = n_progress + g_cache_read_units.load(std::memory_order_relaxed) +
-                     g_cache_peer_bytes_in.load(std::memory_order_relaxed);
+        uint64_t p = n_progress + cache_read_counted();
+        p -= std::min(p, g_cache_read_refused.load(std::memory_order_relaxed));
         if (prompt_cache) {
             p += prompt_cache->n_groups_installed.load() + prompt_cache->written_total();
         }
@@ -9530,9 +9531,12 @@ private:
         }
         SRV_WRN("[sched] idle with %d waiting: %s\n", n, list.c_str());
         const uint64_t progress = idle_progress_now();
-        if (progress != idle_progress_seen || idle_stuck_since_ms == 0) {
+        if (progress > idle_progress_seen || idle_stuck_since_ms == 0) {
             idle_progress_seen  = progress;
             idle_stuck_since_ms = now;
+        } else if (progress < idle_progress_seen) {
+            // [idle-progress] a read the arena refused gave its bytes back: they were never progress, and the stuck clock runs on
+            idle_progress_seen = progress;
         } else if (now - idle_stuck_since_ms >= idle_stuck_ms()) {
             idle_force_release(n);
             idle_stuck_since_ms = now;

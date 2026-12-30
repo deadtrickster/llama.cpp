@@ -31,6 +31,11 @@
 
 std::atomic<uint64_t> g_cache_read_units{0};
 std::atomic<uint64_t> g_cache_peer_bytes_in{0};
+std::atomic<uint64_t> g_cache_read_refused{0};
+
+uint64_t cache_read_counted() {
+    return g_cache_read_units.load(std::memory_order_relaxed) + g_cache_peer_bytes_in.load(std::memory_order_relaxed);
+}
 
 #if !defined(_WIN32)
 #  include <fcntl.h>

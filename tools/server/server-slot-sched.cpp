@@ -6561,10 +6561,15 @@ void server_prompt_cache::mover_worker() {
         sink.entry_prompt = false;   // no entry prompt to consult: install_groups() merges the list
 
         const int64_t t0 = ggml_time_us();
+        // [idle-progress] the units and the peer bytes this read counts are taken back if the arena refuses it
+        const cache_read_attempt attempt;
         try {
             job->ok = unspill_meta(job->meta, sink, /*yield_units*/ false, &job->corrupt);
             job->arena_full = !job->ok && l2_arena_refused_tl;
             job->peer_down  = !job->ok && l2_peer_down_tl;
+            if (job->arena_full) {
+                attempt.refused();
+            }
         } catch (const std::exception & e) {
             job->ok  = false;
             job->err = e.what();
@@ -14087,6 +14092,10 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         }
 
         if (!it_best->resident && !staged) {
+            // [idle-progress] the rows and the payload of this restore are one read for the idle watchdog, and a read the
+            // arena refuses gives back everything it counted
+            const cache_read_attempt attempt;
+
             // the rows come off the packs while the payload comes off the record: two reads of different files into
             // different buffers, and the install still happens in the record's order once both are in
             // [row-prefetch] the rows read ahead while the task waited, or, with an arena, a read ahead into it now:
@@ -14124,6 +14133,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                 if (l2_arena_refused_tl) {
                     load_arena_refused = true;   // the caller waits for room, bounded by the restore wait
                     SRV_WRN("%s", " - L2: no room in the state arena to read the record now - keeping it, the turn waits\n");
+                    // the stream's last groups are read on their own threads: stopped and waited for before the take-back
+                    rows_read->cancel();
+                    attempt.refused();
                 } else if (l2_peer_down_tl && restore_peer_wait_ms > 0) {
                     load_peer_down = true;   // [peer-wait] the caller waits for the peer, bounded by the restore wait
                     SRV_WRN("%s", " - L2: the record's peer does not answer - keeping it, the turn waits for the peer\n");
