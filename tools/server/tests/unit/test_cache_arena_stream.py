@@ -21,7 +21,7 @@ TOPICS = [FOX, SNOW, "A red kite circled over the barley field while the tractor
 
 def _server(tmp_path, args: list[str], env: dict | None = None, **kw) -> tuple[ServerProcess, str]:
     cache_dir = str(tmp_path / "cache")
-    os.makedirs(cache_dir)
+    os.makedirs(cache_dir, exist_ok=True)   # a case may restart the server on a tier an earlier one wrote
     log = str(tmp_path / "server.log")
     env = {"LLAMA_SERVER_RELEASE_STALL_MS": "1500", "LLAMA_SERVER_MEM_LOG_MS": "1000", **(env or {})}
     sp = make_server(cache_dir, log, "--cache-tier-write-at-reply-end", "off", "--seq-max", "4", *args, env=env,
