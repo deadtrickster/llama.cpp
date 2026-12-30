@@ -1068,6 +1068,11 @@ struct mtmd_context {
                 backends->reserve_output();
             }
         }
+        if (!no_alloc) {
+            // from here on a reserve that grows the compute buffer is growth after load
+            backends->compute_grows = 0;
+            backends->compute_bytes_peak = backends->compute_bytes();
+        }
         if (ctx_v && !no_alloc) {
             const auto & hp = ctx_v->model.hparams;
             const bool accel = backends->backend != backends->backend_cpu;
