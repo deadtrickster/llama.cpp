@@ -245,8 +245,9 @@ def test_gone_after_eviction_is_409(tmp_path):
     server.stop()
 
 
-def test_gone_after_disk_gc_is_409(tmp_path):
-    # a 1 MiB disk tier keeps almost nothing: older conversations are collected
+def test_a_delta_after_disk_gc_is_prefilled_from_its_stub(tmp_path):
+    # a 1 MiB disk tier keeps almost nothing: older conversations are collected. The id's stub still names its
+    # tokens, so the delta runs from whatever is left and prefills the rest
     server = make_server(tmp_path, slots=1, cache_ram=1, disk=True, disk_mib=1)
     server.start()
     a = Conversation(server, "A")
@@ -254,7 +255,8 @@ def test_gone_after_disk_gc_is_409(tmp_path):
     probe = push_until(server, a, "gone", limit=24)
     assert probe.get("tier") == "gone", f"the disk tier kept the state: {probe}"
     a.add_user("Continue the story.")
-    assert error_of(a.turn())["reason"] in ("gone", "unknown_id")
+    st = state_of(a.turn())
+    assert st["hit"] == "partial" and st["gap"] > 0, st
     server.stop()
 
 

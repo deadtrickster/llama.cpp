@@ -3,8 +3,10 @@
 A client continues a conversation by sending only the messages that are new since its previous
 request, plus the id of the previous response. The server keeps that conversation's prompt tokens
 and a short window of its history, renders only the new messages, and prefills only them on top of
-the cached KV state. When the state is gone the server says so with a `409` and the client resends
-the full conversation.
+the cached KV state. When no server knows the id it says so with a `409` and the client resends
+the full conversation. When the id is known but its KV state is not (all of it or part of it was
+evicted, or the box that held it died), the server restores the deepest state any tier holds and
+prefills the rest itself: the client's full resend would cost the same.
 
 On by default. `--no-delta-turns` (`LLAMA_ARG_DELTA_TURNS=0`) turns it off.
 `GET /props` returns `"delta_turns": {"enabled": true}` when it is on. A client sends
@@ -59,12 +61,14 @@ what it sent.
   - `tier` - where the new response's state is: `seat` | `ram` | `disk` | `peer` | `gone`.
   - `age_s` - seconds since that state was last used.
   - `hit` - where this request found the previous state (`seat` | `ram` | `disk` | `peer`), or
-    `full` for a request without `previous_response_id`.
+    `full` for a request without `previous_response_id`. `partial` when the deepest state found
+    covers less than 90% of the previous prompt (or does not reach past its first user turn); then
+    `depth` is the tokens restored and `gap` the tokens of the prompt prefilled on top of them.
   - `prefilled` / `reused` - prompt tokens computed / taken from the cache.
   - `host_ms` - server time from receiving the body to queueing the prompt.
 
 - Headers, on every `200` answer of a server running `--delta-turns`, full or delta, sent before
-  the stream starts: `x-llama-delta-hit: seat|ram|disk|peer|full` and `x-llama-delta-host-ms`.
+  the stream starts: `x-llama-delta-hit: seat|ram|disk|peer|partial|full` and `x-llama-delta-host-ms`.
   They do not carry the new state; use the body.
 - `delta_hit` - the same value again, on the stream's usage chunk (`stream_options.include_usage`) and beside
   `delta_state` in a non-streamed body, for a client that reads the hit at the end.
@@ -91,11 +95,10 @@ what it sent.
   this backend made it and no record of it survived), `other_backend` (another host or port made it and no peer
   record carries it), `never_seen`. `full_hits_prefix` says whether the
   full body that follows will start from the previous turn's bytes on this server (the ingest path holds them for
-  this `X-Session-Id`).
-- `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected: the
-  deepest state any tier holds for the new prompt covers less than 90% of the previous prompt
-  (`LLAMA_DELTA_MIN_REUSE`), or does not reach past the first user turn. Another conversation's
-  state that shares the system prompt and tools does not count.
+  this `X-Session-Id`). Last, the server reads the id's stub (below) from its own cache directories.
+- `gone` - only with `LLAMA_DELTA_MIN_REUSE` set (a share, e.g. `0.9`): the deepest state any tier
+  holds covers less than that share of the previous prompt, or does not reach past its first user
+  turn. Unset, such a delta runs as `partial`.
 - `hash_mismatch` - `conversation_hash` is missing or does not match.
 - `params_changed` - tools, template kwargs or reasoning settings differ from the previous request.
 - `prefix_changed` - the template renders the earlier messages differently once the new ones are
@@ -118,6 +121,17 @@ The refusals that need a render or a cache probe (`params_changed`, `prefix_chan
 `verify_mismatch`, `gone`) come after admission; for such a stream they arrive as the stream's one event,
 `data: {"error":{"code":"resend_full","type":"delta_miss","reason":"...","message":"...","status":409}}`, and the
 stream ends. The client treats an `error` event with `code: resend_full` exactly as a `409`.
+
+## Id stubs
+
+With a disk tier, each response that hands out an id also writes `dls-<key>-<id>.bin` into the tier's
+first directory as its final event goes out: the record's token ids and fields, no KV. The window and
+the render params go to `dlw-<key>-<hash>.json`, written once per distinct value. Both are written
+to a temporary name and renamed, without fsync: they survive the process, not a power loss. A server
+that does not know an id reads its stub from its own cache directories and runs the delta as
+`partial` from the deepest state it finds. A
+stub costs about 4 bytes per prompt token plus the last message's text. `LLAMA_DELTA_STUB_MIB`
+(default 1024) caps the files per directory; the oldest go first.
 
 ## Queue position and progress (streaming)
 
@@ -164,8 +178,9 @@ it at compaction with a short tail.
 - One id may be continued more than once (after a swap the live chain and the shadow both go on from it, even
   concurrently). Records are immutable: each continuation gets its own new id, and the continued id stays usable
   while a state carrying its continuation is held (a state carries its own record and the one it continued). Each
-  branch reuses the shared prefix from whichever tier holds it and prefills only its own tail. A disk record
-  carries only the latest id: an older id answers `409`, and the full body still hits the prefix.
+  branch reuses the shared prefix from whichever tier holds it and prefills only its own tail. A record
+  carries the id of the response its turn continued as well: an older id resolves through its continuation's
+  record until a record that continued neither supersedes that one, and then the full body still hits the prefix.
 - A record of a conversation with media stays with the seat and the RAM tier: disk records do not carry it, so it
   does not survive a restart.
 - Several lineages under one `X-Session-Id` coexist: ids are independent. The old lineage needs no pin and no

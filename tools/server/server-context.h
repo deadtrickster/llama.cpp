@@ -192,6 +192,10 @@ private:
     json delta_probe(const server_http_req & req, server_tokens tokens);
     // the record of a response id, from whichever tier holds its state (seat, RAM, disk, peer); nullptr when none does
     std::shared_ptr<server_delta_record> delta_lookup(const server_http_req & req, const std::string & id) const;
+    // [delta-stub] the id's record with its tokens, written at the turn's end beside the disk tier, and read back
+    // from this box's directory when no tier holds the id
+    void delta_stub_write(const std::shared_ptr<server_delta_record> & rec, const std::string & session) const;
+    std::shared_ptr<server_delta_record> delta_from_stub(const std::string & id) const;
     std::unique_ptr<server_res_generator> handle_session_release(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
