@@ -943,7 +943,7 @@ void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * s
     sl.tiled = dense_w8a8_enabled() && M >= 128;
     *ld = sl.tiled ? 0 : K + 64;
     const size_t need = sl.tiled ? (size_t) w8a8_gufo::tiled_bytes(M, K) : (size_t) M * (size_t) *ld * sizeof(_Float16);
-    sl.buf = (_Float16 *) ggml_cuda_ctx_scratch(ctx, &dense_x_tag, need);
+    sl.buf = (_Float16 *) ggml_cuda_ctx_scratch(ctx, "dense x (f16 activations)", &dense_x_tag, need);
     sl.src = src;
     sl.M   = M;
     sl.K   = K;
@@ -988,7 +988,7 @@ static const char hc_xn_rs_tag   = 0;
 static const char hc_xn_skip_tag = 0;
 
 void * ggml_cuda_hc_xn_f16(ggml_backend_cuda_context & ctx, int64_t nt, int64_t k) {
-    return ggml_cuda_ctx_scratch(ctx, &hc_xn_f16_tag, (size_t) nt * (size_t) k * 2);
+    return ggml_cuda_ctx_scratch(ctx, "hc xn f16", &hc_xn_f16_tag, (size_t) nt * (size_t) k * 2);
 }
 
 static ggml_cuda_hc_xn_skip & hc_xn_slot(const ggml_backend_cuda_context & ctx) {
@@ -996,7 +996,7 @@ static ggml_cuda_hc_xn_skip & hc_xn_slot(const ggml_backend_cuda_context & ctx) 
 }
 
 float * ggml_cuda_hc_xn_rs(ggml_backend_cuda_context & ctx, int64_t nt) {
-    return (float *) ggml_cuda_ctx_scratch(ctx, &hc_xn_rs_tag, (size_t) nt * 4 * sizeof(float));
+    return (float *) ggml_cuda_ctx_scratch(ctx, "hc xn rs", &hc_xn_rs_tag, (size_t) nt * 4 * sizeof(float));
 }
 
 void ggml_cuda_hc_xn_set(const ggml_backend_cuda_context & ctx, const ggml_cuda_hc_xn_skip & s) {
@@ -1541,7 +1541,7 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
         return false;
     }
     // old scratch stays mapped until the context goes: graphs captured before a growth still name it
-    _Float16 * w16 = (_Float16 *) ggml_cuda_ctx_scratch(ctx, &split_tag, need, true);
+    _Float16 * w16 = (_Float16 *) ggml_cuda_ctx_scratch(ctx, "f32 split to f16", &split_tag, need, true);
     sc.cap = sc.cap < need ? need : sc.cap;
     _Float16 * x16 = w16 + N * ld;
     const int64_t nw4 = N * K / 4, nx4 = M * K / 4;

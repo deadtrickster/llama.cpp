@@ -15,8 +15,8 @@ T & ggml_cuda_ctx_state(const ggml_backend_cuda_context & ctx, const void * tag)
     return *static_cast<T *>(p);
 }
 // Growing syncs ctx's stream before the old buffer is freed. keep_old leaves it mapped for captured graphs.
-// zero clears new memory.
-void * ggml_cuda_ctx_scratch(ggml_backend_cuda_context & ctx, const void * tag, size_t need, bool keep_old = false,
+// zero clears new memory. name is what the runtime-alloc line calls it.
+void * ggml_cuda_ctx_scratch(ggml_backend_cuda_context & ctx, const char * name, const void * tag, size_t need, bool keep_old = false,
                              bool zero = false);
 // Frees everything ctx owns here. Called by the context destructor.
 void ggml_cuda_ctx_state_drop(const ggml_backend_cuda_context & ctx);
