@@ -16,6 +16,8 @@ from utils import *
 CAP = 16 << 10
 N_PREDICT = 3000
 HOLD_S = 4.0
+# each partial carries its top-N probabilities, so the stream fills the socket's send buffer quickly
+N_PROBS = 20
 
 server: ServerProcess
 
@@ -142,6 +144,7 @@ def test_a_slow_stream_is_bounded_and_loses_nothing():
         "ignore_eos": True,
         "stream": True,
         "cache_prompt": False,
+        "n_probs": N_PROBS,
     }
 
     # the reader that does not read: the server's result queue must stay within its byte cap
