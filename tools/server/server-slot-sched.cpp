@@ -1177,13 +1177,15 @@ static uint64_t l2_view_block_hash(const server_tokens & t, size_t from, size_t 
     const uint64_t len = n;
     feed(&len, sizeof(len));
 
-    const llama_tokens & toks = t.get_tokens();
-    const size_t         end  = std::min(from + n, (size_t) toks.size());
+    // operator[] and not get_tokens(): a server with a projector marks every prompt has_mtmd, and get_tokens()
+    // refuses one of those even when the prompt carries no chunk
+    const size_t end = std::min(from + n, t.size());
 
     for (size_t i = from; i < end; ++i) {
-        feed(&toks[i], sizeof(toks[i]));
+        const llama_token & tok = t[i];
+        feed(&tok, sizeof(tok));
 
-        if (t.has_mtmd && toks[i] == LLAMA_TOKEN_NULL) {
+        if (t.has_mtmd && tok == LLAMA_TOKEN_NULL) {
             const auto &   chunk = t.find_chunk(i);
             const char *   id    = mtmd_input_chunk_get_id(chunk.get());
             const uint64_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());

@@ -1369,6 +1369,7 @@ static const std::pair<const char *, const char *> common_cache_tier_renamed_fla
     { "--cache-peer-streams", "--cache-tier-peer-streams" },
     { "--cache-read-workers", "--cache-tier-read-workers" },
     { "--cache-peer-index-mib", "--cache-tier-peer-index-mib" },
+    { "--cache-own-index-mib", "--cache-tier-own-index-mib" },
     { "--cache-peer-url", "--cache-tier-peer-url" },
     { "--cache-peer-whole", "--cache-tier-peer-whole" },
     { "--cache-pin-preamble", "--cache-tier-pin-preamble" },
