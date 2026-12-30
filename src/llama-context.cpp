@@ -6541,10 +6541,14 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         const auto it = mem_storage.find(seq_id);
         if (it != mem_storage.end()) {
             const size_t bytes = mem_storage_entry_bytes(it->second);
-            if (bytes == 0) {
-                // nothing was stored (a save that threw before the first tensor, or a model without memory)
+            if (failed) {
+                // nothing was stored: the save threw before the first tensor
                 mem_storage.erase(it);
                 mem_storage_lru.erase(seq_id);
+            } else if (bytes == 0) {
+                // a model whose sequence state is the header alone (no tensors): the blob still names this
+                // sequence and a set_seq_state after a memory clear reads it back, so the entry stays
+                mem_storage_lru[seq_id] = ++mem_storage_tick;
             } else {
                 mem_storage_lru[seq_id] = ++mem_storage_tick;
                 // recompute the total: an entry replaces its own bytes and the others are untouched
