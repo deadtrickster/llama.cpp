@@ -753,6 +753,7 @@ struct l2_section_ref {
 };
 
 static const uint32_t L2_DELTA_MAGIC    = 0x31544C44; // "DLT1", the delta record at the end of a header
+static const uint32_t L2_DELTA_PARENT   = 0x32544C44; // "DLT2", after it: the record of the response it continued
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
@@ -1139,11 +1140,20 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
     // that does not know it stops before it and seeks past the header. Media is named by the chunk ids the record's
     // own tokens carry; a record whose media sits past this record's tokens is not written here
     if (state.prompt.delta) {
-        const server_delta_record_ptr rec = state.prompt.delta->get();
+        // a record read back from disk names its tokens by count and hash: it is resolved against this state's own
+        // tokens first, or a seat restored from it writes records that carry no id at all
+        const server_delta_record_ptr rec = server_delta_resolve(state.prompt.delta->get(), state.prompt.tokens);
         const std::string blob = rec ? server_delta_serialize(*rec, state.prompt.tokens) : std::string();
         if (!blob.empty()) {
             w.put(L2_DELTA_MAGIC);
             w.put_bytes(blob.data(), blob.size());
+            // a branch that continues the same id, or a resend of it, finds it here once this record supersedes its own
+            const server_delta_record_ptr par = server_delta_resolve(state.prompt.delta->parent(), state.prompt.tokens);
+            const std::string pblob = par ? server_delta_serialize(*par, state.prompt.tokens) : std::string();
+            if (!pblob.empty()) {
+                w.put(L2_DELTA_PARENT);
+                w.put_bytes(pblob.data(), pblob.size());
+            }
         }
     }
 
@@ -1492,14 +1502,22 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
         }
     }
 
-    // [delta] optional; one that does not parse is no record, not a bad header
+    // [delta] optional tagged blobs; one that does not parse is no record, not a bad header
     uint32_t ext = 0;
     std::vector<char> blob;
-    if (r.get(ext) && ext == L2_DELTA_MAGIC && r.get_bytes(blob)) {
-        if (auto rec = server_delta_deserialize(blob.data(), blob.size())) {
-            out->delta = std::make_shared<server_delta_link>();
-            out->delta->set_record(std::move(rec));
-            out->delta->set_final();
+    while (r.get(ext) && r.get_bytes(blob)) {
+        if (ext == L2_DELTA_MAGIC) {
+            if (auto rec = server_delta_deserialize(blob.data(), blob.size())) {
+                out->delta = std::make_shared<server_delta_link>();
+                out->delta->set_record(std::move(rec));
+                out->delta->set_final();
+            }
+        } else if (ext == L2_DELTA_PARENT) {
+            if (out->delta) {
+                if (auto par = server_delta_deserialize(blob.data(), blob.size())) {
+                    out->delta->set_parent(std::move(par));
+                }
+            }
         }
     }
 

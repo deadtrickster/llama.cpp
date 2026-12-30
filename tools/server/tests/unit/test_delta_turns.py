@@ -328,6 +328,35 @@ def test_restart_after_an_inflight_turn_keeps_the_last_finished_id(tmp_path):
     server.stop()
 
 
+def test_a_retry_after_a_restart_resolves_the_id_the_next_turn_superseded_it(tmp_path):
+    """turn 2 continued turn 1's id and its record superseded turn 1's: on this template turn 1's prompt is a token
+    prefix of turn 2's, so the shorter record is released when the longer one lands. After a restart the client
+    retries turn 2, naming turn 1's id again: turn 2's record carries the id it continued in its header, so the
+    retry resolves instead of answering unknown_id"""
+    server = make_server(tmp_path, slots=1, cache_ram=1, disk=True, template=SHADOW_TEMPLATE)
+    server.start()
+    try:
+        a = Conversation(server, "Retry")
+        state_of(a.turn())
+        id1, hash1, sent1 = a.prev_id, a.prev_hash, a.sent
+        a.add_user("Continue the story.")
+        state_of(a.turn())
+        probe = push_until(server, a, "disk")
+        assert probe.get("tier") == "disk", f"precondition: turn 2 never left for its record: {probe}"
+        server.stop()
+        server.start()
+        # turn 1's record went when turn 2's landed: only that header can still carry the id
+        assert server.make_request("GET", f"/v1/delta/{id1}").status_code == 200
+
+        # the retry: the same tail as turn 2, on turn 1's id
+        tail = a.history[sent1:sent1 + 2]
+        b, _ = body_bytes(tail, None, previous_response_id=id1, conversation_hash=hash1)
+        st = state_of(post(server, b))
+        assert st["reused"] > st["prefilled"], st
+    finally:
+        server.stop()
+
+
 # another replica that reads this one's directory finds the record in the peer's header and continues the turn
 def test_peer_replica_hits_the_record(tmp_path):
     a_srv = make_server(tmp_path / "a", disk=True)
