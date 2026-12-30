@@ -171,11 +171,20 @@ struct llama_grammar_parser {
     void print(FILE * file);
 };
 
+// a lazy grammar's trigger buffer keeps the longest match its patterns can make; a pattern with an unbounded
+// repetition is capped here, in bytes of buffered text (the positions kept beside it cost 24 B a token)
+#define LLAMA_GRAMMAR_TRIGGER_BUFFER_MAX 4096
+
 struct llama_grammar_trigger_pattern {
     std::string pattern;
     std::regex  regex;
+    // the most bytes one match of the pattern can span; SIZE_MAX when a repetition has no upper bound, or the
+    // pattern uses something the analysis does not model
+    size_t      max_len = (size_t) -1;
 
-    size_t find(const std::string & input) const;
+    // input is the lazily buffered text; bol says input still begins where the generated text began, which a trimmed
+    // buffer no longer does, so ^ (and a ^...$ full match) must not be decided on it
+    size_t find(const std::string & input, bool bol = true) const;
 };
 
 struct llama_grammar {
@@ -215,6 +224,12 @@ struct llama_grammar {
     mutable std::vector<int32_t> live;
 
     bool mirror = false; // stacks is kept, see above
+
+    // a lazy grammar's trigger buffer keeps only the tail bytes a pattern can still match in: the longest match any
+    // pattern can make, and no more. trigger_buffer_trimmed says the buffer no longer starts at the beginning of the
+    // generated text
+    size_t trigger_buffer_max     = 1;
+    bool   trigger_buffer_trimmed = false;
 
     // stacks -> live when mirrored
     void sync_in() const;
