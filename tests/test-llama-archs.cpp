@@ -10,6 +10,7 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -1232,6 +1233,58 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+// LLAMA_ARCHS_DUMP=<dir>: writes a config's logits, then those of LLAMA_ARCHS_DECODE_STEPS (default 32) one-token
+// decodes after a 64-token prefix, to <dir>/<arch>-<label>.f32, so builds or flags can be compared byte for byte
+static void dump_logits(llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens,
+        const std::vector<float> & logits, const char * arch, const std::string & label) {
+    const char * dir = getenv("LLAMA_ARCHS_DUMP");
+    if (dir == nullptr || llama_get_memory(lctx) == nullptr) {
+        return;
+    }
+    const char *   steps_env = getenv("LLAMA_ARCHS_DECODE_STEPS");
+    const uint32_t n_steps   = steps_env ? (uint32_t) atoi(steps_env) : 32;
+    const uint32_t n_prefix  = 64;
+    const uint32_t n_vocab   = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    GGML_ASSERT(n_prefix + n_steps <= llama_n_ctx(lctx));
+
+    std::vector<float> out = logits;
+    llama_memory_clear(llama_get_memory(lctx), true);
+    common_batch batch(lctx);
+    for (uint32_t pos = 0; pos < n_prefix; pos++) {
+        batch.add(tokens[pos], pos, 0, pos == n_prefix - 1);
+    }
+    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode the dump prefix");
+    }
+    int64_t t_us = 0;
+    for (uint32_t step = 0; step < n_steps; step++) {
+        batch.clear();
+        batch.add(tokens[(n_prefix + step) % tokens.size()], n_prefix + step, 0, true);
+        const int64_t t0 = ggml_time_us();
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode a dump step");
+        }
+        const float * row = llama_get_logits_ith(lctx, 0);
+        t_us += ggml_time_us() - t0;
+        out.insert(out.end(), row, row + n_vocab);
+    }
+    llama_memory_clear(llama_get_memory(lctx), true);
+
+    std::string name = std::string(arch) + "-" + label;
+    for (char & c : name) {
+        if (!isalnum((unsigned char) c) && c != '-') {
+            c = '_';
+        }
+    }
+    const std::string path = std::string(dir) + "/" + name + ".f32";
+    FILE * f = fopen(path.c_str(), "wb");
+    GGML_ASSERT(f != nullptr);
+    GGML_ASSERT(fwrite(out.data(), sizeof(float), out.size(), f) == out.size());
+    fclose(f);
+    fprintf(stderr, "dump %s: %zu logits, %u decode steps, %.1f us/step\n", path.c_str(), out.size(), n_steps,
+            n_steps ? (double) t_us / n_steps : 0.0);
+}
+
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
@@ -1961,6 +2014,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 test_ok = false;
                             }
                         }
+
+                        dump_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, logits_dev,
+                                    llama_arch_name(arch), dc.label + "-" + config_name);
                     }
 
                     if (llama_arch_supports_save(arch) && !dc.is_tp()) {
