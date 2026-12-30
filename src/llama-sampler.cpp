@@ -3393,7 +3393,7 @@ struct llama_sampler * llama_sampler_init_penalties(
         float penalty_repeat,
         float penalty_freq,
         float penalty_present) {
-    penalty_last_n = std::min(std::max(penalty_last_n, 0), LLAMA_SAMPLER_PENALTY_LAST_N_MAX);
+    penalty_last_n = std::max(penalty_last_n, 0);
 
     if (llama_sampler_penalties::is_disabled(
                 penalty_last_n, penalty_repeat, penalty_freq, penalty_present)) {
@@ -3846,8 +3846,7 @@ static struct llama_sampler_i llama_sampler_dry_i = {
 };
 
 struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const char** seq_breakers, size_t num_breakers) {
-    // a client-supplied window sizes the history ring (4 B a slot) for the sampler's life, so it is clamped
-    dry_penalty_last_n = std::min(std::max(dry_penalty_last_n, 0), LLAMA_SAMPLER_PENALTY_LAST_N_MAX);
+    dry_penalty_last_n = std::max(dry_penalty_last_n, 0);
     std::unordered_multimap<llama_token, std::vector<llama_token>> processed_breakers;
     const int MAX_CHAR_LEN = 40;
     const int MAX_SEQ_LEN = 20;
@@ -3863,8 +3862,12 @@ struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, 
         // each distinct breaker costs a full vocabulary scan: drop duplicates and stop at the cap
         std::unordered_set<std::string> seen_breakers;
 
-        // the vocabulary as the breakers scan it: detokenized once per model, not per request
-        const std::vector<std::string> & vocab_words = vocab->dry_vocab_words();
+        // detokenize the vocabulary once instead of rescanning it for every breaker
+        std::vector<std::string> vocab_words;
+        vocab_words.reserve(vocab->n_tokens());
+        for (llama_token token_id = 0; token_id < (llama_token) vocab->n_tokens(); ++token_id) {
+            vocab_words.push_back(vocab->detokenize({token_id}, true));
+        }
 
         for (size_t i = 0; i < num_breakers; ++i) {
             if (seq_breakers[i] == nullptr || std::strlen(seq_breakers[i]) == 0) {

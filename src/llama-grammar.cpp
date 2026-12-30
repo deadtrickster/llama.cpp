@@ -503,198 +503,7 @@ static void print_rule(
 // Regex utilities
 //
 
-// the longest text one match of an ECMAScript pattern can take, in bytes of UTF-8: SIZE_MAX when a repetition
-// has no upper bound, or the pattern uses something this does not model (a backreference, an unknown group)
-static size_t llama_grammar_pattern_max_len(const std::string & pattern) {
-    constexpr size_t cp_max = 4; // one code point of a class, a dot or a unicode escape
-
-    struct parser {
-        const std::string & s;
-        size_t i = 0;
-
-        static size_t sat(size_t a, size_t b) {
-            const size_t inf = (size_t) -1;
-            return (a == inf || b == inf || a > inf - b) ? inf : a + b;
-        }
-
-        // alternatives of concatenations
-        size_t alt() {
-            size_t best = cat();
-            while (i < s.size() && s[i] == '|') {
-                ++i;
-                best = std::max(best, cat());
-            }
-            return best;
-        }
-
-        size_t cat() {
-            size_t sum = 0;
-            while (i < s.size() && s[i] != '|' && s[i] != ')') {
-                sum = sat(sum, quantified());
-            }
-            return sum;
-        }
-
-        size_t quantified() {
-            const size_t one = atom();
-            if (i >= s.size()) {
-                return one;
-            }
-            const char c = s[i];
-            size_t hi = 0; // 0 = not quantified
-            if (c == '?') {
-                ++i;
-                hi = 1;
-            } else if (c == '*') {
-                ++i;
-                hi = (size_t) -1;
-            } else if (c == '+') {
-                ++i;
-                hi = (size_t) -1;
-            } else if (c == '{') {
-                size_t j = i + 1;
-                size_t lo = 0;
-                size_t n = 0;
-                while (j < s.size() && std::isdigit((unsigned char) s[j]) && n++ < 9) {
-                    lo = lo * 10 + (size_t) (s[j++] - '0');
-                }
-                if (j > i + 1) {
-                    if (j < s.size() && s[j] == '}') {
-                        hi = lo;
-                        i = j + 1;
-                    } else if (j < s.size() && s[j] == ',') {
-                        size_t k = j + 1;
-                        size_t m = 0;
-                        size_t n2 = 0;
-                        while (k < s.size() && std::isdigit((unsigned char) s[k]) && n2++ < 9) {
-                            m = m * 10 + (size_t) (s[k++] - '0');
-                        }
-                        if (k < s.size() && s[k] == '}') {
-                            hi = k == j + 1 ? (size_t) -1 : m;
-                            i = k + 1;
-                        }
-                    }
-                }
-            }
-            if (hi == 0) {
-                return one; // not quantified
-            }
-            if (i < s.size() && s[i] == '?') {
-                ++i; // lazy quantifier: the lengths are the same
-            }
-            if (hi == (size_t) -1) {
-                return one == 0 ? 0 : (size_t) -1; // a repetition over text: no upper bound
-            }
-            if (one != 0 && hi > ((size_t) -1) / one) {
-                return (size_t) -1;
-            }
-            return hi * one;
-        }
-
-        size_t atom() {
-            const char c = s[i];
-            if (c == '^' || c == '$') {
-                ++i;
-                return 0;
-            }
-            if (c == '.') {
-                ++i;
-                return cp_max;
-            }
-            if (c == '[') {
-                size_t j = i + 1;
-                if (j < s.size() && s[j] == '^') {
-                    ++j;
-                }
-                if (j < s.size() && s[j] == ']') {
-                    ++j;
-                }
-                for (; j < s.size(); j++) {
-                    if (s[j] == '\\' && j + 1 < s.size()) {
-                        ++j;
-                        continue;
-                    }
-                    if (s[j] == ']') {
-                        i = j + 1;
-                        return cp_max;
-                    }
-                }
-                return (size_t) -1; // unterminated class
-            }
-            if (c == '\\') {
-                ++i;
-                if (i >= s.size()) {
-                    return 1;
-                }
-                const char e = s[i++];
-                if (e == 'b' || e == 'B') {
-                    return 0;
-                }
-                if (e >= '1' && e <= '9') {
-                    return (size_t) -1; // backreference: not modelled
-                }
-                return cp_max;
-            }
-            if (c == '(') {
-                ++i;
-                if (i < s.size() && s[i] == '?') {
-                    if (i + 1 < s.size() && (s[i + 1] == '=' || s[i + 1] == '!')) {
-                        i += 2;
-                        alt();
-                        if (i < s.size() && s[i] == ')') {
-                            ++i;
-                            return 0; // lookahead consumes nothing
-                        }
-                        return (size_t) -1;
-                    }
-                    if (i + 1 < s.size() && s[i + 1] == ':') {
-                        i += 2;
-                    } else if (i + 1 < s.size() && s[i + 1] == '<' && i + 2 < s.size() && s[i + 2] != '=' && s[i + 2] != '!') {
-                        while (i < s.size() && s[i] != '>') {
-                            ++i;
-                        }
-                        if (i < s.size()) {
-                            ++i;
-                        }
-                    } else {
-                        return (size_t) -1; // an unknown (?...) construct
-                    }
-                }
-                const size_t inner = alt();
-                if (i < s.size() && s[i] == ')') {
-                    ++i;
-                    return inner;
-                }
-                return (size_t) -1;
-            }
-            if (c == ')' || c == '*' || c == '+' || c == '?') {
-                return (size_t) -1; // unbalanced
-            }
-            // a literal character: its length in bytes
-            const unsigned char u = (unsigned char) s[i];
-            if (u < 0x80) {
-                ++i;
-                return 1;
-            }
-            size_t len = 1;
-            if ((u & 0xE0) == 0xC0) {
-                len = 2;
-            } else if ((u & 0xF0) == 0xE0) {
-                len = 3;
-            } else if ((u & 0xF8) == 0xF0) {
-                len = 4;
-            }
-            i = std::min(s.size(), i + len);
-            return len;
-        }
-    };
-
-    parser p{ pattern };
-    const size_t n = p.alt();
-    return p.i == pattern.size() ? n : (size_t) -1;
-}
-
-size_t llama_grammar_trigger_pattern::find(const std::string & input, bool bol) const {
+size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
     auto find_start_pos = [](const std::smatch & match) {
         // get from the first matched capturing group to the end of the string
         size_t start = std::string::npos;
@@ -711,10 +520,7 @@ size_t llama_grammar_trigger_pattern::find(const std::string & input, bool bol) 
     };
 
     if (!pattern.empty() && pattern.front() == '^' && pattern.back() == '$') {
-        // match against the entire input, which a trimmed buffer is not
-        if (!bol) {
-            return std::string::npos;
-        }
+        // match against the entire input
         std::smatch match;
         if (std::regex_match(input, match, regex)) {
             return find_start_pos(match);
@@ -723,10 +529,9 @@ size_t llama_grammar_trigger_pattern::find(const std::string & input, bool bol) 
         return std::string::npos;
     }
 
-    // search anywhere: a trimmed buffer has text before it, so ^ must not match at its first byte
+    // search anywhere
     std::smatch match;
-    const auto flags = bol ? std::regex_constants::match_default : std::regex_constants::match_not_bol;
-    if (std::regex_search(input.begin(), input.end(), match, regex, flags)) {
+    if (std::regex_search(input, match, regex)) {
         return find_start_pos(match);
     }
 
@@ -2233,22 +2038,7 @@ struct llama_grammar * llama_grammar_init_impl(
         GGML_ASSERT(trigger_patterns != nullptr);
         auto & trigger = vec_trigger_patterns.emplace_back();
         trigger.pattern = trigger_patterns[i];
-        // a pattern that does not compile is a parse failure like any other: nullptr, not a throw out of the caller's
-        // half-built sampler
-        try {
-            trigger.regex = std::regex(trigger.pattern);
-        } catch (const std::regex_error & err) {
-            LLAMA_LOG_ERROR("failed to parse grammar trigger pattern '%s': %s\n", trigger.pattern.c_str(), err.what());
-            return nullptr;
-        }
-        trigger.max_len = llama_grammar_pattern_max_len(trigger.pattern);
-    }
-
-    // the lazy trigger buffer keeps only the tail any pattern can still match in: the longest match a pattern can
-    // make, and never more than the cap
-    size_t trigger_buffer_max = 1;
-    for (const auto & trigger : vec_trigger_patterns) {
-        trigger_buffer_max = std::max(trigger_buffer_max, std::min(trigger.max_len, (size_t) LLAMA_GRAMMAR_TRIGGER_BUFFER_MAX));
+        trigger.regex = std::regex(trigger.pattern);
     }
 
     auto opaque_tokens = llama_grammar_opaque_tokens(vec_rules);
@@ -2268,8 +2058,6 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .arena = */                    {},
         /* .live = */                     {},
         /* .mirror = */                   false,
-        trigger_buffer_max,
-        false,
     };
     llama_grammar_init_live(*grammar, start_rule_index);
     return grammar;
@@ -2308,7 +2096,6 @@ void llama_grammar_copy_state(const struct llama_grammar & src, struct llama_gra
     dst.trigger_buffer           = src.trigger_buffer;
     dst.trigger_buffer_positions = src.trigger_buffer_positions;
     dst.trigger_tokens           = src.trigger_tokens;
-    dst.trigger_buffer_trimmed   = src.trigger_buffer_trimmed;
 }
 
 void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
@@ -2397,25 +2184,16 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
         if (std::find(grammar.trigger_tokens.begin(), grammar.trigger_tokens.end(), token) != grammar.trigger_tokens.end()) {
             grammar.awaiting_trigger = false;
             grammar.trigger_buffer.clear();
-            grammar.trigger_buffer_positions.clear();
             llama_grammar_accept_token(grammar, token, piece);
             LLAMA_LOG_DEBUG("Grammar triggered on token %u (`%s`)", token, piece.c_str());
             return;
         } else {
-            if (grammar.trigger_patterns.empty()) {
-                // nothing will read the buffer: a token trigger needs no text
-                LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());
-                return;
-            }
-
-            if (!piece.empty()) {
-                auto position = std::make_pair(grammar.trigger_buffer.size(), grammar.trigger_buffer.size() + piece.size());
-                grammar.trigger_buffer_positions.push_back(std::make_pair(token, position));
-                grammar.trigger_buffer += piece;
-            }
+            auto position = std::make_pair(grammar.trigger_buffer.size(), grammar.trigger_buffer.size() + piece.size());
+            grammar.trigger_buffer_positions.push_back(std::make_pair(token, position));
+            grammar.trigger_buffer += piece;
 
             for (const auto & trigger_pattern : grammar.trigger_patterns) {
-                auto start = trigger_pattern.find(grammar.trigger_buffer, !grammar.trigger_buffer_trimmed);
+                auto start = trigger_pattern.find(grammar.trigger_buffer);
                 if (start != std::string::npos) {
                     grammar.awaiting_trigger = false;
 
@@ -2439,26 +2217,6 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                     return;
                 }
             }
-
-            // no match yet: keep only the tail a pattern can still match in. a match ending in the next piece
-            // starts at most trigger_buffer_max bytes back, so the text before that can never be part of it again
-            if (grammar.trigger_buffer.size() > grammar.trigger_buffer_max) {
-                const size_t drop = grammar.trigger_buffer.size() - grammar.trigger_buffer_max;
-                grammar.trigger_buffer.erase(0, drop);
-                grammar.trigger_buffer_trimmed = true;
-
-                auto & positions = grammar.trigger_buffer_positions;
-                size_t keep = 0;
-                for (const auto & pos : positions) {
-                    if (pos.second.second <= drop) {
-                        continue; // this token's text is all before the kept tail
-                    }
-                    const size_t lo = pos.second.first > drop ? pos.second.first - drop : 0;
-                    positions[keep++] = { pos.first, { lo, pos.second.second - drop } };
-                }
-                positions.resize(keep);
-            }
-
             LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());
             return;
         }

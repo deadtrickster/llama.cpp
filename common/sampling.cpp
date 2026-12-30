@@ -12,7 +12,6 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
-#include <memory>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -110,12 +109,8 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
-// llama_sampler_ptr (llama-cpp.h): a sampler built inside common_sampler_init is owned by one of these until the
-// chain or the common_sampler takes it, so a throw past the first allocation frees the chain, the compiled grammar
-// and the samplers already made
 struct common_sampler {
-    // shared with every clone and snapshot: the params a sampler was built with never change afterwards
-    std::shared_ptr<const common_params_sampling> params;
+    common_params_sampling params;
 
     struct llama_sampler * grmr;
     struct llama_sampler * rbudget;
@@ -175,7 +170,7 @@ struct common_sampler {
     }
 
     common_time_meas tm() {
-        return common_time_meas(t_total_us, params->no_perf);
+        return common_time_meas(t_total_us, params.no_perf);
     }
 
     mutable int64_t t_total_us = 0;
@@ -226,18 +221,16 @@ struct common_sampler * common_sampler_init(
 
     lparams.no_perf = params.no_perf;
 
-    // every sampler built below is owned here until the chain or the common_sampler takes it: a throw past this line
-    // (an invalid grammar, a bad trigger, a prefill accept) frees the chain, the compiled grammar and the rest
-    llama_sampler_ptr grmr;
-    llama_sampler_ptr rbudget;
-    llama_sampler_ptr chain(llama_sampler_chain_init(lparams));
+    llama_sampler * grmr = nullptr;
+    llama_sampler * rbudget = nullptr;
+    llama_sampler * chain = llama_sampler_chain_init(lparams);
 
-    std::vector<llama_sampler_ptr> samplers;
+    std::vector<llama_sampler *> samplers;
 
     const std::string & grammar_str = common_grammar_value(params.grammar);
     if (grammar_str.compare(0, 11, "%llguidance") == 0) {
 #ifdef LLAMA_USE_LLGUIDANCE
-        grmr.reset(llama_sampler_init_llg(vocab, "lark", grammar_str.c_str()));
+        grmr = llama_sampler_init_llg(vocab, "lark", grammar_str.c_str());
 #else
         throw std::runtime_error("failed to parse grammar: llguidance is not enabled");
 #endif // LLAMA_USE_LLGUIDANCE
@@ -289,11 +282,11 @@ struct common_sampler * common_sampler_init(
 
         if (!grammar_str.empty()) {
              if (params.grammar_lazy) {
-                 grmr.reset(llama_sampler_init_grammar_lazy_patterns(vocab, grammar_str.c_str(), "root",
+                 grmr = llama_sampler_init_grammar_lazy_patterns(vocab, grammar_str.c_str(), "root",
                          trigger_patterns_c.data(), trigger_patterns_c.size(),
-                         trigger_tokens.data(), trigger_tokens.size()));
+                         trigger_tokens.data(), trigger_tokens.size());
              } else {
-                 grmr.reset(llama_sampler_init_grammar(vocab, grammar_str.c_str(), "root"));
+                 grmr = llama_sampler_init_grammar(vocab, grammar_str.c_str(), "root");
              }
         }
     }
@@ -323,7 +316,7 @@ struct common_sampler * common_sampler_init(
     if (grmr && !params.grammar_lazy && common_grammar_needs_prefill(params.grammar)) {
         try {
             for (const auto & token : prefill_tokens) {
-                llama_sampler_accept(grmr.get(), token);
+                llama_sampler_accept(grmr, token);
                 LOG_DBG("%s: grammar accepted prefill token (%d)\n", __func__, token);
             }
         } catch (std::exception &e) {
@@ -335,15 +328,15 @@ struct common_sampler * common_sampler_init(
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
     if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
-        rbudget.reset(common_reasoning_budget_init(
+        rbudget = common_reasoning_budget_init(
             vocab,
             {params.reasoning_budget_start},
             params.reasoning_budget_end,
             params.reasoning_budget_forced,
-            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens));
+            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
 
         for (const auto & token : prefill_tokens) {
-            llama_sampler_accept(rbudget.get(), token);
+            llama_sampler_accept(rbudget, token);
             LOG_DBG("%s: reasoning-budget accepted prefill token (%d)\n", __func__, token);
         }
     }
@@ -359,7 +352,7 @@ struct common_sampler * common_sampler_init(
         }
 
         if (!merged.empty()) {
-            samplers.emplace_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+            samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
         }
     }
 
@@ -376,35 +369,35 @@ struct common_sampler * common_sampler_init(
                         for (const auto & str : params.dry_sequence_breakers) {
                             c_breakers.push_back(str.c_str());
                         }
-                        samplers.emplace_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
+                        samplers.push_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
                     }
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_K:
-                    samplers.emplace_back(llama_sampler_init_top_k(params.top_k));
+                    samplers.push_back(llama_sampler_init_top_k(params.top_k));
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_P:
-                    samplers.emplace_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
+                    samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
-                    samplers.emplace_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
+                    samplers.push_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
                     break;
                 case COMMON_SAMPLER_TYPE_MIN_P:
-                    samplers.emplace_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
+                    samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_XTC:
-                    samplers.emplace_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, params.seed));
+                    samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, params.seed));
                     break;
                 case COMMON_SAMPLER_TYPE_TYPICAL_P:
-                    samplers.emplace_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
+                    samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TEMPERATURE:
-                    samplers.emplace_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+                    samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
                     break;
                 case COMMON_SAMPLER_TYPE_INFILL:
-                    samplers.emplace_back(llama_sampler_init_infill(vocab));
+                    samplers.push_back(llama_sampler_init_infill(vocab));
                     break;
                 case COMMON_SAMPLER_TYPE_PENALTIES:
-                    samplers.emplace_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
+                    samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
                     break;
                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
                     // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
@@ -419,26 +412,26 @@ struct common_sampler * common_sampler_init(
         }
         if (use_adaptive_p) {
             // only if user explicitly included adaptive-p sampler
-            samplers.emplace_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
+            samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
         } else {
             // Keep distribution sampling when callers request probabilities.
             const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
-            samplers.emplace_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
         }
     } else if (params.mirostat == 1) {
-        samplers.emplace_back(llama_sampler_init_temp(params.temp));
-        samplers.emplace_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), params.seed, params.mirostat_tau, params.mirostat_eta, 100));
+        samplers.push_back(llama_sampler_init_temp(params.temp));
+        samplers.push_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), params.seed, params.mirostat_tau, params.mirostat_eta, 100));
     } else if (params.mirostat == 2) {
-        samplers.emplace_back(llama_sampler_init_temp(params.temp));
-        samplers.emplace_back(llama_sampler_init_mirostat_v2(params.seed, params.mirostat_tau, params.mirostat_eta));
+        samplers.push_back(llama_sampler_init_temp(params.temp));
+        samplers.push_back(llama_sampler_init_mirostat_v2(params.seed, params.mirostat_tau, params.mirostat_eta));
     } else {
         GGML_ASSERT(false && "unknown mirostat version");
     }
 
-    for (auto & smpl : samplers) {
-        llama_sampler_chain_add(chain.get(), smpl.release());
+    for (auto * smpl : samplers) {
+        llama_sampler_chain_add(chain, smpl);
     }
 
     if (grmr && params.backend_sampling) {
@@ -453,19 +446,16 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
-    // read before the chain goes to the sampler: the draft is seeded from this one too
-    const uint32_t seed = llama_sampler_get_seed(chain.get()) ^ 0x9e3779b9u;
-
     auto * result = new common_sampler {
-        // shared: the sampling params never change after init, so a snapshot or a clone holds the same copy
-        /* .params  = */ std::make_shared<const common_params_sampling>(params),
-        /* .grmr    = */ grmr.release(),
-        /* .rbudget = */ rbudget.release(),
-        /* .chain   = */ chain.release(),
+        /* .params  = */ params,
+        /* .grmr    = */ grmr,
+        /* .rbudget = */ rbudget,
+        /* .chain   = */ chain,
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
         /* .cur_p   = */ {},
-        /* .rng     = */ std::mt19937(seed),
+        // mix it, the chain and the draft are seeded from this one too
+        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
     return result;
@@ -492,7 +482,7 @@ static bool grammar_should_apply(const struct common_sampler * gsmpl) {
     if (!gsmpl->rbudget) {
         return true;
     }
-    if (gsmpl->params->grammar_lazy) {
+    if (gsmpl->params.grammar_lazy) {
         // if grammar is lazy, only apply when reasoning budget is not active
         const auto state = common_reasoning_budget_get_state(gsmpl->rbudget);
         return state == REASONING_BUDGET_IDLE || state == REASONING_BUDGET_DONE;
@@ -583,8 +573,6 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     llama_sampler_copy(src->rbudget, dst->rbudget);
     llama_sampler_copy(src->chain,   dst->chain);
 
-    // shares the block: the params are immutable once built, so a round copies a pointer, not the grammar string
-    // and the preserved-token set with it
     dst->params     = src->params;
     dst->prev       = src->prev;
     dst->cur        = src->cur;

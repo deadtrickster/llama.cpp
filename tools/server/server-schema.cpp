@@ -11,30 +11,6 @@ namespace server_schema {
 // llama.cpp-specific completion schema
 //
 
-// [mem] the penalty and DRY samplers keep a ring of the last n tokens they saw for the life of the request - 4 B a
-// slot, 8 B for DRY - and a sequence never holds more tokens than its context. The window is clamped to that context
-// and a value past the ring's own ceiling (LLAMA_SAMPLER_PENALTY_LAST_N_MAX) is refused: one request cannot ask for
-// gigabytes any more
-static int32_t penalty_window(const field_eval_context & ctx, const common_params & params_base, const json & data, const char * n) {
-    const int32_t v = data.at(n).get<int32_t>();
-    if (v < 0 || v > LLAMA_SAMPLER_PENALTY_LAST_N_MAX) {
-        throw std::invalid_argument(string_format("Value must be between 0 <= value <= %d, but got %d", LLAMA_SAMPLER_PENALTY_LAST_N_MAX, v));
-    }
-
-    // the sequence's own context: what the server granted a slot, or --ctx-size when a caller did not say
-    const int32_t n_ctx = ctx.n_ctx_seq > 0 ? ctx.n_ctx_seq : params_base.n_ctx;
-    if (n_ctx > 0 && v > n_ctx) {
-        SRV_DBG("%s: %d is past the sequence context %d, using %d\n", n, v, n_ctx, n_ctx);
-        return n_ctx;
-    }
-
-    return v;
-}
-
-// n_probs is the OpenAI top_logprobs ceiling: every generated token keeps min(n_probs, candidates) entries of ~40 B
-// and a piece for the whole reply
-static constexpr int32_t N_PROBS_MAX = 20;
-
 std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params & params_base, task_params & params) {
     std::vector<std::unique_ptr<field>> fields;
     auto add = [&](field * f) {
@@ -153,10 +129,8 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Dynamic temperature exponent, controls how entropy maps to temperature"));
 
     add((new field_num("repeat_last_n", params.sampling.penalty_last_n))
-        ->set_desc("Last n tokens to consider for penalizing repetition (0 = disabled, clamped to the sequence context)")
-        ->set_handler([&](field_eval_context & ctx, const json & data) {
-            ctx.params.sampling.penalty_last_n = penalty_window(ctx, params_base, data, "repeat_last_n");
-        }));
+        ->set_hard_limits(0, INT32_MAX)
+        ->set_desc("Last n tokens to consider for penalizing repetition (0 = disabled)"));
 
     add((new field_num("repeat_penalty", params.sampling.penalty_repeat))
         ->add_alias("repetition_penalty")
@@ -183,10 +157,8 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Tokens that extend repetition beyond this length receive exponentially increasing penalty: multiplier * base ^ (sequence_length - allowed_length)"));
 
     add((new field_num("dry_penalty_last_n", params.sampling.dry_penalty_last_n))
-        ->set_desc("How many tokens to scan for repetitions (0 = disabled, clamped to the sequence context)")
-        ->set_handler([&](field_eval_context & ctx, const json & data) {
-            ctx.params.sampling.dry_penalty_last_n = penalty_window(ctx, params_base, data, "dry_penalty_last_n");
-        }));
+        ->set_hard_limits(0, INT32_MAX)
+        ->set_desc("How many tokens to scan for repetitions (0 = disabled)"));
 
     add((new field_num("mirostat", params.sampling.mirostat))
         ->set_limits(0, 2)
@@ -211,9 +183,8 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Set the random number generator (RNG) seed (-1 = random)"));
 
     add((new field_num("n_probs", params.sampling.n_probs))
-        ->set_hard_limits(0, N_PROBS_MAX)
         ->add_alias("logprobs") // use "logprobs" if "n_probs" wasn't provided
-        ->set_desc("If greater than 0, output the probabilities of top N tokens for each generated token (at most 20)"));
+        ->set_desc("If greater than 0, output the probabilities of top N tokens for each generated token"));
 
     add((new field_num("min_keep", params.sampling.min_keep))
         ->set_hard_limits(0, INT32_MAX)
@@ -544,8 +515,7 @@ task_params eval_llama_cmpl_schema(
                 const llama_vocab * vocab,
                 const common_params & params_base,
                 const std::vector<llama_logit_bias> & logit_bias_eog,
-                const json & data,
-                int32_t n_ctx_seq) {
+                const json & data) {
     task_params params;
 
     // Sampling parameter defaults are loaded from the global server context (but individual requests can still override them)
@@ -567,7 +537,6 @@ task_params eval_llama_cmpl_schema(
     field_eval_context ctx(params);
     ctx.vocab          = vocab;
     ctx.logit_bias_eog = &logit_bias_eog;
-    ctx.n_ctx_seq      = n_ctx_seq;
 
     auto schema = make_llama_cmpl_schema(params_base, params);
 

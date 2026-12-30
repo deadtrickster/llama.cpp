@@ -1725,10 +1725,6 @@ extern "C" {
     /// processing each breaker scans the entire vocabulary, so the init cost is O(num_breakers x n_vocab)
     #define LLAMA_DRY_MAX_SEQ_BREAKERS 64
 
-    /// the penalties and DRY samplers keep a ring of the last n tokens they saw: 4 B a slot, 8 B for DRY
-    /// a window past this many tokens is memory no context can hold, so both samplers clamp to it
-    #define LLAMA_SAMPLER_PENALTY_LAST_N_MAX (1 << 20)
-
     ///  @details DRY sampler, designed by p-e-w, as described in: https://github.com/oobabooga/text-generation-webui/pull/5677, porting Koboldcpp implementation authored by pi6am: https://github.com/LostRuins/koboldcpp/pull/982
     LLAMA_API struct llama_sampler * llama_sampler_init_dry(
             const struct llama_vocab *  vocab,
