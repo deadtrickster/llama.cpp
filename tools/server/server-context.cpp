@@ -6449,14 +6449,16 @@ private:
                 if (lora_should_clear_cache(st.prompt.lora, lora)) {
                     continue;   // made under another lora config: a launch would clear it
                 }
-                const int lcp = (int) st.prompt.tokens.get_common_prefix(tokens);
+                // [peer-index] a view of a peer's record holds no token list: its shared prefix and its length
+                // come from the index (entry_lcp, n_tokens_indexed)
+                const int lcp = prompt_cache->entry_lcp(st, tokens);
                 if (lcp == 0) {
                     continue;
                 }
                 const int depth = prompt_cache->restorable_depth(st, lcp);
                 // find_better()'s floor and its recurrent exception, from the same function: an entry the probe
                 // rejects here while load() takes it is a miss reported for a prompt the server then serves
-                if (!l2_keep_candidate(st.prompt.tokens.size(), lcp, depth, prompt_cache->state_recurrent)) {
+                if (!l2_keep_candidate(st.n_tokens_indexed(), lcp, depth, prompt_cache->state_recurrent)) {
                     continue;
                 }
                 if (depth == 0) {
@@ -7289,8 +7291,8 @@ private:
         if (gt <= 0 || st.groups.empty() || (st.from_peer && prompt_cache->forward_of(st.prompt).empty())) {
             return;   // a peer's groups are the peer's to name, as install_seat_cursor() keeps them
         }
-        const int n = (int) st.prompt.tokens.size();
-        if (n > (int) s.prompt.tokens.size() || (int) st.prompt.tokens.get_common_prefix(s.prompt.tokens) < n) {
+        const int n = st.n_tokens_indexed();
+        if (n > (int) s.prompt.tokens.size() || prompt_cache->entry_lcp(st, s.prompt.tokens) < n) {
             return;   // a record of another prompt names rows this one does not have
         }
         const int windows = l2_list_windows(st.groups);
@@ -10907,7 +10909,8 @@ private:
             return true;
         }
 
-        const size_t n_tokens = cand->prompt.tokens.size();
+        // [peer-index] a peer's view holds no token list: its length is in the index
+        const size_t n_tokens = cand->n_tokens_indexed();
         // taken now: the ladder below evicts entries and the one it prices can be one of them
         const size_t entry_bytes = cand->spill_bytes;
 
@@ -10949,9 +10952,9 @@ private:
             }
             // [restore-wait] admitted only with room for the whole request: the record, the new tail and a decode margin,
             // so a seat that took the restore does not sit on it waiting for the next cells
-            const size_t tail = tokens_new.size() > cur->prompt.tokens.size() ? tokens_new.size() - cur->prompt.tokens.size() : 0;
+            const size_t tail = tokens_new.size() > (size_t) cur->n_tokens_indexed() ? tokens_new.size() - cur->n_tokens_indexed() : 0;
             // [anti-churn] while the damper is raised a restore also leaves the running seats their batch of growth
-            const size_t need = cur->prompt.tokens.size() + tail + restore_margin() + anti_churn_damper_cells(&slot);
+            const size_t need = (size_t) cur->n_tokens_indexed() + tail + restore_margin() + anti_churn_damper_cells(&slot);
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
             restore_need_seen = need;
             return need > have ? need - have : 0;
@@ -10969,8 +10972,8 @@ private:
             if (cur == nullptr || pool_elastic()) {
                 return false;
             }
-            const size_t tail = tokens_new.size() > cur->prompt.tokens.size() ? tokens_new.size() - cur->prompt.tokens.size() : 0;
-            return cur->prompt.tokens.size() + tail + restore_margin() > (size_t) pool_size();
+            const size_t tail = tokens_new.size() > (size_t) cur->n_tokens_indexed() ? tokens_new.size() - cur->n_tokens_indexed() : 0;
+            return (size_t) cur->n_tokens_indexed() + tail + restore_margin() > (size_t) pool_size();
         };
 
         if (!pool_room_for(slot, need_more, n_tokens, "a cached conversation coming back")) {
@@ -11231,7 +11234,7 @@ private:
         // the install empties this seat's draft sequence before it writes
         const int64_t own_dft = slot.bound() ? std::max<int64_t>(0, llama_memory_seq_n_cells(mem_dft, slot.seq_id)) : 0;
         const size_t  have    = (size_t) free_dft + (size_t) own_dft;
-        const size_t  need    = cand->prompt.tokens.size() + 1 + slots.size();
+        const size_t  need    = (size_t) cand->n_tokens_indexed() + 1 + slots.size();
         if (need <= have) {
             return;
         }
@@ -11241,8 +11244,8 @@ private:
         const uint32_t n_new = pool_pad(std::max<size_t>((size_t) n_dft + (need - have), pool_size()));
 
         if (llama_set_n_ctx(ctx_dft, n_new)) {
-            SRV_INF("[pool] draft context %d -> %u cells for a cached conversation coming back (%zu tokens, %zu draft cells free)\n",
-                    n_dft, n_new, cand->prompt.tokens.size(), have);
+            SRV_INF("[pool] draft context %d -> %u cells for a cached conversation coming back (%d tokens, %zu draft cells free)\n",
+                    n_dft, n_new, cand->n_tokens_indexed(), have);
         } else {
             SLT_WRN(slot, "the draft context is %d cells with %zu free and the record needs %zu: its draft half will not fit\n",
                     n_dft, have, need);
@@ -13073,10 +13076,16 @@ private:
                 if (pass == 1 && (best || !prompt_cache->refresh_peers())) {
                     break;
                 }
-                for (const auto & st : prompt_cache->states) {
-                    if (!released(st)) {
-                        consider(st.prompt);
+                for (auto & st : prompt_cache->states) {
+                    if (released(st)) {
+                        continue;
                     }
+                    // [peer-index] a delta record is resolved against the entry's tokens, and a view of a peer's
+                    // record holds none: its header is read back here
+                    if (st.peer_indexed() && st.prompt.delta && st.prompt.tokens.empty()) {
+                        prompt_cache->materialize_peer(st);
+                    }
+                    consider(st.prompt);
                 }
             }
         }
@@ -13106,7 +13115,7 @@ private:
                 continue;
             }
             const auto rec = st.prompt.delta->get();
-            if (rec && rec->id == id && (!rec->tokens || st.prompt.tokens.size() >= rec->tokens->size())) {
+            if (rec && rec->id == id && (!rec->tokens || st.n_tokens_indexed() >= rec->tokens->size())) {
                 return true;
             }
         }
@@ -13146,7 +13155,7 @@ private:
             }
             const auto par = st.prompt.delta->parent();
             if (delta_link_is(st.prompt.delta, id) || (par && par->id == id)) {
-                return answer("disk", st.prompt.tokens.size());
+                return answer("disk", st.n_tokens_indexed());
             }
         }
         for (const auto & h : delta_held_finals) {
