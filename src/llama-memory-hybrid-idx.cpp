@@ -37,6 +37,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                      bool   rs_replay,
                      bool   offload,
                      bool   unified,
+                 uint32_t   n_ubatch,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
@@ -73,7 +74,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_", /* is_indexer */ false, vmm);
-    }()) {}
+    }()),
+    n_ubatch(n_ubatch) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -629,9 +631,20 @@ uint32_t llama_memory_hybrid_idx::get_n_pool_reserve(uint32_t n_seqs) const {
 }
 
 uint32_t llama_memory_hybrid_idx::get_n_new_max() const {
-    const uint32_t n = get_n_pool_reserve(mem_idx->get_n_seq_max());
+    uint32_t n = get_n_pool_reserve(mem_idx->get_n_seq_max());
     // distinct rep cells: sequences sharing cells may still group them into different pools
-    return n_seq_cells_max > 0 ? std::min(n, mem_idx->get_size()) : n;
+    if (n_seq_cells_max > 0) {
+        n = std::min(n, mem_idx->get_size());
+    }
+    // kpool_build_state marks at most ubatch.n_tokens/kpool + ubatch.n_seqs_unq pools new, and a ubatch is at
+    // most n_ubatch tokens over n_seq_max sequences: the reserve graph's new-pool list is that, not a whole
+    // pool list. At 6 seats and kpool 4 that is 519 entries where it was 262144 (512 MiB of gathered keys).
+    const uint32_t kpool = get_kpool();
+    if (n_ubatch > 0 && kpool > 0) {
+        const uint32_t n_seqs = mem_idx->get_n_seq_max();
+        n = std::min(n, (n_ubatch + n_seqs - 1)/kpool + n_seqs);
+    }
+    return std::max(n, 1u);
 }
 
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
