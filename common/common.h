@@ -1074,6 +1074,9 @@ struct common_params {
     int32_t prefill_max_wait_passes = -1;  // [srf] a prompt passed over this many capped prefill passes goes next whatever its length; 0 = no bound, -1 = unset (the ms bound rules); see --prefill-max-wait-passes
     bool    prefill_priority       = false; // [priority] the capped prefill pass goes to the lowest (class, key): interactive before batch; see --prefill-priority
     int32_t prefill_priority_max_passes = 16; // [priority] a batch prompt passed over this many capped passes ranks as interactive for the next one, then ages again; see --prefill-priority-max-passes
+    bool    seat_priority          = false; // [seat-priority] a freed seat goes to an interactive request first, and one with no seat takes it from a batch prefill; see --seat-priority
+    int32_t seat_priority_max_passes = 16;  // [seat-priority] a deferred batch request passed over this many seat handovers goes first for one; see --seat-priority-max-passes
+    int32_t seat_priority_max_parks  = 2;   // [seat-priority] how many times one batch prefill may give its seat up; see --seat-priority-max-parks
     int32_t decode_per_prefill_interactive = -1; // [priority] decode-only batches between prefill batches while a batch prompt holds the pass (default 2*--decode-per-prefill); -1 = unset; see --decode-per-prefill-interactive
     int32_t decode_per_prefill_batch       = -1; // [priority] decode-only batches while an interactive prompt holds the pass and only batch slots generate (default max(1, d/4)); -1 = unset; see --decode-per-prefill-batch
     // [rt-sched] soft-realtime decode: deep or background work sits out steps while an interactive sequence is behind

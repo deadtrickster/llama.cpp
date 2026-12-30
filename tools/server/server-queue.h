@@ -137,6 +137,15 @@ public:
     // Set once, before start_loop()
     int64_t deferred_aging_ms = 2000;
 
+    // [seat-priority] a freed seat goes to a deferred interactive task before a batch one. A batch task passed
+    // over this many handovers ranks ahead of the interactive ones for one. Set once, before start_loop()
+    bool seat_priority            = false;
+    int  seat_priority_max_passes = 16;
+
+    // [seat-priority] interactive work waiting for a seat: deferred tasks of the interactive class (aged batch ones
+    // included) and interactive completions queued but not yet served
+    size_t n_deferred_interactive();
+
     // [mover] is the record this task is waiting for read yet? Set by the server, asked while a seat is handed
     // out; a task with no fetch key (0) is always ready. A not-ready task is not moved to the main queue - the
     // one that is ready goes instead

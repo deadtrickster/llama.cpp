@@ -202,6 +202,8 @@ llama_build_and_test(test-cuda-graph-cache.cpp LABEL behavior)
 llama_build_and_test(test-cuda-graph-bytes.cpp LABEL behavior)
 # [indexer-rows] needs a CUDA device, so it is built and not registered: run it by hand in a GPU window
 llama_build(test-cuda-indexer-rows.cpp)
+# [pf-group] the first rows of a prefill matmul on R*G rows against R rows alone; run on the GPU by hand
+llama_build(test-row-invariance.cpp)
 llama_build_and_test(test-cuda-graph-spares.cpp LABEL behavior)
 llama_build_and_test(test-cuda-graph-exec.cpp LABEL behavior)
 llama_build_and_test(test-cuda-scratch-free.cpp LABEL behavior)
@@ -401,6 +403,28 @@ foreach(arch deepseek41 hy_v4_flash)
     )
     set_tests_properties(test-llama-context-yield-topk-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
 endforeach()
+
+# candidate-only indexer scores below and above the depth where the candidates leave blocks out
+llama_test(
+    test-llama-context
+    NAME test-llama-context-idx-cand-only-deepseek41
+    LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/deepseek41-moe.gguf"
+         --override-kv deepseek41.attention.indexer.top_k=int:64,deepseek41.attention.indexer.candidate_top_k_blocks=int:64
+         --test "^idx_cand_only$"
+)
+set_tests_properties(test-llama-context-idx-cand-only-deepseek41 PROPERTIES FIXTURES_REQUIRED generate-models)
+
+# candidate-only indexer scores per ubatch width: decode and verify steps only when the full scan shares key tiles
+llama_test(
+    test-llama-context
+    NAME test-llama-context-idx-cand-shapes-deepseek41
+    LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/deepseek41-moe.gguf"
+         --override-kv deepseek41.attention.indexer.top_k=int:64,deepseek41.attention.indexer.candidate_top_k_blocks=int:64
+         --test "^idx_cand_shapes$"
+)
+set_tests_properties(test-llama-context-idx-cand-shapes-deepseek41 PROPERTIES FIXTURES_REQUIRED generate-models)
 
 llama_build(test-memory-can-shift.cpp)
 # every cache shifts positions (attention-only, recurrent, hybrid) except one that cannot apply a K-shift (M-RoPE)
@@ -652,6 +676,7 @@ llama_build_and_test(test-meta-async-segments.cpp LINK ggml)
 llama_build_and_test(test-meta-graph-cache.cpp LINK ggml)
 target_include_directories(test-meta-graph-cache PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-meta-tp-shard.cpp LINK ggml)
+llama_build_and_test(test-dsv4-cand-only.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 llama_build_and_test(test-sched-resident.cpp LINK ggml)

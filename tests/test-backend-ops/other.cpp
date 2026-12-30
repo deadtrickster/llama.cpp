@@ -5160,6 +5160,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8256, 64, 2, 1}, 1));
     // decode/verify rows (GGML_HIP_TOPK_LDS_FEW) at the widest LDS row: keys alone fill CUDA's default 48 KB
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {12288, 5, 1, 1}, 512));
+    // a verify batch's block selection at depth: the radix path, the same order in every run
+    for (int64_t ncols : {33024, 100352, 202048}) {
+        for (int64_t nrows : {1, 2, 5}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512, false, true));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512, true, true));
+        }
+    }
 
     // a sparse-attention indexer during prefill: a microbatch of rows each selecting 2048 of n_kv keys
     for (int nrows : {32, 512}) {

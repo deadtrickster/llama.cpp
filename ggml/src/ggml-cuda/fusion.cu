@@ -3165,7 +3165,7 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     }
     ggml_tensor * li = cgraph->nodes[j];
     const ggml_tensor * k = li->src[1];
-    if (!(k->view_src == gr && k->view_offs == 0 && ggml_is_contiguous(k) && k->ne[0] == gr->ne[0] && k->ne[1] == 1 &&
+    if (li->src[4] != nullptr || !(k->view_src == gr && k->view_offs == 0 && ggml_is_contiguous(k) && k->ne[0] == gr->ne[0] && k->ne[1] == 1 &&
             k->ne[2] == gr->ne[1] && k->ne[3] == 1) || li->src[0]->ne[3] != 1 || (src_f16 && li->src[0]->ne[2] > 8) ||
             (src_f32 && on == 2 && li->src[0]->ne[2] <= 8)) {
         return 0;

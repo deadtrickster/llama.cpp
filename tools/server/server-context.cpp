@@ -1378,6 +1378,11 @@ struct server_slot {
     // candidate for eviction or for the cache's idle sweep
     bool installing_restore = false;
 
+    // [seat-priority] a park emptied this seat for this interactive task, which then waited for a disk read: nobody
+    // else takes it meanwhile, a parked batch prefill included. -1 = not reserved
+    int     seat_reserved_task = -1;
+    int64_t t_seat_reserved_ms = 0;
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -3354,6 +3359,14 @@ private:
     bool     batch_live          = false;   // `batch` is being built this pass, not the last one decoded
     uint64_t n_hol_waits         = 0;   // [backfill] later arrivals held: they would have delayed the head
     uint64_t hol_release_seen    = 0;
+    // [seat-priority] seats an interactive request took from a batch prefill, and the times it could not
+    uint64_t n_seat_parks       = 0;   // a batch prefill moved out of the pool for an interactive request
+    uint64_t n_seat_not_now     = 0;   // the move was refused (arena or disk tier full): the request waited
+    uint64_t n_seat_park_bound  = 0;   // every candidate had used its parks: the request waited
+    uint64_t n_seat_near_done   = 0;   // a candidate had less than a quarter left and was not parked
+    bool     seat_gate_owed       = false;   // batch work was deferred for a parked prefill: hand idle seats out again
+    int64_t  t_seat_gate_pop_ms   = 0;
+    int64_t  t_seat_retry_ms      = 0;
 
     // [backfill] measured rates the reservation is predicted from, and the per-class backfill record
     backfill_rate  bf_gen_tps;       // tokens per second of one generating sequence
@@ -5559,6 +5572,13 @@ private:
         });
         // [admission] how long a deferred task may lose the seat to a cheaper one (see pop_deferred_task)
         queue_tasks.deferred_aging_ms = params_base.slot_defer_aging_ms;
+        // [seat-priority] a seat is half of it: the interactive request also takes the capped prefill pass
+        if (params_base.seat_priority && !params_base.prefill_priority) {
+            params_base.prefill_priority = true;
+            SRV_INF("%s", "[seat-priority] --prefill-priority on with it: a seated interactive prompt takes the pass\n");
+        }
+        queue_tasks.seat_priority            = params_base.seat_priority;
+        queue_tasks.seat_priority_max_passes = params_base.seat_priority_max_passes;
         // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
         queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
         queue_tasks.wait_ready  = [this](const server_task & t) { return wait_changed(t); };
@@ -7073,7 +7093,9 @@ private:
     // (its own attempt just failed). A moved generation the pool cannot bring back must not stop new work -
     // lu1 12:09 stalled four minutes holding every completion behind an aged park whose id could not be had
     // while the pool held 419-458k of 528k cells in idle residents: it retries on its own, and new work runs
-    bool seq_offloaded_aged() const {
+    // `skip_batch_prefill`: [seat-priority] a batch prefill parked for an interactive request does not hold
+    // another one back
+    bool seq_offloaded_aged(bool skip_batch_prefill = false) const {
         if (anti_churn_enabled()) {
             return false;   // [anti-churn] retired: the pool changing is what resumes a move
         }
@@ -7082,6 +7104,9 @@ private:
         }
         const int64_t now = ggml_time_ms();
         for (const auto & s : seqs) {
+            if (skip_batch_prefill && s.mid_flight() && s.in_prefill && s.task && s.task->priority != 0) {
+                continue;
+            }
             if (!(s.mid_flight() && s.offloaded() && now - s.t_suspended_ms >= params_base.slot_resume_after_ms)) {
                 continue;
             }
@@ -8719,7 +8744,7 @@ private:
     server_slot * seat_idle_pick() {
         server_slot * res = nullptr;
         for (auto & cand : slots) {
-            if (cand.is_processing()) {
+            if (cand.is_processing() || cand.seat_reserved_task >= 0) {
                 continue;
             }
             // a seat whose sequence a restore is filling belongs to that restore's task
@@ -8836,7 +8861,7 @@ private:
 
         while (slots.size() > seat_floor()) {
             server_slot & slot = slots.back();
-            if (slot.is_processing()) {
+            if (slot.is_processing() || slot.seat_reserved_task >= 0) {
                 break;
             }
             // an install fills this seat's sequence and its task claims the seat next: the task may already be
@@ -10600,6 +10625,136 @@ private:
         return true;
     }
 
+    // [seat-priority] is `slot` held for a request other than `id_task`?
+    static bool seat_reserved_other(const server_slot & slot, int id_task) {
+        return slot.seat_reserved_task >= 0 && slot.seat_reserved_task != id_task;
+    }
+
+    // [seat-priority] the seats held for `id_task` are free for anyone again
+    void seat_unreserve(int id_task, const server_slot * keep_quiet = nullptr) {
+        for (auto & slot : slots) {
+            if (slot.seat_reserved_task != id_task) {
+                continue;
+            }
+            slot.seat_reserved_task = -1;
+            if (&slot != keep_quiet && !slot.is_processing()) {
+                slot.callback_on_release(slot.id);
+            }
+        }
+    }
+
+    // [seat-priority] may `task` take a seat from a batch prefill? An interactive completion that is not pinned to a
+    // seat and does not bring child tasks
+    bool seat_priority_wants(const server_task & task) const {
+        return params_base.seat_priority && params_base.seat_priority_max_parks > 0 && task.priority == 0 &&
+               task.id_slot == -1 && (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+               !task.is_parent() && !task.is_child();
+    }
+
+    // [seat-priority] a batch prefill off its seat and waiting to resume
+    bool seat_priority_parked_waiting() const {
+        if (!params_base.seat_priority) {
+            return false;
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && !s.seated() && s.in_prefill && s.task && s.task->priority != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // [seat-priority] the seat an interactive request takes: the batch prefill parked the fewest times, then the one
+    // with the most prompt left (one that has not started loses nothing). Between ticks its prompt is what the KV holds, a whole chunk boundary. Never a
+    // generation, never one that has used its parks
+    server_slot * seat_priority_victim(bool & bounded, bool & near_done) {
+        bounded   = false;
+        near_done = false;
+        server_slot * victim = nullptr;
+        int64_t       left   = -1;
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || !slot.task || !slot.bound() || slot.installing_restore) {
+                continue;
+            }
+            if (slot.task->priority == 0 || slot.task->is_parent() || slot.task->is_child()) {
+                continue;
+            }
+            if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) {
+                continue;
+            }
+            if (slot.task->n_seat_parks >= params_base.seat_priority_max_parks) {
+                bounded = true;
+                continue;
+            }
+            const int64_t l = (int64_t) slot.task->n_tokens() - slot.prompt.n_tokens();
+            // close to done it frees its seat sooner by finishing than a park and a resume would
+            if (l * 4 < (int64_t) slot.task->n_tokens()) {
+                near_done = true;
+                continue;
+            }
+            // the fewest parks first, so the bound is spent evenly and seldom runs out; then the most left
+            if (victim == nullptr || slot.task->n_seat_parks < victim->task->n_seat_parks ||
+                    (slot.task->n_seat_parks == victim->task->n_seat_parks && l > left)) {
+                left   = l;
+                victim = &slot;
+            }
+        }
+        return victim;
+    }
+
+    // [seat-priority] move the chosen batch prefill out of the pool (disk, then a host copy) so `task` gets its seat.
+    // Called between ticks, when the batch holds nothing undecoded. A move that cannot be made now changes nothing:
+    // the prefill keeps its seat and `task` waits ("not now"); the refusal is not tried again before a seat is
+    // released or a second has passed. Returns the freed seat, its queue wake not yet sent
+    server_slot * seat_priority_park(const server_task & task) {
+        bool bounded = false, near_done = false;
+        server_slot * victim = seat_priority_victim(bounded, near_done);
+        if (victim == nullptr) {
+            if (bounded) {
+                n_seat_park_bound++;
+                SRV_INF("[seat-priority] task %d waits: every batch prefill on a seat has been parked %d time(s)\n",
+                        task.id, params_base.seat_priority_max_parks);
+            }
+            if (near_done) {
+                n_seat_near_done++;
+                SRV_INF("[seat-priority] task %d waits: a batch prefill on a seat has less than a quarter left\n",
+                        task.id);
+            }
+            return nullptr;
+        }
+        server_sequence * s = victim->seq;
+        if (!seq_may_move(*s)) {
+            return nullptr;   // refused before and nothing changed since
+        }
+        const int         n_done  = victim->prompt.n_tokens();
+        const int         n_total = victim->task->n_tokens();
+        const int         id_vic  = victim->task->id;
+        const int64_t     t_seated = victim->t_seated_us;
+
+        pool_suspend_admit(*s, "a seat for an interactive request");
+
+        const bool released = victim->seat_release(/*notify*/ false);
+        GGML_ASSERT(released);
+        if (!seq_try_move_out(*s)) {
+            // not now: it keeps its seat and its cells, and continues where it was
+            victim->seat_acquire(*s, /*undo*/ true);
+            victim->t_seated_us  = t_seated;
+            n_seat_not_now++;
+            SLT_WRN(*victim, "[seat-priority] task %d waits: batch task %d (%d of %d prompt tokens) cannot leave the "
+                    "pool now (%" PRIu64 " not now)\n", task.id, id_vic, n_done, n_total, n_seat_not_now);
+            return nullptr;
+        }
+        pool_suspend_settle();
+
+        s->task->n_seat_parks++;
+        n_seat_parks++;
+        SLT_INF(*victim, "[seat-priority] batch task %d parked at %d of %d prompt tokens (park %d of %d) for "
+                "interactive task %d\n", id_vic, n_done, n_total, s->task->n_seat_parks,
+                params_base.seat_priority_max_parks, task.id);
+        SRV_DBG("%s", "__TEST_TAG_SEAT_PRIORITY_PARK__\n");
+        return victim;
+    }
+
     // [park] the restore ladder's rung: the largest prefill in progress gives its cells up with a copy, as the
     // batch ladder's last resort does for the same request. Never deferred: freed now, or the next rung decides
     bool pool_park_prefill_for_room(size_t n_more, const server_slot * keep, const server_slot * asker, const char * why) {
@@ -11926,9 +12081,11 @@ private:
                     update_cache = true;
                 }
 
-                // a seated match is used from its own seat
-                if (match->slot != nullptr) {
+                // a seated match is used from its own seat, unless that seat is held for another request
+                if (match->slot != nullptr && !seat_reserved_other(*match->slot, task.id)) {
                     ret = match->slot;
+                } else if (match->slot != nullptr) {
+                    match = nullptr;
                 }
             }
         }
@@ -11947,6 +12104,15 @@ private:
                 // belongs to the task that asked for the restore, and handing it to anybody else would either lose
                 // the install or leave a half-installed conversation sitting on it
                 if (slot.installing_restore) {
+                    continue;
+                }
+
+                // [seat-priority] a seat a park emptied for a request is that request's
+                if (slot.seat_reserved_task == task.id) {
+                    ret = &slot;
+                    break;
+                }
+                if (seat_reserved_other(slot, task.id)) {
                     continue;
                 }
 
@@ -14768,9 +14934,18 @@ private:
                     // [move] a generation moved off its seat that has waited past --slot-resume-after comes before new
                     // work: new prompts would take the cells it is waiting for, and with every seat busy it would
                     // never get them back. New work waits instead, holding only its request
-                    if (!resuming && (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
-                            seq_offloaded_aged()) {
+                    // [seat-priority] an interactive request is not held behind a batch prefill parked for another
+                    // one; a batch request gives a free seat to a parked batch prefill, which has done part of its work
+                    const bool cmpl = task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL;
+                    if (!resuming && cmpl && seq_offloaded_aged(/*skip_batch_prefill*/ seat_priority_wants(task))) {
                         defer_task(std::move(task));
+                        break;
+                    }
+                    if (!resuming && cmpl && params_base.seat_priority && task.priority != 0 &&
+                            seat_priority_parked_waiting()) {
+                        defer_task(std::move(task));
+                        seat_gate_owed = true;
+                        queue_tasks.post_next_response();   // the resume pass runs and seats the parked prefill
                         break;
                     }
 
@@ -14858,6 +15033,23 @@ private:
 
                     server_slot * slot = install_slot != nullptr ? install_slot : get_available_slot(task, &cache_io);
 
+                    // [seat-priority] every seat is busy: an interactive request takes a batch prefill's. One that
+                    // already holds a seat a park emptied for it does not park another
+                    server_slot * freed = nullptr;
+                    bool holds_seat = false;
+                    for (const auto & s_ : slots) {
+                        holds_seat = holds_seat || s_.seat_reserved_task == task.id;
+                    }
+                    if (slot == nullptr && !resuming && !holds_seat && seat_priority_wants(task)) {
+                        freed = seat_priority_park(task);
+                        if (freed != nullptr) {
+                            slot = get_available_slot(task, &cache_io);
+                            if (slot == nullptr || slot->is_processing()) {
+                                freed->callback_on_release(freed->id);   // someone else may use it
+                            }
+                        }
+                    }
+
                     //
                     // slot scheduling logic
                     //
@@ -14931,8 +15123,15 @@ private:
                         //
                         // [restore-slice] a grouped install is the other half of that: the seat stays with the task
                         // (its sequence is what is being filled) and the task waits carrying the install's key
+                        // [seat-priority] the seat a park emptied for this request stays its own while it waits
+                        const bool reserve = params_base.seat_priority && !seat_held &&
+                                             (slot == freed || slot->seat_reserved_task == task.id);
+                        if (reserve) {
+                            slot->seat_reserved_task = task.id;
+                            slot->t_seat_reserved_ms = ggml_time_ms();
+                        }
                         if (!seat_held && slot->bound()) {
-                            slot->seat_release();
+                            slot->seat_release(/*notify*/ !reserve);
                         }
                         sched_explain_admit(task, SA_DEFER_FETCH, slot);
                         task.fetch_key = fetch_key;
@@ -14946,6 +15145,11 @@ private:
                             queue_tasks.pop_all_deferred();
                         }
                         break;
+                    }
+
+                    if (params_base.seat_priority) {
+                        slot->seat_reserved_task = -1;
+                        seat_unreserve(id_task, slot);
                     }
 
                     // [hint] the conversation keeps its hint after the seat is given back: the pool's
@@ -18566,6 +18770,11 @@ private:
                         (unsigned long long) (bf_classes[0].n_backfilled + bf_classes[1].n_backfilled +
                                               bf_classes[2].n_backfilled),
                         (unsigned long long) n_hol_waits, (unsigned long long) n_bf_parked);
+                if (params_base.seat_priority) {
+                    SRV_INF("[mem] seat priority: batch prefills parked %llu, not now %llu, every candidate parked %llu, "
+                            "near done %llu\n", (unsigned long long) n_seat_parks, (unsigned long long) n_seat_not_now,
+                            (unsigned long long) n_seat_park_bound, (unsigned long long) n_seat_near_done);
+                }
                 if (params_base.sched_priced_pause) {
                     SRV_INF("[mem] priced pause: %llu taken (%llu kept their seat, %llu resumed), held: %llu waiting the "
                             "bound, %llu reservation near, %llu no victim, %llu not priced; released stuck %llu, idle "
@@ -18767,9 +18976,12 @@ private:
 
                 // [anti-churn] aging is retired there, so new work that holds an idle seat back has to be work the
                 // seat would serve now. A launch waiting for cells keeps its order through bf_head above
-                const bool     nobody_new = pp_reserved || (anti_churn_enabled() && s.offloaded()
-                                             ? queue_tasks.n_deferred_seat_takers()
-                                             : queue_tasks.queue_tasks_deferred_size()) == 0;
+                // [seat-priority] only interactive work waiting holds a yielded one back from an idle seat
+                const bool     nobody_new = pp_reserved || (params_base.seat_priority
+                                             ? queue_tasks.n_deferred_interactive()
+                                             : (anti_churn_enabled() && s.offloaded()
+                                                 ? queue_tasks.n_deferred_seat_takers()
+                                                 : queue_tasks.queue_tasks_deferred_size())) == 0;
                 const int64_t  waited_ms  = ggml_time_ms() - s.t_suspended_ms;
                 const bool     aged       = !anti_churn_enabled() && params_base.slot_resume_after_ms >= 0 &&
                                             waited_ms >= params_base.slot_resume_after_ms;
@@ -18993,6 +19205,43 @@ private:
 
             if (!progressed) {
                 break;
+            }
+        }
+
+        // [seat-priority] batch work deferred for a parked prefill that has since resumed or gone: an idle seat
+        // is handed out again
+        // [seat-priority] a held seat whose request never came back (cancelled while its read ran) is freed
+        if (params_base.seat_priority) {
+            const int64_t now = ggml_time_ms();
+            for (auto & slot : slots) {
+                if (slot.seat_reserved_task >= 0 && now - slot.t_seat_reserved_ms > 30000) {
+                    SLT_WRN(slot, "[seat-priority] seat held for task %d for 30 s: free again\n", slot.seat_reserved_task);
+                    seat_unreserve(slot.seat_reserved_task);
+                }
+            }
+        }
+
+        // [seat-priority] an interactive request deferred with every seat busy asks again: a victim may have
+        // appeared since (a batch prefill launched), or a refused move may fit now
+        if (params_base.seat_priority && params_base.seat_priority_max_parks > 0 && seat_idle_pick() == nullptr) {
+            const int64_t now = ggml_time_ms();
+            bool bounded = false, near_done = false;
+            server_slot * victim = nullptr;
+            if (now - t_seat_retry_ms >= 200 && queue_tasks.n_deferred_interactive() > 0 &&
+                    (victim = seat_priority_victim(bounded, near_done)) != nullptr &&
+                    pool_changed_since(victim->seq->move_mark)) {
+                t_seat_retry_ms = now;
+                queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+            }
+        }
+
+        if (seat_gate_owed && !seat_priority_parked_waiting()) {
+            const int64_t now = ggml_time_ms();
+            if (queue_tasks.queue_tasks_deferred_size() == 0 || seat_idle_pick() == nullptr) {
+                seat_gate_owed = false;
+            } else if (now - t_seat_gate_pop_ms >= 200) {
+                t_seat_gate_pop_ms = now;
+                queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
         }
         spec_round_lap(__LINE__);
@@ -19894,10 +20143,12 @@ private:
             int64_t       best_cls = 0;
             int64_t       best_key = 0;
             for (auto & slot : slots) {
+                // a STARTED seat has not matched its prompt against what the seat holds yet: a seat restored with
+                // a longer conversation shows nothing left here and would never get the pass it needs to find out
                 if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
                         (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
                         !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
-                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
+                        (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task->n_tokens() - slot.prompt.n_tokens() <= 0)) {
                     continue;
                 }
                 int64_t cls = slot.task->priority ? 1 : 0;

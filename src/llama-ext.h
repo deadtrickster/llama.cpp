@@ -210,6 +210,9 @@ LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
+// bytes the DeepSeek V4 cache copied from compressed-KV sources into their mirrors after state reads, 0 for other memories
+LLAMA_API size_t llama_test_dsv4_mirror_refill_bytes(const llama_memory_t mem);
+
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 

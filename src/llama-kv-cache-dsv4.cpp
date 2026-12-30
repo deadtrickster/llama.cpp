@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
+#include "llama-ext.h"
 #include "llama-io.h"
 #include "llama-model.h"
 
@@ -24,6 +25,9 @@ static constexpr uint32_t DSV4_STATE_MODE_FULL     = 0;
 static constexpr uint32_t DSV4_STATE_MODE_PARTIAL  = 1;
 static constexpr uint32_t DSV4_K_CACHE_STATE_VER   = 2;
 static constexpr uint32_t DSV4_COMP_STATE_VER      = 1;
+
+// host staging of a mirror refill, per copy
+static constexpr size_t   DSV4_MIRROR_STAGING      = 32u << 20;
 
 static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
     return std::max<uint32_t>(1, (kv_size + ratio - 1)/ratio);
@@ -381,12 +385,14 @@ static void dsv4_state_write_k_cache(
     }
 }
 
+// marks rows [0, n_rows) of streams [s0, s0 + ns) in stale_rows, the rows this read wrote
 static void dsv4_state_read_k_cache(
         llama_io_read_i  & io,
         llama_kv_cache   * kv,
         llama_seq_id       seq_id,
         llama_state_seq_flags flags,
-        const std::vector<int32_t> & kv_src) {
+        const std::vector<int32_t> & kv_src,
+        std::vector<uint32_t> & stale_rows) {
     GGML_UNUSED(flags);
 
     uint32_t version;
@@ -429,6 +435,11 @@ static void dsv4_state_read_k_cache(
         }
 
         dsv4_state_read_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows_ref, s0, ns);
+    }
+
+    stale_rows.resize(kv->get_n_stream(), 0);
+    for (uint32_t s = s0; s < s0 + ns && s < stale_rows.size(); ++s) {
+        stale_rows[s] = std::max(stale_rows[s], n_rows_ref);
     }
 }
 
@@ -1338,6 +1349,9 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     // V4.1 cross-layer KV sharing: a compressed layer reads the storage of its kv source or, when the source is on
     // another device (layer split), of a per-device mirror fed with the source's new rows, so the whole cache never
     // crosses devices. no mirrors without offload
+    // LLAMA_DSV4_MIRROR_ALL=1: a mirror for every shared layer, also on one device, so the CPU tests reach them
+    const char * mirror_all_env = getenv("LLAMA_DSV4_MIRROR_ALL");
+    const bool   mirror_all     = mirror_all_env != nullptr && atoi(mirror_all_env) != 0;
     const uint32_t n_layer = model.hparams.n_layer();
     comp_read.assign(n_layer, -1);
     comp_il_src.resize(n_layer);
@@ -1348,7 +1362,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             continue;
         }
         comp_read[il] = src;
-        if (src == (int32_t) il || !offload || model.dev_layer(src) == model.dev_layer(il)) {
+        if (src == (int32_t) il || (!mirror_all && (!offload || model.dev_layer(src) == model.dev_layer(il)))) {
             continue;
         }
         // the first layer of this source on this device holds the mirror
@@ -1829,9 +1843,9 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     if (!partial_only) {
         clear_compressed(seq_id, true);
 
-        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src);
-        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src);
-        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src);
+        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src, comp_mirror_rows[0]);
+        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src, comp_mirror_rows[1]);
+        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src, comp_mirror_rows[2]);
 
         // the io can defer the tensor reads until it is destroyed, so the mirrors are refilled before the next graph
         comp_mirrors_stale = true;
@@ -1959,8 +1973,13 @@ void llama_kv_cache_dsv4::refill_comp_mirrors() {
 
     comp_mirrors_stale = false;
 
-    // a mirror gets the same rows as its source, so a whole copy is exact
-    for (const llama_kv_cache * kv : { kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+    // the read cleared both copies of its streams and wrote rows [0, n) of the source, so copying those rows is
+    // exact. a whole copy would move every stream at full context size through host memory on each restore
+    const llama_kv_cache * kvs[3] = { kv_csa.get(), kv_hca.get(), kv_lid.get() };
+    for (int k = 0; k < 3; ++k) {
+        const llama_kv_cache * kv = kvs[k];
+        std::vector<uint32_t> & rows = comp_mirror_rows[k];
+
         for (uint32_t il : kv->get_layer_ids()) {
             const int32_t src = comp_il_src[il];
             if (src == (int32_t) il) {
@@ -1971,9 +1990,34 @@ void llama_kv_cache_dsv4::refill_comp_mirrors() {
             ggml_tensor * t_dst = kv->get_k_storage(il);
             GGML_ASSERT(t_src->type == t_dst->type && ggml_are_same_shape(t_src, t_dst));
 
-            ggml_backend_tensor_copy(t_src, t_dst);
+            // whole rows per copy: a split buffer takes row-aligned ranges only
+            const size_t row_size      = ggml_row_size(t_src->type, t_src->ne[0]);
+            const size_t stream_stride = (size_t) kv->get_size()*row_size;
+            const size_t chunk         = std::max<size_t>(1, DSV4_MIRROR_STAGING/row_size)*row_size;
+
+            for (uint32_t s = 0; s < rows.size(); ++s) {
+                const size_t size = (size_t) rows[s]*row_size;
+                for (size_t done = 0; done < size; ) {
+                    const size_t n   = std::min(size - done, chunk);
+                    const size_t off = (size_t) s*stream_stride + done;
+                    if (comp_mirror_staging.size() < n) {
+                        comp_mirror_staging.resize(n);
+                    }
+                    ggml_backend_tensor_get(t_src, comp_mirror_staging.data(), off, n);
+                    ggml_backend_tensor_set(t_dst, comp_mirror_staging.data(), off, n);
+                    done += n;
+                }
+                comp_mirror_refill_bytes += size;
+            }
         }
+
+        std::fill(rows.begin(), rows.end(), 0);
     }
+}
+
+size_t llama_test_dsv4_mirror_refill_bytes(const llama_memory_t mem) {
+    const auto * kv = dynamic_cast<const llama_kv_cache_dsv4 *>(mem);
+    return kv ? kv->get_comp_mirror_refill_bytes() : 0;
 }
 
 void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {

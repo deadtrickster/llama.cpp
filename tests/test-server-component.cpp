@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include "media-store-projector.h"
+
 // a media chunk as server_tokens holds it once its data is in the KV: the chunk without the store's data reference
 static server_media_ref media_ref_of(const mtmd_input_chunk * chunk) {
     server_media_ref ref;
@@ -1958,6 +1960,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("media_store_projector",           test_media_store_projector);
 
     return t.summary();
 }

@@ -11,11 +11,14 @@
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -917,6 +920,106 @@ struct case_skipped_rows : ctx_test {
     }
 };
 
+// a state read into a fresh sequence refills the per-device mirrors of the shared compressed KV with the rows it
+// wrote, not whole tensors: the first decode of a restored conversation pays for its own depth, never the context's.
+// Sets LLAMA_DSV4_MIRROR_ALL, so run it on its own.
+struct case_mirror_refill : ctx_test {
+    const char * name() const override { return "mirror_refill"; }
+
+    const char * description() const override {
+        return "DeepSeek V4.1 mirrors refill only the rows a state read wrote and decode the same logits";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        struct env_scope {
+            std::string prev;
+            bool        had;
+            env_scope() {
+                const char * v = getenv("LLAMA_DSV4_MIRROR_ALL");
+                had  = v != nullptr;
+                prev = had ? v : "";
+                setenv("LLAMA_DSV4_MIRROR_ALL", "1", 1);
+            }
+            ~env_scope() {
+                if (had) {
+                    setenv("LLAMA_DSV4_MIRROR_ALL", prev.c_str(), 1);
+                } else {
+                    unsetenv("LLAMA_DSV4_MIRROR_ALL");
+                }
+            }
+        } env;
+
+        // bytes refilled for a restore of n_past tokens, for two context sizes
+        std::map<std::pair<uint32_t, llama_pos>, size_t> refilled;
+
+        for (const uint32_t n_ctx_seq : { 1024u, 16384u }) {
+            for (const llama_pos n_past : { 40, 200 }) {
+                ctx_opts opts;
+                opts.n_ctx     = 2*n_ctx_seq;
+                opts.n_batch   = 256;
+                opts.n_ubatch  = 256;
+                opts.n_seq_max = 2;
+
+                auto ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx, "failed to create the context");
+                llama_memory_t mem = llama_get_memory(ctx.get());
+
+                CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, 0, n_past), "prefill failed");
+
+                std::vector<uint8_t> state;
+                CTX_REQUIRE(get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "state save failed");
+
+                const size_t before = llama_test_dsv4_mirror_refill_bytes(mem);
+                CTX_REQUIRE(set_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state), "state restore failed");
+
+                // the same next tokens on the original and the restored sequence, the restored one reads its mirrors
+                std::vector<float> logits[2];
+                double ms[2] = {};
+                for (const llama_seq_id s : { 1, 0 }) {
+                    const int64_t t0 = ggml_time_us();
+                    for (llama_pos p = n_past; p < n_past + 4; ++p) {
+                        CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, 0, p), p, s), "decode failed");
+                        std::vector<float> l;
+                        CTX_REQUIRE(get_current_logits(ctx.get(), l), "missing logits");
+                        logits[s].insert(logits[s].end(), l.begin(), l.end());
+                    }
+                    ms[s] = (ggml_time_us() - t0)/1000.0;
+                }
+
+                const size_t bytes = llama_test_dsv4_mirror_refill_bytes(mem) - before;
+                refilled[std::make_pair(n_ctx_seq, n_past)] = bytes;
+
+                const logits_diff diff = compare_logits(logits[0].data(), logits[1].data(), logits[0].size());
+                TLOG_INF("%s: %u cells per seq, %d restored: mirrors refilled %zu bytes, 4 decodes %.2f ms restored vs %.2f ms "
+                        "resident, max diff %g\n", __func__, n_ctx_seq, n_past, bytes, ms[1], ms[0], (double) diff.diff_max);
+
+                CTX_REQUIRE(bytes > 0, "the restore refilled no mirror rows: the model has no mirrors");
+                CTX_REQUIRE(diff.n_nan == 0 && diff.nmse() <= NMSE_THRESHOLD,
+                        "the restored sequence decodes other logits than the original: nmse " + std::to_string(diff.nmse()));
+            }
+        }
+
+        // the refill follows the restored depth, the context size does not enter it
+        const auto at = [&](uint32_t n_ctx_seq, llama_pos n_past) { return refilled[std::make_pair(n_ctx_seq, n_past)]; };
+        for (const llama_pos n_past : { 40, 200 }) {
+            CTX_REQUIRE(at(1024, n_past) == at(16384, n_past),
+                    "the refill of " + std::to_string(n_past) + " tokens grew with the context: " +
+                    std::to_string(at(1024, n_past)) + " -> " + std::to_string(at(16384, n_past)) + " bytes");
+        }
+        CTX_REQUIRE(at(1024, 40) < at(1024, 200), "a deeper restore did not refill more rows");
+
+        return case_result::pass();
+    }
+};
+
 // decoders on non-consecutive sequence ids (a finished conversation left a hole) share one ubatch: the graph is
 // reused every step, the logits are those of the per-run split, and the resident idle sequence is left untouched.
 // Sets LLAMA_DSV4_GAP_SPLIT, so run it on its own.
@@ -1297,6 +1400,339 @@ struct case_attn_chunk : ctx_test {
             }
         }
         CTX_REQUIRE(fail.empty(), fail);
+
+        return case_result::pass();
+    }
+};
+
+// LLAMA_DSV4_IDX_CAND_ONLY=1: byte-equal logits below and past the depth where candidates leave blocks out, over
+// streams, a short stream (-inf picks), gap ubatches, chunks and the index shard. Needs 256 candidate rows and top-k
+// 64 (see tests/CMakeLists.txt). Sets the variables, so run it on its own.
+struct case_idx_cand_only : ctx_test {
+    const char * name() const override { return "idx_cand_only"; }
+
+    const char * description() const override {
+        return "DeepSeek V4.1 candidate-only indexer scores: byte-equal logits, fewer scored rows";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    struct env_scope {
+        const char * name;
+        env_scope(const char * name, const char * v) : name(name) { if (v) { setenv(name, v, 1); } else { unsetenv(name); } }
+        ~env_scope() { unsetenv(name); }
+    };
+
+    struct counts {
+        int64_t full = 0; // indexer nodes over every compressed row
+        int64_t cand = 0; // indexer nodes over the candidate rows
+    };
+    using layer_counts = std::map<std::string, counts>; // by node name, one per layer
+
+    // counts evaluated indexer nodes per layer; asks for no data, so the splits stay as without a callback
+    static bool count_scores(ggml_tensor * t, bool ask, void * user_data) {
+        if (ask && t->op == GGML_OP_LIGHTNING_INDEXER) {
+            counts & c = (*(layer_counts *) user_data)[t->name];
+            ++(t->src[4] ? c.cand : c.full);
+        }
+        return !ask;
+    }
+
+    struct shape {
+        const char * label;
+        uint32_t     n_seq_max;
+        uint32_t     n_ubatch;
+        const char * gap_split;
+        const char * attn_chunk;
+        const char * shard;
+        bool         short_seq; // the second sequence sees fewer rows than top-k: its picks include -inf rows
+    };
+
+    // prefill each sequence in ubatches (the first ones below the threshold), then verify-like steps of 3 rows
+    static bool run_shape(model_run & mr, const shape & sh, bool on, bool count, std::vector<float> & logits, layer_counts & n) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        env_scope e_on("LLAMA_DSV4_IDX_CAND_ONLY", on ? "1" : "0");
+        env_scope e_gap("LLAMA_DSV4_GAP_SPLIT", sh.gap_split);
+        env_scope e_chunk("LLAMA_DSV4_ATTN_CHUNK", sh.attn_chunk);
+        env_scope e_shard("LLAMA_DSV4_INDEX_TP_SHARD", sh.shard);
+
+        common_params p = mr.params;
+        p.cb_eval           = count ? count_scores : nullptr;
+        p.cb_eval_user_data = count ? &n : nullptr;
+
+        ctx_opts opts;
+        opts.n_ctx     = 1024*sh.n_seq_max;
+        opts.n_batch   = 4096;
+        opts.n_ubatch  = sh.n_ubatch;
+        opts.n_seq_max = sh.n_seq_max;
+        opts.fill      = mr.fill;
+
+        auto ctx = make_ctx(mr.model, p, opts);
+        if (!ctx) {
+            return false;
+        }
+
+        const auto collect = [&](int32_t n_out) {
+            for (int32_t j = 0; j < n_out; ++j) {
+                const float * l = llama_get_logits_ith(ctx.get(), j);
+                if (!l) {
+                    return false;
+                }
+                logits.insert(logits.end(), l, l + n_vocab);
+            }
+            return true;
+        };
+
+        std::vector<llama_pos> pos(sh.n_seq_max);
+        {
+            common_batch batch(ctx.get());
+            for (llama_seq_id s = 0; s < (llama_seq_id) sh.n_seq_max; ++s) {
+                for (; pos[s] < (sh.short_seq && s == 1 ? 20 : 600 + 40*s); ++pos[s]) {
+                    batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                }
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !collect(batch.size())) {
+                return false;
+            }
+        }
+
+        // with a gap split the middle sequence idles: the running ids have a hole
+        std::vector<llama_seq_id> run_ids;
+        for (llama_seq_id s = 0; s < (llama_seq_id) sh.n_seq_max; ++s) {
+            if (!(sh.gap_split && sh.n_seq_max > 2 && s == 1)) {
+                run_ids.push_back(s);
+            }
+        }
+        for (int step = 0; step < 4; ++step) {
+            common_batch batch(ctx.get());
+            for (const llama_seq_id s : run_ids) {
+                for (int i = 0; i < 3; ++i, ++pos[s]) {
+                    batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                }
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !collect(batch.size())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    case_result run(model_run & mr) const override {
+        const shape shapes[] = {
+            { "one stream",    1,  64, nullptr, nullptr, nullptr, false },
+            { "two streams",   2,  64, nullptr, nullptr, nullptr, false },
+            { "short stream",  2,  64, nullptr, nullptr, nullptr, true  },
+            { "gap ubatches",  4, 128, "16",    nullptr, nullptr, false },
+            { "query chunks",  2, 128, nullptr, "16",    nullptr, false },
+            { "index shard",   2, 128, nullptr, "16",    "8",     false },
+        };
+        // -inf picks equal only where top-k keeps the lowest column of a tie: the CPU (also behind RPC), not the short
+        // rows of CUDA's bitonic route
+        bool gpu = false;
+        for (const char * reg : { "CUDA", "ROCm", "MUSA" }) {
+            gpu |= mr.params.n_gpu_layers != 0 && ggml_backend_reg_by_name(reg) != nullptr;
+        }
+        for (const auto & sh : shapes) {
+            if (sh.short_seq && gpu) {
+                TLOG_INF("%s: %s: skipped on a GPU\n", __func__, sh.label);
+                continue;
+            }
+            std::vector<float> logits[4];
+            layer_counts n[4];
+            for (int arm = 0; arm < 4; ++arm) {
+                CTX_REQUIRE(run_shape(mr, sh, arm & 1, arm & 2, logits[arm], n[arm]), std::string("decode failed: ") + sh.label);
+            }
+            // a consumer layer scores the candidate rows past the threshold and every row below it
+            int64_t n_cand_off = 0;
+            int n_cand_layers  = 0;
+            int n_both_layers  = 0;
+            std::string per_layer;
+            for (const auto & [name, c] : n[3]) {
+                const counts off = n[2].count(name) ? n[2].at(name) : counts();
+                n_cand_off    += off.cand;
+                n_cand_layers += c.cand > 0;
+                n_both_layers += c.cand > 0 && c.full > 0 && c.full + c.cand == off.full;
+                per_layer += " " + name + " " + std::to_string(off.full) + "/" + std::to_string(c.full) + "+" + std::to_string(c.cand);
+            }
+            TLOG_INF("%s: %s: %zu logits, indexer nodes off/on full+cand:%s\n", __func__, sh.label, logits[0].size(),
+                    per_layer.c_str());
+            int bad_arm = 0;
+            for (int arm = 1; arm < 4; ++arm) {
+                CTX_REQUIRE(logits[arm].size() == logits[0].size(), std::string("different logit counts: ") + sh.label);
+                if (std::memcmp(logits[arm].data(), logits[0].data(), logits[0].size()*sizeof(float)) != 0) {
+                    const logits_diff diff = compare_logits(logits[0].data(), logits[arm].data(), logits[0].size());
+                    TLOG_ERR("%s: %s, arm %d (cand-only %d, counted %d): max diff %g, nmse %g\n", __func__, sh.label, arm,
+                            arm & 1, (arm & 2) != 0, diff.diff_max, diff.nmse());
+                    bad_arm = bad_arm ? bad_arm : arm;
+                }
+            }
+            CTX_REQUIRE(bad_arm == 0, std::string("candidate-only scores changed the logits: ") + sh.label + ", arm " + std::to_string(bad_arm));
+            CTX_REQUIRE(n_cand_off == 0, std::string("candidate scores with the flag off: ") + sh.label);
+            CTX_REQUIRE(n_cand_layers > 0, std::string("candidate-only scores never ran: ") + sh.label);
+            CTX_REQUIRE(n_both_layers == n_cand_layers, std::string("no ubatch below the threshold: ") + sh.label);
+        }
+
+        return case_result::pass();
+    }
+};
+
+// LLAMA_DSV4_IDX_CAND_ONLY=1 per ubatch shape: one stream prefilled to twice the candidate rows in calls of 4 ubatches
+// (past the last KV source only the call's tail rows are computed), then decode (1 row) and verify (4 rows) steps.
+// Without GGML_CUDA_INDEXER_ROWS every step past the candidate rows takes the candidate path; with it, only steps
+// narrower than GGML_CUDA_INDEXER_ROWS_MIN rows (8 here: above the verify width, below the tail). Logits byte-equal.
+struct case_idx_cand_shapes : ctx_test {
+    const char * name() const override { return "idx_cand_shapes"; }
+
+    const char * description() const override {
+        return "DeepSeek V4.1 candidate-only indexer: which ubatch shapes take it, byte-equal logits";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        return case_idx_cand_only().skip_reason(mr);
+    }
+
+    static int64_t kv_int(const model_run & mr, const char * key) {
+        for (const auto & o : mr.params.kv_overrides) {
+            if (o.tag == LLAMA_KV_OVERRIDE_TYPE_INT && strcmp(o.key, key) == 0) {
+                return o.val_i64;
+            }
+        }
+        char buf[64] = {};
+        return llama_model_meta_val_str(mr.model, key, buf, sizeof(buf)) > 0 ? atoll(buf) : -1;
+    }
+
+    static constexpr int32_t ROWS_MIN = 8;
+
+    struct step {
+        int32_t     rows = 0;
+        int32_t     end  = 0; // positions after the step
+        int64_t     full = 0;
+        int64_t     cand = 0;
+        std::string layers;
+    };
+
+    // arm 0: flag off, 1: on without the tile rule, 2: on with GGML_CUDA_INDEXER_ROWS=2
+    static bool run_arm(model_run & mr, int arm, int32_t depth, int32_t n_ub, std::vector<step> & steps, std::vector<float> & logits) {
+        using base = case_idx_cand_only;
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const std::string rows_min = std::to_string(ROWS_MIN);
+        base::env_scope e_on("LLAMA_DSV4_IDX_CAND_ONLY", arm ? "1" : "0");
+        base::env_scope e_rows("GGML_CUDA_INDEXER_ROWS", arm == 2 ? "2" : nullptr);
+        base::env_scope e_min("GGML_CUDA_INDEXER_ROWS_MIN", arm == 2 ? rows_min.c_str() : nullptr);
+
+        base::layer_counts n;
+        common_params p = mr.params;
+        p.cb_eval           = base::count_scores;
+        p.cb_eval_user_data = &n;
+
+        const int32_t n_call = 4*n_ub;
+        ctx_opts opts;
+        opts.n_ctx     = depth + 256;
+        opts.n_batch   = n_call;
+        opts.n_ubatch  = n_ub;
+        opts.n_seq_max = 1;
+        opts.fill      = mr.fill;
+
+        auto ctx = make_ctx(mr.model, p, opts);
+        if (!ctx) {
+            return false;
+        }
+
+        std::vector<int32_t> widths(depth / n_call, n_call);
+        for (const int32_t w : { 1, 1, 1, 4, 4, 4 }) {
+            widths.push_back(w);
+        }
+
+        llama_pos pos = 0;
+        for (const int32_t w : widths) {
+            n.clear();
+            const bool all = w < ROWS_MIN;
+            common_batch batch(ctx.get());
+            for (int32_t i = 0; i < w; ++i, ++pos) {
+                batch.add(gen_token(n_vocab, 0, pos), pos, 0, all || i == w - 1);
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return false;
+            }
+            for (int32_t j = all ? 0 : w - 1; j < w; ++j) {
+                const float * l = llama_get_logits_ith(ctx.get(), j);
+                if (!l) {
+                    return false;
+                }
+                logits.insert(logits.end(), l, l + n_vocab);
+            }
+            step st;
+            st.rows = w;
+            st.end  = pos;
+            for (const auto & [name, c] : n) {
+                st.full += c.full;
+                st.cand += c.cand;
+                st.layers += " " + name + " " + std::to_string(c.full) + "+" + std::to_string(c.cand);
+            }
+            steps.push_back(st);
+        }
+        return true;
+    }
+
+    case_result run(model_run & mr) const override {
+        const int64_t n_blocks = kv_int(mr, "deepseek41.attention.indexer.candidate_top_k_blocks");
+        const int64_t bs       = kv_int(mr, "deepseek41.attention.indexer.candidate_block_size");
+        CTX_REQUIRE(n_blocks > 0 && bs > 0, "no candidate blocks in the model");
+        // the candidate rows, a multiple of the 256-row compressed view: the ratio-1 layers switch past them
+        const int32_t n_rows = (int32_t) (n_blocks*bs);
+        CTX_REQUIRE(n_rows % 256 == 0, "candidate rows not a multiple of 256");
+        const int32_t depth = 2*n_rows;
+        const int32_t n_ub  = std::max(32, depth/16);
+
+        std::vector<step>  steps[3];
+        std::vector<float> logits[3];
+        for (int arm = 0; arm < 3; ++arm) {
+            CTX_REQUIRE(run_arm(mr, arm, depth, n_ub, steps[arm], logits[arm]), "decode failed, arm " + std::to_string(arm));
+        }
+
+        std::string fail;
+        int n_old = 0;
+        int n_new = 0;
+        for (size_t i = 0; i < steps[0].size(); ++i) {
+            const step & a = steps[0][i];
+            const step & b = steps[1][i];
+            const step & c = steps[2][i];
+            TLOG_INF("%s: rows %5d, end %6d: indexer nodes full+cand: off%s | on%s | on, rows min %d%s\n", __func__,
+                    a.rows, a.end, a.layers.c_str(), b.layers.c_str(), ROWS_MIN, c.layers.c_str());
+            const bool past = a.end > n_rows;
+            n_old += b.cand > 0;
+            n_new += c.cand > 0;
+            if (fail.empty() && a.cand != 0) {
+                fail = "candidate scores with the flag off";
+            }
+            if (fail.empty() && (b.cand > 0) != past) {
+                fail = "the candidate path without the tile rule does not follow the depth, end " + std::to_string(a.end);
+            }
+            if (fail.empty() && (c.cand > 0) != (past && a.rows < ROWS_MIN)) {
+                fail = "the candidate path with the tile rule does not follow the ubatch width, rows " +
+                    std::to_string(a.rows) + ", end " + std::to_string(a.end);
+            }
+            if (fail.empty() && (a.full + a.cand != b.full + b.cand || a.full + a.cand != c.full + c.cand)) {
+                fail = "different indexer node counts";
+            }
+        }
+        CTX_REQUIRE(fail.empty(), fail);
+        CTX_REQUIRE(n_new > 0 && n_old > n_new, "the shapes did not cover both rules");
+
+        for (int arm = 1; arm < 3; ++arm) {
+            CTX_REQUIRE(logits[arm].size() == logits[0].size(), "different logit counts");
+            if (std::memcmp(logits[arm].data(), logits[0].data(), logits[0].size()*sizeof(float)) != 0) {
+                const logits_diff diff = compare_logits(logits[0].data(), logits[arm].data(), logits[0].size());
+                return case_result::fail("arm " + std::to_string(arm) + " changed the logits: max diff " +
+                        std::to_string(diff.diff_max) + ", nmse " + std::to_string(diff.nmse()));
+            }
+        }
+        TLOG_INF("%s: %zu logits byte-equal in all arms; candidate steps %d without the tile rule, %d with it\n", __func__,
+                logits[0].size(), n_old, n_new);
 
         return case_result::pass();
     }
@@ -1860,6 +2296,9 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_skipped_rows>());
     cases.push_back(std::make_unique<case_attn_chunk>());
     cases.push_back(std::make_unique<case_seq_gap>());
+    cases.push_back(std::make_unique<case_mirror_refill>());
+    cases.push_back(std::make_unique<case_idx_cand_only>());
+    cases.push_back(std::make_unique<case_idx_cand_shapes>());
     cases.push_back(std::make_unique<case_keep_per_seq>());
     cases.push_back(std::make_unique<case_engram_ahead>());
 
