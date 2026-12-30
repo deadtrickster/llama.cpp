@@ -25,6 +25,28 @@ inline int64_t ggml_graph_cache_env(const char * name, int64_t def) {
     return v ? (int64_t) strtoll(v, nullptr, 10) : def;
 }
 
+// [graph-exec] how a re-capture refreshes the exec instances a graph entry holds. CUDA's exec update frees what it
+// replaces; HIP's keeps the replaced argument buffers until the exec is destroyed, which a hot graph never is.
+struct ggml_graph_exec_traits {
+    bool update_frees_replaced; // false: a re-capture must make a new exec
+};
+
+constexpr ggml_graph_exec_traits ggml_graph_exec_cuda = { /*.update_frees_replaced =*/ true };
+constexpr ggml_graph_exec_traits ggml_graph_exec_hip  = { /*.update_frees_replaced =*/ false };
+
+// brings `instance` to the new capture `graph`: `update(instance, graph)` in place, else `make(graph)` for a new
+// instance and `drop(instance)` for the old one. The new one is made first, so a failed make leaves the old exec.
+template <typename Traits, typename Instance, typename Graph, typename Update, typename Make, typename Drop>
+inline void ggml_graph_exec_recapture(const Traits & tr, Instance & instance, Graph graph, Update update, Make make, Drop drop) {
+    if (tr.update_frees_replaced) {
+        update(instance, graph);
+        return;
+    }
+    Instance fresh = make(graph);
+    drop(instance);
+    instance = fresh;
+}
+
 // what evicted entries leave behind, so entries that come and go allocate nothing once warm: their map nodes (each
 // with a default entry) and their node property buffers, handed to the next entry that needs as many. Bounded by
 // count, and the buffers by bytes; the smallest buffers are dropped first.

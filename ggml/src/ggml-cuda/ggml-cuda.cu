@@ -3254,6 +3254,19 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+static ggml_cuda_graph_instance ggml_cuda_graph_instantiate(cudaGraph_t cuda_graph) {
+    ggml_cuda_graph_instance instance;
+    CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+    return instance;
+}
+
+static void ggml_cuda_graph_destroy(ggml_cuda_graph_instance & instance) {
+    if (instance.handle != nullptr) {
+        CUDA_CHECK(cudaGraphExecDestroy(instance.handle));
+        instance.handle = nullptr;
+    }
+}
+
 static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
@@ -3270,29 +3283,41 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+    const auto update = [&](ggml_cuda_graph_instance & inst, cudaGraph_t graph) {
 #if CUDART_VERSION >= 12000
-    cudaGraphExecUpdateResultInfo result_info;
-    cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
+        cudaGraphExecUpdateResultInfo result_info;
+        cudaError_t stat = cudaGraphExecUpdate(inst.handle, graph, &result_info);
 #else
-    cudaGraphNode_t errorNode;
-    cudaGraphExecUpdateResult result_info;
-    cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &errorNode, &result_info);
+        cudaGraphNode_t errorNode;
+        cudaGraphExecUpdateResult result_info;
+        cudaError_t stat = cudaGraphExecUpdate(inst.handle, graph, &errorNode, &result_info);
 #endif // CUDART_VERSION >= 12000
 
-    if (stat == cudaErrorGraphExecUpdateFailure) {
-        if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
-        }
+        if (stat == cudaErrorGraphExecUpdateFailure) {
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
+            }
 
-        // The pre-existing graph exec cannot be updated due to violated constraints
-        // so instead clear error and re-instantiate
-        (void)cudaGetLastError();
-        CUDA_CHECK(cudaGraphExecDestroy(instance));
-        instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-    } else {
-        GGML_ASSERT(stat == cudaSuccess);
-    }
+            // The pre-existing graph exec cannot be updated due to violated constraints
+            // so instead clear error and re-instantiate
+            (void)cudaGetLastError();
+            CUDA_CHECK(cudaGraphExecDestroy(inst.handle));
+            inst.handle = nullptr;
+            CUDA_CHECK(cudaGraphInstantiate(&inst.handle, graph, nullptr, nullptr, 0));
+        } else {
+            GGML_ASSERT(stat == cudaSuccess);
+        }
+    };
+    const auto make  = [&](cudaGraph_t graph) { return ggml_cuda_graph_instantiate(graph); };
+    const auto drop  = [](ggml_cuda_graph_instance & inst) { ggml_cuda_graph_destroy(inst); };
+
+    // HIP's exec update keeps what it replaces until the exec is destroyed (see ggml_graph_exec_traits)
+#if defined(GGML_USE_HIP)
+    constexpr ggml_graph_exec_traits traits = ggml_graph_exec_hip;
+#else
+    constexpr ggml_graph_exec_traits traits = ggml_graph_exec_cuda;
+#endif
+    ggml_graph_exec_recapture(traits, instance, cuda_graph, update, make, drop);
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
