@@ -87,6 +87,10 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
         error_type error;
         try {
             return func(req);
+        } catch (const server_queue_full & e) {
+            // [queue-cap] the task queue is full: 503, not a server error
+            error = ERROR_TYPE_UNAVAILABLE;
+            message = e.what();
         } catch (const std::invalid_argument & e) {
             // treat invalid_argument as invalid request (400)
             error = ERROR_TYPE_INVALID_REQUEST;

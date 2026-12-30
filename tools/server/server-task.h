@@ -300,6 +300,9 @@ struct server_task {
 
     server_task_type type;
 
+    // [queue-cap] bytes this task holds while it waits in a queue, counted against --task-queue-mib
+    size_t queue_bytes = 0;
+
     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
     struct slot_action {
         int id_slot;
@@ -664,6 +667,12 @@ struct server_task_result {
         GGML_ABORT("not implemented for this task type");
     }
 
+    // [result-cap] bytes this result's buffers hold, for the per-task result queue budget
+    size_t queued_bytes = 0;
+    virtual size_t bytes_held() const {
+        return sizeof(server_task_result);
+    }
+
     // called when the last owner lets go; a type that keeps its objects for reuse takes this one back
     virtual void recycle() {
         delete this;
@@ -754,6 +763,8 @@ struct server_task_result_cmpl_final : server_task_result {
         return true; // in stream mode, final responses are considered stop
     }
 
+    size_t bytes_held() const override;
+
     virtual json to_json() override;
 
     virtual void update(task_result_state & state) override {
@@ -837,6 +848,8 @@ struct server_task_result_cmpl_partial : server_task_result {
         return false; // in stream mode, partial responses are not considered stop
     }
 
+    size_t bytes_held() const override;
+
     virtual void update(task_result_state & state) override;
 
     virtual json to_json() override;
@@ -869,6 +882,8 @@ struct server_task_result_embd : server_task_result {
     // response formatting
     task_response_type res_type = TASK_RESPONSE_TYPE_NONE;
 
+    size_t bytes_held() const override;
+
     virtual json to_json() override;
 
     json to_json_non_oaicompat();
@@ -884,6 +899,8 @@ struct server_task_result_realtime : server_task_result {
     bool               cancelled     = false;
     int32_t            n_decoded     = 0;
 
+    size_t bytes_held() const override;
+
     virtual bool is_stop() override {
         return false; // the session ends when the client leaves, the task is cancelled then
     }
@@ -895,6 +912,8 @@ struct server_task_result_tts : server_task_result {
     std::string audio; // raw bytes for this chunk (WAV or PCM, per request's out_type)
     int32_t     sample_rate = 0;
     bool        final = false; // true for the last chunk of a request
+
+    size_t bytes_held() const override;
 
     virtual bool is_stop() override { return final; }
 
@@ -914,6 +933,8 @@ struct server_task_result_decision : server_task_result {
 
     int32_t n_tokens;
 
+    size_t bytes_held() const override;
+
     virtual json to_json() override;
 };
 
@@ -924,6 +945,8 @@ struct server_task_result_error : server_task_result {
     // for ERROR_TYPE_EXCEED_CONTEXT_SIZE
     int32_t n_prompt_tokens = 0;
     int32_t n_ctx           = 0;
+
+    size_t bytes_held() const override;
 
     virtual bool is_error() override {
         return true;
@@ -973,6 +996,8 @@ struct server_task_result_slots : server_task_result {
     // therefore, we use json to temporarily store the slot.to_json() result
     json slots_data = json::array();
 
+    size_t bytes_held() const override;
+
     virtual json to_json() override;
 };
 
@@ -985,6 +1010,8 @@ struct server_task_result_cache_probe : server_task_result {
     // [lora-id] the adapter config of the state that carries the record, and the one the asking request runs under
     server_lora_id delta_lora;
     server_lora_id req_lora;
+
+    size_t bytes_held() const override;
 
     virtual json to_json() override;
 };
@@ -1060,8 +1087,13 @@ struct server_task_result_apply_lora : server_task_result {
 // used exclusively by router mode
 struct server_task_result_router : server_task_result {
     json data;
+    size_t bytes_held() const override;
     virtual json to_json() override { return data; }
     virtual server_task_result * clone() const override {
         return new server_task_result_router(*this);
     }
 };
+
+// [result-cap] diagnostics of the process-lifetime result pools (metrics and tests)
+void server_result_pool_stats(size_t & partial_entries, size_t & partial_bytes, size_t & partial_cap_bytes,
+                              size_t & msg_entries, size_t & msg_bytes, size_t & msg_cap_bytes);

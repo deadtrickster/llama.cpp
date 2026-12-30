@@ -1079,6 +1079,48 @@ static void test_server_response_terminate(testing & t) {
     t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
 }
 
+// [result-cap] remove_waiting_task_ids purges the queued results like the singular call does
+static void test_server_response_plural_purge(testing & t) {
+    t.test("queued results purged", [](testing & t) {
+        server_response queue_results;
+        queue_results.add_waiting_task_id(11);
+        for (int i = 0; i < 2; i++) {
+            auto res = server_task_result_cmpl_partial::acquire();
+            res->id = 11;
+            res->content.text.assign(100, 'a');
+            queue_results.send(server_task_result_ptr(res.release()));
+        }
+        queue_results.remove_waiting_task_ids({ 11 });
+        server_task_result_ptr left = queue_results.recv_with_timeout_ms({ 11 }, 20);
+        t.assert_true("no queued result left behind", left == nullptr);
+    });
+}
+
+// [result-cap] the pools of partial results and chat messages give oversized buffers back
+static void test_result_pool_trim(testing & t) {
+    t.test("partial pool trims oversized buffers", [](testing & t) {
+        {
+            auto p = server_task_result_cmpl_partial::acquire();
+            p->content.text.reserve(1u << 20);
+            p->content.text.assign("x");
+            p->prob_output.probs.resize(5000);
+        }
+        auto q = server_task_result_cmpl_partial::acquire();
+        t.assert_true("prob_output.probs capacity is bounded", q->prob_output.probs.capacity() <= 512);
+        t.assert_true("content.text capacity is bounded", q->content.text.capacity() < (4u << 10));
+    });
+
+    t.test("message pool trims oversized buffers", [](testing & t) {
+        {
+            task_result_state s;
+            s.chat_msg.content.reserve(4u << 20);
+            s.chat_msg.content.assign("short");
+        }
+        task_result_state s2;
+        t.assert_true("pooled message capacity is bounded", s2.chat_msg.content.capacity() < (64u << 10));
+    });
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -1893,6 +1935,8 @@ int main(int argc, char ** argv) {
     t.test("prompt_cache_commit",             test_prompt_cache_commit);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
+    t.test("server_response_plural_purge",    test_server_response_plural_purge);
+    t.test("result_pool_trim",                 test_result_pool_trim);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
