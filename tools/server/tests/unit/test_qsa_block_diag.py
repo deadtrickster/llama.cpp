@@ -119,3 +119,20 @@ def test_block_diag_same_output(tmp_path, depth):
         log = open(sp.log_path, errors="replace").read()
         assert ("[qsa-bd]" in log) == (on == "1"), "block-diagonal scoring did not follow LLAMA_QSA_BLOCK_DIAG"
     assert outs["bd"] == outs["dense"]
+
+
+def test_block_diag_chunk_bounds_the_score(tmp_path):
+    """a block-diagonal prompt scores its tokens in chunks of LLAMA_QSA_BD_CHUNK rows (default 256): the picks and
+    tokens are the unchunked ones and the score of one pass is smaller by the chunking"""
+    depth = 8192
+    outs, mib = {}, {}
+    for name, chunk in (("whole", "0"), ("chunk64", "64")):
+        sp = _mk(tmp_path, name, 4, depth + 512, {"LLAMA_QSA_BD_CHUNK": chunk, "LLAMA_GRAPH_SIZE_DUMP": "300"})
+        sp.start(timeout_seconds=120)
+        try:
+            outs[name] = _run_concurrent(sp, depth)
+        finally:
+            sp.stop()
+        mib[name] = _score_mib(sp.log_path)
+    assert outs["chunk64"] == outs["whole"]
+    assert mib["chunk64"] * 4 <= mib["whole"], f"the chunked score is not bounded by the chunk: {mib}"
