@@ -633,6 +633,20 @@ struct server_prompt_cache {
         return res;
     }
 
+    // [shutdown-flush] the flush a process makes on its way out writes what it can in the time it has, and past
+    // shutdown_deadline_us no new write is started, so the stop stays well under the supervisor's timeout
+    int64_t shutdown_deadline_us  = 0;   // 0 = no bound
+    bool    shutdown_out_of_time() const { return shutdown_deadline_us != 0 && ggml_time_us() > shutdown_deadline_us; }
+
+    // a sequence whose only copy is a record of this tier holds the entry by uid: no budget trim, reap, supersession
+    // or release may take it while the sequence lives, or its resume prefills from 0. A longer record of the same
+    // prefix does not hold the model's state at the parked depth
+    std::function<bool(uint64_t)> uid_held;
+    bool entry_held_by_sequence(uint64_t uid) const { return uid != 0 && uid_held && uid_held(uid); }
+    // the entry of `uid` is still in the tier and its record is on disk (or resident and about to be spilled): what
+    // a suspended sequence with no host copy needs confirmed before the process exits
+    bool uid_on_disk(uint64_t uid) const;
+
     // may a tip record be written now? Logs the first refusal of a run of them
     bool tip_allowed();
     std::atomic<uint64_t> wear_records_never_read{0};

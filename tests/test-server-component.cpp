@@ -304,9 +304,45 @@ static void test_prompt_cache_holds_nest(testing & t) {
     t.assert_equal("the entry is freed", (size_t) 0, cache.states.size());
 }
 
+// a parked task's state is a record its sequence names by uid. A longer record of the same prefix landing while it
+// is parked must not release it as superseded: the resume reads that uid, and a missing one prefills from 0
+static void test_prompt_cache_parked_record_survives_supersession(testing & t) {
+    const auto dir = std::filesystem::temp_directory_path() / ("test-server-component-parked-" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+
+    server_prompt_cache cache(64, 0, dir.string(), 0);
+    const uint64_t parked_uid = 682;
+    cache.uid_held = [&](uint64_t uid) { return uid == parked_uid; };
+
+    cache.states.emplace_back();
+    auto parked = std::prev(cache.states.end());
+    parked->prompt.tokens = server_tokens(llama_tokens(64, 7), false);
+    parked->spill_path    = (dir / "l2p-parked-64-0.spill").string();
+    parked->resident      = false;
+    parked->uid           = parked_uid;
+
+    cache.states.emplace_back();
+    auto longer = std::prev(cache.states.end());
+    longer->prompt.tokens = server_tokens(llama_tokens(256, 7), false);
+    longer->spill_path    = (dir / "l2p-longer-256-0.spill").string();
+    longer->resident      = false;
+    longer->uid           = 684;
+
+    cache.release_superseded(*longer);
+
+    bool found = false;
+    for (const auto & st : cache.states) {
+        found = found || (st.uid == parked_uid && !st.dropped);
+    }
+    t.assert_true("the record a parked sequence names survives a longer record of its prefix", found);
+
+    std::filesystem::remove_all(dir);
+}
+
 static void test_prompt_cache_commit(testing & t) {
     t.test("unspill_keeps_install_hold", test_prompt_cache_unspill_keeps_install_hold);
     t.test("holds_nest",                 test_prompt_cache_holds_nest);
+    t.test("parked_record_survives",     test_prompt_cache_parked_record_survives_supersession);
 }
 
 //

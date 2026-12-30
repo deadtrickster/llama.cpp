@@ -3020,7 +3020,8 @@ bool server_prompt_cache::evict_batch_one() {
     bool best_idle = false;
 
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble) {
+        if (!it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble ||
+                entry_held_by_sequence(it->uid)) {
             continue;
         }
         const bool idle = batch_active_ms <= 0 || now - it->t_last_used > batch_active_ms * 1000;
@@ -6562,7 +6563,7 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
     // and the one its shutdown spill makes for the same tokens do occur, and the survivor would lose that path
     for (auto it = states.begin(); it != states.end();) {
         if (&*it == &state || it->resident || !it->spilled() || it->writing || it->from_peer || it->preamble ||
-            it->prompt.tokens.size() >= state.prompt.tokens.size()) {
+                entry_held_by_sequence(it->uid) || it->prompt.tokens.size() >= state.prompt.tokens.size()) {
             ++it;
             continue;
         }
@@ -8747,6 +8748,31 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
     return res;
 }
 
+// the entry of `uid` is still in the tier and its record is on disk (or resident and about to be spilled): what
+// a suspended sequence with no host copy needs confirmed before the process exits
+bool server_prompt_cache::uid_on_disk(uint64_t uid) const {
+    if (uid == 0) {
+        return false;
+    }
+    for (const auto & state : states) {
+        if (state.uid != uid) {
+            continue;
+        }
+        if (state.writing) {
+            return true;   // its write lands in the wait_writes() the spill below does
+        }
+        if (state.dropped || state.broken) {
+            return false;
+        }
+        if (state.spilled()) {
+            std::error_code ec;
+            return std::filesystem::exists(state.spill_path, ec) && !ec;
+        }
+        return state.resident;   // resident and not yet spilled: spill_all() writes it
+    }
+    return false;
+}
+
 // enforce the disk cap by dropping the least-recently-used spilled entries, file and all.
 // shared by update(), spill_all() and index_disk()
 void server_prompt_cache::trim_disk() {
@@ -8760,7 +8786,8 @@ void server_prompt_cache::trim_disk() {
         const int64_t now       = ggml_time_us();
         const int64_t threshold = reap_seconds * 1000000;
         for (auto it = states.begin(); it != states.end(); ) {
-            if (it->spilled() && !it->resident && !it->from_peer && !it->preamble && now - it->t_last_used > threshold) {
+            if (it->spilled() && !it->resident && !it->from_peer && !it->preamble &&
+                    !entry_held_by_sequence(it->uid) && now - it->t_last_used > threshold) {
                 SRV_INF(" - L2: reaping spilled entry idle for %.0f s (%d tokens)\n",
                         (now - it->t_last_used) / 1e6, it->prompt.n_tokens());
                 it = erase(it);
@@ -8818,9 +8845,10 @@ void server_prompt_cache::trim_disk() {
     // still over the budget: now a conversation goes, oldest spilled first. Its groups become reclaimable only
     // when its entry is gone, so the punch after each eviction is what the budget actually gets back
     while (disk_size() > limit_disk) {
-        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it
-        auto it = lru_find(states, [](const server_prompt_cache_state & st) {
-            return st.spilled() && !st.resident && !st.from_peer && !st.preamble;
+        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it.
+        // So is an entry a sequence holds by uid: it is that sequence's only copy
+        auto it = lru_find(states, [this](const server_prompt_cache_state & st) {
+            return st.spilled() && !st.resident && !st.from_peer && !st.preamble && !entry_held_by_sequence(st.uid);
         });
 
         if (it == states.end()) {
@@ -8855,15 +8883,26 @@ void server_prompt_cache::spill_all() {
     }
 
     std::vector<uint64_t> uids;
+    size_t n_over_time = 0;
     for (auto & state : states) {
         // [l2-wear] the flush a shutdown pays for, apart from an eviction's: it is the write that keeps a
         // conversation across a restart, and the one an operator should be able to see the price of
         if (ram_first && state.prompt.batch && !batch_shutdown_write) {
             continue; // [ram-first] a batch conversation is not worth the shutdown's write time
         }
+        // [shutdown-flush] past the exit flush's time budget no new write starts
+        if (state.resident && !state.writing && shutdown_out_of_time()) {
+            n_over_time++;
+            continue;
+        }
         if (state.resident && !state.writing && spill(state, /*release_ram*/ true, L2_WEAR_SHUTDOWN)) {
             uids.push_back(state.uid);
         }
+    }
+
+    if (n_over_time > 0) {
+        SRV_WRN(" - L2: [shutdown] time budget reached: %zu resident entr%s not spilled\n",
+                n_over_time, n_over_time == 1 ? "y" : "ies");
     }
 
     // shutdown and idle sleep: the files must be on disk before the process or the model goes
@@ -10044,6 +10083,12 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt, std:
     for (auto it = states.begin(); it != states.end();) {
         // a preamble entry is the head every conversation of a client shares: a longer one never replaces it
         if (it->preamble) {
+            ++it;
+            continue;
+        }
+
+        // an entry a sequence holds by uid is that sequence's only copy: not superseded
+        if (entry_held_by_sequence(it->uid)) {
             ++it;
             continue;
         }
