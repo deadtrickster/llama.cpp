@@ -1389,6 +1389,10 @@ struct server_prompt_cache {
     bool hydrate_delta(const std::string & path, const server_delta_record_ptr & rec);
     // [peer-index] the prefix an entry shares with a request: block-exact for a view, exact for our own entries
     int  entry_lcp(const server_prompt_cache_state & st, const server_tokens & tokens) const;
+    // [index-view] whether an entry starts with the first n tokens of this prompt. A resident entry is compared token
+    // by token; a view holds one hash per block, so a match that ends inside a block counts - the same lower bound
+    // entry_lcp reports, read at its block's resolution
+    bool entry_shares_prefix(const server_prompt_cache_state & st, const server_tokens & tokens, size_t n_tokens) const;
 
     cache_pack_store * peer_store(bool ckpt);
     // open the peers' stores now, on the loop: the mover reads through them, and peer_store() must not be the first to open them

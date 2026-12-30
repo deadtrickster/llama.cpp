@@ -14081,7 +14081,8 @@ private:
             }
         }
         for (const auto & st : prompt_cache->states) {
-            if (!st.dropped && prompt_cache->entry_lcp(st, head.tokens) >= n_tokens) {
+            // [index-view] a view's match is a lower bound rounded down to a block, see entry_shares_prefix
+            if (!st.dropped && prompt_cache->entry_shares_prefix(st, head.tokens, (size_t) n_tokens)) {
                 shared = true;
                 server_sessions_union(head.sessions, readers_of(st.sessions));
             }
@@ -16349,12 +16350,14 @@ private:
     int forward_covered(const server_prompt & prompt) const {
         int best = 0;
         for (const auto & st : prompt_cache->states) {
+            // [index-view] a peer's entry on disk is a view: it holds no token list, so its length and its prefix
+            // come from the index (entry_lcp is the block match, exact for a record the prompt covers whole)
             if (!st.from_peer || st.writing || st.dropped || st.broken || !st.spilled() ||
-                    st.prompt.tokens.size() > prompt.tokens.size()) {
+                    st.n_tokens_indexed() > (int) prompt.tokens.size()) {
                 continue;
             }
-            const int lcp = (int) st.prompt.tokens.get_common_prefix(prompt.tokens);
-            if (lcp == (int) st.prompt.tokens.size()) {
+            const int lcp = prompt_cache->entry_lcp(st, prompt.tokens);
+            if (lcp == st.n_tokens_indexed()) {
                 best = std::max(best, lcp);
             }
         }

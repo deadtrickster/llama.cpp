@@ -4876,8 +4876,15 @@ bool server_prompt_cache::spill_budget_take(size_t bytes) {
 // for again at the next one
 bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key, int n_tokens, size_t bytes,
         uint8_t retention) {
-    if (!spill_cost || shutdown_flush) {
-        return true;   // [shutdown-flush] the gates choose between writes, not whether an exiting process keeps its state
+    if (!spill_cost) {
+        return true;
+    }
+    if (shutdown_flush) {
+        // [shutdown-flush] worth and budget choose between writes, not whether an exiting process keeps its state,
+        // and a refusal recorded at an earlier cut of the same key (a tip cut, which a hybrid model makes of every
+        // record) is not remembered here. Retention is a property of the conversation - does it come back - and
+        // does not change because this process exits, so it still speaks
+        return (int) retention >= spill_min_retention;
     }
     uint64_t conv = 0;
     const uint64_t key = spill_entry_key_of(tokens, n_key, &conv);
@@ -4940,11 +4947,13 @@ bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key
 }
 
 bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int n_key, uint8_t retention) {
-    // the same exemption spill_write_ok gives: the gates choose between writes, not whether an exiting process
-    // keeps its state. Without it a refusal recorded at an earlier cut of the same key (a tip cut, which a hybrid
-    // model makes of every record) skipped the flush at shutdown for good
-    if (!spill_cost || shutdown_flush) {
+    if (!spill_cost) {
         return false;
+    }
+    if (shutdown_flush) {
+        // [shutdown-flush] the exemption spill_write_ok gives, for the two gates it exempts: retention still holds,
+        // so a conversation that never came back stays off the disk
+        return (int) retention < spill_min_retention;
     }
     return spill_key_refused(spill_entry_key_of(tokens, n_key, nullptr), retention);
 }
@@ -13163,6 +13172,26 @@ int server_prompt_cache::entry_lcp(const server_prompt_cache_state & st, const s
     return l2_entry_lcp(st, tokens, probe);
 }
 
+// [index-view] does an entry start with the first n tokens of this prompt? A resident entry is compared token by
+// token; a view holds one hash per block and its match is rounded down to a whole block, so a match that ends
+// inside a block counts - the record was indexed that way and the tokens cannot be checked again without reading the
+// file. A caller that decides on the entry's authority (a shared preamble head) needs this and not the strict
+// comparison: a 2880-token view meets a 1853-token head as 1848 tokens
+bool server_prompt_cache::entry_shares_prefix(const server_prompt_cache_state & st, const server_tokens & tokens,
+        size_t n_tokens) const {
+    if ((size_t) st.n_tokens_indexed() < n_tokens) {
+        return false;
+    }
+    if (!st.view_indexed()) {
+        return (size_t) st.prompt.tokens.get_common_prefix(tokens) >= n_tokens;
+    }
+
+    const int    lcp   = entry_lcp(st, tokens);
+    const size_t block = st.view_block != 0 ? st.view_block : l2_view_block_for(st.view_tokens);
+
+    return (size_t) lcp >= n_tokens || (size_t) lcp + block > n_tokens;
+}
+
 // [index-view] what one view costs: the state object and the vectors it owns. The RAM budget sees mapped slabs only,
 // so this is the figure its cap is held against
 static size_t l2_view_state_bytes(const server_prompt_cache_state & st) {
@@ -13285,6 +13314,11 @@ bool server_prompt_cache::materialize_view(server_prompt_cache_state & st) {
     }
 
     if (!f || !l2_read_header(f, st.spill_path, has_mtmd, &idx, &version, nullptr, !need_delta)) {
+        // a record whose file is gone is said as unspill_into() says it: the caller reads the file's absence from
+        // the same place and marks the entry dead rather than transient
+        if (!f) {
+            SRV_WRN(" - L2: cannot reopen %s\n", st.spill_path.c_str());
+        }
         return false;
     }
 
@@ -14757,6 +14791,8 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                             it_best->spill_path.c_str());
                     std::error_code ec_gone;
                     if (!std::filesystem::exists(it_best->spill_path, ec_gone)) {
+                        // as unspill_into() says it: a file that is not there cannot read back on any later attempt
+                        SRV_WRN(" - L2: %s is gone: the entry is dead, not slow\n", it_best->spill_path.c_str());
                         erase(it_best);
                     } else {
                         it_best->broken = true;
