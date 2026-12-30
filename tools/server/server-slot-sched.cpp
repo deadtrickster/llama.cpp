@@ -13060,24 +13060,22 @@ bool server_prompt_cache::materialize_peer(server_prompt_cache_state & st) {
         }
     }
 
-    if (version >= L2_SPILL_VERSION_SECTIONS) {
+    // the record must still be finished: the manifest is its last word. A salvaged entry has none - the scan kept
+    // the whole windows the store still held, and its tokens are the header's either way
+    if (version >= L2_SPILL_VERSION_SECTIONS && !st.salvaged) {
         uint64_t record_bytes = 0;
 
         if (!l2_read_manifest(f, st.spill_path, version, idx.sections, record_bytes)) {
             return false;
         }
-
-        idx.has_tail   = l2_find_section(idx.sections, L2_SECTION_TAIL) != nullptr;
-        idx.draft_tail = l2_find_section(idx.sections, L2_SECTION_DRFT_TAIL) != nullptr;
     }
 
     if (grouped_record(idx) && peer_store(false) == nullptr) {
         return false;
     }
 
+    // the entry's tail flags were decided when it was indexed; what a restore takes from the header is the tokens
     st.prompt.tokens = std::move(idx.tokens);
-    st.spilled_tail      = st.spilled_tail && idx.has_tail;
-    st.spilled_drft_tail = st.spilled_drft_tail && idx.draft_tail;
 
     return true;
 }
@@ -14318,7 +14316,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         // shared prefix - the index only ever gave a lower bound of it
         if (it_best->peer_indexed() && it_best->prompt.tokens.empty()) {
             if (!materialize_peer(*it_best)) {
-                SRV_WRN(" - L2: %s could not be read back for its tokens - not restored, this turn prefills\n",
+                SRV_WRN(" - L2: %s could not be read back for its tokens - the view is dropped, this turn prefills\n",
                         it_best->spill_path.c_str());
 
                 if (peer_dead != nullptr) {
@@ -14326,7 +14324,8 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
                     *peer_dead = !std::filesystem::exists(it_best->spill_path, ec_gone);
                 }
 
-                return true; // the view stays: a peer that is busy or down answers the next request
+                erase(it_best);
+                return true; // a record this process cannot read is not a match: the next listing indexes it anew
             }
 
             lcp_best = (int) it_best->prompt.tokens.get_common_prefix(tokens_new);
