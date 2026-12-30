@@ -115,6 +115,11 @@ what it sent.
 
 No silent cold prefill: the server never rebuilds a delta request into a full one by itself.
 
+A delta that reaches a server that is shutting down is answered `503 shutting down`, never a `409`: the client or
+its router sends the turn elsewhere as it is, and after the restart the id resolves from the record the flush wrote.
+A state probe that is not answered (the client gone, a stop starting) is a `503` for the same reason: nothing is
+known about the state, so nothing says it is gone.
+
 A streaming request that has to wait at the admission gate (`--http-admit`, `Accept: text/event-stream`) gets its
 `200` headers and `: queued` comments before its handler runs. `unknown_id`, `hash_mismatch`, `media`,
 `template_unsafe` and `disabled` are decided on the body before that stream opens, so they are always a real `409`.

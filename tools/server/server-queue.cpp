@@ -345,6 +345,11 @@ void server_queue::begin_shutdown() {
     condition_tasks.notify_all();
 }
 
+bool server_queue::is_shutting_down() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    return shutting_down;
+}
+
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (sleeping && !shutting_down) {

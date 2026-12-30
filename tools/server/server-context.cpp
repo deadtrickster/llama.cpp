@@ -21265,6 +21265,16 @@ server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) co
     if (!params.delta_turns) {
         return delta_miss_response("disabled", "this server runs with --no-delta-turns: send the whole conversation");
     }
+    // [delta] a stopping server cannot serve the turn, and a 409 would make the client resend it whole: 503, which a
+    // client or router sends elsewhere as it is, where the id resolves
+    if (queue_tasks.is_shutting_down()) {
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE);
+        res->status = json_value(err, "code", 503);
+        res->data   = safe_json_to_str({{ "error", err }});
+        SRV_INF("%s", "[delta] 503: a delta turn while the server is shutting down\n");
+        return res;
+    }
     server_delta_record_ptr prev;
     std::string reason, message;
     json extra = json::object();
@@ -21278,6 +21288,14 @@ server_http_res_ptr server_routes::precheck_chat(const server_http_req & req) co
         res->data   = safe_json_to_str({{ "error", err }});
         return res;
     }
+    if (queue_tasks.is_shutting_down()) {
+        // the stop began while the id was looked for
+        auto res = std::make_unique<server_http_res>();
+        const json err = format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE);
+        res->status = json_value(err, "code", 503);
+        res->data   = safe_json_to_str({{ "error", err }});
+        return res;
+    }
     return delta_miss_response(reason, message, extra);
 }
 
@@ -21286,6 +21304,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 
     auto miss = [&](const std::string & reason, const std::string & message, const json & extra = json::object()) {
         auto res = create_response();
+        // a server going down mid-request answers what it is: the client sends the turn elsewhere, no resend
+        if (queue_tasks.is_shutting_down()) {
+            SRV_INF("[delta] 503 instead of 409 %s while stopping: %s\n", reason.c_str(), message.c_str());
+            res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
         res->status = 409;
         res->headers["x-llama-delta-hit"] = "gone";
         json err = {
@@ -21460,6 +21484,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
         t_render_ms = (t1 - t0) / 1000.0;
     } else {
+        if (queue_tasks.is_shutting_down()) {
+            auto res = create_response();
+            res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
         server_delta_record_ptr prev;
         std::string reason, message;
         json extra = json::object();
@@ -21467,6 +21496,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             if (reason.empty()) {
                 auto res = create_response();
                 res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (queue_tasks.is_shutting_down()) {
+                auto res = create_response();
+                res->error(format_error_response("server is shutting down", ERROR_TYPE_UNAVAILABLE));
                 return res;
             }
             return miss(reason, message, extra);
@@ -21567,6 +21601,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         const int64_t tp0 = ggml_time_us();
         const json probe = delta_probe(req, dtoks.clone());
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
+        // an unanswered probe (client gone, probe error, a stop starting) has no tiers: "gone, deepest 0" would read
+        // as a lost state. Nothing is known about the state, so nothing says it is gone: 503 sends the turn elsewhere
+        // as it is, where a 409 would make the client resend the whole conversation
+        if (!probe.is_object() || !probe.contains("per_tier")) {
+            SRV_WRN("[delta] %s: the probe was not answered (client gone, probe error or a stop starting): 503\n",
+                    prev_id.c_str());
+            auto res = create_response();
+            res->error(format_error_response("the state probe was not answered, try another server",
+                                             ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
         const int need = delta_need(*prev);
         const auto [tier, depth] = delta_best_tier(probe, need, delta_partial_floor(*prev));
         if (tier == "gone") {
