@@ -4885,8 +4885,12 @@ bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key
         // [shutdown-flush] the gates choose between writes, not whether an exiting process keeps its state: retention,
         // worth and budget do not speak here. What a pass refused for the very same key AND extent still holds, so a
         // conversation that never came back stays off the disk (test_cache_spill_cost); a refusal a mid-request
-        // attempt recorded for a longer state does not (test_restore_install_keeps_cells, whose attempt holds 2419
-        // tokens of state where the flush holds 1959)
+        // attempt recorded for a longer state does not (test_restore_install_keeps_cells). A tier with no RAM
+        // (--cache-ram 0) has no other home for the conversation, so nothing of it would outlive the process and
+        // the refusal does not hold
+        if (!ram_tier) {
+            return true;
+        }
         return !spill_key_refused(key, retention, n_tokens);
     }
     if (spill_key_refused(key, retention)) {
@@ -4953,8 +4957,12 @@ bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int 
         return false;
     }
     // the same rule spill_write_ok gives at shutdown: a refusal this key recorded for a state of this very extent
-    // still holds there, one recorded for a longer or shorter state does not
+    // still holds there, one recorded for a longer or shorter state does not, and a tier with no RAM has no other
+    // home for the conversation at exit
     const uint64_t key = spill_entry_key_of(tokens, n_key, nullptr);
+    if (shutdown_flush && !ram_tier) {
+        return false;
+    }
     return spill_key_refused(key, retention, shutdown_flush ? n_key : -1);
 }
 
@@ -8368,6 +8376,29 @@ void server_prompt_cache::poll_writes() {
                     r.first.c_str(), res.ram_entries, res.ram_entries == 1 ? "y" : "ies", res.disk_records);
         }
     }
+}
+
+// [session-release] every reader of this entry is a session the release poll is about to drop: a record that
+// landed for a session already being released is not a restore candidate in the pass before that drop
+bool server_prompt_cache::entry_releasing(const server_prompt_cache_state & st) const {
+    if (releasing.empty() || st.sessions.empty()) {
+        return false;
+    }
+
+    for (const auto & s : st.sessions) {
+        bool found = false;
+        for (const auto & r : releasing) {
+            if (r.first == s) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;   // an unnamed reader, or one that is not being released, still names this record
+        }
+    }
+
+    return true;
 }
 
 std::string server_prompt_cache::preamble_list_path() const {
@@ -14473,6 +14504,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         // record whose write is still in flight is a candidate: its own hold is not an install's, and the restore
         // waits in unspill() for the write to land
         if (it->held_by_install_or_read()) {
+            continue;
+        }
+
+        // [session-release] a record of a session whose release is pending: it landed after that release named it,
+        // and the release poll drops it - a request in between must not restore from what is about to go
+        if (entry_releasing(*it)) {
             continue;
         }
 

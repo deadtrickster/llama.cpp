@@ -2193,6 +2193,8 @@ struct server_prompt_cache {
 
     // [preamble] the flag lives in a list beside the records, read by index_disk(): a record format change for one
     // bit would orphan every record already on disk
+    // [session-release] every reader of this entry is a session the release poll is about to drop
+    bool entry_releasing(const server_prompt_cache_state & st) const;
     std::string preamble_list_path() const;
     void        save_preamble_list() const;
     void        load_preamble_list();
