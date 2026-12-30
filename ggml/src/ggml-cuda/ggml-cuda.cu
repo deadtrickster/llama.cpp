@@ -811,14 +811,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
-        // the pool keeps its peak, so each new buffer is device memory for good: one line says what asked for it
+        // the pool keeps its peak, so each new buffer is device memory for good: one line says what asked for it.
+        // WARN, not INFO: the server's default verbosity drops ggml's INFO lines
         char what[192] = "";
         if (ctx.op_node != nullptr) {
             const ggml_tensor * n = ctx.op_node;
             snprintf(what, sizeof what, " for %s %s [%lld,%lld,%lld]", ggml_op_name(n->op), n->name,
                      (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2]);
         }
-        GGML_LOG_INFO(GGML_CUDA_NAME " pool[%d]: new device buffer %.2f MiB%s, pool %.1f MiB, t %.1f s\n", device,
+        GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: new device buffer %.2f MiB%s, pool %.1f MiB, t %.1f s\n", device,
                        look_ahead_size / 1024.0 / 1024.0, what, pool_size / 1024.0 / 1024.0, ggml_time_ms() / 1000.0);
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
