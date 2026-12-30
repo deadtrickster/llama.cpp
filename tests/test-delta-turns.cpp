@@ -155,7 +155,8 @@ static step_result delta_step(path_ctx & pc, const json & base, const json & tai
             auto c = server_delta_compose_prompt(pc.vocab, *rec, s, tail);
             if (c.refuse.empty()) {
                 r.delta  = true;
-                r.tokens = std::move(c.tokens);
+                // [token-share] the composed prompt is one immutable list, shared with the record
+                r.tokens = c.tokens ? *c.tokens : llama_tokens();
                 rec      = c.next;
                 if (!rec) {
                     r.refuse = "no_record";
@@ -176,7 +177,8 @@ static step_result delta_step(path_ctx & pc, const json & base, const json & tai
     const common_chat_prompt prompt = server_delta_chat_prompt(s, pc.single);
     r.tokens = tokenize_chat_parts(pc.vocab, prompt, &ntok);
     std::string why;
-    rec = server_delta_record_full(pc.vocab, s, prompt, pc.single, msgs, r.tokens, ntok, why);
+    rec = server_delta_record_full(pc.vocab, s, prompt, pc.single, msgs,
+            std::make_shared<const llama_tokens>(r.tokens), ntok, why);
     if (!rec && r.refuse.empty()) {
         r.refuse = "no_record: " + why;
     }
@@ -468,7 +470,8 @@ int main(int argc, char ** argv) {
             want = tokenize_chat_parts(vocab, prompt, &ntok);
             const double t3 = now_ms();
             std::string why;
-            auto r = server_delta_record_full(vocab, s, prompt, single, msgs, want, ntok, why);
+            auto r = server_delta_record_full(vocab, s, prompt, single, msgs,
+                    std::make_shared<const llama_tokens>(want), ntok, why);
             const std::string h = server_delta_body_hash(fbody_s);
             if (now_ms() - t0 < t_full) {
                 f_json = t1 - t0;
@@ -509,8 +512,8 @@ int main(int argc, char ** argv) {
                 d_rest = t3 - t2 - c.t_render_ms - c.t_tokenize_ms;
             }
             t_delta = std::min(t_delta, now_ms() - t0);
-            n_delta_tok = c.tokens.size();
-            same = pk && c.refuse.empty() && c.tokens == want;
+            n_delta_tok = c.tokens ? c.tokens->size() : 0;
+            same = pk && c.refuse.empty() && c.tokens && *c.tokens == want;
             if (!c.refuse.empty()) {
                 fprintf(stderr, "timing: delta refused at depth %d: %s %s\n", depth, c.refuse.c_str(), c.detail.c_str());
             }
