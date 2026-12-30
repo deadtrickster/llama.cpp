@@ -14,7 +14,7 @@ from utils import *
 # the number of times a generation was held back (result_queue_backpressure_total).
 
 CAP = 16 << 10
-N_PREDICT = 600
+N_PREDICT = 3000
 HOLD_S = 4.0
 
 server: ServerProcess
@@ -25,7 +25,7 @@ def create_server():
     global server
     server = ServerPreset.tinyllama2()
     server.n_slots = 1
-    server.n_ctx = 2048
+    server.n_ctx = 8192
     server.enable_ctx_shift = True
     server.n_predict = None
     server.temperature = 0.0
