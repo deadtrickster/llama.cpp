@@ -957,6 +957,11 @@ void ingest_init(const common_params & params) {
     g.cfg.ring_bytes = ring;
     g.cfg.n_rings = (int) env_size("LLAMA_SERVER_INGEST_RINGS", (size_t) std::max(params.n_parallel, 1) + 4);
     g.cfg.n_convs = (int) env_size("LLAMA_SERVER_INGEST_CONVS", 64);
+    // [ingest-cap] what one conversation may keep for its next turn, in bytes: the kept state tracks the body
+    // (~1-2.5x), so twice a ring holds any body the ingest path takes, and the table is n_convs caps by
+    // construction. A commit past it keeps nothing: "not now", never unbounded
+    const size_t conv_cap = env_size("LLAMA_SERVER_INGEST_CONV_BYTES", 0);
+    g.cfg.conv_cap_bytes = conv_cap > 0 ? conv_cap : 2 * ring;
 
     for (int i = 0; i < g.cfg.n_rings; i++) {
         auto s = std::make_unique<ingest_slot>();
@@ -1081,6 +1086,8 @@ ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mu
                 if (victim == nullptr) {
                     return nullptr;
                 }
+                // [ingest-cap] the evicted conversation's buffers go now, not when the new one commits
+                ingest_conv_free_state(*victim);
                 victim->key      = key;
                 victim->valid    = false;
                 victim->disabled = false;
@@ -1153,18 +1160,11 @@ bool ingest_forget_conv(const std::string & key) {
     if (found->key != key) {
         return false; // recycled for another key while this waited
     }
-    found->key.clear();
-    found->valid    = false;
+    // [ingest-cap] freed, not cleared: the released session gives its buffers back
+    ingest_conv_free_state(*found);
+    std::string().swap(found->key);
     found->disabled = false;
-    found->verified = false;
     found->last_use = 0;
-    found->chunks.clear();
-    found->msg_end.clear();
-    found->stubs.clear();
-    found->has_media.clear();
-    found->parts.clear();
-    found->tmpl_text.clear();
-    found->tokens.clear();
     return true;
 }
 
@@ -1210,4 +1210,74 @@ void ingest_commit_bytes(ingest_request & r) {
         }
         c.msg_end.push_back((uint32_t) m.end);
     }
+}
+
+// [ingest-cap] rough heap bytes of a parsed JSON tree: the wrapper node, the container slots and the string
+// bytes. The stubs and pre_fields of a conversation are walked with it once per commit, over what changed
+size_t ingest_json_est(const common_json & v) {
+    if (v.is_string()) {
+        return 32 + v.size();
+    }
+    if (v.is_object()) {
+        size_t n = 48;
+        for (const auto & it : v.items()) {
+            n += 32 + it.key().size() + ingest_json_est(it.value());
+        }
+        return n;
+    }
+    if (v.is_array()) {
+        size_t n = 32;
+        for (const auto & e : v) {
+            n += ingest_json_est(e);
+        }
+        return n;
+    }
+    return 24;
+}
+
+size_t ingest_conv_retained(const ingest_conv & c) {
+    return c.key.capacity()
+         + c.chunks.capacity()  * sizeof(ingest_chunk)
+         + c.msg_end.capacity() * sizeof(uint32_t)
+         + c.stubs.capacity()   * sizeof(common_json) + c.est_stubs
+         + c.has_media.capacity()
+         + c.parts.capacity()   * sizeof(ingest_part)
+         + c.tmpl_text.capacity()
+         + c.tokens.capacity()  * sizeof(llama_token)
+         + c.est_pre;
+}
+
+void ingest_conv_free_state(ingest_conv & c) {
+    // keep nothing: swapped, so the buffers are freed and not held at their high-water mark
+    std::vector<ingest_chunk>().swap(c.chunks);
+    std::vector<uint32_t>().swap(c.msg_end);
+    std::vector<common_json>().swap(c.stubs);
+    std::vector<uint8_t>().swap(c.has_media);
+    std::vector<ingest_part>().swap(c.parts);
+    std::string().swap(c.tmpl_text);
+    llama_tokens().swap(c.tokens);
+    c.pre_fields = common_json::object();
+    c.est_stubs = 0;
+    c.est_pre   = 0;
+    c.est       = 0;
+    c.valid     = false;
+    c.verified  = false;
+}
+
+size_t ingest_conv_bytes() {
+    auto & g = G();
+    std::lock_guard<std::mutex> lk(g.conv_mtx);
+    size_t n = 0;
+    for (auto & c : g.convs) {
+        n += c->est.load(std::memory_order_relaxed);
+    }
+    return n;
+}
+
+bool ingest_conv_stats_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SERVER_INGEST_CONV_STATS");
+        return e != nullptr && atoi(e) > 0;
+    }();
+    return on;
 }
