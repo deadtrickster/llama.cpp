@@ -5167,6 +5167,27 @@ void server_prompt_cache::keep_prefix_ckpts(server_prompt & prefix, std::vector<
     SRV_INF(" - L2: the record keeps %zu checkpoint state(s) an earlier record of its prefix names\n", add.size());
 }
 
+// [recr-depth] a model with recurrent (or hybrid) state resumes from ONE position: the last position its memory
+// holds. A record's cut has to be that position. Cut below it, the state the record carries has already seen the
+// tokens the cut leaves out, so the restore installs a state whose pos_min is past the prefix it was matched with
+// and the seat re-prefills everything it just read (production: `L2: restored 59392 tokens as 232 row groups`,
+// then `full re-prefill: shared prefix 59392, cached 59392, pos_min 59492, 0 checkpoint(s)`, 94 s to the first
+// token). False = the record must not be written: no restore could resume from it
+static bool l2_recurrent_cut_ok(llama_context * ctx, llama_seq_id seq_id, int cut_pos, int n_tokens) {
+    if (ctx == nullptr || cut_pos <= 0) {
+        return true;
+    }
+
+    const llama_pos state_max = llama_memory_seq_pos_max(llama_get_memory(ctx), seq_id);
+    if (state_max < 0 || (llama_pos) cut_pos - 1 >= state_max) {
+        return true;
+    }
+
+    SRV_WRN(" - L2: a record of %d tokens (%d position(s)) ends below the recurrent state at position %d: not written, "
+            "the seat it restored would re-prefill what it had just read\n", n_tokens, cut_pos, (int) state_max);
+    return false;
+}
+
 // stage the state of a live sequence at `n_tokens` prompt tokens and queue it to the disk tier while the request
 // is still running. unlike a spill the seat keeps its KV, so the job holds a copy and the entry this creates is
 // only the index entry that names the file. 0 = skipped: the caller leaves its cursor where it is
@@ -5183,6 +5204,11 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // context with no RAM tier to hold the state, and it says so: no other path writes this shape with wt off
     if (disk_dir.empty() || (wt_tokens <= 0 && !from_seat) || n_tokens <= 0 ||
             n_tokens > (int) prompt.tokens.size() || !disk_lora_ok(prompt)) {
+        return 0;
+    }
+
+    if (state_recurrent && !l2_recurrent_cut_ok(ctx_tgt, seq_id,
+            prompt.tokens.has_media() ? (int) prompt.tokens.n_pos_of((size_t) n_tokens) : n_tokens, n_tokens)) {
         return 0;
     }
 
@@ -5626,6 +5652,12 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // specific to be a window of their own, so they ride in the record. without them the tip would have to be
     // saved as a whole state, which copies back every row the groups already hold
     const int n_snap = tail || media ? n_tokens : n_groups * group_tokens;
+
+    // [recr-depth] a rows-only chunk carries no state and no record, so only a record is held to this: the cut it
+    // states is where the recurrent state is
+    if (!chunk && state_recurrent && !l2_recurrent_cut_ok(ctx_tgt, seq_id, media ? n_pos : n_snap, n_snap)) {
+        return 0;
+    }
 
     if (spill_write_refused(prompt.tokens, n_snap, prompt.retention)) {
         return 0;

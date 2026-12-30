@@ -15414,7 +15414,14 @@ private:
                              prompt_cache->tip_allowed();
         const bool takeover = force && at_reply_end && !slot.takeover_owner.empty();
         // a media record is cut only at the tip, so a forced write of one goes there
-        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover || (media && force);
+        // [recr-depth] and so is a model with recurrent state: its sequence resumes from ONE position, the last one
+        // its memory holds, so a record cut at the last whole window carries a state that has already seen the
+        // tokens between - installed, its pos_min is past the prefix it was matched with and the seat re-prefills
+        // everything it just read (production: `restored 59392 tokens as 232 row groups` then `full re-prefill:
+        // shared prefix 59392, cached 59392, pos_min 59492, 0 checkpoint(s)`, 94 s to the first token). The record
+        // reaches that position, tail rows and all
+        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover || (media && force) ||
+                            ctx_tgt_has_recurrent_state;
 
         if (media && force && !takeover && slot.wt_n_recorded >= n) {
             return;
@@ -15471,10 +15478,18 @@ private:
                 prompt_cache->next_release = { slot.takeover_owner, slot.takeover_record };
             }
 
+            // [wear] a record written at the conversation's tip is one the release can adopt a second later
+            // instead of writing the same state again. A hybrid's always is (see at_tip): the release used to
+            // write the same 0.17 MiB record twice a turn. A media record keeps the path it had
+            const bool tip_adopt = !media && at_tip;
+            prompt_cache->next_tip_adoptable = tip_adopt;
+
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, slot.spec_off ? nullptr : ctx_dft, slot.seq_id, groups,
                 /*tail*/ at_tip, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec,
                 tip_now ? L2_WEAR_TIP : L2_WEAR_PER_TURN, prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
+
+            prompt_cache->next_tip_adoptable = false;
 
             if (staged > 0 && chosen_ckpt > 0) {
                 slot.wt_ckpt_depth = chosen_ckpt;   // the interval counts from the state that went in
@@ -15491,7 +15506,7 @@ private:
                 slot.wt_draft_groups = std::move(draft_groups);
                 if (rec.written) {
                     slot.wt_n_recorded = rec.n_recorded;
-                    if (takeover) {
+                    if (takeover || tip_adopt) {
                         slot.wt_tip_at = rec.n_recorded;
                     }
                 } else if (at_tip && slot.seq != nullptr) {
@@ -15511,6 +15526,12 @@ private:
                                                  /*from_seat*/ whole_takeover);
             if (staged > 0 && chosen_ckpt > 0) {
                 slot.wt_ckpt_depth = chosen_ckpt;
+            }
+
+            // [wear] the same record a release can adopt instead of writing again, in the whole-state shape
+            if (staged > 0 && at_tip && !media) {
+                slot.wt_n_recorded = n_snap;
+                slot.wt_tip_at     = n_snap;
             }
 
             if (whole_takeover) {
