@@ -52,6 +52,10 @@ struct server_delta_record {
     int64_t t_made_ms = 0;
     int64_t t_used_ms = 0;
 
+    // [delta-lazy] the record was read from a cache record's header and its window is not in RAM: it is read back
+    // from the record when the id is used. `window` is empty while this is set
+    bool window_lazy = false;
+
     // read back from a cache record: no tokens of its own. They are that record's first n_tokens_rec (text tokens and
     // media ids hashing to hash_rec), then the text tokens in extra; media_rec says the prompt had media
     int32_t                    n_tokens_rec = -1;
@@ -74,15 +78,15 @@ struct server_delta_link {
     void set_parent(server_delta_record_ptr rec);
 
     // the record once the response has finished and the record is made, else nullptr
-    server_delta_record_ptr get();
-    server_delta_record_ptr parent();
-    bool has_parent();
+    server_delta_record_ptr get() const;
+    server_delta_record_ptr parent() const;
+    bool has_parent() const;
     // the record this response continued, whether or not this response has finished: the state of a turn still
     // running names it, so a record written while that turn is cut carries the id the client resends against
-    server_delta_record_ptr prev();
+    server_delta_record_ptr prev() const;
 
   private:
-    std::mutex              mtx;
+    mutable std::mutex      mtx;
     server_delta_record_ptr rec;
     server_delta_record_ptr par;
     bool                    final = false;
@@ -99,6 +103,9 @@ std::string server_delta_serialize(const server_delta_record & rec, const server
 
 // nullptr when the bytes are not a record
 server_delta_record_ptr server_delta_deserialize(const char * data, size_t n);
+// [delta-lazy] the same without parsing the window: every other field, and the window's bytes are skipped. The
+// caller reads the window back from the record with server_delta_deserialize when the record is used
+server_delta_record_ptr server_delta_deserialize_lazy(const char * data, size_t n);
 
 // the record with its tokens: as it is, or rebuilt from the tokens of the cache entry that carried it. nullptr when
 // those tokens are no longer the ones the record was written with
@@ -164,7 +171,8 @@ server_delta_window server_delta_select_window(const json & msgs);
 common_chat_prompt server_delta_chat_prompt(const common_chat_session & session, bool single);
 
 // a record for a full request, from the window of its history. With part_ntok (tokenize_chat_parts() of prompt) the
-// seam is counted from the front; without, from the end, so prompt may hold stubs anywhere before its last messages
+// seam is counted from the front; without, from the end, so prompt may hold stubs anywhere before its last messages.
+// [token-share] the record holds the caller's token list, not a copy of it: the task and the record ride one list
 server_delta_record_ptr server_delta_record_full(
         const llama_vocab *           vocab,
         const common_chat_session &   session,
@@ -172,7 +180,7 @@ server_delta_record_ptr server_delta_record_full(
         bool                          single,
         const server_delta_window &   win,
         size_t                        n_hist,
-        const llama_tokens &          tokens,
+        std::shared_ptr<const llama_tokens> tokens,
         const std::vector<size_t> *   part_ntok,
         const common_chat_msg_spans & spans,
         std::string &                 why);
@@ -184,7 +192,7 @@ server_delta_record_ptr server_delta_record_full(
         const common_chat_prompt &   prompt,
         bool                         single,
         const json &                 messages,
-        const llama_tokens &         tokens,
+        std::shared_ptr<const llama_tokens> tokens,
         const std::vector<size_t> &  part_ntok,
         std::string &                why);
 
@@ -194,7 +202,9 @@ bool server_delta_window_from_body(std::string_view body, server_delta_window & 
 struct server_delta_compose {
     std::string  refuse;    // empty, or the 409 reason
     std::string  detail;
-    llama_tokens tokens;    // the whole prompt
+    // [token-share] the whole prompt as one immutable list: the record of this response and the seat's prompt are
+    // the same list, not two copies
+    std::shared_ptr<const llama_tokens> tokens;
     int32_t      n_prefix = 0; // tokens taken from the previous prompt
     server_delta_record_ptr next; // the record for this request's response (null when it cannot have one)
     common_chat_msg_spans spans;  // user-turn starts of the whole conversation, in prompt tokens

@@ -2626,6 +2626,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_PEER_INDEX_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-own-index-mib"}, "N",
+        string_format("[cache-pack] the most bytes this replica's views of its own disk-only records may hold. A view is "
+            "an index of a record this box wrote - a hash per block of tokens, the row groups it names, its paths - and "
+            "the RAM budget does not see it, so it has a cap of its own: the least recently used views are evicted past "
+            "it, each with its record, as the disk budget's eviction takes one. 0 = no cap (default: %d)",
+            params.cache_own_index_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-own-index-mib must be non-negative");
+            }
+            params.cache_own_index_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_OWN_INDEX_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-record-tokens"}, "N",
         string_format("[cache-pack] write a snapshot's record only once the rows past the newest one reach N "
             "tokens; between those points a pass stages its rows and names nothing, so the state a span cannot "

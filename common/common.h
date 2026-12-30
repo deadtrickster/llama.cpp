@@ -833,6 +833,8 @@ struct common_params {
     // record (a hash per block of tokens, the groups it names, its paths) and the RAM budget does not see it.
     // Least recently used views are evicted past it. 0 = no cap
     int32_t cache_peer_index_mib  = 32;
+    // [index-view] the same cap for the views of our own disk-only records
+    int32_t cache_own_index_mib   = 64;
     // a record names the whole window list, and the part of it a pass rewrites is the state a span cannot carry:
     // writing that with every pass is the remaining amplification. N defers the record until the rows past the
     // newest one reach N tokens; 0 = a record with every pass

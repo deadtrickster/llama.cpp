@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <queue>
@@ -253,7 +254,13 @@ private: // disallow accessing these members directly, risking out-of-sync
     //   otherwise, it is a normal text token
     // note: a non-text chunk can occupy multiple tokens (aka memory cells) in the token list
     // note(2): for M-RoPE, an image can occupy different number of pos; do not assume 1-to-1 mapping tokens <-> pos
+    // [token-share] the list can instead live in a shared immutable buffer: a delta record and the task or state it
+    // rides with are the same list while both only read it. Any mutation copies into `tokens` first
+    std::shared_ptr<const llama_tokens> shared_tokens;
     llama_tokens tokens;
+
+    const llama_tokens & view() const { return shared_tokens ? *shared_tokens : tokens; }
+    llama_tokens &       mut();
 
     // for ex. with input of 5 text tokens and 2 images (each image occupies 3 tokens and 2 pos):
     //      [0] [1] [2] [3] [4] [img0] [img0] [img0] [img1] [img1] [img1]
@@ -275,11 +282,19 @@ public:
     server_tokens& operator=(server_tokens&&) = default;
 
     // Allow accessing elements using [] operator
-    llama_token operator[](size_t index) { return tokens[index]; }
-    const llama_token& operator[](size_t index) const { return tokens[index]; }
+    llama_token operator[](size_t index) { return mut()[index]; }
+    const llama_token& operator[](size_t index) const { return view()[index]; }
 
     server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd);
     server_tokens(const llama_tokens & tokens, bool has_mtmd);
+    // [token-share] over an immutable list already held elsewhere: no copy, and a mutation copies into `tokens`
+    server_tokens(std::shared_ptr<const llama_tokens> shared, bool has_mtmd);
+
+    // [token-share] the list as one immutable shared list: this object's own list is moved into it, or the one it
+    // already shares is returned. A record that rides this state takes the same list instead of a copy
+    std::shared_ptr<const llama_tokens> freeze();
+    // the shared list when this object has one, else null
+    std::shared_ptr<const llama_tokens> shared_list() const { return shared_tokens; }
 
     // for debugging
     std::string str() const;
@@ -353,13 +368,14 @@ public:
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
 
-    size_t size() const { return tokens.size(); }
-    size_t capacity() const { return tokens.capacity(); }
+    size_t size() const { return view().size(); }
+    size_t capacity() const { return view().capacity(); }
 
-    bool empty() const { return tokens.empty(); }
+    bool empty() const { return view().empty(); }
 
     void clear() {
         map_idx_to_media.clear();
+        shared_tokens.reset();
         tokens.clear();
     }
 

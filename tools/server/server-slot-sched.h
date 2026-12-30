@@ -278,19 +278,21 @@ struct server_prompt_cache_state {
     // and nothing about it is ours to write, refcount or punch
     bool                        from_peer = false;
 
-    // [peer-index] a view of a peer's record keeps what a prefix match needs and not the record's token list: a
-    // hash per block of tokens, the hash of the last partial block, the block's length and the record's length.
-    // prompt.tokens is empty for such a view (our own entries keep theirs), and the tokens are read back from the
+    // [index-view] a record that lives only on disk - ours as well as a peer's - is a view: what a prefix match needs
+    // and not the record's token list, a hash per block of tokens, the hash of the last partial block, the block's
+    // length and the record's length. prompt.tokens is empty for such a view and the tokens are read back from the
     // record's header when the entry is picked for a restore, which is what makes the match exact then
-    int                   peer_tokens = 0;
-    uint64_t              peer_tail   = 0;
-    size_t                peer_block  = 0;
-    std::vector<uint64_t> peer_blocks;
+    int                   view_tokens   = 0;
+    uint64_t              view_tail     = 0;
+    size_t                view_block    = 0;
+    std::vector<uint64_t> view_blocks;
+    bool                  view_media    = false; // the recorded tokens carried media chunks
+    bool                  view_has_mtmd = false; // ... and were tokenized by a server with a projector
 
-    bool peer_indexed() const { return peer_tokens > 0; }
+    bool view_indexed() const { return view_tokens > 0; }
 
-    // the entry's token count wherever it lives: the token list for our own entries, the index for a peer's view
-    int n_tokens_indexed() const { return peer_indexed() ? peer_tokens : (int) prompt.tokens.size(); }
+    // the entry's token count wherever it lives: the token list for a resident entry, the index for a view
+    int n_tokens_indexed() const { return view_indexed() ? view_tokens : (int) prompt.tokens.size(); }
 
     // [shard] a tip record a takeover or a fallback wrote from its seat: the seat's release adopts it
     bool                        tip_adoptable = false;
@@ -1320,9 +1322,19 @@ struct server_prompt_cache {
     std::map<std::string, uint64_t> peer_evicted;
     size_t peer_index_bytes() const;
     void   trim_peer_index();
-    // [peer-index] read a view's record header back into it: the token list the index does not hold. False when
+    // [index-view] our own records are views too: the same bytes, under their own cap (--cache-tier-own-index-mib),
+    // and an own view evicted takes its record with it, as the disk budget's eviction does
+    size_t own_index_cap = 0;
+    size_t own_index_bytes() const;
+    void   trim_own_index();
+    // [token-share] what the delta records the entries carry hold: each record's bytes, its window included
+    size_t delta_records_bytes() const;
+    // [index-view] read a view's record header back into it: the token list the index does not hold. False when
     // the record cannot be read or is no longer the one that was indexed
-    bool materialize_peer(server_prompt_cache_state & st);
+    bool materialize_view(server_prompt_cache_state & st);
+    // [delta-lazy] read a lazy record's window back from the record file the index read it from. `rec` is one of
+    // the header's delta records; false when the file cannot be read or no longer carries that record
+    bool hydrate_delta(const std::string & path, const server_delta_record_ptr & rec);
     // [peer-index] the prefix an entry shares with a request: block-exact for a view, exact for our own entries
     int  entry_lcp(const server_prompt_cache_state & st, const server_tokens & tokens) const;
 
