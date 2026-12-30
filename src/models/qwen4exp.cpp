@@ -1712,6 +1712,8 @@ void llama_model_qwen4exp::graph::build_qsa_kstore(
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+    // named so the size dump prices the reserve's new-pool list apart from the rest of the graph
+    ggml_set_name(rows, "indexer_pool_k_rows");
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
     // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
