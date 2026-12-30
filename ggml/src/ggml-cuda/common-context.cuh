@@ -193,6 +193,14 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
 // an MTP draft context alternating a 3-token catch-up and a 1-token draft: a re-capture on every switch)
 using ggml_cuda_graph_key = uint64_t;
 
+struct ggml_backend_cuda_context;
+
+// [runtime-alloc] the device memory the backend allocates once the model is loaded, outside ggml's buffers: the
+// legacy pool's buffers and the scratches that grow with a shape. Each allocation is one WARN line with the node
+// being dispatched and the running total over all sites, to read next to mem_info_gtt_used: what the total does not
+// cover is the library's (its kernels and workspaces). WARN, not INFO: the server's default verbosity drops INFO.
+void ggml_cuda_runtime_alloc_log(const char * site, int device, size_t bytes, size_t freed, const ggml_backend_cuda_context * ctx);
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -213,6 +221,9 @@ struct ggml_backend_cuda_context {
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
+
+    // the graph node being dispatched, for the device pool's line on a new buffer; null outside a compute
+    const ggml_tensor * op_node = nullptr;
 
     // at the producer: nrows rows of type were written to the scratch
     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
@@ -313,6 +324,9 @@ struct ggml_backend_cuda_context {
 #endif
             }
             CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
+            char site[64];
+            snprintf(site, sizeof site, "blas workspace, stream %d", curr_stream_no);
+            ggml_cuda_runtime_alloc_log(site, device, cublas_workspace_sizes[device], 0, this);
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
 #endif
         }

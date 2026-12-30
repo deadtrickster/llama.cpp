@@ -567,7 +567,7 @@ bool ggml_cuda_skinny_route(ggml_backend_cuda_context & ctx, const ggml_tensor *
     if (route.n_expert_used > ne) {
         return false;
     }
-    unsigned int * tickets = (unsigned int *) ggml_cuda_ctx_scratch(ctx, &sk_route_ticket_tag,
+    unsigned int * tickets = (unsigned int *) ggml_cuda_ctx_scratch(ctx, "route tickets", &sk_route_ticket_tag,
                                                                     GGML_CUDA_MAX_STREAMS * sizeof(unsigned int), false, true);
     route.ticket = tickets + ctx.curr_stream_no;
 

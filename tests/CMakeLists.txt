@@ -201,6 +201,7 @@ llama_build_and_test(test-cuda-graph-cache.cpp LABEL behavior)
 # [indexer-rows] needs a CUDA device, so it is built and not registered: run it by hand in a GPU window
 llama_build(test-cuda-indexer-rows.cpp)
 llama_build_and_test(test-cuda-graph-spares.cpp LABEL behavior)
+llama_build_and_test(test-cuda-graph-exec.cpp LABEL behavior)
 # compiles llama-pread.cpp in: the prefetch is internal to libllama
 if (NOT WIN32)
     llama_build_and_test(test-pread-prefetch.cpp ${PROJECT_SOURCE_DIR}/src/llama-pread.cpp LINK ggml LABEL behavior)

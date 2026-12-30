@@ -670,11 +670,11 @@ static ggml_cuda_moe_sum_pending & moe_sum_pending_for(const ggml_backend_cuda_c
 
 // the deferred sum's f16 expert rows: one buffer per context, grown as needed (stream-ordered reuse)
 static _Float16 * moe_sum_buf(ggml_backend_cuda_context & ctx, size_t need) {
-    return (_Float16 *) ggml_cuda_ctx_scratch(ctx, &moe_sum_buf_tag, need);
+    return (_Float16 *) ggml_cuda_ctx_scratch(ctx, "moe sum rows", &moe_sum_buf_tag, need);
 }
 
 static void * moe_sum_buf_aux(ggml_backend_cuda_context & ctx, size_t need) {
-    return ggml_cuda_ctx_scratch(ctx, &moe_sum_aux_tag, need);
+    return ggml_cuda_ctx_scratch(ctx, "moe sum aux", &moe_sum_aux_tag, need);
 }
 
 // one stash per stream: a second context (an MTP draft, another thread) has its own streams and would otherwise
@@ -840,11 +840,14 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         }
         const size_t need = (size_t) n_slot * M * sizeof(__half);
         if (st.cap < need) {
+            size_t freed = 0;
             if (st.buf) {
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 CUDA_CHECK(cudaFree(st.buf));
+                freed = st.cap;
             }
             CUDA_CHECK(cudaMalloc(&st.buf, need));
+            ggml_cuda_runtime_alloc_log("moe h16 stash", ctx.device, need, freed, &ctx);
             st.cap = need;
         }
         st.glu  = dst;

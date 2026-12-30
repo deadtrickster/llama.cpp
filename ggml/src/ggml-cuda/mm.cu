@@ -104,6 +104,33 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
     }
 }
 
+// the first GEMM of a shape: the library may load a kernel and take a workspace for it, device memory it keeps.
+// One line per call, types, N, K and batch, the token count exact to 16 then a power of two
+static void ggml_cuda_gemm_first_use(const char * call, int64_t ne01, int64_t ne10, int64_t ne11, int64_t ne23,
+                                     ggml_type tw, ggml_type tx, ggml_type ty) {
+    int64_t bucket = ne11;
+    if (ne11 > 16) {
+        bucket = 1;
+        while (bucket < ne11) {
+            bucket *= 2;
+        }
+    }
+    char key[192];
+    snprintf(key, sizeof key, "%s %lld %lld %lld %lld %d %d %d", call, (long long) ne01, (long long) ne10, (long long) bucket,
+             (long long) ne23, (int) tw, (int) tx, (int) ty);
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!seen.insert(key).second) {
+            return;
+        }
+    }
+    GGML_LOG_WARN(GGML_CUDA_NAME " gemm: first use %s n=%lld k=%lld tokens=%lld batch=%lld w=%s x=%s y=%s\n", call,
+                  (long long) ne01, (long long) ne10, (long long) ne11, (long long) ne23, ggml_type_name(tw), ggml_type_name(tx),
+                  ggml_type_name(ty));
+}
+
 // returns true if the GEMM applied the weight scale of dst
 template<ggml_type compute_type>
 static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -241,6 +268,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
     if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+        ggml_cuda_gemm_first_use("sgemm", ne01, ne10, ne11, 1, src0->type, src1->type, dst->type);
         CUBLAS_CHECK(
             cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,
@@ -248,6 +276,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
     } else if (ne12 == 1 && ne13 == 1) {
+        ggml_cuda_gemm_first_use("gemm_ex", ne01, ne10, ne11, 1, src0->type, src1->type, dst->type);
         CUBLAS_CHECK(
             cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,
@@ -263,6 +292,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
         // there is no broadcast and src0, src1 are contiguous across dims 2, 3
         // use cublasGemmStridedBatchedEx
+        ggml_cuda_gemm_first_use("strided", ne01, ne10, ne11, ne12*ne13, src0->type, src1->type, dst->type);
         CUBLAS_CHECK(
         cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                 ne01, ne11, ne10,
@@ -288,6 +318,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         if (batched_ptrs_aligned) {
             // use cublasGemmBatchedEx
             const int64_t ne23 = ne12*ne13;
+            ggml_cuda_gemm_first_use("batched", ne01, ne10, ne11, ne23, src0->type, src1->type, dst->type);
 
             ggml_cuda_pool_alloc<const void *> ptrs_src(ctx.pool(), 2*ne23);
             ggml_cuda_pool_alloc<      void *> ptrs_dst(ctx.pool(), 1*ne23);
@@ -322,6 +353,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     cu_compute_type,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         } else {
+            ggml_cuda_gemm_first_use("loop", ne01, ne10, ne11, ne12*ne13, src0->type, src1->type, dst->type);
             for (int64_t i13 = 0; i13 < ne13; ++i13) {
                 const int64_t i03 = i13 / r3;
                 for (int64_t i12 = 0; i12 < ne12; ++i12) {

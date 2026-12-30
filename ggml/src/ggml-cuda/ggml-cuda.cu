@@ -714,10 +714,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
     size_t pool_size = 0;
+    static inline int n_pools = 0;
+    int    id;
+    int64_t t_create;
 
     ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device) :
         ctx(ctx),
-        device(device) {
+        device(device),
+        id(++n_pools),
+        t_create(ggml_time_ms()) {
     }
 
     ~ggml_cuda_pool_leg() {
@@ -727,6 +732,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     void clear_pool() {
         ggml_cuda_set_device(device);
+        const size_t freed = pool_size;
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
@@ -735,6 +741,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 b.ptr  = nullptr;
                 b.size = 0;
             }
+        }
+        if (freed > 0) {
+            char site[96];
+            snprintf(site, sizeof site, "pool %d cleared", id);
+            ggml_cuda_runtime_alloc_log(site, device, 0, freed, &ctx);
         }
     }
 
@@ -811,6 +822,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        char site[96];
+        snprintf(site, sizeof site, "pool %d, %.1f MiB after it (age %.0f s)", id, pool_size / 1024.0 / 1024.0,
+                 (ggml_time_ms() - t_create) / 1000.0);
+        ggml_cuda_runtime_alloc_log(site, device, look_ahead_size, 0, &ctx);
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -831,6 +846,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+        char site[96];
+        snprintf(site, sizeof site, "pool %d, full: buffer freed", id);
+        ggml_cuda_runtime_alloc_log(site, device, 0, size, &ctx);
         invalidate_cuda_graphs();
     }
 };
@@ -3254,6 +3272,19 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+static ggml_cuda_graph_instance ggml_cuda_graph_instantiate(cudaGraph_t cuda_graph) {
+    ggml_cuda_graph_instance instance;
+    CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+    return instance;
+}
+
+static void ggml_cuda_graph_destroy(ggml_cuda_graph_instance & instance) {
+    if (instance.handle != nullptr) {
+        CUDA_CHECK(cudaGraphExecDestroy(instance.handle));
+        instance.handle = nullptr;
+    }
+}
+
 static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
@@ -3270,29 +3301,41 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+    const auto update = [&](ggml_cuda_graph_instance & inst, cudaGraph_t graph) {
 #if CUDART_VERSION >= 12000
-    cudaGraphExecUpdateResultInfo result_info;
-    cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
+        cudaGraphExecUpdateResultInfo result_info;
+        cudaError_t stat = cudaGraphExecUpdate(inst.handle, graph, &result_info);
 #else
-    cudaGraphNode_t errorNode;
-    cudaGraphExecUpdateResult result_info;
-    cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &errorNode, &result_info);
+        cudaGraphNode_t errorNode;
+        cudaGraphExecUpdateResult result_info;
+        cudaError_t stat = cudaGraphExecUpdate(inst.handle, graph, &errorNode, &result_info);
 #endif // CUDART_VERSION >= 12000
 
-    if (stat == cudaErrorGraphExecUpdateFailure) {
-        if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
-        }
+        if (stat == cudaErrorGraphExecUpdateFailure) {
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
+            }
 
-        // The pre-existing graph exec cannot be updated due to violated constraints
-        // so instead clear error and re-instantiate
-        (void)cudaGetLastError();
-        CUDA_CHECK(cudaGraphExecDestroy(instance));
-        instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-    } else {
-        GGML_ASSERT(stat == cudaSuccess);
-    }
+            // The pre-existing graph exec cannot be updated due to violated constraints
+            // so instead clear error and re-instantiate
+            (void)cudaGetLastError();
+            CUDA_CHECK(cudaGraphExecDestroy(inst.handle));
+            inst.handle = nullptr;
+            CUDA_CHECK(cudaGraphInstantiate(&inst.handle, graph, nullptr, nullptr, 0));
+        } else {
+            GGML_ASSERT(stat == cudaSuccess);
+        }
+    };
+    const auto make  = [&](cudaGraph_t graph) { return ggml_cuda_graph_instantiate(graph); };
+    const auto drop  = [](ggml_cuda_graph_instance & inst) { ggml_cuda_graph_destroy(inst); };
+
+    // HIP's exec update keeps what it replaces until the exec is destroyed (see ggml_graph_exec_traits)
+#if defined(GGML_USE_HIP)
+    constexpr ggml_graph_exec_traits traits = ggml_graph_exec_hip;
+#else
+    constexpr ggml_graph_exec_traits traits = ggml_graph_exec_cuda;
+#endif
+    ggml_graph_exec_recapture(traits, instance, cuda_graph, update, make, drop);
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -3611,6 +3654,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                cuda_ctx->op_node = node;
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
@@ -4085,6 +4129,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
     cuda_ctx->q8_1_cache_clear();
+    cuda_ctx->op_node = nullptr;
 
     if (stats_on) {
         size_t n_captured = 0;

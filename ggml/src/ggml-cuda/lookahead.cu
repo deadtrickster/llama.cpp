@@ -263,9 +263,10 @@ static bool la_value_at(const la_plan & plan, const ggml_cgraph * cgraph, int i,
     return false;
 }
 
-static bool la_upload(la_plan & plan, cudaStream_t stream) {
+static bool la_upload(ggml_backend_cuda_context & ctx, la_plan & plan, cudaStream_t stream) {
     const size_t bytes = plan.pieces.size() * sizeof(la_piece);
     if (plan.dev_cap < bytes) {
+        const size_t old_cap = plan.dev_cap;
         if (plan.dev != nullptr) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             CUDA_CHECK(cudaFree(plan.dev));
@@ -278,6 +279,7 @@ static bool la_upload(la_plan & plan, cudaStream_t stream) {
             plan.dev = nullptr;
             return false;
         }
+        ggml_cuda_runtime_alloc_log("lookahead plan", ctx.device, cap, old_cap, &ctx);
         plan.dev_cap = cap;
     }
     // a replay of this plan may still be reading the old contents: the copy is ordered after it on the stream,
@@ -344,7 +346,7 @@ void ggml_cuda_lookahead_prepare(ggml_backend_cuda_context & ctx, const ggml_cgr
                       memcmp(plan.pieces.data(), la->pieces.data(), la->pieces.size() * sizeof(la_piece)) == 0;
     if (!same) {
         plan.pieces.swap(la->pieces);
-        plan.uploaded = la_upload(plan, ctx.stream(ctx.device, 0));
+        plan.uploaded = la_upload(ctx, plan, ctx.stream(ctx.device, 0));
         if (!plan.uploaded) {
             return;
         }
