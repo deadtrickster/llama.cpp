@@ -18633,6 +18633,10 @@ private:
                 if (slot.is_processing() && !slot.audio_wait) {
                     // [result-cap] a generation whose client is not reading waits for room in its result queue
                     if (slot.task && queue_results.result_queue_over(slot.task->id)) {
+                        if (!slot.result_paused) {
+                            slot.result_paused = true;
+                            g_result_backpressure.fetch_add(1, std::memory_order_relaxed);
+                        }
                         any_paused = true;
                         continue;
                     }
