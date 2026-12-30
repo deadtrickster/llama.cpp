@@ -2687,15 +2687,16 @@ size_t server_task_result_error::bytes_held() const {
 }
 
 size_t server_task_result_slots::bytes_held() const {
-    return sizeof(*this) + slots_data.dump().size();
+    // one small result per /slots scrape; serializing the json here would be a cost on the scrape path
+    return sizeof(*this) + 1024;
 }
 
 size_t server_task_result_cache_probe::bytes_held() const {
-    return sizeof(*this) + data.dump().size();
+    return sizeof(*this) + 1024;
 }
 
 size_t server_task_result_router::bytes_held() const {
-    return sizeof(*this) + data.dump().size();
+    return sizeof(*this) + 1024;
 }
 
 void server_result_pool_stats(size_t & partial_entries, size_t & partial_bytes, size_t & partial_cap_bytes,
