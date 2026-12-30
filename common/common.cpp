@@ -1927,6 +1927,8 @@ static bool common_mem_plan_measured_read(const common_params & params, common_m
                 m.dev_warm = std::stoll(v);
             } else if (k == "dev_pools") {
                 m.dev_pools = std::stoll(v);
+            } else if (k == "dev_graph") {
+                m.dev_graph = std::stoll(v);
             } else if (k == "dev_graphs") {
                 m.dev_graphs = std::stoi(v);
             }
@@ -1969,6 +1971,9 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         if (out.dev_pools < 0) {
             out.dev_pools = keep.dev_pools;
         }
+        if (out.dev_graph <= 0) {
+            out.dev_graph = keep.dev_graph;
+        }
         if (out.dev_warm < 0) {
             out.dev_warm = keep.dev_warm;
         }
@@ -1980,6 +1985,7 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         f << "kept_graph_host=" << out.kept_graph_host << "\n";
         f << "dev_warm=" << out.dev_warm << "\n";
         f << "dev_pools=" << out.dev_pools << "\n";
+        f << "dev_graph=" << out.dev_graph << "\n";
         f << "dev_graphs=" << out.dev_graphs << "\n";
         if (!f) {
             COM_WRN("[mem-plan] cannot write %s\n", tmp.c_str());
@@ -2063,7 +2069,8 @@ static bool common_mem_plan_measure(common_params & params, uint32_t n_ctx, comm
                     }
                 }
             }
-            out.host      += (int64_t) (mem_dft.back().context + mem_dft.back().compute);
+            // a shared compute buffer is counted once, by the target: the draft's host compute lives in it
+            out.host      += (int64_t) mem_dft.back().context + (shared ? 0 : (int64_t) mem_dft.back().compute);
             out.host_struct += (int64_t) mem_dft.back().host_struct;
             out.ctx_graphs.push_back({ spec_mtp ? "mtp" : "draft", mem_dft.back().graph_keep_n,
                                        mem_dft.back().graph_keep_capped, mem_dft.back().graph_meta,
@@ -2140,10 +2147,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     // the cells they were given, so their heap is measured like the buffers, and only a positive slope is a cell's cost
     const double struct_pc = (double) (m2.host_struct - m1.host_struct) / (c2 - c1);
     const double struct_fx = (double) m1.host_struct - struct_pc * c1;
-    // the device memory the warm-up grew (pools and the graphs it captured) when measured, else 1280 MiB
-    const bool pools_meas = params.mem_plan_pools_mib < 0 && nd > 0 && have_meas && meas.dev_warm >= 0;
+    // the device memory the runtime-alloc sites hold after the warm-up (pools and scratches), when measured, else 512 MiB
+    const bool pools_meas = params.mem_plan_pools_mib < 0 && nd > 0 && have_meas && meas.dev_pools >= 0;
     const int64_t pools  = params.mem_plan_pools_mib >= 0 ? (int64_t) params.mem_plan_pools_mib << 20
-                         : pools_meas ? meas.dev_warm : (nd > 0 ? (int64_t) 1280 << 20 : 0);
+                         : pools_meas ? meas.dev_pools : (nd > 0 ? (int64_t) 512 << 20 : 0);
     const int64_t srv_host = params.mem_plan_host_fixed;
     const int64_t srv_dev  = params.mem_plan_dev_fixed;
 
@@ -2171,10 +2178,14 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     }
 
     // the device graph map: GGML_CUDA_GRAPH_MAX captured graphs per context and device, each priced per target
-    // graph and scaled by its context's nodes; and the node property spares each map keeps on the host
+    // graph from the warm-up's measurement of one captured graph, and scaled by its context's nodes; and the node
+    // property spares each map keeps on the host. The runtime pools are a line of their own (pools above), off
+    // the backend's own counter, so a graph is counted here whatever the warm-up ran it for
     const int64_t map_max   = common_mem_plan_env("GGML_CUDA_GRAPH_MAX", 64);
     const int64_t map_spare = common_mem_plan_env("GGML_CUDA_GRAPH_SPARE_MB", 64) << 20;
-    const int64_t map_per   = (int64_t) (params.mem_plan_graph_map_mib >= 0 ? params.mem_plan_graph_map_mib : 11) << 20;
+    const bool    map_meas  = params.mem_plan_graph_map_mib < 0 && have_meas && meas.dev_graph > 0;
+    const int64_t map_per   = params.mem_plan_graph_map_mib >= 0 ? (int64_t) params.mem_plan_graph_map_mib << 20
+                            : map_meas ? meas.dev_graph : (int64_t) 11 << 20;
     const uint32_t tgt_nodes = m1.ctx_graphs.empty() ? 0 : m1.ctx_graphs.front().nodes;
     std::vector<int64_t> map_dev(nd, 0);
     int64_t map_host = 0;
@@ -2184,16 +2195,14 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             continue;
         }
         const bool first = map_desc.empty();
-        // the graphs the warm-up captured are in the measured pools line
-        const int64_t map_left = std::max<int64_t>(map_max - (pools_meas ? meas.dev_graphs : 0), 0);
         for (const auto & g : m1.ctx_graphs) {
             const double scale = tgt_nodes > 0 ? (double) g.nodes / tgt_nodes : 1.0;
             const int64_t per = (int64_t) (map_per * std::min(1.0, scale));
-            map_dev[i] += per * map_left;
+            map_dev[i] += per * map_max;
             map_host   += map_spare;
             if (first) {
-                map_desc += string_format("%s%s %lld x %.1f MiB", map_desc.empty() ? "" : ", ", g.name,
-                    (long long) map_max, per / MiB);
+                map_desc += string_format("%s%s %lld x %.1f MiB%s", map_desc.empty() ? "" : ", ", g.name,
+                    (long long) map_max, per / MiB, map_meas ? " measured" : "");
             }
         }
     }
@@ -2262,9 +2271,8 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "RAM " : "own ", dev_fx[i] / MiB,
             ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? "" : " (not RAM)");
     }
-    b += string_format("[mem-plan]  - device pools the first ubatches grow           %10.1f MiB%s\n", pools / MiB,
-        pools_meas ? string_format(" (measured at the last warm-up: pools %.1f MiB and %d graphs captured)",
-                                   meas.dev_pools > 0 ? meas.dev_pools / MiB : 0.0, meas.dev_graphs).c_str() : "");
+    b += string_format("[mem-plan]  - device runtime pools (scratches, graph scratches) %8.1f MiB%s\n", pools / MiB,
+        pools_meas ? string_format(" (measured at the last warm-up: %d graphs captured)", meas.dev_graphs).c_str() : "");
     b += string_format("[mem-plan]  - server buffers made after the context (host)  %10.1f MiB\n", srv_host / MiB);
     b += string_format("[mem-plan]  - server buffers made after the context (device)%10.1f MiB\n", srv_dev / MiB);
     if (m1.dft_model > 0) {

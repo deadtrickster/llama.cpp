@@ -5457,6 +5457,24 @@ private:
             }
             return used;
         };
+        // the device bytes the backend's runtime-alloc sites hold now: its pools and scratches, one counter per
+        // backend over all devices. What the graph map holds is what dev_used() grew beyond this
+        const auto rt_used = [&]() {
+            int64_t n = 0;
+            std::vector<ggml_backend_reg_t> seen;
+            for (auto * d : devs) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+                if (reg == nullptr || std::find(seen.begin(), seen.end(), reg) != seen.end()) {
+                    continue;
+                }
+                seen.push_back(reg);
+                auto fn = (int64_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_runtime_bytes");
+                if (fn != nullptr) {
+                    n += fn();
+                }
+            }
+            return n;
+        };
         // device graphs are captured on a shape's third call; a CPU build captures none
         const int32_t reps = devs.empty() ? 1 : 3;
 
@@ -5464,6 +5482,7 @@ private:
         const int64_t host0 = (int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10;
         const int64_t dev0  = dev_used();
         int32_t n_shapes = 0, n_kept = 0, n_new = 0, n_fail = 0;
+        int64_t graph_dev = -1, graph_dev_dft = -1; // device bytes one captured graph holds, target and draft
         std::string wide_desc;
         for (llama_context * c : { ctx_tgt, ctx_dft }) {
             if (c == nullptr) {
@@ -5472,6 +5491,8 @@ private:
             const llama_graph_keep_info info = llama_get_graph_keep_info(c);
             const bool    tgt     = c == ctx_tgt;
             const int32_t out_max = tgt && params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : 1;
+            const int64_t dev_c0  = dev_used();
+            const int64_t rt_c0   = rt_used();
 
             // the widest shapes, run first and kept by nothing (the width cache stops at 8): a prefill ubatch and a
             // decode batch with every seat verifying, so the pools and scratches of this context reach their peak
@@ -5507,11 +5528,19 @@ private:
             }
             tails.insert(tails.end(), verify.begin(), verify.end());
             const uint32_t kept0 = info.n_kept;
+            const int32_t  fail_tails0 = n_fail;
             n_fail   += common_warm_graphs(c, 0, tails, reps, c == ctx_tgt ? ctx_dft : ctx_tgt);
             n_shapes += (int32_t) tails.size();
             const uint32_t kept1 = llama_get_graph_keep_info(c).n_kept;
             n_kept   += (int32_t) kept1;
             n_new    += (int32_t) kept1 - (int32_t) kept0;
+            // one captured graph's device bytes: what this context grew less what the runtime-alloc sites grew (the
+            // pools and scratches the shapes grew), over the shapes that ran every rep and so captured a graph
+            const int32_t n_cap = (int32_t) tails.size() - (n_fail - fail_tails0);
+            if (!devs.empty() && n_cap > 0) {
+                const int64_t g_dev = (dev_used() - dev_c0) - (rt_used() - rt_c0);
+                (tgt ? graph_dev : graph_dev_dft) = std::max<int64_t>(g_dev / n_cap, 0);
+            }
         }
         const double  ms    = (ggml_time_us() - t0) / 1000.0;
         const int64_t host  = ((int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10) - host0;
@@ -5523,25 +5552,27 @@ private:
             ? string_format("%.1f MiB planned", params_base.mem_plan_kept_graph / MiB) : std::string("not planned");
         const std::string planned_map = params_base.mem_plan_graph_map > 0
             ? string_format("%.1f MiB planned", params_base.mem_plan_graph_map / MiB) : std::string("not planned");
-        SRV_INF("[mem-plan] per kept graph: host %.1f MiB measured, %s; per device graph: %.1f MiB measured, %s\n",
-                n_new > 0 ? host / MiB / n_new : 0.0, planned_kept.c_str(),
-                !devs.empty() && n_shapes > 0 ? dev / MiB / n_shapes : 0.0, planned_map.c_str());
-        // the next plan of this shape prices these lines from here. The device line is what the load-time warmup grew
-        // (the pools, measured before this one started) plus what this one grew: the graphs it captured and any pool the
-        // verify and tail shapes needed beyond the full ubatch. A shape that failed leaves the count short, never the
-        // bytes: the writer keeps the last good figure for a line this warm-up could not measure
+        SRV_INF("[mem-plan] per kept graph: host %.1f MiB measured, %s; per device graph: target %.1f MiB, draft %.1f MiB "
+                "measured, %s\n", n_new > 0 ? host / MiB / n_new : 0.0, planned_kept.c_str(),
+                graph_dev > 0 ? graph_dev / MiB : 0.0, graph_dev_dft > 0 ? graph_dev_dft / MiB : 0.0, planned_map.c_str());
+        // the next plan of this shape prices these lines from here: the runtime pools are the backend's own counter
+        // after the warm-up, and a graph map entry is what a captured graph grew beyond it. A shape that failed leaves
+        // the count short, never the bytes: the writer keeps the last good figure for a line this warm-up could not
+        // measure
         {
-            const int64_t pools = std::max<int64_t>(params_base.mem_plan_dev_pools, 0);
+            const int64_t rt_now = devs.empty() ? 0 : rt_used();
             common_mem_plan_measured m;
             m.kept_graph_host = n_new > 0 ? std::max<int64_t>(host / n_new, 0) : -1;
-            m.dev_pools       = devs.empty() || params_base.mem_plan_dev_pools < 0 ? -1 : params_base.mem_plan_dev_pools;
-            m.dev_warm        = devs.empty() ? -1 : std::max<int64_t>(dev, 0) + pools;
+            m.dev_pools       = rt_now > 0 ? rt_now : -1;
+            m.dev_graph       = devs.empty() ? -1 : graph_dev;
             m.dev_graphs      = devs.empty() ? 0 : n_shapes - n_fail;
             common_mem_plan_measured_write(params_base, m);
             const std::string kept_to = common_mem_plan_measured_path(params_base);
-            SRV_INF("[mem-plan] for the next start: kept graph %.1f MiB%s, device pools and graphs %.1f MiB%s, kept in %s\n",
+            SRV_INF("[mem-plan] for the next start: kept graph %.1f MiB%s, runtime pools %.1f MiB, device graph %.1f MiB "
+                    "target / %.1f MiB draft%s, kept in %s\n",
                     n_new > 0 ? host / MiB / n_new : 0.0, n_new > 0 ? "" : " (not measured)",
-                    devs.empty() ? 0.0 : (std::max<int64_t>(dev, 0) + pools) / MiB, devs.empty() ? " (not measured)" : "",
+                    rt_now > 0 ? rt_now / MiB : 0.0, graph_dev > 0 ? graph_dev / MiB : 0.0,
+                    graph_dev_dft > 0 ? graph_dev_dft / MiB : 0.0, rt_now > 0 && graph_dev > 0 ? "" : " (not measured)",
                     kept_to.empty() ? "nowhere: no --slot-save-path and no --mem-plan-measured" : kept_to.c_str());
         }
     }
