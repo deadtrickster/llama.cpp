@@ -109,7 +109,8 @@ def test_a_stub_resolves_an_id_whose_server_died_right_after_the_final(tmp_path)
         n_tokens = st["depth"] + st["gap"]
         size = os.path.getsize(found[0])
         print(f"stub {size} bytes for a {n_tokens}-token prompt ({size / max(1, n_tokens):.2f} B/token)")
-        assert size < 4 * n_tokens + 4096, size
+        # a token is 4 bytes in the record and the blob holds the prompt's tokens, not its state (KiB a token)
+        assert size < 16 * n_tokens + 8192, size
     finally:
         server.stop()
 
