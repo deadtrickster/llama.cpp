@@ -36,6 +36,8 @@ public:
                      bool   rs_replay,
                      bool   offload,
                      bool   unified,
+                            /* the largest ubatch a context of this memory hands it */
+                 uint32_t   n_ubatch,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
@@ -195,6 +197,7 @@ private:
     std::unique_ptr<kpool_layout> kpool_lay;
 
     uint32_t n_seq_cells_max = 0;
+    uint32_t n_ubatch        = 0; // the context's ubatch cap, which bounds the pools one ubatch re-pools
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -292,10 +295,13 @@ public:
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     // pool_cells_seq (I32 [n_pool_seq, n_runs], can be null): each run's pools; then pool_mask is [n_pool_seq, n_tokens]
     // over the token's own run and pool_lead (I32 [n_tokens]) is where those pools start in the pool list
+    // mask_chunks (null: the one pool_mask holds every row): host inputs holding the mask rows in ubatch order, one
+    // chunk of tokens each; then pool_mask is the first of them
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
-                         ggml_tensor * pool_cells_seq = nullptr, ggml_tensor * pool_lead = nullptr) const;
+                         ggml_tensor * pool_cells_seq = nullptr, ggml_tensor * pool_lead = nullptr,
+                         const std::vector<ggml_tensor *> * mask_chunks = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
