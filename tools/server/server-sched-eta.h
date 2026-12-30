@@ -192,6 +192,10 @@ int eta_format_json(char * buf, size_t n, const eta_parts & p, const eta_meta & 
 // read) and one at its first token (what happened), joined by task id and the router's request id. The loop formats a
 // line into a slot of a fixed ring and a writer thread appends it to <dir>/eta-YYYYMMDD.jsonl; a full ring drops the
 // line and counts it. Nothing is allocated after start()
+//
+// [pipeline-memory] the files are bounded: the active file rotates by size into eta-YYYYMMDD-000.jsonl, -001, ...,
+// and the oldest are removed past the total cap. LLAMA_SERVER_ETA_DATASET_FILE_MIB (default 16) and
+// LLAMA_SERVER_ETA_DATASET_TOTAL_MIB (default 256) set the two bounds
 class eta_dataset {
 public:
     static constexpr size_t SLOT  = 16384;
@@ -206,8 +210,12 @@ public:
 
 private:
     void run();
+    bool rotate(const char * day);
+    void trim_total(const std::string & keep);
     std::string             dir_;
     std::vector<char>       buf_;
+    size_t                  max_file_bytes_  = 16ull << 20;
+    size_t                  max_total_bytes_ = 256ull << 20;
     size_t                  len_[SLOTS] = {};
     size_t                  head_ = 0, tail_ = 0;   // under mtx_
     std::mutex              wmtx_;

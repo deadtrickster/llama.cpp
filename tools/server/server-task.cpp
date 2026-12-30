@@ -2387,7 +2387,23 @@ std::string server_task_result_metrics::to_metrics() {
                    << "llamacpp:cache_periodic_writes_total " << w.periodic_writes << "\n"
                    << "# HELP llamacpp:cache_tokens_processed_total Prompt and generated tokens, the wear denominator\n"
                    << "# TYPE llamacpp:cache_tokens_processed_total counter\n"
-                   << "llamacpp:cache_tokens_processed_total " << w.tokens_processed << "\n";
+                   << "llamacpp:cache_tokens_processed_total " << w.tokens_processed << "\n"
+                   // [pipeline-memory] gauges of the bounded scheduler structures
+                   << "# HELP llamacpp:cache_fwd_sent_bytes Bytes the peer-forward window dedup set holds now\n"
+                   << "# TYPE llamacpp:cache_fwd_sent_bytes gauge\n"
+                   << "llamacpp:cache_fwd_sent_bytes " << w.fwd_sent_bytes << "\n"
+                   << "llamacpp:cache_fwd_sent_entries " << w.fwd_sent_entries << "\n"
+                   << "llamacpp:cache_fwd_records_bytes " << w.fwd_records_bytes << "\n"
+                   << "llamacpp:cache_fwd_records_entries " << w.fwd_records_entries << "\n"
+                   << "# HELP llamacpp:cache_sessions_bytes Bytes the cache entries' session id lists hold now\n"
+                   << "# TYPE llamacpp:cache_sessions_bytes gauge\n"
+                   << "llamacpp:cache_sessions_bytes " << w.sessions_bytes << "\n"
+                   << "llamacpp:cache_sessions_entries " << w.sessions_entries << "\n"
+                   << "llamacpp:cache_sessions_max_entry_bytes " << w.sessions_max_entry_bytes << "\n"
+                   << "llamacpp:cache_sessions_log_bytes " << w.sessions_log_bytes << "\n"
+                   << "llamacpp:cache_ckpt_inline_bytes " << w.ckpt_inline_bytes << "\n"
+                   << "llamacpp:cache_ckpt_inline_peak_bytes " << w.ckpt_inline_peak_bytes << "\n"
+                   << "llamacpp:cache_owner_now_bytes " << w.owner_now_bytes << "\n";
     }
 
     return prometheus.str();

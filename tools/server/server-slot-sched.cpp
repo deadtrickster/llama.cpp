@@ -3492,11 +3492,19 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
 
         if (!shared && defer_unlink) {
             // the writer thread removes it between its jobs, ahead of any write queued after this
+            bool queued = false;
             {
                 std::lock_guard<std::mutex> lk(l2_mtx);
-                side_unlink.push_back(it->spill_path);
+                if (side_unlink.size() < side_unlink_max) {
+                    side_unlink.push_back(it->spill_path);
+                    queued = true;
+                } else {
+                    side_unlink_dropped++;
+                }
             }
-            side_kick();
+            if (queued) {
+                side_kick();
+            }
         } else if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
             // the bytes leave this replica's budget either way, so a file that would not go is a record nothing
             // accounts for and nothing will ever read: say so, or the directory grows silently
@@ -4105,7 +4113,7 @@ bool server_prompt_cache::make_room(size_t need) {
     const size_t wait_cap = limit_size > 0 ? pending_release_cap() : 0;
 
     while (!states.empty() &&
-           size_mapped() + need > limit_size + std::min(pending_release_bytes(), wait_cap)) {
+           size_mapped() + need + pending_ckpt_bytes() > limit_size + std::min(pending_release_bytes(), wait_cap)) {
         // [ram-first] a batch conversation goes before any interactive one: idle ones first, then running ones
         if (ram_first) {
             if (wait_cap > 0 && pending_release_bytes() >= wait_cap) {
@@ -4989,11 +4997,28 @@ bool server_prompt_cache::disk_lora_ok(const server_prompt & prompt) const {
     static std::mutex            mtx;
     static std::set<std::string> said;
     std::lock_guard<std::mutex>  lock(mtx);
+    if (said.size() >= 64) {
+        said.clear();   // bounded: the line is said once per key per 64 distinct keys
+    }
     if (said.insert(prompt.lora.key).second) {
         SRV_INF(" - L2: states made under LoRA config %s stay in RAM: the disk tier holds %s only\n",
                 prompt.lora.c_str(), disk_lora.c_str());
     }
     return false;
+}
+
+// [pipeline-memory] the inline checkpoint copies a write job holds are bounded with the RAM the pending writes
+// will release: one job of any size while nothing else holds a copy, then nothing past the cap
+bool server_prompt_cache::l2_ckpt_copy_ok(size_t bytes) const {
+    if (bytes == 0) {
+        return true;
+    }
+    const size_t cur = l2_ckpt_inflight_bytes.load();
+    if (cur == 0) {
+        return true;
+    }
+    const size_t cap = limit_size > 0 ? pending_release_cap() : std::max<size_t>(wt_permit_bytes, 256ull << 20);
+    return cap > 0 && cur + bytes <= cap;
 }
 
 size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram, int trigger) {
@@ -5122,6 +5147,11 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
                                               version >= L2_SPILL_VERSION_NAMED ? ckpt_dedup : nullptr, *job);
+    if (!l2_ckpt_copy_ok(job->ckpt.size())) {
+        SRV_INF(" - L2: %d tokens: the writer holds its inline checkpoint copies, the snapshot waits\n",
+                (int) state.prompt.n_tokens());
+        return 0;
+    }
 
     // a reader takes a group list after the checkpoint metadata at every version from v5 on, so a whole-state
     // record at v7 or v8 carries an empty one
@@ -5441,6 +5471,10 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     if (forward.empty() && job->version >= L2_SPILL_VERSION_NAMED) {
         keep_prefix_ckpts(prefix, ckpt_bytes, *job);
     }
+    if (!l2_ckpt_copy_ok(job->ckpt.size())) {
+        SRV_INF(" - L2: write-through skipped for %d tokens: the writer holds its inline checkpoint copies\n", n_tokens);
+        return 0;
+    }
 
     {
         server_prompt_cache_state hdr_state;
@@ -5475,6 +5509,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     state.uid         = uid_next++;
     state.t_last_used = ggml_time_us();
     state.sessions    = state.prompt.sessions;
+    entry_sessions_trim(state, false);
 
     // the entry keeps the resume points the file carries as metadata and none of their bytes: it is born
     // non-resident, so no picker can ever evict it, and a tier of these counted copies nothing could free. A copy of
@@ -5483,6 +5518,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     state.prompt.checkpoints.clear();
 
     states.push_back(std::move(state));
+    sessions_trim_global();
 
     entry_hold(states.back());   // the entry lives for as long as the write of its record does
     job->holds_entry = true;
@@ -5555,6 +5591,11 @@ bool server_prompt_cache::open_packs(std::string & err) {
 bool server_prompt_cache::open_ckpt_store(std::string & err) {
     if (disk_dir.empty()) {
         err = "checkpoint states need a cache directory (--slot-save-path)";
+        return false;
+    }
+    // test hook: the inline checkpoint path, as a box whose checkpoint store failed to open runs it
+    if (const char * e = std::getenv("LLAMA_SERVER_CKPT_STORE"); e != nullptr && std::atoi(e) == 0) {
+        err = "disabled by LLAMA_SERVER_CKPT_STORE=0";
         return false;
     }
 
@@ -6093,6 +6134,12 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         if (forward.empty() && version >= L2_SPILL_VERSION_NAMED) {
             keep_prefix_ckpts(prefix, ckpt_bytes, *job);
         }
+        if (!l2_ckpt_copy_ok(job->ckpt.size())) {
+            SRV_INF(" - L2: grouped write-through skipped for %d tokens: the writer holds its inline checkpoint copies\n", n_snap);
+            groups_out.clear();
+            draft_out.clear();
+            return 0;
+        }
     } else {
         job->groups_only = true;
         job->seq         = seq_id;
@@ -6426,6 +6473,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     state.uid         = uid_next++;
     state.t_last_used = ggml_time_us();
     state.sessions    = state.prompt.sessions;
+    entry_sessions_trim(state, false);
 
     // the rows are in the packs and the checkpoint states in the file or the store it names, so the entry is an
     // index of them: metadata for the resume points it offers, no copy of their bytes (see write_through)
@@ -6434,6 +6482,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     state.tip_adoptable = job->tip_adoptable;
 
     states.push_back(std::move(state));
+    sessions_trim_global();
 
     entry_hold(states.back());   // the entry lives for as long as the write of its record does
     job->holds_entry = true;
@@ -7899,6 +7948,15 @@ void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
         packs_ckpt->pin(job->ckpt_named);
     }
 
+    // [pipeline-memory] the inline checkpoint copy is RAM this job holds until poll_writes() lets it go
+    const size_t ckpt_bytes = job->ckpt.size();
+    if (ckpt_bytes > 0) {
+        const size_t now = l2_ckpt_inflight_bytes.fetch_add(ckpt_bytes) + ckpt_bytes;
+        size_t peak = l2_ckpt_inflight_peak.load();
+        while (peak < now && !l2_ckpt_inflight_peak.compare_exchange_weak(peak, now)) {
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lk(l2_mtx);
         if (!l2_thread.joinable()) {
@@ -7913,11 +7971,23 @@ void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
 void server_prompt_cache::poll_writes() {
     poll_ingest();
     poll_release();
+    compact_sessions_log_if_due();
 
     std::vector<std::shared_ptr<l2_write_job>> done;
     {
         std::lock_guard<std::mutex> lk(l2_mtx);
         done.swap(l2_done);
+    }
+    // [pipeline-memory] the inline checkpoint copies those jobs were holding go with them
+    {
+        size_t ckpt_done = 0;
+        for (const auto & job : done) {
+            ckpt_done += job->ckpt.size();
+        }
+        if (ckpt_done > 0) {
+            const size_t cur = l2_ckpt_inflight_bytes.load();
+            l2_ckpt_inflight_bytes.store(cur > ckpt_done ? cur - ckpt_done : 0);
+        }
     }
     n_writes_landed += done.size();
     // [stream] a pass that landed moves its seat's list and record point; one that did not lets the next pass go
@@ -7974,7 +8044,7 @@ void server_prompt_cache::poll_writes() {
             // a chunk has no entry to update: it only moved rows into the store. one that did not land leaves its
             // seat's list naming rows that are not there, so the seat is told to drop the list
             if (job->status != 1) {
-                wt_chunk_failed_seqs.push_back(job->seq);
+                mark_wt_chunk_failure(job->seq);
                 fwd_failed(*job);
             }
 
@@ -8013,7 +8083,7 @@ void server_prompt_cache::poll_writes() {
             if (!job->forward.empty() && job->seq >= 0) {
                 // [shard] the owner refused or could not be reached: the seat's list names the owner's groups,
                 // so it starts over and the next pass sends what the owner lacks
-                wt_chunk_failed_seqs.push_back(job->seq);
+                mark_wt_chunk_failure(job->seq);
             }
             if (!job->forward.empty() && job->seq < 0 && !job->through && peer_fallback) {
                 // [shard] an entry whose owner did not take it: it is written here once this pass is over
@@ -8397,7 +8467,7 @@ void server_prompt_cache::wait_writes() {
 }
 
 size_t server_prompt_cache::pending_release_bytes() const {
-    size_t res = 0;
+    size_t res = l2_ckpt_inflight_bytes.load();
     for (const auto & state : states) {
         if (state.writing && state.write_release && !state.from_peer) {
             // the bulk that goes when the file lands, as the slab it maps: the checkpoints stay
@@ -13755,6 +13825,17 @@ bool server_prompt_cache::unlink_own(const std::string & path, const char * why)
     return true;
 }
 
+// a positive byte/duration cap from the environment, the default when unset or not a positive number
+static size_t l2_env_positive(const char * name, size_t def) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || *v == '\0') {
+        return def;
+    }
+    char * end = nullptr;
+    const unsigned long long x = std::strtoull(v, &end, 10);
+    return end != v && x > 0 ? (size_t) x : def;
+}
+
 // spill files deliberately survive a clean shutdown: they are named after the model and the prompt, so
 // the next server on this disk_dir can find and reuse them. entries dropped during normal operation
 // still unlink their file where they are dropped, see erase()
@@ -13767,6 +13848,15 @@ server_prompt_cache::server_prompt_cache(int32_t limit_size_mib, size_t limit_to
     this->limit_tokens = limit_tokens;
     this->disk_dir     = std::move(disk_dir);
     this->limit_disk   = 1024ull*1024ull*(limit_disk_mib < 0 ? 0 : (size_t) limit_disk_mib);
+    // [pipeline-memory] the caps these structures are bounded by, tunable for tests and boxes
+    fwd_bytes_cap            = l2_env_positive("LLAMA_CACHE_FWD_BYTES", fwd_bytes_cap);
+    fwd_window_us            = (int64_t) l2_env_positive("LLAMA_CACHE_FWD_WINDOW_S", (size_t) (fwd_window_us / 1000000)) * 1000000;
+    ingest_done_max          = l2_env_positive("LLAMA_SERVER_INGEST_QUEUE_MAX", ingest_done_max);
+    owner_now_cap_bytes      = l2_env_positive("LLAMA_CACHE_OWNER_NOW_BYTES", owner_now_cap_bytes);
+    sessions_entry_cap_bytes = l2_env_positive("LLAMA_CACHE_SESSIONS_ENTRY_BYTES", sessions_entry_cap_bytes);
+    sessions_cap_bytes       = l2_env_positive("LLAMA_CACHE_SESSIONS_BYTES", sessions_cap_bytes);
+    sessions_log_cap_bytes   = l2_env_positive("LLAMA_CACHE_SESSIONS_LOG_BYTES", sessions_log_cap_bytes);
+    side_log_max_bytes       = l2_env_positive("LLAMA_CACHE_SIDE_LOG_BYTES", side_log_max_bytes);
 }
 
 void server_prompt_cache::release_retry_add(const std::string & owner, const std::string & name) {
@@ -14043,6 +14133,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.back().prompt.t_unsaved_ms = prompt.t_unsaved_ms > 0 ? prompt.t_unsaved_ms : ggml_time_ms();
     states.back().prompt.delta        = prompt.delta;
     states.back().sessions            = std::move(sessions);
+    entry_sessions_trim(states.back(), false);
+    sessions_trim_global();
 
     if (preamble) {
         states.back().preamble = true;
@@ -14198,6 +14290,8 @@ server_prompt_cache_state * server_prompt_cache::adopt(const server_prompt & pro
     });
 
     states.back().sessions = std::move(sessions);
+    entry_sessions_trim(states.back(), false);
+    sessions_trim_global();
 
     return &states.back();
 }
@@ -15367,18 +15461,113 @@ void server_prompt_cache::fwd_failed(const l2_write_job & job) {
     }
 }
 
+// [shard] the dedup sets of the forward path are bounded in bytes and age. An entry expired or evicted from
+// them is re-sent if its window or record comes again, which the owner treats as a no-op: a group the store
+// holds is deduped, a record whose file is there answers "ok exists". 48 B per entry is the set node and
+// allocator overhead on top of the value
+static size_t l2_fwd_sent_cost(const cache_group_id & k) {
+    return sizeof(cache_group_id) + k.key.model_key.capacity() + 48;
+}
+
+static size_t l2_fwd_record_cost(const std::string & k) {
+    return sizeof(std::string) + k.size() + 48;
+}
+
+void server_prompt_cache::fwd_prune_locked() const {
+    const int64_t now = ggml_time_us();
+    while (!fwd_sent_fifo.empty() &&
+           (now - fwd_sent_fifo.front().t_us > fwd_window_us || fwd_sent_bytes > fwd_bytes_cap)) {
+        const fwd_sent_entry e = fwd_sent_fifo.front();
+        fwd_sent_fifo.pop_front();
+        fwd_sent.erase(e.id);
+        fwd_sent_bytes -= std::min(fwd_sent_bytes, e.bytes);
+    }
+    while (!fwd_records_fifo.empty() &&
+           (now - fwd_records_fifo.front().t_us > fwd_window_us || fwd_records_bytes > fwd_bytes_cap)) {
+        const fwd_rec_entry e = fwd_records_fifo.front();
+        fwd_records_fifo.pop_front();
+        fwd_records.erase(e.key);
+        fwd_records_bytes -= std::min(fwd_records_bytes, e.bytes);
+    }
+}
+
+bool server_prompt_cache::fwd_sent_has_locked(const cache_group_id & k) const {
+    fwd_prune_locked();
+    return fwd_sent.count(k) != 0;
+}
+
+bool server_prompt_cache::fwd_record_has_locked(const std::string & key) const {
+    fwd_prune_locked();
+    return fwd_records.count(key) != 0;
+}
+
+void server_prompt_cache::fwd_sent_mark_locked(const cache_group_id & k) {
+    if (fwd_sent.insert(k).second) {
+        const size_t b = l2_fwd_sent_cost(k);
+        fwd_sent_fifo.push_back({ k, ggml_time_us(), b });
+        fwd_sent_bytes += b;
+    }
+    fwd_prune_locked();
+}
+
+void server_prompt_cache::fwd_record_mark_locked(const std::string & key) {
+    if (fwd_records.insert(key).second) {
+        const size_t b = l2_fwd_record_cost(key);
+        fwd_records_fifo.push_back({ key, ggml_time_us(), b });
+        fwd_records_bytes += b;
+    }
+    fwd_prune_locked();
+}
+
+void server_prompt_cache::fwd_clear_locked() {
+    fwd_sent.clear();
+    fwd_sent_fifo.clear();
+    fwd_sent_bytes = 0;
+    fwd_records.clear();
+    fwd_records_fifo.clear();
+    fwd_records_bytes = 0;
+}
+
+bool server_prompt_cache::fwd_has(cache_pack_store * owner_store, const cache_group_id & id) const {
+    if (owner_store != nullptr && owner_store->exists(id)) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(fwd_mtx);
+    cache_group_id k = id;
+    k.key.model_key.clear();
+    return fwd_sent_has_locked(k);
+}
+
 void server_prompt_cache::note_owner_now(const server_tokens & tokens, const std::string & was) {
     std::lock_guard<std::mutex> lk(owner_now_mtx);
 
     const int64_t now = ggml_time_us();
+    const auto entry_cost = [](const owner_now_entry & e) {
+        return sizeof(owner_now_entry) + e.was.size() + e.tokens.size() * sizeof(llama_token) + sizeof(server_tokens);
+    };
 
-    // an hour is long enough for the router to have read it off a reply; a few dozen conversations at most
-    owner_now.remove_if([&](const owner_now_entry & e) { return now - e.t_us > 3600ll * 1000 * 1000; });
-    while (owner_now.size() >= 64) {
+    // an hour is long enough for the router to have read it off a reply; the bytes are capped with the count
+    for (auto it = owner_now.begin(); it != owner_now.end();) {
+        if (now - it->t_us > 3600ll * 1000 * 1000) {
+            owner_now_bytes -= std::min(owner_now_bytes, entry_cost(*it));
+            it = owner_now.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const std::string was_key = cache_vfs_base(was).empty() ? was : cache_vfs_base(was);
+    const size_t cost = sizeof(owner_now_entry) + was_key.size() +
+                        tokens.size() * sizeof(llama_token) + sizeof(server_tokens);
+    while (!owner_now.empty() && (owner_now.size() >= 64 || owner_now_bytes + cost > owner_now_cap_bytes)) {
+        owner_now_bytes -= std::min(owner_now_bytes, entry_cost(owner_now.front()));
         owner_now.pop_front();
     }
+    if (owner_now_bytes + cost > owner_now_cap_bytes) {
+        return;   // one conversation's token list bigger than the whole bound: not remembered
+    }
 
-    owner_now.push_back(owner_now_entry{ tokens.clone(), cache_vfs_base(was).empty() ? was : cache_vfs_base(was), now });
+    owner_now.push_back(owner_now_entry{ tokens.clone(), was_key, now });
+    owner_now_bytes += cost;
 }
 
 std::string server_prompt_cache::owner_now_for(const server_tokens & tokens, std::string & was) const {
@@ -15426,8 +15615,7 @@ void server_prompt_cache::l2_forward_rows(l2_write_job & job) {
             job.err    = err;
             // the owner may have punched what it took: the next pass asks its index again and resends
             std::lock_guard<std::mutex> lk(fwd_mtx);
-            fwd_sent.clear();
-            fwd_records.clear();
+            fwd_clear_locked();
             return;
         }
 
@@ -15437,7 +15625,7 @@ void server_prompt_cache::l2_forward_rows(l2_write_job & job) {
             for (size_t i = at; i < end; ++i) {
                 cache_group_id k = job.new_groups[i].first;
                 k.key.model_key.clear();
-                fwd_sent.insert(k);
+                fwd_sent_mark_locked(k);
             }
         }
 
@@ -15507,8 +15695,7 @@ bool server_prompt_cache::l2_stream_forward_rows(l2_write_job & job) {
         if (!l2_fwd_post(job.forward, parts, err)) {
             job.err = err;
             std::lock_guard<std::mutex> lk(fwd_mtx);
-            fwd_sent.clear();
-            fwd_records.clear();
+            fwd_clear_locked();
             return false;
         }
         wear_forwarded += bytes;
@@ -15517,7 +15704,7 @@ bool server_prompt_cache::l2_stream_forward_rows(l2_write_job & job) {
             for (size_t i = at; i < end; ++i) {
                 cache_group_id k = job.s_sends[i].id;
                 k.key.model_key.clear();
-                fwd_sent.insert(k);
+                fwd_sent_mark_locked(k);
             }
         }
         job.n_groups_new += end - at;
@@ -15572,7 +15759,7 @@ void server_prompt_cache::l2_stream_forward_record(l2_write_job & job) {
     const std::string rname = std::filesystem::path(job.path).filename().string();
     {
         std::lock_guard<std::mutex> lk(fwd_mtx);
-        if (fwd_records.count(job.forward + "/" + rname) != 0) {
+        if (fwd_record_has_locked(job.forward + "/" + rname)) {
             job.status = 1;
             job.new_ckpt_states.clear();
             return;
@@ -15580,7 +15767,7 @@ void server_prompt_cache::l2_stream_forward_record(l2_write_job & job) {
         job.new_ckpt_states.erase(std::remove_if(job.new_ckpt_states.begin(), job.new_ckpt_states.end(), [&](const auto & cs) {
             cache_group_id k = cs.first;
             k.key.model_key.clear();
-            return fwd_sent.count(k) != 0;
+            return fwd_sent_has_locked(k);
         }), job.new_ckpt_states.end());
     }
 
@@ -15617,8 +15804,7 @@ void server_prompt_cache::l2_stream_forward_record(l2_write_job & job) {
                 job.status = -1;
                 job.err    = err;
                 std::lock_guard<std::mutex> lk(fwd_mtx);
-                fwd_sent.clear();
-                fwd_records.clear();
+                fwd_clear_locked();
                 return;
             }
             sent_ahead += bytes;
@@ -15657,8 +15843,7 @@ void server_prompt_cache::l2_stream_forward_record(l2_write_job & job) {
         job.status = -1;
         job.err    = err;
         std::lock_guard<std::mutex> lk(fwd_mtx);
-        fwd_sent.clear();
-        fwd_records.clear();
+        fwd_clear_locked();
         return;
     }
     wear_forwarded += body_bytes + sent_ahead;
@@ -15667,9 +15852,9 @@ void server_prompt_cache::l2_stream_forward_record(l2_write_job & job) {
         for (const auto & cs : job.new_ckpt_states) {
             cache_group_id k = cs.first;
             k.key.model_key.clear();
-            fwd_sent.insert(k);
+            fwd_sent_mark_locked(k);
         }
-        fwd_records.insert(job.forward + "/" + rname);
+        fwd_record_mark_locked(job.forward + "/" + rname);
     }
     job.new_ckpt_states.clear();
     job.status = 1;
@@ -15687,7 +15872,7 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
     {
         // a record of the same tokens the owner already took: nothing new to send
         std::lock_guard<std::mutex> lk(fwd_mtx);
-        if (fwd_records.count(job.forward + "/" + rname) != 0) {
+        if (fwd_record_has_locked(job.forward + "/" + rname)) {
             job.status = 1;
             job.new_ckpt_states.clear();
             return;
@@ -15700,7 +15885,7 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
         job.new_ckpt_states.erase(std::remove_if(job.new_ckpt_states.begin(), job.new_ckpt_states.end(), [&](const auto & cs) {
             cache_group_id k = cs.first;
             k.key.model_key.clear();
-            return fwd_sent.count(k) != 0;
+            return fwd_sent_has_locked(k);
         }), job.new_ckpt_states.end());
     }
 
@@ -15733,8 +15918,7 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
                 job.status = -1;
                 job.err    = err;
                 std::lock_guard<std::mutex> lk(fwd_mtx);
-                fwd_sent.clear();
-                fwd_records.clear();
+                fwd_clear_locked();
                 return;
             }
             sent_ahead += sb.bytes;
@@ -15754,8 +15938,7 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
         job.err    = err;
         // the owner may have punched what it took: the next pass asks its index again and resends
         std::lock_guard<std::mutex> lk(fwd_mtx);
-        fwd_sent.clear();
-        fwd_records.clear();
+        fwd_clear_locked();
         return;
     }
 
@@ -15765,9 +15948,9 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
         for (const auto & cs : job.new_ckpt_states) {
             cache_group_id k = cs.first;
             k.key.model_key.clear();
-            fwd_sent.insert(k);
+            fwd_sent_mark_locked(k);
         }
-        fwd_records.insert(job.forward + "/" + rname);
+        fwd_record_mark_locked(job.forward + "/" + rname);
     }
     job.new_ckpt_states.clear();
     job.status = 1;
@@ -16268,11 +16451,27 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
         }
     }
 
+    // [pipeline-memory] the loop indexes a landed record at its next poll: a full queue answers "not now" so
+    // the pins waiting for the loop cannot grow without bound
+    {
+        std::lock_guard<std::mutex> lk(ingest_mtx);
+        if (ingest_done.size() + ingest_inflight >= ingest_done_max) {
+            unpin_all();
+            reply = "ingest backlog full";
+            return 503;
+        }
+        ingest_inflight++;
+    }
+
     {
         std::string werr;
         if (!l2_write_durable(path, disk_direct, werr, [&](std::ostream & f) {
                 return (bool) f.write(rec->data, (std::streamsize) rec->len);
             })) {
+            {
+                std::lock_guard<std::mutex> lk(ingest_mtx);
+                ingest_inflight--;
+            }
             unpin_all();
             reply = "cannot write the record: " + werr;
             return 507;
@@ -16284,6 +16483,7 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
 
     {
         std::lock_guard<std::mutex> lk(ingest_mtx);
+        ingest_inflight--;
         ingest_done.push_back(ingested{ path, rec->len, std::move(pin_rows), std::move(pin_ckpt) });
     }
 
@@ -16515,11 +16715,17 @@ void server_prompt_cache::poll_release() {
 void server_prompt_cache::side_drain() {
     std::vector<std::string> unlinks;
     std::vector<std::string> lines;
+    std::string rewrite;
+    bool rewrite_set = false;
     bool punch = false;
     {
         std::lock_guard<std::mutex> lk(l2_mtx);
         unlinks.swap(side_unlink);
         lines.swap(side_log);
+        side_log_pending_bytes = 0;
+        rewrite.swap(side_log_rewrite);
+        rewrite_set        = side_log_rewrite_set;
+        side_log_rewrite_set = false;
         punch      = side_punch;
         side_punch = false;
     }
@@ -16530,6 +16736,17 @@ void server_prompt_cache::side_drain() {
             if (std::filesystem::exists(path, ec)) {
                 SRV_WRN(" - L2: the record of a released session could not be removed: %s\n", path.c_str());
             }
+        }
+    }
+
+    // [pipeline-memory] past its cap the log is rewritten from the live entries, written whole and renamed
+    if (rewrite_set) {
+        const std::string path = sessions_log_path();
+        std::string err;
+        if (!path.empty() && !l2_write_durable(path, /*direct*/ false, err, [&](std::ostream & f) {
+                return (bool) f.write(rewrite.data(), (std::streamsize) rewrite.size());
+            })) {
+            SRV_WRN(" - L2: could not rewrite %s: %s\n", path.c_str(), err.c_str());
         }
     }
 
@@ -16616,9 +16833,111 @@ void server_prompt_cache::log_sessions(const server_prompt_cache_state & state, 
         return;
     }
 
+    size_t add_bytes = 0;
+    for (const auto & l : lines) {
+        add_bytes += l.size();
+    }
     {
         std::lock_guard<std::mutex> lk(l2_mtx);
-        side_log.insert(side_log.end(), lines.begin(), lines.end());
+        if (side_log_pending_bytes + add_bytes > side_log_max_bytes) {
+            side_log_dropped += lines.size();
+            sessions_log_rewrite_due = true;
+        } else {
+            side_log.insert(side_log.end(), lines.begin(), lines.end());
+            side_log_pending_bytes += add_bytes;
+            sessions_log_queued   += add_bytes;
+        }
+        if (sessions_log_bytes + sessions_log_queued > sessions_log_cap_bytes) {
+            sessions_log_rewrite_due = true;
+        }
+    }
+    side_kick();
+}
+
+// [pipeline-memory] drop the oldest ids of one entry until its list fits the per-entry cap
+void server_prompt_cache::entry_sessions_trim(server_prompt_cache_state & state, bool log) {
+    size_t bytes = server_sessions_bytes(state.sessions);
+    if (bytes <= sessions_entry_cap_bytes) {
+        return;
+    }
+    std::vector<std::string> dropped;
+    size_t k = 0;
+    while (k < state.sessions.size() && bytes > sessions_entry_cap_bytes) {
+        bytes -= sizeof(std::string) + state.sessions[k].size();
+        dropped.push_back(state.sessions[k]);
+        k++;
+    }
+    state.sessions.erase(state.sessions.begin(), state.sessions.begin() + (std::ptrdiff_t) k);
+    if (log && !dropped.empty()) {
+        log_sessions(state, '-', dropped);
+    }
+}
+
+// [pipeline-memory] and across entries: the least recently used entries give ids up first
+void server_prompt_cache::sessions_trim_global(bool log) {
+    size_t total = 0;
+    for (const auto & st : states) {
+        total += server_sessions_bytes(st.sessions);
+    }
+    if (total <= sessions_cap_bytes) {
+        return;
+    }
+    std::vector<server_prompt_cache_state *> order;
+    order.reserve(states.size());
+    for (auto & st : states) {
+        if (!st.from_peer) {
+            order.push_back(&st);
+        }
+    }
+    std::sort(order.begin(), order.end(), [](const server_prompt_cache_state * a, const server_prompt_cache_state * b) {
+        return a->t_last_used < b->t_last_used;
+    });
+    for (auto * st : order) {
+        while (total > sessions_cap_bytes && !st->sessions.empty()) {
+            const std::string id = st->sessions.front();
+            total -= sizeof(std::string) + id.size();
+            st->sessions.erase(st->sessions.begin());
+            if (log && st->spilled() && !st->from_peer) {
+                log_sessions(*st, '-', { id });
+            }
+        }
+        if (total <= sessions_cap_bytes) {
+            break;
+        }
+    }
+}
+
+// [pipeline-memory] the log past its cap is rewritten from the live entries on the server thread; the writer
+// thread does the file work
+void server_prompt_cache::compact_sessions_log_if_due() {
+    if (!sessions_log_rewrite_due) {
+        return;
+    }
+    const std::string path = sessions_log_path();
+    sessions_log_rewrite_due = false;
+    if (path.empty()) {
+        return;
+    }
+    std::string body;
+    for (const auto & st : states) {
+        if (st.from_peer || !st.spilled()) {
+            continue;
+        }
+        const std::string name = std::filesystem::path(st.spill_path).filename().string();
+        for (const auto & id : st.sessions) {
+            if (l2_session_loggable(id)) {
+                body += "+\t" + name + "\t" + id + "\n";
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        side_log_rewrite     = std::move(body);
+        side_log_rewrite_set = true;
+        side_log.clear();
+        side_log_pending_bytes = 0;
+        sessions_log_bytes   = side_log_rewrite.size();
+        sessions_log_queued  = 0;
     }
     side_kick();
 }
@@ -16628,7 +16947,11 @@ void server_prompt_cache::entry_add_session(server_prompt_cache_state & state, c
         return;
     }
     state.sessions.push_back(id);
-    log_sessions(state, '+', { id });
+    entry_sessions_trim(state);
+    if (std::find(state.sessions.begin(), state.sessions.end(), id) != state.sessions.end()) {
+        log_sessions(state, '+', { id });
+    }
+    sessions_trim_global();
 }
 
 void server_prompt_cache::entry_add_sessions(server_prompt_cache_state & state, const std::vector<std::string> & add) {
@@ -16640,7 +16963,17 @@ void server_prompt_cache::entry_add_sessions(server_prompt_cache_state & state, 
         }
     }
     if (!added.empty()) {
-        log_sessions(state, '+', added);
+        entry_sessions_trim(state);
+        std::vector<std::string> kept;
+        for (const auto & id : added) {
+            if (std::find(state.sessions.begin(), state.sessions.end(), id) != state.sessions.end()) {
+                kept.push_back(id);
+            }
+        }
+        if (!kept.empty()) {
+            log_sessions(state, '+', kept);
+        }
+        sessions_trim_global();
     }
 }
 
@@ -16690,13 +17023,30 @@ void server_prompt_cache::load_sessions_log() {
             continue;
         }
         server_sessions_union(st.sessions, it->second);
-        for (const auto & id : st.sessions) {
-            body += "+\t" + name + "\t" + id + "\n";
-        }
+        entry_sessions_trim(st, false);
         n++;
+    }
+    sessions_trim_global(false);
+    for (const auto & st : states) {
+        if (st.from_peer || !st.spilled()) {
+            continue;
+        }
+        const std::string name = std::filesystem::path(st.spill_path).filename().string();
+        auto it = by_name.find(name);
+        if (it == by_name.end() || it->second.empty()) {
+            continue;
+        }
+        for (const auto & id : st.sessions) {
+            if (l2_session_loggable(id)) {
+                body += "+\t" + name + "\t" + id + "\n";
+            }
+        }
     }
 
     if (by_name.empty() && body.empty()) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(path, ec);
+        sessions_log_bytes = ec ? 0 : (size_t) sz;
         return;
     }
 
@@ -16706,6 +17056,7 @@ void server_prompt_cache::load_sessions_log() {
         })) {
         SRV_WRN(" - L2: could not compact %s: %s\n", path.c_str(), err.c_str());
     }
+    sessions_log_bytes = body.size();
 
     SRV_INF(" - L2: %d record(s) name their sessions, from %s\n", n, path.c_str());
 }
