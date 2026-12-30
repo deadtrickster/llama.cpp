@@ -14187,7 +14187,7 @@ server_prompt_cache::l2_choice server_prompt_cache::probe_choice(const server_to
         // has no position for a request that stops short of it. Mirror it here, or a probe would promise
         // a restore that the loader then declines (see the refusal's own line in load_once)
         const bool tip_only = it->spilled() && it->prompt.checkpoints.empty() && it->spilled_checkpoints.empty()
-                && tokens.size() <= it->n_tokens_indexed()
+                && tokens.size() <= (size_t) it->n_tokens_indexed()
                 && l2_state_is_recurrent(ctx_tgt);
 
         out.would_restore = !tip_only && out.reuse > 0;
