@@ -168,8 +168,11 @@ public:
     std::vector<llama_pos>     snap_pos;
     int32_t                    snap_sel = -1;
 
-    // allocates n slots on first use, next to each layer's state; false if they cannot be allocated
+    // allocates the n slots a decode asked for, next to each layer's state, growing the plane when a decode asks
+    // for more; false if they cannot be allocated, leaving none
     bool snap_alloc(int32_t n);
+    // the bytes the snapshot planes hold right now, 0 before the first snapshot is requested
+    size_t snap_bytes() const { return snap_bytes_raw; }
 
     // a memory with no recurrent layer (an MTP draft) holds only cell positions: >= 0 writes them as this
     llama_pos pos_override = -1;
@@ -177,6 +180,8 @@ public:
 
 private:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> snap_bufs;
+    int32_t snap_cap       = 0; // columns the planes have now
+    size_t  snap_bytes_raw = 0; // bytes those planes map
 
     //const llama_model & model;
     const llama_hparams & hparams;

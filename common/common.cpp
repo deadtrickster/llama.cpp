@@ -1939,6 +1939,8 @@ static bool common_mem_plan_measured_read(const common_params & params, common_m
                 m.dev_graphs_dft = std::stoi(v);
             } else if (k == "arena_peak") {
                 m.arena_peak = std::stoll(v);
+            } else if (k == "dev_snap") {
+                m.dev_snap = std::stoll(v);
             }
         } catch (const std::exception &) {
             if (!quiet) {
@@ -1997,6 +1999,9 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         if (out.arena_peak <= 0) {
             out.arena_peak = keep.arena_peak;
         }
+        if (out.dev_snap < 0) {
+            out.dev_snap = keep.dev_snap;
+        }
     }
     const std::string tmp = path + ".tmp";
     {
@@ -2011,6 +2016,7 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         f << "dev_graphs_tgt=" << out.dev_graphs_tgt << "\n";
         f << "dev_graphs_dft=" << out.dev_graphs_dft << "\n";
         f << "arena_peak=" << out.arena_peak << "\n";
+        f << "dev_snap=" << out.dev_snap << "\n";
         if (!f) {
             COM_WRN("[mem-plan] cannot write %s\n", tmp.c_str());
             return;
@@ -2185,6 +2191,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
                          : pools_meas ? meas.dev_pools : (nd > 0 ? (int64_t) 512 << 20 : 0);
     const int64_t srv_host = params.mem_plan_host_fixed;
     const int64_t srv_dev  = params.mem_plan_dev_fixed;
+    // the in-pass checkpoint snapshot planes: lazy, so a run holds the columns its decodes asked for and a warm-up
+    // that asked for none holds none. Measured after the last run; unmeasured is priced at none, as it was before
+    const bool    snap_meas = have_meas && meas.dev_snap >= 0;
+    const int64_t snap      = snap_meas ? meas.dev_snap : 0;
 
     // the graphs each context keeps by shape, at the cap: a meta buffer and a scheduler each, on the host. Their
     // device compute is the shared compute buffers, which the dry runs count
@@ -2272,11 +2282,11 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     for (size_t i = 0; i < nd; i++) {
         if (ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             ram_pc += dev_pc[i];
-            ram_fx += dev_fx[i] + pools + srv_dev + map_dev[i];
+            ram_fx += dev_fx[i] + pools + srv_dev + map_dev[i] + snap;
         }
     }
     if (nd == 0) {
-        ram_fx += srv_dev;
+        ram_fx += srv_dev + snap;
     }
     int64_t cells = ram_pc > 0 ? (int64_t) ((avail - margin - ram_fx) / ram_pc) : INT64_MAX;
     const char * bound = "memory available";
@@ -2289,7 +2299,7 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
         dev_free[i]  = (int64_t) fr;
         dev_total[i] = (int64_t) tot;
         if (dev_pc[i] > 0 && fr > 0) {
-            dev_cells[i] = (int64_t) ((dev_free[i] - (1ll << 30) - dev_fx[i] - pools - srv_dev - map_dev[i]) / dev_pc[i]);
+            dev_cells[i] = (int64_t) ((dev_free[i] - (1ll << 30) - dev_fx[i] - pools - srv_dev - map_dev[i] - snap) / dev_pc[i]);
             if (dev_cells[i] < cells) {
                 cells = dev_cells[i];
                 bound = "device memory";
@@ -2321,6 +2331,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     }
     b += string_format("[mem-plan]  - device runtime pools (scratches, graph scratches) %8.1f MiB%s\n", pools / MiB,
         pools_meas ? string_format(" (measured at the last warm-up: %d graphs captured)", meas.dev_graphs).c_str() : "");
+    if (snap > 0) {
+        b += string_format("[mem-plan]  - checkpoint snapshot planes                    %10.1f MiB (measured after the last run)\n",
+            snap / MiB);
+    }
     b += string_format("[mem-plan]  - server buffers made after the context (host)  %10.1f MiB\n", srv_host / MiB);
     b += string_format("[mem-plan]  - server buffers made after the context (device)%10.1f MiB\n", srv_dev / MiB);
     if (m1.dft_model > 0) {

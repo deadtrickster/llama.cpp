@@ -29,6 +29,9 @@ OTHER = "Unrelated rules about gardening and the watering of tomatoes. "
 USER = "What is the weather by the river today?"
 
 PINNED = re.compile(r"pinned a context checkpoint at the end of the preamble \(n_tokens = (\d+)\)")
+SNAPSHOT_SLOTS = re.compile(
+    r"\[in-pass checkpoint\] (\d+) column\(s\) asked, snapshot planes ([\d.]+) MiB \((\d+) slot\(s\) the model allows\)")
+SNAP_MAX = re.compile(r"in-pass checkpoints: (\d+) snapshot\(s\) per decode")
 
 
 def make_server(cache_dir: str, log: str, template: str) -> ServerProcess:
@@ -115,3 +118,37 @@ def test_no_head_no_head_boundary(tmp_path):
     # only the preamble's end is pinned: nothing sits before the first message
     assert all(p > 0 for p in pins)
     assert out["timings"]["cache_n"] < 16, out["timings"]
+
+
+def test_in_pass_checkpoint_snapshot_planes_take_only_the_columns_asked_for(tmp_path):
+    """A checkpoint break inside a prompt batch is filled from the snapshot its decode takes. The planes behind those
+    snapshots are lazy: a decode that asks for one column gets one, not every slot the model allows."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+    sp = make_server(cache_dir, log, TEMPLATE)
+    sp.n_ctx = 256
+    sp.n_batch = 64
+    sp.n_ubatch = 64
+    sp.cache_ram = 8
+    # a short prompt ends with one break inside its only batch (the 4-token tip offset), so the decode asks for one
+    # column where the model allows four
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_CHAT_HEAD_MIN": "48"}
+    sp.start()
+    try:
+        res = sp.make_request("POST", "/v1/chat/completions", data={
+            "messages": [{"role": "user", "content": USER + " " + OTHER}],
+            "n_predict": 4, "cache_prompt": True})
+        assert res.status_code == 200, res.body
+        time.sleep(0.3)
+    finally:
+        sp.stop()
+    text = open(log).read()
+    snap_max = [int(n) for n in SNAP_MAX.findall(text)]
+    assert snap_max and max(snap_max) > 1, f"snapshots were off: {snap_max}"
+    planes = SNAPSHOT_SLOTS.findall(text)
+    assert planes, f"no snapshot planes were logged; log tail: {text[-3000:]}"
+    columns = max(int(c) for c, _mib, _n in planes)
+    allowed = int(planes[0][2])
+    assert columns == 1, f"the planes took {planes}, more columns than the decode asked for"
+    assert columns < allowed, f"the planes were sized to what the model allows: {planes}"

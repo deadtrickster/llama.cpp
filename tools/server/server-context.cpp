@@ -3156,6 +3156,7 @@ private:
     // [in-pass checkpoint] snapshots per decode (0 = checkpoints break the batch, as before), and whether the batch
     // being built holds a slot that takes them
     int32_t snap_max_n = -1;
+    size_t  snap_planes_logged = 0; // [in-pass checkpoint] the snapshot plane bytes last named in the log
     bool    snap_locked = false;
 
     // [chunk] the smallest capped prefill chunk: n_ubatch, because the near-end checkpoint 4 + n_ubatch tokens from
@@ -3227,6 +3228,13 @@ private:
         }
         if (!pos.empty()) {
             llama_snapshot_request(ctx_tgt, seq, pos.data(), (int32_t) pos.size());
+            // the planes are lazy: they grow to the columns a decode asks for, and this names what they hold now
+            const size_t bytes = llama_snapshot_bytes(ctx_tgt);
+            if (bytes != snap_planes_logged) {
+                SRV_INF("[in-pass checkpoint] %d column(s) asked, snapshot planes %.2f MiB (%d slot(s) the model allows)\n",
+                        (int) pos.size(), bytes / (1024.0 * 1024.0), snap_max());
+                snap_planes_logged = bytes;
+            }
         }
     }
 
@@ -3532,6 +3540,7 @@ private:
     size_t  avail_min         = SIZE_MAX;
     size_t  rss_at_avail_min  = 0;
     int64_t arena_peak_written = 0; // [mem-static] the state arena peak last written to the measured file
+    int64_t snap_bytes_written = 0; // [mem-plan] the target's snapshot plane bytes last written to the measured file
     bool    plan_measured     = false;
     double  plan_cell_bytes   = 0.0;
     size_t  plan_dev_model    = 0, plan_dev_ctx = 0, plan_dev_compute = 0, plan_host = 0;
@@ -18657,6 +18666,23 @@ private:
                             common_mem_plan_measured_write(params_base, pm);
                             arena_peak_written = (int64_t) ar_peak;
                         }
+                    }
+                }
+                // the snapshot planes are lazy: they hold the columns this run's decodes asked for, and the next plan
+                // prices them from what they grew to here
+                if (ctx_tgt != nullptr) {
+                    const size_t snap_now = llama_snapshot_bytes(ctx_tgt);
+                    if (snap_now > 0) {
+                        SRV_INF("[mem] snapshot planes: %.1f MiB\n", snap_now / (1024.0 * 1024.0));
+                    }
+                    if ((int64_t) snap_now > snap_bytes_written) {
+                        common_mem_plan_measured pm;
+                        if (!common_mem_plan_measured_read(params_base, pm)) {
+                            pm = common_mem_plan_measured();
+                        }
+                        pm.dev_snap = (int64_t) snap_now;
+                        common_mem_plan_measured_write(params_base, pm);
+                        snap_bytes_written = (int64_t) snap_now;
                     }
                 }
                 if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {

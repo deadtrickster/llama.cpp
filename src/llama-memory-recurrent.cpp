@@ -1514,12 +1514,21 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 }
 
 bool llama_memory_recurrent::snap_alloc(int32_t n) {
-    if ((int32_t) snap_pos.size() >= n) {
+    if (n <= 0) {
         return true;
     }
-    if (!snap_bufs.empty()) {
-        return false; // allocated once, at the size of the first request
+    if (snap_cap >= n) {
+        return true;
     }
+    // grow: the old planes go first (freeing a device buffer drops the captured graphs that named it; the caller
+    // clears its kept graphs when the bytes moved) and the new plane holds only the columns this decode asked for
+    snap_bufs.clear();
+    snap_r_l.clear();
+    snap_s_l.clear();
+    snap_p_l.clear();
+    snap_cap       = 0;
+    snap_bytes_raw = 0;
+    snap_sel       = -1;
 
     const int32_t n_layer = (int32_t) r_l.size();
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctxs;
@@ -1565,6 +1574,7 @@ bool llama_memory_recurrent::snap_alloc(int32_t n) {
             snap_r_l.clear();
             snap_s_l.clear();
             snap_p_l.clear();
+            snap_sel = -1;
             LLAMA_LOG_WARN("%s: could not allocate %d snapshot slots, in-pass checkpoints are off\n", __func__, n);
             return false;
         }
@@ -1573,7 +1583,9 @@ bool llama_memory_recurrent::snap_alloc(int32_t n) {
         snap_bufs.emplace_back(std::move(owned[i]), ggml_backend_buffer_ptr(buf));
     }
 
+    snap_cap = n;
     snap_pos.assign(n, -1);
+    snap_bytes_raw = total;
     LLAMA_LOG_INFO("%s: %d snapshot slots, %.2f MiB\n", __func__, n, total/1024.0/1024.0);
     return true;
 }
