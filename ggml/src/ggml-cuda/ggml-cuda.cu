@@ -701,6 +701,23 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 // #define DEBUG_CUDA_MALLOC
 
+// captured CUDA graphs embed the device pointers their kernels ran with, so anything that frees such a buffer must
+// drop them first: the pool's frees and a grown scratch both call this
+void ggml_cuda_ctx_invalidate_graphs(ggml_backend_cuda_context & ctx) {
+#ifdef USE_CUDA_GRAPH
+    int n_captured = 0;
+    for (const auto & [key, graph] : ctx.cuda_graphs) {
+        n_captured += graph->instances.size();
+    }
+    if (n_captured > 0) {
+        GGML_LOG_DEBUG(GGML_CUDA_NAME " ctx[%d]: memory freed, %d captured CUDA graphs must be captured again\n", ctx.device, n_captured);
+    }
+    ctx.cuda_graphs.clear();
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -751,16 +768,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
-#ifdef USE_CUDA_GRAPH
-        int n_captured = 0;
-        for (const auto & [key, graph] : ctx.cuda_graphs) {
-            n_captured += graph->instances.size();
-        }
-        if (n_captured > 0) {
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
-        }
-        ctx.cuda_graphs.clear();
-#endif // USE_CUDA_GRAPH
+        ggml_cuda_ctx_invalidate_graphs(ctx);
     }
 
     void * alloc(size_t size, size_t * actual_size) override {

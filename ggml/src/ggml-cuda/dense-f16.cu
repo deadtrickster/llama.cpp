@@ -1540,8 +1540,8 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
     if (sc.cap < need && status != cudaStreamCaptureStatusNone) {
         return false;
     }
-    // old scratch stays mapped until the context goes: graphs captured before a growth still name it
-    _Float16 * w16 = (_Float16 *) ggml_cuda_ctx_scratch(ctx, "f32 split to f16", &split_tag, need, true);
+    // growing the scratch drops the context's captured graphs and frees the old buffer (ctx-state.cuh)
+    _Float16 * w16 = (_Float16 *) ggml_cuda_ctx_scratch(ctx, "f32 split to f16", &split_tag, need);
     sc.cap = sc.cap < need ? need : sc.cap;
     _Float16 * x16 = w16 + N * ld;
     const int64_t nw4 = N * K / 4, nx4 = M * K / 4;

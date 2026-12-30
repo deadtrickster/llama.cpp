@@ -93,7 +93,8 @@ does not cover is the library's. The sites:
 - `pool <id>, <MiB> after it (age <s>)`: a new buffer of a legacy pool (one pool per backend context and stream,
   the MTP draft has its own), `pool <id>, full: buffer freed` and `pool <id> cleared` when it gives one back;
 - `scratch <name>`: a scratch grown by `ggml_cuda_ctx_scratch` (dense x, f32 split to f16, hc xn f16 and rs, MoE
-  sum rows and aux, route tickets), `(old kept)` when the old buffer stays mapped for captured graphs;
+  sum rows and aux, route tickets); the replaced buffer is freed with its `freed` bytes after the context's
+  captured graphs are dropped, since their execs name the old pointer;
 - `moe h16 stash`, `lookahead plan`, `blas workspace, stream <n>`.
 
 `ROCm gemm: first use <call> n=<rows> k=<cols> tokens=<n> batch=<b> w=<type> x=<type> y=<type>`: the first GEMM of

@@ -568,7 +568,7 @@ bool ggml_cuda_skinny_route(ggml_backend_cuda_context & ctx, const ggml_tensor *
         return false;
     }
     unsigned int * tickets = (unsigned int *) ggml_cuda_ctx_scratch(ctx, "route tickets", &sk_route_ticket_tag,
-                                                                    GGML_CUDA_MAX_STREAMS * sizeof(unsigned int), false, true);
+                                                                    GGML_CUDA_MAX_STREAMS * sizeof(unsigned int), true);
     route.ticket = tickets + ctx.curr_stream_no;
 
     cudaStream_t stream = ctx.stream();

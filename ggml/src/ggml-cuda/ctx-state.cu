@@ -1,21 +1,15 @@
 #include "ctx-state.cuh"
+#include "scratch-cache.h"
 
 #include <atomic>
 #include <cstdio>
 #include <map>
 #include <mutex>
 #include <utility>
-#include <vector>
 
 namespace {
 
 using key_t = std::pair<const void *, const void *>;
-
-struct scratch_entry {
-    void *              buf = nullptr;
-    size_t              cap = 0;
-    std::vector<void *> old; // kept mapped for captured graphs, freed with the context
-};
 
 std::mutex & state_mutex() {
     static std::mutex m;
@@ -28,13 +22,43 @@ std::map<key_t, void *> & states() {
     return *m;
 }
 
-std::map<key_t, scratch_entry> & scratches() {
-    static auto * m = new std::map<key_t, scratch_entry>();
+std::map<key_t, ggml_scratch_slot> & scratches() {
+    static auto * m = new std::map<key_t, ggml_scratch_slot>();
     return *m;
 }
 
 // the device bytes the runtime-alloc sites hold, net of what they freed
 std::atomic<int64_t> g_runtime_bytes { 0 };
+
+struct cuda_scratch_runtime {
+    ggml_backend_cuda_context & ctx;
+    const char *                name;
+
+    void sync_stream() {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    }
+    void drop_graphs() {
+        ggml_cuda_ctx_invalidate_graphs(ctx);
+    }
+    void free_buf(void * p) {
+        ggml_cuda_set_device(ctx.device);
+        CUDA_CHECK(cudaFree(p));
+    }
+    void * alloc_buf(size_t n) {
+        ggml_cuda_set_device(ctx.device);
+        void * p = nullptr;
+        CUDA_CHECK(cudaMalloc(&p, n));
+        return p;
+    }
+    void zero_buf(void * p, size_t n) {
+        CUDA_CHECK(cudaMemset(p, 0, n));
+    }
+    void grew(size_t bytes, size_t freed) {
+        char site[96];
+        snprintf(site, sizeof site, "scratch %s", name);
+        ggml_cuda_runtime_alloc_log(site, ctx.device, bytes, freed, &ctx);
+    }
+};
 
 } // namespace
 
@@ -60,31 +84,11 @@ void * ggml_cuda_ctx_state_raw(const ggml_backend_cuda_context & ctx, const void
     return p;
 }
 
-void * ggml_cuda_ctx_scratch(ggml_backend_cuda_context & ctx, const char * name, const void * tag, size_t need, bool keep_old, bool zero) {
+void * ggml_cuda_ctx_scratch(ggml_backend_cuda_context & ctx, const char * name, const void * tag, size_t need, bool zero) {
     std::lock_guard<std::mutex> lock(state_mutex());
-    scratch_entry & e = scratches()[{ &ctx, tag }];
-    if (e.cap < need) {
-        size_t freed = 0;
-        if (e.buf != nullptr) {
-            if (keep_old) {
-                e.old.push_back(e.buf);
-            } else {
-                CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-                CUDA_CHECK(cudaFree(e.buf));
-                freed = e.cap;
-            }
-        }
-        ggml_cuda_set_device(ctx.device);
-        CUDA_CHECK(cudaMalloc(&e.buf, need));
-        if (zero) {
-            CUDA_CHECK(cudaMemset(e.buf, 0, need));
-        }
-        char site[96];
-        snprintf(site, sizeof site, "scratch %s%s", name, keep_old ? " (old kept)" : "");
-        ggml_cuda_runtime_alloc_log(site, ctx.device, need, freed, &ctx);
-        e.cap = need;
-    }
-    return e.buf;
+    ggml_scratch_slot &  s = scratches()[{ &ctx, tag }];
+    cuda_scratch_runtime rt{ ctx, name };
+    return ggml_scratch_ensure(s, need, zero, rt);
 }
 
 void ggml_cuda_ctx_state_drop(const ggml_backend_cuda_context & ctx) {
@@ -97,9 +101,8 @@ void ggml_cuda_ctx_state_drop(const ggml_backend_cuda_context & ctx) {
     }
     auto & sc = scratches();
     for (auto it = sc.lower_bound({ owner, nullptr }); it != sc.end() && it->first.first == owner;) {
-        CUDA_CHECK(cudaFree(it->second.buf));
-        for (void * p : it->second.old) {
-            CUDA_CHECK(cudaFree(p));
+        if (it->second.buf != nullptr) {
+            CUDA_CHECK(cudaFree(it->second.buf));
         }
         it = sc.erase(it);
     }
