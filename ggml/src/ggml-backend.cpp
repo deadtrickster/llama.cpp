@@ -3072,6 +3072,54 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     sched->callback_realloc_user_data = user_data;
 }
 
+size_t ggml_backend_sched_bytes(ggml_backend_sched_t sched) {
+    if (sched == NULL) {
+        return 0;
+    }
+
+    size_t bytes = sizeof(struct ggml_backend_sched);
+    // the hash table and the parallel arrays indexed by its slots
+    bytes += sched->hash_set.size * sizeof(struct ggml_tensor *);
+    bytes += ggml_bitset_size(sched->hash_set.size) * sizeof(ggml_bitset_t);
+    bytes += sched->hash_set.size * sizeof(int);
+    bytes += sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *);
+    bytes += sched->hash_set.size * sizeof(bool);
+    // the graph copy and the per-node backend ids (two sets, swapped per split)
+    bytes += 2 * sched->graph.size * sizeof(struct ggml_tensor *);
+    bytes += 4 * sched->nodes_capacity * sizeof(int);
+    // the splits and their inputs, and the graph inputs
+    bytes += sched->splits_capacity * sizeof(struct ggml_backend_sched_split);
+    for (int i = 0; i < sched->splits_capacity; i++) {
+        bytes += (size_t) sched->splits[i].inputs_capacity * sizeof(struct ggml_backend_sched_split_input);
+    }
+    bytes += sched->graph_inputs_capacity * sizeof(struct ggml_tensor *);
+    // the tensor-creation chunks
+    for (int i = 0; i < sched->n_ctx_chunks; i++) {
+        bytes += ggml_get_mem_size(sched->ctx_chunks[i]);
+    }
+    // the allocator's own arrays; the compute buffers are shared with the parent
+    bytes += ggml_gallocr_bytes(sched->galloc);
+    if (sched->yield_uids != NULL) {
+        bytes += sizeof(*sched->yield_uids) + sched->yield_uids->capacity() * sizeof(ggml_backend_sched_part_uid);
+    }
+
+    return bytes;
+}
+
+void ggml_backend_sched_get_hash_info(ggml_backend_sched_t sched, size_t * used, size_t * size) {
+    GGML_ASSERT(sched);
+    if (size != NULL) {
+        *size = sched->hash_set.size;
+    }
+    if (used != NULL) {
+        size_t n = 0;
+        for (size_t i = 0; i < sched->hash_set.size; i++) {
+            n += ggml_bitset_get(sched->hash_set.used, i) ? 1 : 0;
+        }
+        *used = n;
+    }
+}
+
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_splits;

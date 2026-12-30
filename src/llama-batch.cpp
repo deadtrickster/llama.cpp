@@ -789,13 +789,57 @@ uint32_t llama_batch_allocr::seq_set_find(const seq_set_t & set) const {
 }
 
 std::shared_ptr<llama_ubatch::data_t> llama_batch_allocr::udata_get() {
-    for (auto & d : udata_pool) {
+    std::shared_ptr<llama_ubatch::data_t> free_one;
+    for (size_t i = 0; i < udata_pool.size();) {
+        auto & d = udata_pool[i];
         if (d.use_count() == 1) {
-            return d;
+            if (!free_one) {
+                free_one = d;
+                ++i;
+                continue;
+            }
+            // a second free entry: the pool only needs the entries the live graphs hold plus one
+            udata_pool.erase(udata_pool.begin() + (ptrdiff_t) i);
+            continue;
         }
+        ++i;
+    }
+    if (free_one) {
+        return free_one;
     }
     udata_pool.push_back(std::make_shared<llama_ubatch::data_t>());
     return udata_pool.back();
+}
+
+uint32_t llama_batch_allocr::udata_pool_size() const {
+    return (uint32_t) udata_pool.size();
+}
+
+size_t llama_batch_allocr::udata_pool_bytes() const {
+    size_t bytes = 0;
+    for (const auto & d : udata_pool) {
+        if (!d) {
+            continue;
+        }
+        bytes += d->token.capacity()          * sizeof(llama_token)
+               + d->embd.capacity()           * sizeof(float)
+               + d->embd_state.capacity()     * sizeof(float)
+               + d->embd_row.capacity()       * sizeof(int32_t)
+               + d->embd_state_row.capacity() * sizeof(int32_t)
+               + d->pos.capacity()            * sizeof(llama_pos)
+               + d->n_seq_id.capacity()       * sizeof(int32_t)
+               + d->seq_id.capacity()         * sizeof(llama_seq_id *)
+               + d->seq_id_unq.capacity()     * sizeof(llama_seq_id)
+               + d->seq_idx.capacity()        * sizeof(int32_t)
+               + d->output.capacity()         * sizeof(int8_t)
+               + d->type.capacity()           * sizeof(int8_t)
+               + d->batch_idxs.capacity()     * sizeof(int32_t)
+               + d->span.capacity()           * sizeof(int32_t)
+               + d->span_type.capacity()      * sizeof(int32_t)
+               + d->attn_scope.capacity()     * sizeof(int32_t)
+               + d->seq_id_data.capacity()    * sizeof(llama_seq_id);
+    }
+    return bytes;
 }
 
 void llama_batch_allocr::split_reset() {
@@ -1208,21 +1252,35 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
     const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
 
-    udata->token     .resize(n_tokens);
-    udata->embd      .resize(n_embd_all);
-    udata->embd_state.resize(n_state_all);
-    udata->embd_row  .resize(has_row ? n_tokens : 0);
-    udata->embd_state_row.resize(has_srow ? n_tokens : 0);
-    udata->pos       .resize(n_pos_all);
-    udata->n_seq_id  .resize(n_tokens);
-    udata->seq_id    .resize(n_tokens);
+    // an entry's vectors keep the capacity of the largest ubatch they held: drop what the ubatch does not use, and
+    // shrink one far above what it holds, so the pool's bytes follow the live ubatches instead of their high-water
+    const auto fit = [](auto & v, size_t n) {
+        v.resize(n);
+        const size_t want = n * sizeof(v[0]);
+        if (want == 0) {
+            if (v.capacity() != 0) {
+                std::decay_t<decltype(v)>().swap(v);
+            }
+        } else if (v.capacity() * sizeof(v[0]) > 2 * want && v.capacity() * sizeof(v[0]) > (1u << 20)) {
+            v.shrink_to_fit();
+        }
+    };
+
+    fit(udata->token,     n_tokens);
+    fit(udata->embd,      n_embd_all);
+    fit(udata->embd_state, n_state_all);
+    fit(udata->embd_row,  has_row ? n_tokens : 0);
+    fit(udata->embd_state_row, has_srow ? n_tokens : 0);
+    fit(udata->pos,       n_pos_all);
+    fit(udata->n_seq_id,  n_tokens);
+    fit(udata->seq_id,    n_tokens);
     udata->seq_id_unq.resize(0);
     udata->seq_idx   .assign(LLAMA_MAX_SEQ, -1);
-    udata->output    .resize(n_tokens);
-    udata->type      .resize(mixed ? n_tokens : 0);
-    udata->span      .resize(span.empty() ? 0 : n_tokens);
-    udata->span_type .resize(span.empty() ? 0 : n_tokens);
-    udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
+    fit(udata->output,    n_tokens);
+    fit(udata->type,      mixed ? n_tokens : 0);
+    fit(udata->span,      span.empty() ? 0 : n_tokens);
+    fit(udata->span_type, span.empty() ? 0 : n_tokens);
+    fit(udata->attn_scope, attn_scope.empty() ? 0 : n_tokens);
 
     udata->batch_idxs = idxs;
     udata->seq_id_data.clear();

@@ -579,8 +579,14 @@ llama_context::llama_context(
         if (gf_res_width_cap == 1) {
             gf_res_width_cap = 2;
         }
+        // LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB: host bytes of the kept graphs (meta buffers and child schedulers), LRU
+        // eviction past it; an entry is evicted only by the next one, so the total is the cap plus the graph in use
+        const char * max_mib = getenv("LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB");
+        const long long mib = max_mib ? strtoll(max_mib, nullptr, 10) : 64;
+        gf_res_width_bytes_max = mib > 0 ? (size_t) mib << 20 : 0;
         if (gf_res_width_max > 0) {
-            LLAMA_LOG_INFO("%s: graph width cache on, n_tokens <= %u, at most %zu graphs\n", __func__, gf_res_width_max, gf_res_width_cap);
+            LLAMA_LOG_INFO("%s: graph width cache on, n_tokens <= %u, at most %zu graphs, %zu MiB (%zu graph keys at most)\n",
+                    __func__, gf_res_width_max, gf_res_width_cap, gf_res_width_bytes_max >> 20, n_keys);
         }
     }
 
@@ -681,6 +687,17 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // the device copies of sequence states follow the sequences that hold them
+        if (memory) {
+            memory->on_seq_gone = [this](llama_seq_id seq_id) { mem_storage_drop(seq_id); };
+            memory->on_seq_kept = [this](llama_seq_id seq_id) { mem_storage_keep(seq_id); };
+        }
+        {
+            const char * max_mib = getenv("LLAMA_STATE_DEVICE_MAX_MIB");
+            const long long mib = max_mib ? strtoll(max_mib, nullptr, 10) : 1024;
+            mem_storage_bytes_max = mib > 0 ? (size_t) mib << 20 : 0;
+        }
 
         if (auto * mem_hidx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
                 mem_hidx != nullptr && mem_hidx->get_mem_idx() != nullptr && cparams.kv_unified) {
@@ -808,6 +825,12 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // the memory's sequence hooks read mem_storage, which is destroyed before it
+    if (memory) {
+        memory->on_seq_gone = nullptr;
+        memory->on_seq_kept = nullptr;
+    }
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -1280,6 +1303,10 @@ void llama_context::sched_reserve() {
         mctx.reset();
         memory.reset();
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory) {
+            memory->on_seq_gone = [this](llama_seq_id seq_id) { mem_storage_drop(seq_id); };
+            memory->on_seq_kept = [this](llama_seq_id seq_id) { mem_storage_keep(seq_id); };
+        }
         mctx = memory->init_full();
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory module");
@@ -2976,9 +3003,12 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-void llama_context::graph_width_evict_lru() {
+void llama_context::graph_width_evict_lru(uint64_t keep_key) {
     auto victim = gf_res_width.end();
     for (auto it = gf_res_width.begin(); it != gf_res_width.end(); ++it) {
+        if (it->first == keep_key) {
+            continue;
+        }
         if (victim == gf_res_width.end() || it->second.last_used < victim->second.last_used) {
             victim = it;
         }
@@ -2995,7 +3025,23 @@ void llama_context::graph_width_evict_lru() {
     if (sched_active == kept.sched.get()) {
         sched_active = nullptr;
     }
+    gf_res_width_bytes -= kept.bytes;
     gf_res_width.erase(victim);
+}
+
+size_t llama_context::graph_kept_bytes(const llama_graph_kept & kept) const {
+    if (!kept.res) {
+        return 0;
+    }
+    // the meta arena llm_graph_result::reset() holds, the result object itself and its child scheduler; the compute
+    // buffers are the parent's, shared
+    const size_t max_nodes = (size_t) kept.res->get_max_nodes();
+    size_t bytes = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+    bytes += sizeof(llm_graph_result);
+    if (kept.sched) {
+        bytes += ggml_backend_sched_bytes(kept.sched.get());
+    }
+    return bytes;
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -3016,6 +3062,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto * res = get_gf_res_prev();
     ggml_backend_sched_t sched_use = sched.get();
+    // the key of the kept graph this ubatch builds or reuses, 0 when it keeps none
+    uint64_t keep_key = 0;
     // [layer-yield] inside a pause the paused graph holds sched's buffers
     const bool lane = yield_depth > 0;
     const bool keep = !lane && gf_res_width_max > 0 && !graph_reuse_disable && !moe_cache && ubatch.n_tokens <= gf_res_width_max;
@@ -3031,30 +3079,42 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res       = gf_res_lane.get();
         sched_use = sched_lane.get();
     } else if (keep) {
-        uint64_t key = ((uint32_t) gtype << 16) | ((uint32_t) std::min<int32_t>(n_outputs, 255) << 8) | ubatch.n_tokens;
-        {
-            // equal-sequence views and bound samplers are both per sequence; a collision only costs a rebuild
-            uint32_t h = 2166136261u;
+        // the key names the graph topology: its type, outputs, width and layout (sequence count and tokens per
+        // sequence). The sequence-id set only changes the topology when equal_seqs() (the attention streams are
+        // then bound to the sequences): keying on the ids otherwise gave every conversation a kept graph of its
+        // own. A collision only costs a rebuild: llm_graph_result::can_reuse() checks the full layout.
+        // LLAMA_GRAPH_WIDTH_KEY_SEQS=1: keep the sequence ids in the key for non-equal ubatches too (debug)
+        static const bool key_seqs = getenv("LLAMA_GRAPH_WIDTH_KEY_SEQS") != nullptr && atoi(getenv("LLAMA_GRAPH_WIDTH_KEY_SEQS")) != 0;
+        uint64_t key = 1469598103934665603ull;
+        const auto mix = [&key](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+        mix((uint32_t) gtype);
+        mix((uint32_t) std::min<int32_t>(n_outputs, 255));
+        mix(ubatch.n_tokens);
+        mix(ubatch.n_seqs);
+        mix(ubatch.n_seqs_unq);
+        mix(ubatch.n_seq_tokens);
+        mix(ubatch.equal_seqs() ? 1u : 0u);
+        mix(ubatch.has_embd() ? 1u : 0u);
+        mix(ubatch.is_mixed() ? 1u : 0u);
+        mix(ubatch.embd_state != nullptr ? 1u : 0u);
+        mix(ubatch.data && !ubatch.data->embd_row.empty() ? 1u : 0u);
+        mix((uint64_t) (int64_t) cparams.nextn_layer_offset);
+        if (ubatch.equal_seqs() || key_seqs) {
             for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                h = (h ^ (uint32_t) ubatch.seq_id_unq[s]) * 16777619u;
+                mix((uint32_t) ubatch.seq_id_unq[s]);
             }
-            key |= (uint64_t) h << 32;
-            // LLAMA_GRAPH_WIDTH_KEY_SEQS=1: the rest of the sequence layout too (sequence count, tokens per sequence),
-            // so layouts of one width keep graphs of their own instead of rebuilding one
-            static const bool key_seqs = getenv("LLAMA_GRAPH_WIDTH_KEY_SEQS") != nullptr && atoi(getenv("LLAMA_GRAPH_WIDTH_KEY_SEQS")) != 0;
-            if (key_seqs) {
-                uint64_t h2 = 1469598103934665603ull;
-                const auto mix = [&h2](uint64_t v) { h2 = (h2 ^ v) * 1099511628211ull; };
-                mix(ubatch.n_seqs);
-                mix(ubatch.n_seqs_unq);
-                mix(ubatch.n_seq_tokens);
-                mix(ubatch.equal_seqs());
-                mix((uint64_t) (int64_t) cparams.nextn_layer_offset);
-                key ^= h2 << 24;
-            }
+            mix(0x9e3779b97f4a7c15ull);
         }
-        if (gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap && gf_res_width.find(key) == gf_res_width.end()) {
+        keep_key = key;
+        // evict past the entry cap, and while the kept bytes exceed their cap (the entry being built stays)
+        while (gf_res_width.find(key) == gf_res_width.end() && !gf_res_width.empty() &&
+                ((gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap) ||
+                 (gf_res_width_bytes_max > 0 && gf_res_width_bytes > gf_res_width_bytes_max))) {
+            const size_t before = gf_res_width.size();
             graph_width_evict_lru();
+            if (gf_res_width.size() == before) {
+                break;
+            }
         }
         llama_graph_kept & kept = gf_res_width[key];
         kept.last_used = ++gf_res_width_tick;
@@ -3065,6 +3125,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     256, false, cparams.op_offload));
             ggml_backend_sched_set_copy_callback(kept.sched.get(), sched_copy_experts, this);
             ggml_backend_sched_set_realloc_callback(kept.sched.get(), sched_graph_realloc, this);
+            // counted from the start, so a build that throws out of process_ubatch leaves no uncounted entry
+            kept.bytes = graph_kept_bytes(kept);
+            gf_res_width_bytes += kept.bytes;
         }
         res       = kept.res.get();
         sched_use = kept.sched.get();
@@ -3101,7 +3164,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    graph_params_fill(gparams_step, res, ubatch, mctx, gtype);
+    graph_params_fill(gparams_step, res, ubatch, mctx, gtype, sched_use);
     const auto & gparams = gparams_step;
     phase(acc.t_params);
     hp_lap(3);
@@ -3232,6 +3295,27 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
     hp_lap(5);
+    if (keep) {
+        // the graph result or its child scheduler may have grown while building: recount, then hold the byte cap
+        // by evicting the least recently used kept graphs, never the one being used
+        auto it = gf_res_width.find(keep_key);
+        if (it != gf_res_width.end()) {
+            const size_t bytes = graph_kept_bytes(it->second);
+            if (bytes >= it->second.bytes) {
+                gf_res_width_bytes += bytes - it->second.bytes;
+            } else {
+                gf_res_width_bytes -= it->second.bytes - bytes;
+            }
+            it->second.bytes = bytes;
+            while (gf_res_width_bytes_max > 0 && gf_res_width_bytes > gf_res_width_bytes_max && gf_res_width.size() > 1) {
+                const size_t before = gf_res_width.size();
+                graph_width_evict_lru(keep_key);
+                if (gf_res_width.size() == before) {
+                    break;
+                }
+            }
+        }
+    }
     if (reuse_stats_every > 0 && ubatch.n_tokens <= 64) {
         static std::map<std::string, int64_t> why_cnt;
         static int64_t n_seen = 0, n_hit = 0;
@@ -4547,15 +4631,44 @@ void llama_context::output_reorder() {
 llama_graph_keep_info llama_context::graph_keep_info() const {
     llama_graph_keep_info info;
     info.width_max = gf_res_width_max;
-    if (gf_res_width_max > 0) {
-        info.capped     = gf_res_width_cap > 0;
-        info.n_keep_max = info.capped ? (uint32_t) gf_res_width_cap : gf_res_width_max * (gf_res_width_max + 3) / 2;
-    }
-    info.n_kept = (uint32_t) gf_res_width.size();
+    info.bytes_cap = gf_res_width_bytes_max;
     // the same size llm_graph_result::reset gives its meta buffer
     const size_t max_nodes = graph_max_nodes();
     info.meta_bytes = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     info.n_nodes    = graph_nodes_max;
+    if (gf_res_width_max > 0) {
+        if (gf_res_width_cap > 0) {
+            // the entry cap; the byte cap may hold fewer, so this stays an upper bound
+            info.capped     = true;
+            info.n_keep_max = (uint32_t) gf_res_width_cap;
+        } else if (gf_res_width_bytes_max > 0) {
+            // no entry cap: every kept graph holds at least its meta buffer, so the byte cap bounds the count
+            info.capped     = true;
+            info.n_keep_max = (uint32_t) std::min<size_t>(UINT32_MAX,
+                    gf_res_width_bytes_max / std::max<size_t>(1, info.meta_bytes) + 1);
+        } else {
+            info.capped     = false;
+            info.n_keep_max = gf_res_width_max * (gf_res_width_max + 3) / 2;
+        }
+    }
+    info.n_kept     = (uint32_t) gf_res_width.size();
+    info.kept_bytes = gf_res_width_bytes;
+    return info;
+}
+
+llama_context_mem_info llama_context::mem_info() const {
+    llama_context_mem_info info;
+    if (balloc) {
+        info.ubatch_pool_entries = balloc->udata_pool_size();
+        info.ubatch_pool_bytes   = balloc->udata_pool_bytes();
+    }
+    info.state_device_entries = (uint32_t) mem_storage.size();
+    for (const auto & entry : mem_storage) {
+        info.state_device_bytes += mem_storage_entry_bytes(entry.second);
+    }
+    if (sched) {
+        ggml_backend_sched_get_hash_info(sched.get(), &info.parent_hash_used, &info.parent_hash_size);
+    }
     return info;
 }
 
@@ -4767,7 +4880,7 @@ llm_graph_params llama_context::graph_params(
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(sched.get()),
         /*.res         =*/ res,
         /*.snap_at     =*/ snap_cur_at,
         /*.snap_base   =*/ snap_cur_base,
@@ -4779,12 +4892,15 @@ void llama_context::graph_params_fill(
                      llm_graph_result * res,
                    const llama_ubatch & ubatch,
          const llama_memory_context_i * mctx,
-                         llm_graph_type gtype) const {
+                         llm_graph_type gtype,
+                ggml_backend_sched_t sched_build) const {
     out.model         = &model;
     out.cparams       = cparams;
     out.ubatch        = ubatch;
     out.gtype         = gtype;
-    out.sched         = sched.get();
+    // the graph is split and allocated by sched_build (a kept graph's child scheduler or the lane's), so the
+    // backend assignments made while building it belong in that scheduler, not in the parent's table
+    out.sched         = sched_build;
     out.backend_cpu   = backend_cpu;
     out.cvec          = cvec.get();
     out.loras         = loras.get();
@@ -4798,9 +4914,7 @@ void llama_context::graph_params_fill(
     out.w_scales      = &model.w_scales;
     out.samplers      = sampling.samplers;
     out.n_outputs     = n_outputs;
-    if (!out.cb) {
-        out.cb = graph_get_cb();
-    }
+    out.cb            = graph_get_cb(sched_build);
     out.res           = res;
     out.snap_at       = snap_cur_at;
     out.snap_base     = snap_cur_base;
@@ -5176,8 +5290,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t sched_build) const {
+    return [this, sched_build](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -5191,7 +5305,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
             const auto & dev_layer = model.dev_layer(il);
             for (const auto & backend : backends) {
                 if (ggml_backend_get_device(backend.get()) == dev_layer && ggml_backend_supports_op(backend.get(), cur)) {
-                    ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                    ggml_backend_sched_set_tensor_backend(sched_build, cur, backend.get());
                 }
             }
             return;
@@ -5204,7 +5318,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(sched_build, cur, backend.get());
                         }
                     }
                 }
@@ -6344,36 +6458,133 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
     }
 }
 
+size_t llama_context::mem_storage_entry_bytes(const llama_memory_buffers & mbufs) const {
+    size_t bytes = 0;
+    for (const auto & [buft, mbuf] : mbufs) {
+        if (mbuf.buf) {
+            bytes += ggml_backend_buffer_get_size(mbuf.buf.get());
+        }
+        if (mbuf.ctx) {
+            bytes += ggml_get_mem_size(mbuf.ctx.get());
+        }
+    }
+    return bytes;
+}
+
+void llama_context::mem_storage_drop(llama_seq_id seq_id) {
+    if (seq_id < 0) {
+        mem_storage.clear();
+        mem_storage_lru.clear();
+        mem_storage_bytes = 0;
+        return;
+    }
+
+    const auto it = mem_storage.find(seq_id);
+    if (it == mem_storage.end()) {
+        return;
+    }
+    mem_storage_bytes -= std::min(mem_storage_bytes, mem_storage_entry_bytes(it->second));
+    mem_storage.erase(it);
+    mem_storage_lru.erase(seq_id);
+}
+
+void llama_context::mem_storage_keep(llama_seq_id seq_id) {
+    for (auto it = mem_storage.begin(); it != mem_storage.end();) {
+        if (it->first == seq_id) {
+            ++it;
+            continue;
+        }
+        mem_storage_bytes -= std::min(mem_storage_bytes, mem_storage_entry_bytes(it->second));
+        mem_storage_lru.erase(it->first);
+        it = mem_storage.erase(it);
+    }
+}
+
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     // the save of a sequence whose seat was just released: the batch that ran before it may still be on the
     // compute stream, and these copies are on the per-thread one - see state_get_data
     synchronize();
 
+    const bool on_device = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
+
     std::unique_ptr<llama_io_write_i> io;
-    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+    if (on_device) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
 
+    size_t n = 0;
+    bool failed = false;
     try {
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        n = state_seq_write_data(*io, seq_id, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
-        return 0;
+        failed = true;
     }
+
+    // the device writer copies the tensors in its destructor: the stored entry is whole only after this
+    io.reset();
+
+    if (on_device) {
+        const auto it = mem_storage.find(seq_id);
+        if (it != mem_storage.end()) {
+            const size_t bytes = mem_storage_entry_bytes(it->second);
+            if (bytes == 0) {
+                // nothing was stored (a save that threw before the first tensor, or a model without memory)
+                mem_storage.erase(it);
+                mem_storage_lru.erase(seq_id);
+            } else {
+                mem_storage_lru[seq_id] = ++mem_storage_tick;
+                // recompute the total: an entry replaces its own bytes and the others are untouched
+                size_t total = 0;
+                for (const auto & entry : mem_storage) {
+                    total += mem_storage_entry_bytes(entry.second);
+                }
+                mem_storage_bytes = total;
+                // LLAMA_STATE_DEVICE_MAX_MIB: evict the least recently used other sequences past it
+                while (mem_storage_bytes_max > 0 && mem_storage_bytes > mem_storage_bytes_max && mem_storage.size() > 1) {
+                    auto victim = mem_storage_lru.end();
+                    for (auto lit = mem_storage_lru.begin(); lit != mem_storage_lru.end(); ++lit) {
+                        if (lit->first == seq_id) {
+                            continue;
+                        }
+                        if (victim == mem_storage_lru.end() || lit->second < victim->second) {
+                            victim = lit;
+                        }
+                    }
+                    if (victim == mem_storage_lru.end()) {
+                        break;
+                    }
+                    const llama_seq_id victim_id = victim->first;
+                    const auto vit = mem_storage.find(victim_id);
+                    const size_t victim_bytes = vit != mem_storage.end() ? mem_storage_entry_bytes(vit->second) : 0;
+                    mem_storage.erase(victim_id);
+                    mem_storage_lru.erase(victim);
+                    mem_storage_bytes -= std::min(mem_storage_bytes, victim_bytes);
+                }
+            }
+        }
+    }
+
+    return failed ? 0 : n;
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
     synchronize(); // as state_seq_get_data
 
+    const bool on_device = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
+    // the sequence whose device copy the blob names (ON_DEVICE), -1 when nothing was read yet
+    llama_seq_id src_seq_id = -1;
+
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
 
+    size_t n = 0;
     try {
-        if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        if (on_device) {
             // read the magic and the src seq_id with the host io, then switch to the device io
             uint32_t magic_read;
             io->read(&magic_read, sizeof(magic_read));
@@ -6383,6 +6594,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
             llama_seq_id seq_id_read;
             io->read(&seq_id_read, sizeof(seq_id_read));
+            src_seq_id = seq_id_read;
 
             const auto it = mem_storage.find(seq_id_read);
             if (it == mem_storage.end()) {
@@ -6390,6 +6602,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
             }
 
             io = std::make_unique<llama_io_read_device>(src, size, it->second);
+            mem_storage_lru[seq_id_read] = ++mem_storage_tick;
         }
 
         uint32_t magic_read;
@@ -6401,12 +6614,25 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         llama_seq_id seq_id_read;
         io->read(&seq_id_read, sizeof(seq_id_read));
 
-        return state_seq_read_data(*io, seq_id, flags);
+        n = state_seq_read_data(*io, seq_id, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
-        return 0;
+        n = 0;
     }
+
+    // the device reader copies into the memory in its destructor: the restore is whole only after this
+    io.reset();
+
+    if (n != 0) {
+        // the restore replaced what seq_id held: a device copy of seq_id is stale. The copy read as the source
+        // stays, it may be restored again
+        if (!on_device || src_seq_id != seq_id) {
+            mem_storage_drop(seq_id);
+        }
+    }
+
+    return n;
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
@@ -7529,7 +7755,13 @@ bool llama_memory_seq_rm(
     }
 
     mem->epoch.bump(seq_id);
-    return mem->seq_rm(seq_id, p0, p1);
+    const bool res = mem->seq_rm(seq_id, p0, p1);
+
+    // the whole sequence is gone (seq_id < 0: every sequence): its device state copy is stale
+    if (res && (p0 < 0 || p0 == 0) && p1 < 0 && mem->on_seq_gone) {
+        mem->on_seq_gone(seq_id);
+    }
+    return res;
 }
 
 void llama_memory_seq_cp(
@@ -7544,6 +7776,11 @@ void llama_memory_seq_cp(
 
     mem->epoch.bump(seq_id_dst);
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+
+    // a whole-sequence copy replaces what the destination held: a device copy of it is stale
+    if ((p0 < 0 || p0 == 0) && p1 < 0 && mem->on_seq_gone) {
+        mem->on_seq_gone(seq_id_dst);
+    }
 }
 
 void llama_memory_seq_keep(
@@ -7555,6 +7792,10 @@ void llama_memory_seq_keep(
 
     mem->epoch.bump(-1);
     mem->seq_keep(seq_id);
+
+    if (mem->on_seq_kept) {
+        mem->on_seq_kept(seq_id);
+    }
 }
 
 void llama_memory_seq_add(
@@ -8108,6 +8349,10 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_graph_keep_info llama_get_graph_keep_info(const struct llama_context * ctx) {
     return ctx->graph_keep_info();
+}
+
+llama_context_mem_info llama_get_context_mem_info(const struct llama_context * ctx) {
+    return ctx->mem_info();
 }
 
 size_t llama_memory_host_bytes(llama_memory_t mem) {

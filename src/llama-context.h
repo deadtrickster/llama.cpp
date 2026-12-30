@@ -48,6 +48,7 @@ struct llama_graph_kept {
     llm_graph_result_ptr   res;
     ggml_backend_sched_ptr sched;
     uint64_t               last_used = 0;
+    size_t                 bytes = 0; // host bytes counted against gf_res_width_bytes_max
 };
 
 struct llama_context {
@@ -343,6 +344,7 @@ private:
 public:
     uint32_t graph_max_nodes() const;
     llama_graph_keep_info graph_keep_info() const;
+    llama_context_mem_info mem_info() const;
     uint32_t graph_nodes_max = 0; // the largest graph reserved, for llama_get_graph_keep_info
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
@@ -391,7 +393,8 @@ private:
                      llm_graph_result * res,
                    const llama_ubatch & ubatch,
          const llama_memory_context_i * mctx,
-                         llm_graph_type gtype) const;
+                         llm_graph_type gtype,
+                ggml_backend_sched_t sched_build) const;
 
     // process_ubatch()'s parameters, kept for their capacity
     llm_graph_params gparams_step = {};
@@ -399,7 +402,8 @@ private:
     // decode()'s per-sequence output count under backend sampling, kept for its capacity
     std::vector<int32_t> seq_output_count_buf;
 
-    llm_graph_cb graph_get_cb() const;
+    // sched_build is the scheduler that will split and run the graph being built (sched, a kept graph's child or the lane's)
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched_build) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -648,24 +652,31 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // LLAMA_GRAPH_WIDTH_CACHE: one built graph per small batch shape (gtype, n_outputs, n_tokens), so a
+    // LLAMA_GRAPH_WIDTH_CACHE: one built graph per small batch shape (gtype, layout, n_outputs, n_tokens), so a
     // speculative verify whose width varies re-allocates a kept graph instead of building a new one
-    // keyed by (gtype, n_outputs, n_tokens) and, for equal-sequence ubatches, a hash of their sequence ids: such a
-    // graph's attention views are fixed to its streams
+    // the sequence-id set is only part of the key when the ubatch is split by equal sequences (the graph's
+    // attention views are then bound to its streams); with cap 0 the shapes bound the map, not the conversations
     std::map<uint64_t, llama_graph_kept> gf_res_width;
     uint32_t gf_res_width_max = 0;
-    // LLAMA_GRAPH_WIDTH_CACHE_MAX: kept graphs per context, LRU, 0 = no cap. Each holds a scheduler sized by its
-    // graphs and a graph result; the default covers every shape of one sequence set, as an evicted key rebuilds both
+    // LLAMA_GRAPH_WIDTH_CACHE_MAX: kept graphs per context, LRU, 0 = no entry cap. Each holds a scheduler sized
+    // by its graphs and a graph result; the default covers every shape of one sequence set, as an evicted key
+    // rebuilds both
     size_t   gf_res_width_cap  = 0;
+    // LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB: host bytes the kept graphs may hold, LRU eviction, 0 = no byte cap
+    // (default 64); an entry is kept until the next one evicts it, so the total is the cap plus the one in use
+    size_t   gf_res_width_bytes_max = 0;
+    size_t   gf_res_width_bytes     = 0; // sum of the kept graphs' bytes
     uint64_t gf_res_width_tick = 0;
-    void graph_width_evict_lru();
+    void graph_width_evict_lru(uint64_t keep_key = 0);
+    size_t graph_kept_bytes(const llama_graph_kept & kept) const;
 
     // the scheduler of the last process_ubatch graph: sched, or the one of a kept graph
     ggml_backend_sched_t sched_active = nullptr;
     ggml_backend_sched_t sched_cur() const { return sched_active ? sched_active : sched.get(); }
     void graph_width_clear() {
-        sched_active = nullptr;
+        sched_active      = nullptr;
         gf_res_width.clear();
+        gf_res_width_bytes = 0;
     }
 
     // host buffer for the model output (logits and embeddings)
@@ -700,6 +711,16 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+    // LLAMA_STATE_DEVICE_MAX_MIB: device bytes the copies may hold (LRU eviction, 0 = no cap); the copy being
+    // written stays, so the total is the cap plus one sequence
+    size_t   mem_storage_bytes_max = 0;
+    size_t   mem_storage_bytes     = 0;
+    uint64_t mem_storage_tick      = 0;
+    std::map<llama_seq_id, uint64_t> mem_storage_lru;
+    size_t mem_storage_entry_bytes(const llama_memory_buffers & mbufs) const;
+    // drop the device copy of seq_id (seq_id < 0: all of them), or of every sequence but seq_id
+    void mem_storage_drop(llama_seq_id seq_id);
+    void mem_storage_keep(llama_seq_id seq_id);
 
     bool has_evaluated_once = false;
 

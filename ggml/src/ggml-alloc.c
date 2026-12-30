@@ -627,6 +627,28 @@ bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
     return galloc->pool->n_users > 1;
 }
 
+size_t ggml_gallocr_bytes(ggml_gallocr_t galloc) {
+    if (galloc == NULL) {
+        return 0;
+    }
+
+    size_t bytes = sizeof(struct ggml_gallocr);
+    bytes += (size_t) galloc->n_buffers * sizeof(ggml_backend_buffer_type_t);
+    bytes += (size_t) galloc->n_buffers * sizeof(struct ggml_dyn_tallocr *);
+    bytes += galloc->hash_set.size * sizeof(struct ggml_tensor *);
+    bytes += ggml_bitset_size(galloc->hash_set.size) * sizeof(ggml_bitset_t);
+    bytes += galloc->hash_set.size * sizeof(struct hash_node);
+    bytes += (size_t) galloc->n_nodes * sizeof(struct node_alloc);
+    bytes += (size_t) galloc->n_leafs * sizeof(struct leaf_alloc);
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buf_tallocs[i] != NULL) {
+            bytes += sizeof(struct ggml_dyn_tallocr);
+        }
+    }
+
+    return bytes;
+}
+
 bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
     return galloc->alloc_gen == galloc->pool->gen;
 }

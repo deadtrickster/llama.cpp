@@ -234,7 +234,7 @@ public:
 
     ggml_tensor * pos_bucket = nullptr; // I32 [n_batch, n_batch]
 
-    const llama_hparams hparams;
+    const llama_hparams & hparams;
 };
 
 class llm_graph_input_pos_bucket_kv : public llm_graph_input_i {
@@ -248,7 +248,7 @@ public:
 
     ggml_tensor * pos_bucket = nullptr; // I32 [n_kv, n_batch]
 
-    const llama_hparams hparams;
+    const llama_hparams & hparams;
 
     const llama_kv_cache_context * mctx;
 };
@@ -267,7 +267,7 @@ public:
 
     ggml_tensor * out_ids; // I32 [n_outputs]
 
-    const llama_hparams hparams;
+    const llama_hparams & hparams;
     const llama_cparams cparams;
 
     const uint32_t n_outputs;
@@ -434,7 +434,7 @@ public:
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 
-    const llama_hparams hparams;
+    const llama_hparams & hparams;
     const llama_cparams cparams;
 };
 
@@ -466,10 +466,9 @@ public:
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
 
-    // note: these have to be copies because in order to be able to reuse a graph, its inputs
-    //       need to carry these parameters with them. otherwise, they can point to freed
-    //       llm_graph_params from a previous batch, causing stack-use-after-return
-    const llama_hparams hparams;
+    // the model's hparams live as long as the model, which outlives every context and graph;
+    // cparams is copied because llm_graph_params is per batch
+    const llama_hparams & hparams;
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
@@ -502,7 +501,7 @@ public:
 
     llm_attn_mask self_attn_mask;
 
-    const llama_hparams hparams;
+    const llama_hparams & hparams;
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
@@ -538,7 +537,7 @@ public:
 
     std::vector<ggml_tensor *> self_k_rot_lid;
 
-    const llama_hparams hparams;
+    const llama_hparams & hparams;
     const llama_cparams cparams;
 
     const llama_kv_cache_dsa_context * mctx;
@@ -625,7 +624,7 @@ public:
     std::vector<ggml_tensor *> self_k_rot_swa;
     std::vector<ggml_tensor *> self_v_rot_swa;
 
-    const llama_hparams hparams;
+    const llama_hparams & hparams;
     const llama_cparams cparams;
 
     const llama_kv_cache_iswa_context * mctx;
@@ -659,7 +658,7 @@ public:
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_k_rot_swa;
 
-    const llama_hparams hparams;
+    const llama_hparams & hparams;
     const llama_cparams cparams;
 
     const llama_kv_cache_iswa_context * mctx;
