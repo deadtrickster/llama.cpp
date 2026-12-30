@@ -100,6 +100,11 @@ def test_n_probs_above_the_ceiling_is_refused(tmp_path):
 # [spec-verify-rows] The MTP host path stashed one hidden row per target batch row and kept the vector: a single
 # 2048-row prefill left n_batch * n_embd floats per sequence mapped for the life of the server, though accept() only
 # ever reads rows [0, n_max]. The rows are now (n_max + 1) a sequence, sized at init.
+#
+# The measurement is the growth over six more prefills of the same width, each on a new sequence, after the compute
+# and output buffers are warm: those buffers are the same size in every prefill, so what is left is the per-sequence
+# row store. Base kept n_prompt rows x n_embd_nextn x 4 B for each of the six sequences; the fixed store is
+# (n_max + 1) rows and does not grow.
 
 def _rss_anon_kib(pid: int) -> int:
     with open(f"/proc/{pid}/status") as f:
@@ -115,7 +120,7 @@ def test_mtp_host_verify_rows_do_not_grow_with_the_batch(tmp_path):
     sp.n_ctx = 8192
     sp.n_batch = 2048
     sp.n_ubatch = 2048
-    sp.n_slots = 1
+    sp.n_slots = 8
     sp.n_predict = 8
     sp.seed = 42
     sp.temperature = 0.0
@@ -126,26 +131,41 @@ def test_mtp_host_verify_rows_do_not_grow_with_the_batch(tmp_path):
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     sp.start(timeout_seconds=180)
     try:
-        # warm the request path with a short request, then prefill a whole 2048-row batch in one request
+        def prefill(prompt: str, slot: int | None = None):
+            data = {"prompt": prompt, "n_predict": 8, "temperature": 0.0, "seed": 42, "ignore_eos": True,
+                    "cache_prompt": False}
+            if slot is not None:
+                data["id_slot"] = slot
+            res = sp.make_request("POST", "/completion", data=data)
+            assert res.status_code == 200, res.body
+            return res
+
         warm = sp.make_request("POST", "/completion", data={
             "prompt": "Once upon a time", "n_predict": 2, "temperature": 0.0, "seed": 42, "ignore_eos": True})
         assert warm.status_code == 200, warm.body
 
-        prompt = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 120
-        rss0 = _rss_anon_kib(sp.process.pid)
-        res = sp.make_request("POST", "/completion", data={
-            "prompt": prompt, "n_predict": 8, "temperature": 0.0, "seed": 42, "ignore_eos": True,
-            "cache_prompt": False})
-        assert res.status_code == 200, res.body
-        grew_kib = _rss_anon_kib(sp.process.pid) - rss0
+        # 901 tokens, inside the 1024-token context one of the eight slots gets
+        prompt = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 50
+
+        # two prefills warm the compute and output buffers for this batch size: they are the same in every later
+        # prefill, so they do not show up in the growth measured below
+        for _ in range(2):
+            res = prefill(prompt, 0)
+        n_prompt = res.body["timings"]["prompt_n"]
 
         log = open(sp.log_path, errors="replace").read()
-        n_prompt = res.body["timings"]["prompt_n"]
-        print(f"\nMTP prefill of {n_prompt} tokens, RssAnon grew {grew_kib / 1024:.1f} MiB")
         assert "MTP draft context against the target model" in log, "draft-mtp is not running"
         if "h_nextn buffer size" in log:
             pytest.skip("the target's h_nextn rows stay on the device here: verify_h is not used")
-        # base: n_batch rows x n_embd x 4 B stay mapped (2048 * n_embd * 4); the fix keeps n_max + 1 rows
-        assert grew_kib < 8 * 1024, f"RssAnon grew {grew_kib / 1024:.1f} MiB over one 2048-row prefill"
+
+        rss0 = _rss_anon_kib(sp.process.pid)
+        for i in range(6):
+            prefill(prompt, i)
+        grew_kib = _rss_anon_kib(sp.process.pid) - rss0
+
+        print(f"\nMTP: six more prefills of {n_prompt} tokens, RssAnon grew {grew_kib / 1024:.1f} MiB")
+        # base kept n_prompt rows a sequence for these six sequences (~6 * n_prompt * n_embd_nextn * 4 B, 21 MiB
+        # on small-test); the fix keeps n_max + 1 rows a sequence, already allocated during the warm prefills
+        assert grew_kib < 8 * 1024, f"RssAnon grew {grew_kib / 1024:.1f} MiB over six {n_prompt}-row prefills"
     finally:
         sp.stop()
