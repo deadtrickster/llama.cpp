@@ -290,7 +290,10 @@ def arena_held_turn(tmp_path, extra_env: dict | None = None, **kw) -> tuple[dict
 
     env = {"LLAMA_SERVER_L2_READ_ARENA_HELD": "1", "LLAMA_SERVER_L2_WRITE_DELAY_MS": "1500"}
     env.update(extra_env or {})
-    server = deep_server(cache_dir, log, env=env, seq_max=1, **kw)   # one id: the other conversation evicts the first
+    # the record a conversation writes is its release's: a reply-end record is adopted (and waited for) by that
+    # release, and a write already landed leaves the arena free for the returning conversation's read, which is
+    # the read this hook is about
+    server = deep_server(cache_dir, log, "--cache-tier-write-at-reply-end", "off", env=env, seq_max=1, **kw)
     server.start()
 
     def writes_settled() -> None:

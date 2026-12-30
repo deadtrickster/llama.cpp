@@ -657,14 +657,18 @@ def test_a_boundary_shorter_than_the_window_lands_on_the_window(tmp_path):
         assert snaps[0] <= 2 * TEST_WINDOW, \
             f"the first snapshot was {snaps[0]} tokens in, more than a window's worth of waiting: {snaps}"
 
-        # what is on disk is a grouped record at the whole windows the prompt holds, and nothing here is a whole
-        # state, which would copy back every row the packs already hold. the rows past the last window stay in
-        # RAM until the release save carries them
-        windowed = (n_prompt // TEST_WINDOW) * TEST_WINDOW
-        lengths = sorted(int(m.group(1)) for m in (SPILL_LEN.search(p) for p in glob.glob(
-            os.path.join(cache_dir, "l2p-*"))) if m)
-        assert windowed in lengths, \
-            f"no record at the {windowed} whole windows the prompt holds: {lengths} of {n_prompt} tokens"
+        # what is on disk is a grouped record that reaches the tip the seat had reached. A hybrid model's sequence
+        # resumes from ONE position - the last one its memory holds - so its record carries the rows past the last
+        # whole window in its own tail instead of stopping at the window boundary below them: cut at the window,
+        # the state the record holds has already seen the tokens between and a restore of it re-prefills them all
+        lengths = sorted((int(m.group(1)), p) for p in glob.glob(os.path.join(cache_dir, "l2p-*"))
+                         for m in [SPILL_LEN.search(p)] if m)
+        assert any(n >= n_prompt for n, _ in lengths), \
+            f"no record reaches the prompt's {n_prompt} tokens: {[n for n, _ in lengths]}"
+        deepest, deepest_path = max(lengths)
+        rec = record_sections(deepest_path)
+        assert rec["blocks"].get("tail", 0) > 0, \
+            f"the record at {deepest} tokens of {n_prompt} carries no tail rows: {rec}"
 
         versions = record_versions(cache_dir)
         whole = {name: v for name, v in versions.items() if v < 5}
