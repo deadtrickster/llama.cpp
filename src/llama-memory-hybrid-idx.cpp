@@ -535,6 +535,25 @@ struct llama_memory_hybrid_idx::kpool_layout {
 
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
+
+        // take the vectors' capacity back: a sequence that holds no cells keeps nothing, and one that shrank
+        // far below its old size gives the excess back instead of holding its peak for the layout's life
+        void release() {
+            std::vector<std::pair<llama_pos, uint32_t>>().swap(cells);
+            std::vector<uint32_t>().swap(pools);
+            pos_min = 0;
+            strm    = 0;
+            j_next  = 0;
+        }
+
+        void trim() {
+            if (cells.capacity() > 2*cells.size() + 4096) {
+                std::vector<std::pair<llama_pos, uint32_t>>(cells.begin(), cells.end()).swap(cells);
+            }
+            if (pools.capacity() > 2*pools.size() + 1024) {
+                std::vector<uint32_t>(pools.begin(), pools.end()).swap(pools);
+            }
+        }
     };
 
     std::array<seq, LLAMA_MAX_SEQ> seqs;
@@ -644,12 +663,18 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
         // a non unified cache gives each sequence its own stream, with stream local cell indices
         if (!unified && s >= (llama_seq_id) n_stream_kv) {
-            sq = kpool_layout::seq();
+            sq.release();
             continue;
         }
 
         const auto & cells = mem_idx->get_cells(unified ? 0 : s);
         const auto & sp    = cells.seq_pos_get(s);
+
+        // no cells, no layout: the vectors keep no slab for a sequence that is gone
+        if (sp.empty()) {
+            sq.release();
+            continue;
+        }
 
         sq.strm = unified ? 0 : mem_idx->get_stream(s);
 
@@ -686,10 +711,11 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 
         // a new sequence, an edit at or before pos_min, or cells that do not match: group the whole sequence again
         if (!keep) {
-            sq.cells.assign(sp.begin(), sp.end());
-            sq.pools.clear();
+            // sized exactly to the cells, so a rebuilt layout does not inherit the peak of an older one
+            std::vector<std::pair<llama_pos, uint32_t>>(sp.begin(), sp.end()).swap(sq.cells);
+            std::vector<uint32_t>().swap(sq.pools);
             sq.j_next  = 0;
-            sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
+            sq.pos_min = sp.begin()->first;
         }
 
         // Pools start at the first valid token
@@ -722,6 +748,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             }
         }
         sq.j_next = j;
+        sq.trim();
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
     }
