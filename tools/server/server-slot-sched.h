@@ -278,6 +278,19 @@ struct server_prompt_cache_state {
     // and nothing about it is ours to write, refcount or punch
     bool                        from_peer = false;
 
+    // [peer-index] a view of a peer's record keeps what a prefix match needs and not the record's token list: a
+    // hash per block of tokens, the hash of the last partial block, and the length. prompt.tokens is empty for
+    // such a view (our own entries keep theirs), and the tokens are read back from the record's header when the
+    // entry is picked for a restore, which is what makes the match exact then
+    int                   peer_tokens = 0;
+    uint64_t              peer_tail   = 0;
+    std::vector<uint64_t> peer_blocks;
+
+    bool peer_indexed() const { return peer_tokens > 0; }
+
+    // the entry's token count wherever it lives: the token list for our own entries, the index for a peer's view
+    int n_tokens_indexed() const { return peer_indexed() ? peer_tokens : (int) prompt.tokens.size(); }
+
     // [shard] a tip record a takeover or a fallback wrote from its seat: the seat's release adopts it
     bool                        tip_adoptable = false;
 
@@ -1297,6 +1310,20 @@ struct server_prompt_cache {
     std::string                     peer_stranger_keys; // the foreign keys the last peer listing held, as logged
     // when the peer directories were last listed, in monotonic us (0 = never)
     int64_t peer_listed_us = 0;
+
+    // [peer-index] what the peers' views cost, in bytes: the state objects and the vectors they own. The RAM
+    // budget sees only mapped slabs, so this index has a byte cap of its own (--cache-tier-peer-index-mib) and
+    // evicts its least recently used views to hold it. A view it evicted is not indexed again until the peer
+    // rewrites the record: the mark carries the file's size, so churn costs nothing
+    size_t                          peer_index_cap = 0;
+    std::map<std::string, uint64_t> peer_evicted;
+    size_t peer_index_bytes() const;
+    void   trim_peer_index();
+    // [peer-index] read a view's record header back into it: the token list the index does not hold. False when
+    // the record cannot be read or is no longer the one that was indexed
+    bool materialize_peer(server_prompt_cache_state & st);
+    // [peer-index] the prefix an entry shares with a request: block-exact for a view, exact for our own entries
+    int  entry_lcp(const server_prompt_cache_state & st, const server_tokens & tokens) const;
 
     cache_pack_store * peer_store(bool ckpt);
     // open the peers' stores now, on the loop: the mover reads through them, and peer_store() must not be the first to open them

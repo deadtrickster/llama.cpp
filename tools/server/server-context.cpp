@@ -4906,6 +4906,9 @@ private:
                         params_base.cache_tip_idle_s);
             }
             prompt_cache->peer_refresh_ms = params_base.cache_peer_refresh_ms;
+            // [peer-index] the byte cap on the views of the peers' records: nought leaves them uncapped
+            prompt_cache->peer_index_cap  = params_base.cache_peer_index_mib > 0
+                    ? (size_t) params_base.cache_peer_index_mib << 20 : 0;
             // [eta-data] the estimate's training set beside the cache: off with LLAMA_SERVER_ETA_DATASET=0
             {
                 const char * e = std::getenv("LLAMA_SERVER_ETA_DATASET");
@@ -12257,7 +12260,7 @@ private:
                         ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                         : 0.0;
                     const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
-                    const size_t n_rec = cur != nullptr ? cur->prompt.tokens.size() : 0;
+                    const size_t n_rec = cur != nullptr ? cur->n_tokens_indexed() : 0;
                     if (tps > 0.0 && n_rec > 0) {
                         cap_ms = std::max<int64_t>(1, std::min<int64_t>(cap_ms,
                                 (int64_t) (n_rec / tps * 1000.0)));
@@ -14364,7 +14367,8 @@ private:
         // reading the record anyway was 758 row groups (~200k tokens) per delta turn of a seated conversation (lu1
         // 16:00, f_keep 1.000, on its seat)
         if (st != nullptr && st->spilled() && !st->resident) {
-            const int lcp   = (int) st->prompt.tokens.get_common_prefix(task.tokens);
+            // [peer-index] a view of a peer's record holds no token list: its shared prefix comes from the index
+            const int lcp   = prompt_cache->entry_lcp(*st, task.tokens);
             const int depth = prompt_cache->restorable_depth(*st, lcp);
             for (const auto & sq : seqs) {
                 if (sq.offloaded()) {
@@ -18091,10 +18095,14 @@ private:
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
                 const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
+                // [peer-index] the views of the peers' records, and the buffers an ingest body stages in (KiB:
+                // both are small next to a cache, and a cap is held in bytes)
+                const size_t peer_index_kib = prompt_cache ? prompt_cache->peer_index_bytes() >> 10 : 0;
+                const size_t ingest_kib = prompt_cache ? (prompt_cache->ingest_stage_cap + prompt_cache->ingest_rec_cap) >> 10 : 0;
                 if (sched_obs.on()) {
                     SRV_INF("[sched] %s\n", sched_obs.summary(ggml_time_ms()).c_str());
                 }
-                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, sequence copies %zu\n",
+                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, sequence copies %zu, peer index %zu, ingest %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
                         cache_held / G, n_held, prompt_cache ? prompt_cache->limit_size / (1024.0 * 1024.0) : 0.0,
                         slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
@@ -18104,7 +18112,8 @@ private:
                         st_anon / G, st_shmem / G, st_lck / G, st_swap / G,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
-                        cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
+                        cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20,
+                        peer_index_kib, ingest_kib);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
                         "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans, "
                         "%llu installs asked again, %llu installs waited in place for cells\n",
