@@ -15387,7 +15387,14 @@ private:
                              prompt_cache->tip_allowed();
         const bool takeover = force && at_reply_end && !slot.takeover_owner.empty();
         // a media record is cut only at the tip, so a forced write of one goes there
-        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover || (media && force);
+        // [recr-depth] and so is a model with recurrent state: its sequence resumes from ONE position, the last one
+        // its memory holds, so a record cut at the last whole window carries a state that has already seen the
+        // tokens between - installed, its pos_min is past the prefix it was matched with and the seat re-prefills
+        // everything it just read (production: `restored 59392 tokens as 232 row groups` then `full re-prefill:
+        // shared prefix 59392, cached 59392, pos_min 59492, 0 checkpoint(s)`, 94 s to the first token). The record
+        // reaches that position, tail rows and all
+        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover || (media && force) ||
+                            ctx_tgt_has_recurrent_state;
 
         if (media && force && !takeover && slot.wt_n_recorded >= n) {
             return;
