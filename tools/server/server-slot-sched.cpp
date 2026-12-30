@@ -4883,11 +4883,11 @@ bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key
     const uint64_t key = spill_entry_key_of(tokens, n_key, &conv);
     if (shutdown_flush) {
         // [shutdown-flush] the gates choose between writes, not whether an exiting process keeps its state: retention,
-        // worth and budget do not speak here. What a pass refused for the very same key still holds, so a
-        // conversation that never came back stays off the disk (test_cache_spill_cost); a refusal another cut of the
-        // same conversation recorded does not (test_restore_install_keeps_cells, whose mid-request attempt and flush
-        // are cut differently)
-        return !spill_key_refused(key, retention);
+        // worth and budget do not speak here. What a pass refused for the very same key AND extent still holds, so a
+        // conversation that never came back stays off the disk (test_cache_spill_cost); a refusal a mid-request
+        // attempt recorded for a longer state does not (test_restore_install_keeps_cells, whose attempt holds 2419
+        // tokens of state where the flush holds 1959)
+        return !spill_key_refused(key, retention, n_tokens);
     }
     if (spill_key_refused(key, retention)) {
         return false;
@@ -4921,6 +4921,7 @@ bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key
         spill_refusal_entry r;
         r.conv_key     = conv;
         r.gate         = gate;
+        r.n_tokens     = n_tokens;
         r.t_us         = ggml_time_us();
         r.budget_epoch = spill_budget_epoch;
         r.pref         = spill_pref_tok_per_ms;
@@ -4951,12 +4952,13 @@ bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int 
     if (!spill_cost) {
         return false;
     }
-    // the same rule spill_write_ok gives at shutdown: a refusal this key recorded (the same extent, the same
-    // retention) still holds there, a refusal recorded at another cut of the conversation does not
-    return spill_key_refused(spill_entry_key_of(tokens, n_key, nullptr), retention);
+    // the same rule spill_write_ok gives at shutdown: a refusal this key recorded for a state of this very extent
+    // still holds there, one recorded for a longer or shorter state does not
+    const uint64_t key = spill_entry_key_of(tokens, n_key, nullptr);
+    return spill_key_refused(key, retention, shutdown_flush ? n_key : -1);
 }
 
-bool server_prompt_cache::spill_key_refused(uint64_t key, uint8_t retention) {
+bool server_prompt_cache::spill_key_refused(uint64_t key, uint8_t retention, int n_tokens) {
     if (!spill_cost) {
         return false;
     }
@@ -4966,6 +4968,11 @@ bool server_prompt_cache::spill_key_refused(uint64_t key, uint8_t retention) {
         return false;
     }
     const spill_refusal_entry & r = it->second;
+    // [shutdown-flush] a refusal recorded for a state of another extent is not an answer about this write: the
+    // gates turn on the bytes and the tokens, and the extent is what moved between the two cuts
+    if (n_tokens >= 0 && r.n_tokens > 0 && r.n_tokens != n_tokens) {
+        return false;
+    }
     bool stale = false;
     if (r.gate == L2_GATE_RETENTION) {
         stale = (int) retention >= spill_min_retention;

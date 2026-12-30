@@ -871,6 +871,7 @@ struct server_prompt_cache {
     struct spill_refusal_entry {
         uint64_t conv_key     = 0;
         int      gate         = -1;
+        int      n_tokens     = 0;   // the extent the refusal was about: a later write of another one is not it
         int64_t  t_us         = 0;
         uint64_t budget_epoch = 0;
         double   pref         = 0.0;
@@ -909,7 +910,7 @@ struct server_prompt_cache {
     // true while a refusal of this entry is still in force, so the caller returns before rebuilding or pricing it
     bool spill_write_refused(const server_tokens & tokens, int n_key, uint8_t retention);
     // the same answer for an entry key a caller kept from an earlier refusal: no hashing of the prompt
-    bool spill_key_refused(uint64_t key, uint8_t retention);
+    bool spill_key_refused(uint64_t key, uint8_t retention, int n_tokens = -1);
     // the key of the entry the gates refused on this thread since the last take, 0 if none
     static uint64_t spill_refused_key_take();
     // the conversation returned: forget what the gates refused on any entry of it
