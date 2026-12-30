@@ -12045,10 +12045,34 @@ std::string server_prompt_cache::record_dir() {
         const size_t n    = disk_dirs.size();
         size_t       best = n;
 
+        // [dir-caps] the record bytes each device holds, apart from what its pack stores hold: a record is small and
+        // the packs are large, so balancing on the whole usage let a few hundred KiB of packs decide where every
+        // record went - all of a run's records on one device, and a restart reading records from one device only
+        // (test_cache_dir_caps). A device with no room under its cap, a read-only one and one that cannot take the
+        // bytes are out of the pool whatever the balance says; the cursor breaks a tie
+        std::vector<uint64_t> used(n, 0), pack_bytes(n, 0), ckpt_pack_bytes(n, 0);
+        dir_usage(used);
+        if (packs) {
+            packs->add_bytes_by_dir(pack_bytes);
+        }
+        if (packs_ckpt) {
+            packs_ckpt->add_bytes_by_dir(ckpt_pack_bytes);
+        }
+
+        const auto eligible = [&](size_t d) {
+            return dir_room_[d] != cache_pack_store::ROOM_READ_ONLY && (packs == nullptr || packs->dir_takes_writes(d)) &&
+                   dir_room_[d] > (int64_t) (dir_caps[d] / 16);
+        };
+
+        bool any_eligible = false;
+        for (size_t d = 0; d < n; ++d) {
+            any_eligible = any_eligible || eligible(d);
+        }
+
         for (size_t k = 0; k < n; ++k) {
             const size_t d = (record_cursor_ + k) % n;
 
-            if (dir_room_[d] == cache_pack_store::ROOM_READ_ONLY || (packs != nullptr && !packs->dir_takes_writes(d))) {
+            if (any_eligible && !eligible(d)) {
                 continue;
             }
             if (best == n || dir_room_[d] > dir_room_[best]) {
@@ -12056,23 +12080,29 @@ std::string server_prompt_cache::record_dir() {
             }
         }
 
-        if (best < n) {
-            // [dir-caps] a difference smaller than a sixteenth of the best device's cap is not a verdict: a pack or
-            // one record already moves the rooms by that much, and reading such a difference as "this device has
-            // the most room" pinned every record of a run on one device. Within the slack the cursor decides, so
-            // the records spread as the round-robin above says they should
-            const int64_t slack = dir_caps[best] / 16;
+        if (any_eligible) {
+            // the fewest record bytes, from the cursor: a conversation's chunk record and the record that supersedes
+            // it land on different devices under a plan that turns over per write, so the balance counts what each
+            // device still holds, not how many writes went there
+            uint64_t least = UINT64_MAX;
+            size_t   pick  = n;
 
             for (size_t k = 0; k < n; ++k) {
                 const size_t d = (record_cursor_ + k) % n;
-
-                if (dir_room_[d] == cache_pack_store::ROOM_READ_ONLY || (packs != nullptr && !packs->dir_takes_writes(d))) {
+                if (!eligible(d)) {
                     continue;
                 }
-                if (dir_room_[best] - dir_room_[d] <= slack) {
-                    best = d;
-                    break;
+                const uint64_t sub = pack_bytes[d] + ckpt_pack_bytes[d] +
+                                     (d < foreign_dir_.size() ? foreign_dir_[d] : 0);
+                const uint64_t rec = used[d] > sub ? used[d] - sub : 0;
+                if (pick == n || rec < least) {
+                    least = rec;
+                    pick  = d;
                 }
+            }
+
+            if (pick < n) {
+                best = pick;
             }
         }
 
