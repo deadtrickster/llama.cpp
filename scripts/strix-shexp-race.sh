@@ -91,7 +91,6 @@ unit_in_lock() {
     run_unit repeat env GGML_HIP_MOE_SHEXP_ADD=1 "$t" --runs 5
     run_unit poison env GGML_HIP_MOE_SHEXP_ADD=1 "$t" --runs 5 --poison
     run_unit contexts2 env GGML_HIP_MOE_SHEXP_ADD=1 "$t" --runs 5 --contexts 2
-    run_unit red-shared env GGML_HIP_MOE_SHEXP_ADD=1 GGML_HIP_MOE_GUFO_H16_SHARED=1 "$t" --runs 5 --contexts 2
     run_unit h16off env GGML_HIP_MOE_SHEXP_ADD=1 GGML_HIP_MOE_GUFO_H16=0 "$t" --runs 2
     local on off
     on=$(awk '/ first /{print $NF}' "$OUT/unit-repeat.log")

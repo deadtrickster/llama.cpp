@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "lookahead.cuh"
 #include "l2-warm.cuh"
+#include "moe-h16.h"
 
 #include <array>
 #include <memory>
@@ -205,6 +206,9 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+
+    // [moe-h16] the f16 GLU rows pending their down, per stream, owned by this context
+    ggml_moe_h16_registry moe_h16;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

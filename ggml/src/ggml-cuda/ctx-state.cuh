@@ -14,9 +14,12 @@ T & ggml_cuda_ctx_state(const ggml_backend_cuda_context & ctx, const void * tag)
     void * p = ggml_cuda_ctx_state_raw(ctx, tag, sizeof(T));
     return *static_cast<T *>(p);
 }
-// Growing syncs ctx's stream before the old buffer is freed. keep_old leaves it mapped for captured graphs.
+// One device buffer per context and tag, grown to the largest need seen and freed with the context. Growing syncs
+// ctx's stream, drops ctx's captured graphs (their execs name the old pointer) and frees the replaced buffer.
 // zero clears new memory. name is what the runtime-alloc line calls it.
-void * ggml_cuda_ctx_scratch(ggml_backend_cuda_context & ctx, const char * name, const void * tag, size_t need, bool keep_old = false,
-                             bool zero = false);
+void * ggml_cuda_ctx_scratch(ggml_backend_cuda_context & ctx, const char * name, const void * tag, size_t need, bool zero = false);
+// Drops ctx's captured graphs: a captured graph embeds the device pointers its kernels ran with. Defined in
+// ggml-cuda.cu, which holds the graph types.
+void ggml_cuda_ctx_invalidate_graphs(ggml_backend_cuda_context & ctx);
 // Frees everything ctx owns here. Called by the context destructor.
 void ggml_cuda_ctx_state_drop(const ggml_backend_cuda_context & ctx);

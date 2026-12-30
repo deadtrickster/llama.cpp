@@ -1140,8 +1140,9 @@ reading is for `scripts/strix-shexp-race.sh` to measure.
   output. `--contexts 2` puts two backend instances on their own threads.
 - `c34c5174e` the fix: one stash per stream (a mutex-guarded registry). The stash is keyed by the GLU tensor and its
   data. Any down that runs while rows are pending and is not their reader aborts, with names, and so does a
-  graph that ends with rows pending. `GGML_HIP_MOE_GUFO_H16_SHARED=1` (diagnostic) restores the shared stash
-  for the red control. With `GGML_CUDA_DET_HASH` the stash is hashed when written (`h16-stash-written`) and
+  graph that ends with rows pending. The registry is now a member of the backend context (the `s11` memory fix,
+  which removed the process-global `st[64]` and its `GGML_HIP_MOE_GUFO_H16_SHARED` red control). With
+  `GGML_CUDA_DET_HASH` the stash is hashed when written (`h16-stash-written`) and
   again just before the down reads it (`h16-stash-read`). Different hashes for one layer mean the rows were
   overwritten in between.
 
@@ -1157,7 +1158,6 @@ starts it again on exit, as `gate.sh` does, and writes `~/darwin-fork/strix-mtp/
 
 | case | expected |
 | --- | --- |
-| `test-moe-h16-det --contexts 2` with `GGML_HIP_MOE_GUFO_H16_SHARED=1` (the old layout) | red: abort or differing hashes |
 | `--contexts 2`, `--runs 5`, `--poison` | green |
 | `GGML_HIP_MOE_GUFO_H16=0` vs `=1` output hash | identical |
 

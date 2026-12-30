@@ -19,7 +19,6 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
-#include <mutex>
 #include <type_traits>
 
 #if defined(GGML_USE_HIP)
@@ -649,17 +648,6 @@ static bool moe_gufo_h16_flag() {
     return on;
 }
 
-// the f16 GLU rows of the last gate/up on one stream, keyed by the GLU tensor and its data until its down reads them
-struct moe_h16_stash {
-    cudaStream_t        stream = nullptr;
-    void *              buf    = nullptr;
-    size_t              cap    = 0;
-    const ggml_tensor * glu    = nullptr;
-    const void *        key    = nullptr;
-    int64_t             rows   = 0;
-    int64_t             m      = 0;
-};
-
 static const char moe_sum_pending_tag = 0;
 static const char moe_sum_buf_tag     = 0;
 static const char moe_sum_aux_tag     = 0;
@@ -677,47 +665,27 @@ static void * moe_sum_buf_aux(ggml_backend_cuda_context & ctx, size_t need) {
     return ggml_cuda_ctx_scratch(ctx, "moe sum aux", &moe_sum_aux_tag, need);
 }
 
-// one stash per stream: a second context (an MTP draft, another thread) has its own streams and would otherwise
-// overwrite rows a queued down has yet to read
-struct moe_h16_registry {
-    std::mutex    mtx;
-    moe_h16_stash st[64];
-    int           n = 0;
+struct moe_h16_runtime {
+    ggml_backend_cuda_context & ctx;
+    cudaStream_t                stream;
+
+    void sync_stream() {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    void free_buf(void * p) {
+        ggml_cuda_set_device(ctx.device);
+        CUDA_CHECK(cudaFree(p));
+    }
+    void * alloc_buf(size_t n) {
+        ggml_cuda_set_device(ctx.device);
+        void * p = nullptr;
+        CUDA_CHECK(cudaMalloc(&p, n));
+        return p;
+    }
+    void grew(size_t bytes, size_t freed) {
+        ggml_cuda_runtime_alloc_log("moe h16 stash", ctx.device, bytes, freed, &ctx);
+    }
 };
-
-static moe_h16_registry & moe_h16_reg() {
-    static moe_h16_registry r;
-    return r;
-}
-
-// GGML_HIP_MOE_GUFO_H16_SHARED=1 (diagnostic): every stream shares one stash, the layout that races between
-// contexts; test-moe-h16-det --contexts 2 fails with it. Default off.
-static bool moe_gufo_h16_shared() {
-    static const bool on = []() {
-        const char * e = getenv("GGML_HIP_MOE_GUFO_H16_SHARED");
-        return e != nullptr && atoi(e) != 0;
-    }();
-    return on;
-}
-
-static moe_h16_stash * moe_h16_find(cudaStream_t stream, bool create) {
-    moe_h16_registry &          r = moe_h16_reg();
-    if (moe_gufo_h16_shared()) {
-        stream = nullptr;
-    }
-    std::lock_guard<std::mutex> lock(r.mtx);
-    for (int i = 0; i < r.n; ++i) {
-        if (r.st[i].stream == stream) {
-            return &r.st[i];
-        }
-    }
-    if (!create) {
-        return nullptr;
-    }
-    GGML_ASSERT(r.n < 64 && "moe gufo h16: more than 64 streams");
-    r.st[r.n].stream = stream;
-    return &r.st[r.n++];
-}
 
 static bool moe_f16_takes(ggml_type t, int64_t K) {
     switch (t) {
@@ -830,26 +798,24 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
         h16_out = status == cudaStreamCaptureStatusNone;
     }
-    moe_h16_stash   none;
-    moe_h16_stash * stp = moe_h16_find(stream, h16_out);
-    moe_h16_stash & st  = stp != nullptr ? *stp : none;
+    ggml_moe_h16_stash none;
+    void *        sbuf      = nullptr;
+    int           h16_slot  = -1;
+    if (moe_gufo_h16_flag()) {
+        h16_slot = ggml_moe_h16_find(ctx.moe_h16, (const void *) stream, h16_out);
+        if (h16_out && h16_slot < 0) {
+            GGML_ABORT("moe gufo h16: more than %d streams in one context", ggml_moe_h16_registry::MAX_SLOTS);
+        }
+    }
+    ggml_moe_h16_stash & st = h16_slot >= 0 ? ctx.moe_h16.st[h16_slot] : none;
     if (h16_out) {
         if (st.key != nullptr) {
             GGML_ABORT("moe gufo h16: the rows of GLU %s (%p) were never read by their down, now %s (%p)",
                        st.glu->name, st.key, dst->name, dst->data);
         }
-        const size_t need = (size_t) n_slot * M * sizeof(__half);
-        if (st.cap < need) {
-            size_t freed = 0;
-            if (st.buf) {
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                CUDA_CHECK(cudaFree(st.buf));
-                freed = st.cap;
-            }
-            CUDA_CHECK(cudaMalloc(&st.buf, need));
-            ggml_cuda_runtime_alloc_log("moe h16 stash", ctx.device, need, freed, &ctx);
-            st.cap = need;
-        }
+        const size_t     need = (size_t) n_slot * M * sizeof(__half);
+        moe_h16_runtime rt{ ctx, stream };
+        sbuf = ggml_moe_h16_ensure(st, need, rt);
         st.glu  = dst;
         st.key  = dst->data;
         st.rows = n_slot;
@@ -869,9 +835,11 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
                    dst->name, src1->name, src1->data, st.glu->name, st.key, st.rows, st.m);
     }
     if (from_h16) {
+        GGML_ASSERT(st.cap >= (size_t) st.rows * st.m * sizeof(__half));
+        sbuf   = st.buf;
         st.glu = nullptr;
         st.key = nullptr;
-        ggml_cuda_det_hash_bytes(ctx, st.buf, (size_t) n_act * K * sizeof(__half), -1, "h16-stash-read");
+        ggml_cuda_det_hash_bytes(ctx, sbuf, (size_t) n_act * K * sizeof(__half), -1, "h16-stash-read");
     }
 
     ggml_cuda_pool_alloc<_Float16> x16(ctx.pool());
@@ -947,17 +915,17 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         MOE_F16_LAUNCH_BN(T, MOE_F16_BN)                                                                             \
     }
     if (gufo) {
-        const __half * xh = from_h16 ? static_cast<const __half *>(st.buf) : reinterpret_cast<const __half *>(x16.get());
+        const __half * xh = from_h16 ? static_cast<const __half *>(sbuf) : reinterpret_cast<const __half *>(x16.get());
         if (gu && h16_out) {
             const dim3 g((unsigned) (M / 64), (unsigned) max_tiles, 1);
             if (t0 == GGML_TYPE_Q5_K) {
                 moe_gufo::pair_kernel<true, true><<<g, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], xh, tb.tiles,
-                                                                         tb.ntile, tb.off, sact, sdst, st.buf, M, K);
+                                                                         tb.ntile, tb.off, sact, sdst, sbuf, M, K);
             } else {
                 moe_gufo::pair_kernel<false, true><<<g, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], xh, tb.tiles,
-                                                                          tb.ntile, tb.off, sact, sdst, st.buf, M, K);
+                                                                          tb.ntile, tb.off, sact, sdst, sbuf, M, K);
             }
-            ggml_cuda_det_hash_bytes(ctx, st.buf, (size_t) n_slot * M * sizeof(__half), -1, "h16-stash-written");
+            ggml_cuda_det_hash_bytes(ctx, sbuf, (size_t) n_slot * M * sizeof(__half), -1, "h16-stash-written");
         } else if (gu) {
             const dim3 g((unsigned) (M / 64), (unsigned) max_tiles, 1);
             if (t0 == GGML_TYPE_Q5_K) {
@@ -1178,10 +1146,22 @@ void ggml_cuda_moe_gufo_h16_graph_end(ggml_backend_cuda_context & ctx) {
     if (!moe_gufo_h16_flag()) {
         return;
     }
-    const moe_h16_stash * st = moe_h16_find(ctx.stream(), false);
-    if (st != nullptr && st->key != nullptr) {
-        GGML_ABORT("moe gufo h16: the graph ended with the rows of GLU %s (%p) unread", st->glu->name, st->key);
+    const int slot = ggml_moe_h16_find(ctx.moe_h16, (const void *) ctx.stream(), false);
+    if (slot >= 0 && ctx.moe_h16.st[slot].key != nullptr) {
+        const ggml_moe_h16_stash & st = ctx.moe_h16.st[slot];
+        GGML_ABORT("moe gufo h16: the graph ended with the rows of GLU %s (%p) unread", st.glu->name, st.key);
     }
+}
+
+void ggml_cuda_moe_h16_free(ggml_backend_cuda_context & ctx) {
+    struct free_runtime {
+        int device;
+        void free_buf(void * p) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaFree(p));
+        }
+    } rt = { ctx.device };
+    ggml_moe_h16_release(ctx.moe_h16, rt);
 }
 
 // the down's own route conditions in moe_f16_run: gufo D16 with a Q5_1 / Q8_0 weight
@@ -1243,6 +1223,10 @@ void ggml_cuda_moe_f16_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * u
 }
 
 void ggml_cuda_moe_gufo_h16_graph_end(ggml_backend_cuda_context & ctx) {
+    GGML_UNUSED(ctx);
+}
+
+void ggml_cuda_moe_h16_free(ggml_backend_cuda_context & ctx) {
     GGML_UNUSED(ctx);
 }
 
