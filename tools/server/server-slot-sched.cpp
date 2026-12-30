@@ -10459,7 +10459,7 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         // the index lives as long as the file: what it keeps of the record is the hashes a match needs, and the
         // seat holds the tokens now
         server_prompt & stub = it->prompt;
-        l2_state_view(stub);
+        l2_state_view(*it);
         stub.checkpoints.clear();
         // [lora-id] the index stands for the record, made under the entry's config: a cleared one read as base
         stub.lora         = prompt.lora;

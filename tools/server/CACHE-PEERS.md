@@ -35,13 +35,19 @@ A record that was indexed and then deleted by the peer stays in the index as a c
 content hash and its file cannot be reopened, so the request prefills. A file a listing could not use - a record
 still being written, a torn one - is left where it is and read again by a later listing.
 
-What the index holds of a peer's record is a hash per block of 64 tokens, the record's length and the row groups it
-names - not its token list, which was 0.68 MiB for a 140k-token record and which nothing of the cache tier budgeted.
-The prefix match runs on those hashes, and a record the request covers whole matches exactly; the tokens are read
-back out of the record's header when a view is picked for a restore, which is what makes the restore decision and
-the seat's own prompt. `--cache-tier-peer-index-mib N` (default 32) caps the whole index in bytes and evicts its
-least recently used views past it; a view evicted is not indexed again until the peer rewrites its record, so the
-cap costs a listing and no repeated header reads.
+What the index holds of a record on disk - a peer's or one this replica wrote - is a hash per block of tokens, the
+record's length and the row groups it names - not its token list, which was 0.68 MiB for a 140k-token record and
+which nothing of the cache tier budgeted (4,876 own records of a halo measured 491 MB). The prefix match runs on
+those hashes, and a record the request covers whole matches exactly; the tokens are read back out of the record's
+header when a view is picked for a restore, which is what makes the restore decision and the seat's own prompt.
+`--cache-tier-peer-index-mib N` (default 32) caps the peers' views in bytes and `--cache-tier-own-index-mib N`
+(default 64) the views of this replica's own records; each evicts its least recently used views past it. A peer's
+view evicted is not indexed again until the peer rewrites the record, so the cap costs a listing and no repeated
+header reads; an own view evicted takes its record with it, as the disk budget's eviction does.
+
+The delta records a record header carries are indexed the same way: the index keeps their ids and what a lookup
+compares, and their history windows stay in the header until an id is used (a restore or a delta lookup reads the
+header back).
 
 A hit is restored the way a local record is: the sections the record carries (the state a span cannot, the tail
 rows, and the draft's own) are read from the peer's file, and the rows it names are fetched from the peer's `pkp-`
