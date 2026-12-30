@@ -3787,8 +3787,18 @@ struct state_buf_pool {
 
     // register a slab within the cap; false leaves it as it was (still locked, plain DMA speed)
     bool try_pin(uint8_t * p, size_t cap) {
-        if (pin_cap == 0 || arena.contains(p)) {
-            return false;   // an arena block is registered with the arena or not at all
+        if (pin_cap == 0) {
+            return false;
+        }
+        if (arena.contains(p)) {
+            const size_t i = (size_t) ((p - arena.base) / arena_t::G);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                if (arena.pin_at[i]) {
+                    return true;
+                }
+            }
+            return pin_arena_block(p, cap, i);
         }
         resolve_pin();
         if (!pin_fn) {
@@ -3848,8 +3858,8 @@ struct state_buf_pool {
         return kib ? kib << 10 : SIZE_MAX;
     }
 
-    // [arena] LLAMA_STATE_BUF_ARENA_MIB: one mapping made at first use, locked, and carved by a buddy allocator in
-    // 2 MiB granules. Every state buffer comes out of it and goes back into it, so the serving path maps nothing; a
+    // [arena] LLAMA_STATE_BUF_ARENA_MIB: one mapping made at first use, carved by a buddy allocator in 2 MiB
+    // granules. Every state buffer comes out of it and goes back into it, so the serving path maps nothing; a
     // request the arena cannot place (full or fragmented) falls back to a counted mapping of its own. Fixed-size
     // bookkeeping, no allocation on take or give
     struct arena_t {
@@ -3871,6 +3881,8 @@ struct state_buf_pool {
         // the bytes asked for, beside the power-of-two blocks that hold them: their gap is the buddy rounding,
         // and the peaks are what the arena has to be sized for
         std::vector<size_t> need_at;              // per block head: the bytes its request asked for
+        std::vector<uint8_t> pin_at;              // 1: the block starting here is registered with the GPU backend
+        std::vector<size_t>  lock_at;             // bytes of the block starting here locked on take/grow, 0 = none
         size_t need_total = 0;
         size_t peak_used = 0;
         size_t peak_need = 0;
@@ -3896,21 +3908,28 @@ struct state_buf_pool {
                 return false;
             }
             exact = exact_runs;
-            void * m = mmap(nullptr, n_g * G, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+            // a reservation, not resident memory: no MAP_POPULATE and no mlock here. A block's pages are faulted
+            // and locked when it is taken, for the bytes its request asked for, and released when it goes back,
+            // so what the arena holds resident is what is in use, not its size (lu3: 2.5 GiB in use of 5.0)
+            int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+            mflags |= MAP_NORESERVE;
+#endif
+            void * m = mmap(nullptr, n_g * G, PROT_READ | PROT_WRITE, mflags, -1, 0);
             if (m == MAP_FAILED) {
                 n_g = 0;
                 return false;
             }
             base = (uint8_t *) m;
-            mlock(base, n_g * G);
             need_at.assign(n_g, 0);
+            pin_at.assign(n_g, 0);
+            lock_at.assign(n_g, 0);
             if (exact) {
                 ga.init((uint32_t) n_g);
                 return true;
             }
             next.assign(n_g, -1); prev.assign(n_g, -1);
             free_order.assign(n_g, -1); used_order.assign(n_g, -1);
-            need_at.assign(n_g, 0);
             top_order.assign(n_g, 0); top_start.assign(n_g, 0);
             head.fill(-1);
             // top blocks: the arena split greedily into powers of two, each its own buddy tree
@@ -4052,32 +4071,80 @@ struct state_buf_pool {
                 bytes = (v != nullptr ? (size_t) std::strtoull(v, nullptr, 10) : 0) << 20;
             }
             if (bytes > 0 && arena.init(bytes, arena_exact)) {
-                locked_total += arena.n_g * arena_t::G;
                 n_fresh++;
                 b_fresh += arena.n_g * arena_t::G;
-                if (pin_cap >= arena.n_g * arena_t::G) {
-                    resolve_pin();
-                    if (pin_fn && pin_fn(arena.base, arena.n_g * arena_t::G)) {
-                        pinned_total += arena.n_g * arena_t::G;
-                        arena_pinned = true;
-                    }
-                }
             }
         });
     }
-    bool arena_pinned = false;
 
-    // grow an arena block in place: no second block, no copy, while the neighbour after it is free
-    bool grow(uint8_t * p, size_t need, size_t & cap) {
+    static size_t page_up(size_t n) {
+        return (n + 4095) & ~(size_t) 4095;
+    }
+
+    // register one arena block with the GPU backend within LLAMA_STATE_BUF_PIN_MIB: a device read lands in it by
+    // one kernel. Only the blocks a caller asks for (the write-through staging) are registered, not the whole arena
+    bool pin_arena_block(uint8_t * p, size_t cap, size_t i) {
+        if (pin_cap == 0) {
+            return false;
+        }
+        resolve_pin();
+        if (!pin_fn) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (pinned_total + cap > pin_cap) {
+                return false;
+            }
+            pinned_total += cap;
+        }
+        if (pin_fn(p, cap)) {
+            std::lock_guard<std::mutex> lk(mtx);
+            arena.pin_at[i] = 1;
+            return true;
+        }
         std::lock_guard<std::mutex> lk(mtx);
-        if (!arena.contains(p)) {
-            return false;
+        pinned_total -= cap;
+        return false;
+    }
+
+    // grow an arena block in place: no second block, no copy, while the neighbour after it is free. The extra
+    // bytes follow the block's residency and lock; a registration does not span the new run, so a pinned block is
+    // unregistered and registered again over the whole block
+    bool grow(uint8_t * p, size_t need, size_t & cap, bool & pinned) {
+        bool   was_pinned  = false;
+        size_t old_pin_cap = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!arena.contains(p)) {
+                return false;
+            }
+            const size_t i       = (size_t) ((p - arena.base) / arena_t::G);
+            const size_t old_cap = (size_t) arena.ga.len((uint32_t) i) * arena_t::G;
+            const size_t before  = arena.used;
+            if (!arena.grow(p, need, cap)) {
+                return false;
+            }
+            live_total += arena.used - before;
+            const size_t lock_want = std::min(cap, page_up(need));
+            if (lock_want > arena.lock_at[i]) {
+                const size_t added = lock_want - arena.lock_at[i];
+                if (locked_total + added <= locked_cap && mlock(p + arena.lock_at[i], added) == 0) {
+                    locked_total += added;
+                    arena.lock_at[i] = lock_want;
+                }
+            }
+            was_pinned = arena.pin_at[i] != 0;
+            if (was_pinned) {
+                old_pin_cap = old_cap;
+                arena.pin_at[i] = 0;
+                if (pinned_total >= old_pin_cap) pinned_total -= old_pin_cap; else pinned_total = 0;
+            }
         }
-        const size_t before = arena.used;
-        if (!arena.grow(p, need, cap)) {
-            return false;
+        if (was_pinned) {
+            if (unpin_fn) unpin_fn(p);
+            pinned = pin_arena_block(p, cap, (size_t) ((p - arena.base) / arena_t::G));
         }
-        live_total += arena.used - before;
         return true;
     }
 
@@ -4087,51 +4154,96 @@ struct state_buf_pool {
     // a slab of the asked kind (pinned or not) first, then any that fits
     uint8_t * take(size_t need, size_t & cap_out, bool want_pin, bool & pinned_out) {
         arena_init();
-        std::lock_guard<std::mutex> lk(mtx);
-        if (arena.base != nullptr) {
-            uint8_t * a = arena.take(need, cap_out);
-            if (a != nullptr) {
-                pinned_out = arena_pinned;
-                live_total += cap_out;
+        uint8_t * a = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (arena.base != nullptr) {
+                a = arena.take(need, cap_out);
+                if (a != nullptr) {
+                    live_total += cap_out;
+                    n_live++;
+                    const size_t i = (size_t) ((a - arena.base) / arena_t::G);
+                    arena.lock_at[i] = 0;
+                    arena.pin_at[i]  = 0;
+                } else {
+                    arena.n_fallback++;
+                    if (arena_strict) {
+                        arena.n_refused++;
+                        return nullptr;
+                    }
+                }
+            }
+            if (a == nullptr) {
+                const size_t floor = need >= (256ull<<20) ? (256ull<<20) : (2ull<<20);
+                const size_t waste_bound = need + std::max<size_t>(need / 8, floor);
+                auto best = slabs.end();
+                for (auto it = slabs.begin(); it != slabs.end(); ++it) {
+                    if (it->cap < need || it->cap > waste_bound) {
+                        continue;
+                    }
+                    if (best == slabs.end() || (it->pinned == want_pin && best->pinned != want_pin) ||
+                            (it->pinned == best->pinned && it->cap < best->cap)) {
+                        best = it;
+                    }
+                }
+                if (best == slabs.end()) {
+                    return nullptr;
+                }
+                uint8_t * p = best->ptr; cap_out = best->cap; pinned_out = best->pinned;
+                pooled_total -= best->cap;
+                live_total   += best->cap;
                 n_live++;
-                return a;
-            }
-            arena.n_fallback++;
-            if (arena_strict) {
-                arena.n_refused++;
-                return nullptr;
+                slabs.erase(best);
+                return p;                        // already populated and locked
             }
         }
-        const size_t floor = need >= (256ull<<20) ? (256ull<<20) : (2ull<<20);
-        const size_t waste_bound = need + std::max<size_t>(need / 8, floor);
-        auto best = slabs.end();
-        for (auto it = slabs.begin(); it != slabs.end(); ++it) {
-            if (it->cap < need || it->cap > waste_bound) {
-                continue;
-            }
-            if (best == slabs.end() || (it->pinned == want_pin && best->pinned != want_pin) ||
-                    (it->pinned == best->pinned && it->cap < best->cap)) {
-                best = it;
+        // an arena block: the pages the request asked for are made resident and locked, and the block is registered
+        // with the GPU backend when the caller wants a device read into it. Both last while the block is in use
+        const size_t i         = (size_t) ((a - arena.base) / arena_t::G);
+        const size_t lock_want = std::min(cap_out, page_up(need));
+        pinned_out = want_pin && pin_arena_block(a, cap_out, i);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (locked_total + lock_want <= locked_cap && mlock(a, lock_want) == 0) {
+                locked_total += lock_want;
+                arena.lock_at[i] = lock_want;
             }
         }
-        if (best == slabs.end()) {
-            return nullptr;
-        }
-        uint8_t * p = best->ptr; cap_out = best->cap; pinned_out = best->pinned;
-        pooled_total -= best->cap;
-        live_total   += best->cap;
-        n_live++;
-        slabs.erase(best);
-        return p;                        // already populated and locked
+        return a;
     }
 
     void give(uint8_t * p, size_t cap, bool pinned) {
+        bool   arena_block = false;
+        bool   was_pinned  = false;
+        size_t was_locked  = 0;
+        size_t was_cap     = 0;
         std::unique_lock<std::mutex> lk(mtx);
         if (arena.contains(p)) {
-            const size_t c = arena.give(p);
-            if (live_total >= c) live_total -= c; else live_total = 0;
+            const size_t i = (size_t) ((p - arena.base) / arena_t::G);
+            was_pinned = arena.pin_at[i] != 0;
+            was_locked = arena.lock_at[i];
+            arena.pin_at[i]  = 0;
+            arena.lock_at[i] = 0;
+            was_cap = arena.give(p);
+            if (live_total >= was_cap) live_total -= was_cap; else live_total = 0;
             if (n_live > 0) n_live--;
+            if (locked_total >= was_locked) locked_total -= was_locked; else locked_total = 0;
+            if (was_pinned) {
+                if (pinned_total >= was_cap) pinned_total -= was_cap; else pinned_total = 0;
+            }
             (void) cap; (void) pinned;
+            arena_block = true;
+        }
+        if (arena_block) {
+            lk.unlock();
+            // the pages go back to the OS: resident follows what is in use, not the arena's size
+            if (was_pinned && unpin_fn) {
+                unpin_fn(p);
+            }
+            if (was_locked > 0) {
+                munlock(p, was_locked);
+            }
+            madvise(p, was_cap, MADV_DONTNEED);
             return;
         }
         const int64_t now = ggml_time_ms();
@@ -4413,7 +4525,7 @@ void common_state_buf::resize(size_t n, bool pin) {
     }
 
     // an exact arena block grows into the free run after it, so a buffer re-saved a little larger needs no second block
-    if (buf_ && buf_.use_count() == 1 && pool().grow(buf_->ptr, n, buf_->cap)) {
+    if (buf_ && buf_.use_count() == 1 && pool().grow(buf_->ptr, n, buf_->cap, buf_->pinned)) {
         size_ = n;
         return;
     }

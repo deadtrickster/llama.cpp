@@ -1805,10 +1805,12 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
-// [state-buf] Byte buffer for KV state: mmap + MAP_POPULATE + mlock, recycled
+// [state-buf] Byte buffer for KV state: mmap, prefaulted and mlocked, recycled
 // through a free list. std::vector zero-fills pages the copy overwrites anyway,
 // and its pages fault during DMA. Locked pages let the driver DMA straight in:
-// 6.17 -> 24.94 GiB/s on gfx1201.
+// 6.17 -> 24.94 GiB/s on gfx1201. The state arena (LLAMA_STATE_BUF_ARENA_MIB)
+// is a reservation: only the bytes a taken block asked for are locked and
+// resident, and they go back to the OS when the block is given.
 // thrown by common_state_buf::resize when the state arena is strict and cannot place the request: nothing was
 // allocated and the buffer is as it was. The caller's answer is "not now"
 struct common_state_buf_full : std::bad_alloc {
