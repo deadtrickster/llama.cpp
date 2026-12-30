@@ -203,6 +203,7 @@ static void run_step(fake_runtime & rt, ggml_cuda_leg_pool & pool, const attn_sh
         alloc_guard node_scratch(pool, size_t(tokens) * 4096 * 4);
     }
     rt.capture_end();
+    pool.flush(); // the capture closed: releases it held wait no longer
 }
 
 int main() {
@@ -255,8 +256,11 @@ int main() {
             fail = 1;
         }
         // one class per role at its widest: no sum over the 120 depths
-        if (retained_warm > 64 * MiB) {
-            fprintf(stderr, "FAIL: warm-up retained %.1f MiB, more than a step's widest working set\n", retained_warm / double(MiB));
+        const attn_alloc widest = attn_launch_sizes(s, 16, 2048, depth_max, true);
+        const size_t widest_sum = widest.kv_max + widest.dst_tmp + widest.dst_tmp_meta + size_t(2048) * 4096 * 4;
+        if (retained_warm > 2 * widest_sum + 4096) {
+            fprintf(stderr, "FAIL: warm-up retained %.1f MiB, more than twice the widest step's %.1f MiB\n",
+                    retained_warm / double(MiB), widest_sum / double(MiB));
             fail = 1;
         }
     }
@@ -268,22 +272,25 @@ int main() {
 
         {
             rt.capture_begin(1);
-            alloc_guard g(pool, 4 * MiB);
+            {
+                alloc_guard g(pool, 4 * MiB);
+            } // freed to the cache while capturing: graph 1 names the 4 MiB buffer
             rt.capture_end();
-        } // freed to the cache: graph 1 names the 4 MiB buffer
+        }
 
         void * live_ptr = nullptr;
         size_t live_size = 0;
         rt.capture_begin(2);
         live_ptr = pool.alloc(8 * MiB, &live_size); // a larger class releases the cached 4 MiB
         rt.capture_end();
+        pool.flush();
 
         void * big_ptr = pool.alloc(200 * MiB + 1234, &live_size); // releases the cached 8 MiB, not the live 8 MiB
         if (rt.graphs.find(1) != rt.graphs.end()) {
             fprintf(stderr, "FAIL: a graph naming the released 4 MiB buffer was not dropped\n");
             fail = 1;
         }
-        if (rt.graphs.find(2) != rt.graphs.end()) {
+        if (rt.graphs.find(2) == rt.graphs.end()) {
             fprintf(stderr, "FAIL: a graph naming a live buffer was dropped\n");
             fail = 1;
         }

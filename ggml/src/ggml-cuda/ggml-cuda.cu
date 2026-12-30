@@ -705,20 +705,36 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 // buffer pool for cuda (legacy): the policy is plain C++ (pool-leg.h) so the CPU tests can hold it to
 // the bound; the runtime hookups are here
 #ifdef USE_CUDA_GRAPH
-// captured graphs can still use a freed buffer, so a graph whose capture named ptr goes before the free
+// captured graphs can still use a freed buffer, so only a graph whose capture named ptr goes before the free
 static void ggml_cuda_drop_graphs_with_pool_ref(ggml_backend_cuda_context & ctx, void * ptr) {
     if (ctx.cuda_graphs.empty()) {
         return;
     }
-    int n_captured = 0;
-    for (const auto & [key, graph] : ctx.cuda_graphs) {
-        n_captured += graph->instances.size();
+    const void * p = ptr;
+    int n_dropped = 0;
+    for (auto it = ctx.cuda_graphs.begin(); it != ctx.cuda_graphs.end(); ) {
+        if (it->second.get() == ctx.capturing_graph) {
+            // the graph being captured holds its refs until the capture closes
+            ++it;
+            continue;
+        }
+        bool named = false;
+        for (const void * q : it->second->pool_refs) {
+            if (q == p) {
+                named = true;
+                break;
+            }
+        }
+        if (named) {
+            n_dropped += !it->second->instances.empty();
+            it = ggml_graph_cache_erase(ctx.cuda_graphs, it, ctx.cuda_graph_spares.get());
+        } else {
+            ++it;
+        }
     }
-    if (n_captured > 0) {
-        GGML_LOG_DEBUG(GGML_CUDA_NAME ": pool buffer freed, all %d captured CUDA graphs must be captured again\n", n_captured);
+    if (n_dropped > 0) {
+        GGML_LOG_DEBUG(GGML_CUDA_NAME ": pool buffer freed, %d captured CUDA graphs naming it must be captured again\n", n_dropped);
     }
-    (void) ptr;
-    ctx.cuda_graphs.clear();
 }
 #else
 static void ggml_cuda_drop_graphs_with_pool_ref(ggml_backend_cuda_context & ctx, void * ptr) {
@@ -804,6 +820,36 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool, public ggml_cuda_leg_pool_run
     void out_of_memory(size_t size) override {
         GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry of %.2f MiB failed\n", device, size / 1024.0 / 1024.0);
         CUDA_CHECK(cudaErrorMemoryAllocation);
+    }
+
+    void note_use(void * ptr) override {
+#ifdef USE_CUDA_GRAPH
+        ggml_cuda_graph * g = ctx.capturing_graph;
+        if (g == nullptr || ptr == nullptr) {
+            return;
+        }
+        const void * p = ptr;
+        for (const void * q : g->pool_refs) {
+            if (q == p) {
+                return;
+            }
+        }
+        g->pool_refs.push_back(p);
+#else
+        (void) ptr;
+#endif
+    }
+
+    bool capturing() const override {
+#ifdef USE_CUDA_GRAPH
+        return ctx.capturing_graph != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    void flush() override {
+        policy.flush();
     }
 };
 
@@ -4076,9 +4122,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+#ifdef USE_CUDA_GRAPH
+        if (graph != nullptr) {
+            graph->pool_refs.clear();
+        }
+        cuda_ctx->capturing_graph = graph;
+#endif
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+#ifdef USE_CUDA_GRAPH
+    // the capture closed: the pool gives back what it held, and drops the graphs that named those buffers
+    if (cuda_ctx->capturing_graph != nullptr) {
+        cuda_ctx->capturing_graph = nullptr;
+        cuda_ctx->pools_flush();
+    }
+#endif
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
