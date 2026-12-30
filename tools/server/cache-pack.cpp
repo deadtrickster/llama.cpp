@@ -1237,13 +1237,14 @@ size_t cache_pack_store::refresh(std::string & err) {
             // [dead-packs] the peer removed the pack: its groups fail their read, which the caller takes as a miss,
             // and a store that kept the pack and its index entries would hold them for the process life. The
             // listing of that directory answered without it, so nothing of it is readable there any more
-            const size_t n_dropped = drop_pack_entries((int) i);
+            const size_t n_dropped  = drop_pack_entries((int) i);
+            const size_t n_forgotten = forget_dead_locs(p.path);
 
-            forget_dead_locs(p.path);
             drop_pack(p);
 
-            if (n_dropped > 0) {
-                LOG_INF("cache pack: %s is gone from its peer: %zu group(s) left the index\n", p.path.c_str(), n_dropped);
+            if (n_dropped > 0 || n_forgotten > 0) {
+                LOG_INF("cache pack: %s is gone from its peer: %zu group(s) left the index, %zu dead location(s) forgotten\n",
+                        p.path.c_str(), n_dropped, n_forgotten);
             }
 
             continue;
@@ -1489,10 +1490,15 @@ void cache_pack_store::drop_pack(cache_pack_store::pack & p) {
 
 // [dead-locs] drop the marks of one pack path. A dead location is per (path, offset) and only means something
 // while that file is there for a replay to read again
-void cache_pack_store::forget_dead_locs(const std::string & path) {
+size_t cache_pack_store::forget_dead_locs(const std::string & path) {
+    size_t n = 0;
+
     for (auto it = dead_locs_.lower_bound({ path, 0 }); it != dead_locs_.end() && it->first == path;) {
         it = dead_locs_.erase(it);
+        n++;
     }
+
+    return n;
 }
 
 // [dead-locs] the marks no live pack file covers: its pack is not in this store, or its bytes end at or below the

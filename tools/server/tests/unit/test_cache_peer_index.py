@@ -199,6 +199,52 @@ def test_a_peer_record_still_restores_when_the_index_holds_no_tokens(tmp_path):
             l for l in text.splitlines() if "tokens" in l and "read back" in l))
 
 
+def test_a_peer_pack_the_peer_removed_leaves_the_store(tmp_path):
+    """A peer reaps its packs while this replica runs. A group whose pack is gone is a miss, and the store stops
+    holding the pack, its index entries and the dead locations a failed read marked in it."""
+    peer = str(tmp_path / "peer")
+    mine = str(tmp_path / "mine")
+
+    write_records(peer, str(tmp_path / "peer.log"), PROMPTS[:1])
+    packs = glob.glob(os.path.join(peer, "pkp-*.pack"))
+    assert packs, f"precondition: the peer wrote no rows: {sorted(os.listdir(peer))}"
+
+    log = str(tmp_path / "mine.log")
+    server = reader(mine, log, [peer], env={"LLAMA_ARG_CACHE_TIER_PEER_REFRESH_MS": "1"})
+    server.start()
+    try:
+        first = complete(server, PROMPTS[0])
+        assert first["timings"]["cache_n"] > 0, f"precondition: nothing was restored from the peer: {first['timings']}"
+
+        # a read of a group whose bytes are gone marks the location and gives up the restore
+        for path in packs:
+            with open(path, "r+b") as f:
+                f.truncate(0)
+        complete(server, PROMPTS[0])
+
+        # and the peer reaps the pack itself: the next listing of that directory no longer holds it
+        for path in packs:
+            os.remove(path)
+            journal = path[:-len(".pack")] + ".log"
+            if os.path.exists(journal):
+                os.remove(journal)
+
+        # a request the peer's records share nothing with is a miss, and a miss lists the peer again
+        complete(server, "A red boat rocked at its mooring while the tide came in.", n_predict=1)
+        time.sleep(0.5)
+    finally:
+        server.stop()
+
+    text = open(log).read()
+    gone = [l for l in text.splitlines() if "is gone from its peer" in l]
+    assert gone, (
+        "the peer removed its pack and the store kept it, its groups and the dead location of the failed read:\n" +
+        "\n".join(l for l in text.splitlines() if "cache pack" in l or "peer refresh" in l))
+    m = re.search(r"is gone from its peer: (\d+) group\(s\) left the index, (\d+) dead location\(s\) forgotten", gone[0])
+    assert m is not None, f"the vanish line carries no counts: {gone[0]}"
+    assert int(m.group(1)) > 0, f"a pack the peer removed left its groups in the index: {gone[0]}"
+
+
 def rss_kib(pid: int) -> int:
     with open(f"/proc/{pid}/status") as f:
         for line in f:

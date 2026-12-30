@@ -767,7 +767,7 @@ private:
     // [copies] apply a pack's .holes past holes_pos. Under mtx_
     size_t apply_holes(pack & p, int pack_index);
     // [dead-locs] drop the marks of one pack path, or every mark no live pack file covers. Under mtx_
-    void   forget_dead_locs(const std::string & path);
+    size_t forget_dead_locs(const std::string & path);
     size_t prune_dead_locs();
     // [dead-packs] every copy of a group that lives in pack `pack_index` leaves the index. Under mtx_
     size_t drop_pack_entries(int pack_index);
