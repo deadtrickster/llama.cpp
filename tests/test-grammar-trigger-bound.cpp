@@ -14,6 +14,7 @@
 #include "../src/llama-grammar.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -27,8 +28,9 @@ static const char * k_grammar =
 static const char * k_grammar_small = "root ::= \"to\" ws\nws ::= [ \\n]*";
 
 static llama_grammar * make_lazy(const llama_vocab * vocab, const char * grammar_str, const std::vector<const char *> & patterns) {
+    std::vector<const char *> pats = patterns;
     return llama_grammar_init_impl(vocab, grammar_str, "root", /*lazy*/ true,
-                                   patterns.data(), patterns.size(), nullptr, 0);
+                                   pats.data(), pats.size(), nullptr, 0);
 }
 
 static std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::string & text) {
