@@ -102,6 +102,7 @@ source (`cache_restores_total{source="ram"|"disk"}`), RAM entries and bytes resi
 | `--cache-tier-record-tokens N` | tokens | a record with every pass | 0 |
 | `--cache-tier-disk-peer DIR` | - | - (repeatable; each one another replica's directory) | none |
 | `--cache-tier-peer-refresh-ms N` | ms | list the peers once, at startup | 2000 |
+| `--cache-tier-peer-index-mib N` | MiB | no cap on the views of the peers' records | 32 |
 
 The two peer knobs are described in [CACHE-PEERS.md](../tools/server/CACHE-PEERS.md): a peer keeps writing while
 this replica runs, so how often a miss re-lists it is what decides whether a failover restores or re-prefills.

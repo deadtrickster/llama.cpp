@@ -35,6 +35,14 @@ A record that was indexed and then deleted by the peer stays in the index as a c
 content hash and its file cannot be reopened, so the request prefills. A file a listing could not use - a record
 still being written, a torn one - is left where it is and read again by a later listing.
 
+What the index holds of a peer's record is a hash per block of 64 tokens, the record's length and the row groups it
+names - not its token list, which was 0.68 MiB for a 140k-token record and which nothing of the cache tier budgeted.
+The prefix match runs on those hashes, and a record the request covers whole matches exactly; the tokens are read
+back out of the record's header when a view is picked for a restore, which is what makes the restore decision and
+the seat's own prompt. `--cache-tier-peer-index-mib N` (default 32) caps the whole index in bytes and evicts its
+least recently used views past it; a view evicted is not indexed again until the peer rewrites its record, so the
+cap costs a listing and no repeated header reads.
+
 A hit is restored the way a local record is: the sections the record carries (the state a span cannot, the tail
 rows, and the draft's own) are read from the peer's file, and the rows it names are fetched from the peer's `pkp-`
 pack and its checkpoint states from its `pkc-` pack, both opened read-only over every peer directory at once. The
