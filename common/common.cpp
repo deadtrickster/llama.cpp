@@ -1929,8 +1929,14 @@ static bool common_mem_plan_measured_read(const common_params & params, common_m
                 m.dev_pools = std::stoll(v);
             } else if (k == "dev_graph") {
                 m.dev_graph = std::stoll(v);
+            } else if (k == "dev_graph_dft") {
+                m.dev_graph_dft = std::stoll(v);
             } else if (k == "dev_graphs") {
                 m.dev_graphs = std::stoi(v);
+            } else if (k == "dev_graphs_tgt") {
+                m.dev_graphs_tgt = std::stoi(v);
+            } else if (k == "dev_graphs_dft") {
+                m.dev_graphs_dft = std::stoi(v);
             } else if (k == "arena_peak") {
                 m.arena_peak = std::stoll(v);
             }
@@ -1976,6 +1982,15 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         if (out.dev_graph <= 0) {
             out.dev_graph = keep.dev_graph;
         }
+        if (out.dev_graph_dft <= 0) {
+            out.dev_graph_dft = keep.dev_graph_dft;
+        }
+        if (out.dev_graphs_tgt <= 0) {
+            out.dev_graphs_tgt = keep.dev_graphs_tgt;
+        }
+        if (out.dev_graphs_dft <= 0) {
+            out.dev_graphs_dft = keep.dev_graphs_dft;
+        }
         if (out.dev_warm < 0) {
             out.dev_warm = keep.dev_warm;
         }
@@ -1991,7 +2006,10 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         f << "dev_warm=" << out.dev_warm << "\n";
         f << "dev_pools=" << out.dev_pools << "\n";
         f << "dev_graph=" << out.dev_graph << "\n";
+        f << "dev_graph_dft=" << out.dev_graph_dft << "\n";
         f << "dev_graphs=" << out.dev_graphs << "\n";
+        f << "dev_graphs_tgt=" << out.dev_graphs_tgt << "\n";
+        f << "dev_graphs_dft=" << out.dev_graphs_dft << "\n";
         f << "arena_peak=" << out.arena_peak << "\n";
         if (!f) {
             COM_WRN("[mem-plan] cannot write %s\n", tmp.c_str());
@@ -2005,6 +2023,13 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
     }
 }
 
+int64_t common_mem_plan_graph_map_bytes(int64_t per_graph_bytes, int32_t measured_count, int64_t map_max) {
+    if (per_graph_bytes <= 0 || map_max <= 0) {
+        return 0;   // an uncapped map is not priced
+    }
+    const int64_t count = measured_count > 0 ? std::min<int64_t>(measured_count, map_max) : map_max;
+    return per_graph_bytes * count;
+}
 
 // [mem-plan] what a context of n_ctx cells costs beside the weights, measured without allocating: context and compute
 // buffers per device and on the host, the MTP or draft context included. A draft model's weights load after the
@@ -2184,10 +2209,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
         }
     }
 
-    // the device graph map: GGML_CUDA_GRAPH_MAX captured graphs per context and device, each priced per target
-    // graph from the warm-up's measurement of one captured graph, and scaled by its context's nodes; and the node
-    // property spares each map keeps on the host. The runtime pools are a line of their own (pools above), off
-    // the backend's own counter, so a graph is counted here whatever the warm-up ran it for
+    // the device graph map: each context's captured graphs, priced at the count the warm-up measured and the bytes
+    // one captured graph of it holds, never above GGML_CUDA_GRAPH_MAX; the node property spares each map keeps on
+    // the host. The runtime pools are a line of their own (pools above), off the backend's own counter, so a graph
+    // is counted here whatever the warm-up ran it for
     const int64_t map_max   = common_mem_plan_env("GGML_CUDA_GRAPH_MAX", 64);
     const int64_t map_spare = common_mem_plan_env("GGML_CUDA_GRAPH_SPARE_MB", 64) << 20;
     const bool    map_meas  = params.mem_plan_graph_map_mib < 0 && have_meas && meas.dev_graph > 0;
@@ -2202,14 +2227,30 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             continue;
         }
         const bool first = map_desc.empty();
-        for (const auto & g : m1.ctx_graphs) {
+        for (size_t gi = 0; gi < m1.ctx_graphs.size(); gi++) {
+            const auto & g = m1.ctx_graphs[gi];
+            const bool tgt_ctx = gi == 0;
             const double scale = tgt_nodes > 0 ? (double) g.nodes / tgt_nodes : 1.0;
-            const int64_t per = (int64_t) (map_per * std::min(1.0, scale));
-            map_dev[i] += per * map_max;
+            // per-graph bytes: the warm-up's measurement of that context's captured graph, else the target's scaled
+            int64_t per;
+            if (params.mem_plan_graph_map_mib >= 0) {
+                per = map_per;
+            } else if (map_meas && !tgt_ctx && meas.dev_graph_dft > 0) {
+                per = meas.dev_graph_dft;
+            } else if (map_meas) {
+                per = (int64_t) (map_per * std::min(1.0, scale));
+            } else {
+                per = map_per;
+            }
+            // the map holds at most GGML_CUDA_GRAPH_MAX graphs a context; price the count the warm-up captured
+            const int32_t meas_n = tgt_ctx ? meas.dev_graphs_tgt : meas.dev_graphs_dft;
+            const bool    have_n = map_meas && meas_n > 0 && map_max > 0;
+            const int64_t count  = have_n ? std::min<int64_t>(meas_n, map_max) : map_max;
+            map_dev[i] += common_mem_plan_graph_map_bytes(per, have_n ? meas_n : 0, map_max);
             map_host   += map_spare;
             if (first) {
                 map_desc += string_format("%s%s %lld x %.1f MiB%s", map_desc.empty() ? "" : ", ", g.name,
-                    (long long) map_max, per / MiB, map_meas ? " measured" : "");
+                    (long long) count, per / MiB, map_meas ? (have_n ? " measured" : " measured graph") : "");
             }
         }
     }

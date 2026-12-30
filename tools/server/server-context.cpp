@@ -5499,6 +5499,7 @@ private:
         const int64_t dev0  = dev_used();
         int32_t n_shapes = 0, n_kept = 0, n_new = 0, n_fail = 0;
         int64_t graph_dev = -1, graph_dev_dft = -1; // device bytes one captured graph holds, target and draft
+        int32_t graph_devs_tgt = 0, graph_devs_dft = 0; // graphs the two contexts captured
         std::string wide_desc;
         for (llama_context * c : { ctx_tgt, ctx_dft }) {
             if (c == nullptr) {
@@ -5556,6 +5557,7 @@ private:
             if (!devs.empty() && n_cap > 0) {
                 const int64_t g_dev = (dev_used() - dev_c0) - (rt_used() - rt_c0);
                 (tgt ? graph_dev : graph_dev_dft) = std::max<int64_t>(g_dev / n_cap, 0);
+                (tgt ? graph_devs_tgt : graph_devs_dft) = n_cap;
             }
         }
         const double  ms    = (ggml_time_us() - t0) / 1000.0;
@@ -5581,7 +5583,10 @@ private:
             m.kept_graph_host = n_new > 0 ? std::max<int64_t>(host / n_new, 0) : -1;
             m.dev_pools       = rt_now > 0 ? rt_now : -1;
             m.dev_graph       = devs.empty() ? -1 : graph_dev;
+            m.dev_graph_dft   = devs.empty() ? -1 : graph_dev_dft;
             m.dev_graphs      = devs.empty() ? 0 : n_shapes - n_fail;
+            m.dev_graphs_tgt  = devs.empty() ? 0 : graph_devs_tgt;
+            m.dev_graphs_dft  = devs.empty() ? 0 : graph_devs_dft;
             common_mem_plan_measured_write(params_base, m);
             const std::string kept_to = common_mem_plan_measured_path(params_base);
             SRV_INF("[mem-plan] for the next start: kept graph %.1f MiB%s, runtime pools %.1f MiB, device graph %.1f MiB "

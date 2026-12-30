@@ -1903,15 +1903,21 @@ struct common_mem_plan_measured {
     int64_t dev_warm        = -1; // legacy: device bytes the load time and the graph warm-ups grew, pools and graphs together
     int64_t dev_pools       = -1; // device bytes the runtime alloc sites hold after the warm-up: pools and scratches
     int64_t dev_graph       = -1; // device bytes one captured target graph holds in the device graph map
-    int32_t dev_graphs      = 0;  // device graphs the graph warm-up captured
+    int64_t dev_graph_dft   = -1; // device bytes one captured draft or MTP graph holds in the device graph map
+    int32_t dev_graphs      = 0;  // device graphs captured in all
+    int32_t dev_graphs_tgt  = 0;  // device target graphs the graph warm-up captured
+    int32_t dev_graphs_dft  = 0;  // device draft or MTP graphs the graph warm-up captured
     int64_t arena_peak      = -1; // state arena bytes in use at its peak since start
 };
 // read: false when there is no file or it was measured for another shape.
 // write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0,
-// arena_peak <= 0) keeps the file's own value
+// dev_graph_dft <= 0, dev_graphs_tgt <= 0, dev_graphs_dft <= 0, arena_peak <= 0) keeps the file's own value
 bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
 void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
 std::string common_mem_plan_measured_path(const common_params & params);
+// [mem-plan] what a context's device graph map costs: the measured count times the per-graph bytes, never above
+// GGML_CUDA_GRAPH_MAX; a count the warm-up did not measure falls back to the cap
+int64_t common_mem_plan_graph_map_bytes(int64_t per_graph_bytes, int32_t measured_count, int64_t map_max);
 
 // [mem-static] make the state arena now at `bytes` (2 MiB granules), not at first use from LLAMA_STATE_BUF_ARENA_MIB.
 // exact: a block is the run of granules a request needs, best fit, instead of a power-of-two block. strict: a request
