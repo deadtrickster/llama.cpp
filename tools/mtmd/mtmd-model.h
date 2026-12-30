@@ -318,6 +318,22 @@ struct mtmd_hparams {
         warmup_image_size = n_tok_per_side * patch_size * merge;
     }
 
+    // the encoder patch count every accepted image is held to: the pixel cap in patches, else the warm-up
+    // square of the fixed and tiled preprocessors; 0 means the preprocessor bounds the shape itself
+    int32_t image_max_patches() const {
+        if (patch_size <= 0) {
+            return 0;
+        }
+        if (image_max_pixels > 0) {
+            return image_max_pixels / (patch_size * patch_size);
+        }
+        if (warmup_image_size > 0) {
+            const int64_t side = warmup_image_size / patch_size;
+            return static_cast<int32_t>(side * side);
+        }
+        return 0;
+    }
+
     // patch_limit_on_one_side from the preprocessor config, same for K2.5 and K3.1
     static constexpr int kimik25_side_limit = 512;
 

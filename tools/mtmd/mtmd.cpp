@@ -981,6 +981,7 @@ struct mtmd_context {
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
             /* warmup            */ ctx_params.warmup,
+            /* warmup_run        */ ctx_params.warmup && !no_alloc,
         };
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
@@ -1009,7 +1010,7 @@ struct mtmd_context {
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
             const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
             if (size > 1) {
-                LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+                LOG_WRN("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
                         ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
             }
         }
@@ -1066,6 +1067,14 @@ struct mtmd_context {
             if (ctx_params.warmup && !no_alloc) {
                 backends->reserve_output();
             }
+        }
+        if (ctx_v && !no_alloc) {
+            const auto & hp = ctx_v->model.hparams;
+            LOG_WRN("%s: vision compute %.2f MiB, output %.2f MiB, cap %d patches, warm-up %dx%d = %d patches ran %d time(s)\n",
+                    __func__, backends->compute_bytes() / 1048576.0,
+                    backends->output_buf ? backends->output_size / 1048576.0 : 0.0,
+                    hp.image_max_patches(), ctx_v->warmup_image_w, ctx_v->warmup_image_h,
+                    ctx_v->warmup_patches, ctx_v->warmup_runs);
         }
     }
 
@@ -2097,6 +2106,18 @@ struct mtmd_tokenizer {
                 mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
                     ? ctx->image_preproc->preprocess_video_frame(img_u8)
                     : ctx->image_preproc->preprocess(img_u8);
+
+                // hold the entry (and the host patch buffer) to the model's patch cap; images within it are untouched
+                if (ctx->ctx_v) {
+                    const auto & hp = ctx->ctx_v->model.hparams;
+                    const int32_t max_patches = hp.image_max_patches();
+                    for (auto & entry : tmp_preproc_out.entries) {
+                        mtmd_image_f32_clamp_patches(hp, entry, max_patches);
+                    }
+                    if (tmp_preproc_out.has_overview()) {
+                        mtmd_image_f32_clamp_patches(hp, tmp_preproc_out.overview, max_patches);
+                    }
+                }
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -5912,6 +5933,29 @@ size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
     return res;
 }
 
+mtmd_vision_info mtmd_get_vision_info(const mtmd_context * ctx) {
+    mtmd_vision_info info;
+    if (ctx == nullptr) {
+        return info;
+    }
+    for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {
+        info.compute_bytes += size;
+    }
+    info.compute_peak_bytes = ctx->backends->compute_bytes_peak;
+    info.output_bytes       = ctx->backends->output_buf ? ctx->backends->output_size : 0;
+    info.compute_grows      = ctx->backends->compute_grows;
+    if (ctx->ctx_v) {
+        info.image_max_patches = ctx->ctx_v->model.hparams.image_max_patches();
+        info.warmup_patches    = ctx->ctx_v->warmup_patches;
+        info.warmup_image_w    = ctx->ctx_v->warmup_image_w;
+        info.warmup_image_h    = ctx->ctx_v->warmup_image_h;
+        info.warmup_runs       = ctx->ctx_v->warmup_runs;
+        info.images_encoded    = ctx->ctx_v->images_encoded;
+        info.images_clamped    = ctx->ctx_v->images_clamped;
+    }
+    return info;
+}
+
 mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
                                         struct mtmd_context_params ctx_params) {
     mtmd::context_ptr ctx;
@@ -5925,7 +5969,8 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         // compute buffers are shared, weights are per model
-        std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
+        std::map<ggml_backend_dev_t, size_t> compute_mem = ctx->backends->get_mem_compute();
+        std::map<ggml_backend_dev_t, size_t> total_mem = compute_mem;
         if (ctx->backends->output_size) {
             total_mem[ggml_backend_get_device(ctx->backends->backend)] += ctx->backends->output_size;
         }
@@ -5937,14 +5982,16 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
             }
         }
         mtmd_memory_usage res;
-        res.backend_mem_usage = std::move(total_mem);
-        res.image_max_tokens  = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
-        res.use_non_causal    = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
+        res.backend_mem_usage     = std::move(total_mem);
+        res.backend_compute_usage = std::move(compute_mem);
+        res.image_max_tokens      = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
+        res.image_max_patches     = ctx->ctx_v ? ctx->ctx_v->model.hparams.image_max_patches() : -1;
+        res.use_non_causal        = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
         return res;
     } catch (const std::exception & e) {
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         LOG_ERR("%s: error: %s\n", __func__, e.what());
-        return {{}, -1, false};
+        return {{}, {}, -1, -1, false};
     }
 }
 

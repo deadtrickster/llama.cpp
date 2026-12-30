@@ -3365,6 +3365,8 @@ private:
     bool    plan_measured     = false;
     double  plan_cell_bytes   = 0.0;
     size_t  plan_dev_model    = 0, plan_dev_ctx = 0, plan_dev_compute = 0, plan_host = 0;
+    size_t  plan_dev_vision   = 0; // [mem-plan] the vision context's compute buffers, filled after the mmproj loads
+    mtmd_vision_info vision_info;
     // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0, n_ladder_relaunches = 0;
     uint64_t n_restore_arena_waits = 0;   // [arena] restores that waited for room in the state arena
@@ -4133,7 +4135,7 @@ private:
         }
 
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
-        mtmd_memory_usage mmproj_usage = {{}, -1, false};
+        mtmd_memory_usage mmproj_usage = {{}, {}, -1, -1, false};
         int64_t mmproj_usage_t_us = 0;
         if (has_mmproj) {
             int64_t t_start = ggml_time_us();
@@ -4310,6 +4312,17 @@ private:
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
+            }
+            // [mem-plan] the vision context holds this much, and the bytes the logs read are the ones the plan counts
+            vision_info = mtmd_get_vision_info(mctx);
+            if (vision_info.compute_bytes > 0) {
+                SRV_WRN("[mem-plan] vision: compute %.1f MiB (peak %.1f), output %.1f MiB, cap %lld patches, "
+                        "warm-up %lldx%lld = %lld patches ran %lld time(s), grew %lld time(s)\n",
+                        vision_info.compute_bytes / 1048576.0, vision_info.compute_peak_bytes / 1048576.0,
+                        vision_info.output_bytes / 1048576.0, (long long) vision_info.image_max_patches,
+                        (long long) vision_info.warmup_image_w, (long long) vision_info.warmup_image_h,
+                        (long long) vision_info.warmup_patches, (long long) vision_info.warmup_runs,
+                        (long long) vision_info.compute_grows);
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
@@ -5221,7 +5234,7 @@ private:
         const int64_t http     = ((int64_t) params_base.http_admit_mib + params_base.http_wait_mib) << 20;
         int64_t media = 0;
         bool    media_est = false;
-        int64_t mm_host = 0, mm_dev = 0;
+        int64_t mm_host = 0, mm_dev = 0, mm_compute = 0, mm_patches = 0;
         if (mm != nullptr) {
             if (params_base.media_store_chunks > 0) {
                 media_est = params_base.media_store_mib <= 0;
@@ -5231,13 +5244,19 @@ private:
             for (const auto & [dev, size] : mm->backend_mem_usage) {
                 (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ? mm_host : mm_dev) += (int64_t) size;
             }
+            for (const auto & [dev, size] : mm->backend_compute_usage) {
+                mm_compute += (int64_t) size;
+            }
+            mm_patches = mm->image_max_patches;
         }
         params_base.mem_plan_host_fixed = prefetch + http + media + mm_host;
         params_base.mem_plan_dev_fixed  = mm_dev;
         SRV_INF("[mem-plan] server buffers at their caps: row prefetch %.1f MiB, http bodies %.1f MiB (admitted %d + "
-                "waiting %d), media store %.1f MiB%s, mmproj %.1f MiB host + %.1f MiB device\n",
+                "waiting %d), media store %.1f MiB%s, mmproj %.1f MiB host + %.1f MiB device (vision compute %.1f MiB, "
+                "cap %lld patches)\n",
                 prefetch / MiB, http / MiB, params_base.http_admit_mib, params_base.http_wait_mib, media / MiB,
-                media_est ? " (32 MiB a chunk, --media-store-mib sets it)" : "", mm_host / MiB, mm_dev / MiB);
+                media_est ? " (32 MiB a chunk, --media-store-mib sets it)" : "", mm_host / MiB, mm_dev / MiB,
+                mm_compute / MiB, (long long) mm_patches);
     }
 
     // [mem-static] the graphs kept by shape and the device graphs captured for them are made at load, at the speculative
@@ -11394,11 +11413,15 @@ private:
         const int64_t  d_cells = (int64_t) (spare / plan_cell_bytes) / 4096 * 4096;
         // the floor the plan predicted, after every named line; the margin when no plan ran
         const double floor_pred = params_base.mem_plan_floor > 0 ? (double) params_base.mem_plan_floor : (double) margin;
-        SRV_INF("[mem-plan] device: weights %.2f, state %.2f (%.2f KiB per cell over %u cells), compute %.2f GiB | "
+        const mtmd_vision_info vi = mtmd_get_vision_info(mctx);
+        plan_dev_vision = vi.compute_bytes > 0 ? vi.compute_bytes : plan_dev_vision;
+        SRV_INF("[mem-plan] device: weights %.2f, state %.2f (%.2f KiB per cell over %u cells), compute %.2f GiB "
+                "(vision %.2f GiB) | "
                 "host buffers %.2f GiB | MemAvailable now %.2f, lowest %.2f GiB %lld s ago (rss %.2f then) | "
                 "at a %d MiB margin: %+lld cells, -c %lld | floor predicted %.2f, lowest %.2f GiB (%+.2f) | "
                 "CmaFree %.2f GiB, left out of MemAvailable\n",
                 plan_dev_model / GiB, plan_dev_ctx / GiB, plan_cell_bytes / 1024.0, n_cells, plan_dev_compute / GiB,
+                plan_dev_vision / GiB,
                 plan_host / GiB, server_mem_available() / GiB, avail_min / GiB,
                 (long long) ((ggml_time_ms() - t_avail_min_ms) / 1000), rss_at_avail_min / GiB,
                 params_base.mem_plan_margin_mib, (long long) d_cells, (long long) n_cells + d_cells,

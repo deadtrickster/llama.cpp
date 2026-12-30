@@ -26,6 +26,10 @@ struct mtmd_image_preproc_out {
     }
 };
 
+// downscale a preprocessed image to max_patches encoder patches, preserving the aspect and aligning both
+// sides to patch_size * n_merge; an image at or below the cap is left untouched, so its pixels stay exact
+bool mtmd_image_f32_clamp_patches(const mtmd_hparams & hparams, mtmd_image_f32 & img, int32_t max_patches);
+
 // base class, models must inherit from this class
 struct mtmd_image_preprocessor {
     const mtmd_hparams & hparams;

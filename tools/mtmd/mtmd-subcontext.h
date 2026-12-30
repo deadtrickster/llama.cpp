@@ -29,6 +29,8 @@ enum mtmd_flash_attn_type {
 struct mtmd_subctx_params {
     enum mtmd_flash_attn_type flash_attn_type;
     bool warmup;
+    // run the vision warm-up graph once: the backend pools and kernel modules are made at load
+    bool warmup_run = false;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -59,6 +61,14 @@ struct mtmd_backends {
 
     // shapes of the last allocated graph, see alloc_graph()
     uint64_t last_graph_sig = 0;
+
+    // compute buffer bytes the scheduler holds and the largest it has held, over all its backends
+    size_t compute_bytes() const;
+    size_t compute_bytes_peak = 0;
+    int32_t compute_grows = 0; // reserves that grew the compute buffer after its first allocation
+
+    // reserve a graph; logs at WARN and counts when the reserve grows the compute buffer
+    bool reserve(ggml_cgraph * gf, const char * what);
 
     // build a graph and allocate it in the buffers reserved by the warmup
     // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
@@ -236,8 +246,16 @@ struct mtmd_subcontext {
 
     bool encode(mtmd_subctx_encode_params * params);
 
-    // reserve the compute buffers for the given batch
-    void warmup(const mtmd_image_f32_batch & batch);
+    // reserve the compute buffers for the given batch; run_graph executes the vision warm-up graph
+    void warmup(const mtmd_image_f32_batch & batch, bool run_graph = false);
+
+    bool warmup_execute = false;
+    int32_t warmup_runs = 0;
+    int32_t warmup_image_w = 0;
+    int32_t warmup_image_h = 0;
+    int32_t warmup_patches = 0;
+    int32_t images_encoded = 0;
+    int32_t images_clamped = 0;
 
     // TODO: remove encode_image() and always use batched version
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);
