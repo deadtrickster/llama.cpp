@@ -68,19 +68,47 @@ replays 5 hot widths re-captured 200 times each through the real map with a runt
 replaces: 142.7 MiB after warm-up refreshed in place, 0.21 MiB with the fix (the one exec made before the old one
 is dropped), and a freeing runtime still refreshed in place with 5 execs in all.
 
-## What is not fixed, and what a GPU window must check
+## The canary (s13 = 91577c8c8d, lubuntu1 from 05:36:44)
 
-- Two one-off steps of 76 and 138 MiB on lu2 (04:32, 04:38, 12 and 18 min after its start), +852 MiB in the 6.5
-  min after lu1's restart and +152 MiB 9 min in, +533 MiB of lu1's first warm-up: the legacy device pool growing
-  to shapes the load-time warm-up did not reach. It keeps its peak, so this is growth to a maximum, not a leak,
-  but the maximum is not reserved and not in the plan (486 MiB measured against 2.5 GiB outside the plan 3 min
-  after a fresh start). The candidates are the attention temporaries sized by the live KV length of a sequence
-  and the query tile count (`ggml_cuda_pool_alloc` in `fattn-common.cuh`: `KV_max` at the sparse path, `dst_tmp`
-  at `parallel_blocks * nelements(KQV)`), the dense f16 and MoE f16 scratches grown by `ggml_cuda_ctx_scratch`.
-  Not verified: attribution needs an allocation log on a GPU, which this branch has: the legacy pool logs each new
-  buffer (`ROCm pool[<dev>.<id>] (age <s>): new device buffer <MiB> for <op> <name> [ne], pool <MiB>`), one pool
-  per backend context and stream, a rare event past warm-up.
-- GPU check before a deploy: with the fix, `mem_info_gtt_used` after the first 10 min of multi-seat decode flat
-  while `cuda-graph-stats` still shows 100-250 `capture` a minute (before: 10-15 MiB/min), and the steps of
-  160 KiB gone from a 250 ms sampling. Then the one-off steps: read the pool's lines of the canary journal next to
-  them, and size the warm-up for the shapes that reach past it.
+44 min after health ok: +874 MiB of GTT in five steps and +6 MiB outside them, over 768 re-captures. From
+05:46 to 06:10 the GTT moved 2.9 MiB while 407 re-captures went by; before the fix they held 25 MiB.
+
+| step | MiB | what ran | pool lines in it |
+|---|---|---|---|
+| 05:40:22 | +609.2 | first prefills | `MUL_MAT node_11 [2560,8192,1]` 85.05 MiB, `node_17 [320,107,1]` 2.21 MiB, five under 0.1 MiB: 90 MiB named |
+| 06:10:36 | +209.6 | task 11247's prefill | `node_3 [4560,1152,1]` 10.52, `node_34 [3456,4560,1]` 31.56, `ffn_up-0 [4304,4560,1]` 39.31 MiB: 81 MiB named |
+| 06:15:15 | +43.7 | two prefills (tasks 12787, 12793) | none |
+
+So the pool is one of the things that grow, and the rest of each step is not the pool: the scratches
+(`ggml_cuda_ctx_scratch`: dense x, f32 split to f16, hc xn, MoE sum), the BLAS workspace, the graph execs, and what
+the library takes for a kernel or a shape it has not seen (code objects, workspaces). The canary build only named
+the pool; since then every runtime allocation of the backend has a line.
+
+## Naming the rest
+
+`ROCm runtime[<dev>]: <site> new <MiB>, freed <MiB>, total <MiB> for <op> <name> [ne]`, one WARN line per
+allocation, with the running total over all the sites. Read the total next to `mem_info_gtt_used`: what the total
+does not cover is the library's. The sites:
+
+- `pool <id>, <MiB> after it (age <s>)`: a new buffer of a legacy pool (one pool per backend context and stream,
+  the MTP draft has its own), `pool <id>, full: buffer freed` and `pool <id> cleared` when it gives one back;
+- `scratch <name>`: a scratch grown by `ggml_cuda_ctx_scratch` (dense x, f32 split to f16, hc xn f16 and rs, MoE
+  sum rows and aux, route tickets), `(old kept)` when the old buffer stays mapped for captured graphs;
+- `moe h16 stash`, `lookahead plan`, `blas workspace, stream <n>`.
+
+`ROCm gemm: first use <call> n=<rows> k=<cols> tokens=<n> batch=<b> w=<type> x=<type> y=<type>`: the first GEMM of
+a shape through the BLAS (sgemm, gemm_ex, strided, batched, loop), the token count exact to 16 then a power of
+two. The library may load a kernel and take a workspace for it; the line says when.
+
+Not named: device code objects the HIP runtime loads at the first launch of a kernel's module (one per
+translation unit, the fat attention instantiations included), and what rocBLAS takes beyond its workspace. They
+are what a step holds when the runtime total did not move: to size them, take `mem_info_gtt_used` around a first
+use, as `tools/server/bench/hip-graph-exec-probe.cpp` does for the graph exec.
+
+## What is left to do
+
+- Warm the shapes that traffic brings: the draft context's full-width prefill (the load-time warm-up runs the
+  target only, the graph warm-up the draft at widths up to 8), the decode widths past 8 that a full seat batch
+  reaches, and the MoE tails. Then post-warm-up allocations go to 0 and the plan line can count them.
+- GPU check before the next deploy: the runtime total and the GTT delta of each step side by side, and the pool
+  and scratch lines absent after the warm-up.
