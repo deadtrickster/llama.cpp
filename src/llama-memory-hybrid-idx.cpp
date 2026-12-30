@@ -1215,7 +1215,8 @@ const std::vector<llama_memory_hybrid_idx_context::kpool_run> & llama_memory_hyb
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_cells_seq, ggml_tensor * pool_lead) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_cells_seq, ggml_tensor * pool_lead,
+        const std::vector<ggml_tensor *> * mask_chunks) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     // a graph that only writes the cache (LLAMA_QWEN4EXP_MTP_KV_ONLY) leaves the selection inputs unallocated
     const bool sel_inputs = pool_cells->buffer != nullptr;
@@ -1248,7 +1249,17 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(st.n_pool_ub <= st.n_pool_live && st.n_pool_live <= n_pool);
     GGML_ASSERT(!bd || st.n_pool_seq_live <= n_mask);
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_mask && pool_mask->ne[1] == (int64_t) n_tokens);
+    const bool     mask_split = mask_chunks != nullptr && !mask_chunks->empty();
+    uint32_t       mask_rows  = (uint32_t) pool_mask->ne[1];
+    if (mask_split) {
+        mask_rows = 0;
+        for (ggml_tensor * mc : *mask_chunks) {
+            GGML_ASSERT(mc->ne[0] == (int64_t) n_mask);
+            GGML_ASSERT(!sel_inputs || ggml_backend_buffer_is_host(mc->buffer));
+            mask_rows += (uint32_t) mc->ne[1];
+        }
+    }
+    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_mask && mask_rows == n_tokens);
     GGML_ASSERT(!bd || (pool_lead != nullptr && pool_lead->ne[0] == (int64_t) n_tokens &&
                         pool_cells_seq->ne[1] == (int64_t) st.runs.size() && n_mask == st.n_pool_seq_graph()));
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
@@ -1463,17 +1474,19 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
-    // a pool is visible when it belongs to the token's sequence and ends at or before it
-    auto fill_mask = [&](auto * data) {
+    // a pool is visible when it belongs to the token's sequence and ends at or before it. rows t0 .. t0+nt-1 of the
+    // ubatch go into one tensor, row i of it being token t0 + i
+    auto fill_mask_rows = [&](auto * data, uint32_t t0, uint32_t nt) {
         using T = std::remove_pointer_t<decltype(data)>;
         const T keep = llama_cast<T>(0.0f);
         const T drop = llama_cast<T>(-INFINITY);
 
-        for (uint32_t i = 0; i < n_tokens; ++i) {
+        for (uint32_t t = t0; t < t0 + nt; ++t) {
+            const uint32_t     i = t;
             const llama_seq_id s = ubatch->seq_id[i][0];
             const llama_pos    p = ubatch->pos[i];
 
-            T * row = data + (size_t) i*n_mask;
+            T * row = data + (size_t) (i - t0)*n_mask;
             std::fill(row, row + n_mask, drop);
 
             const uint32_t p0 = seq_pool_start[s];
@@ -1495,10 +1508,23 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (!sel_inputs) {
         return;
     }
-    if (pool_mask->type == GGML_TYPE_F16) {
-        fill_mask((ggml_fp16_t *) pool_mask->data);
+    if (mask_split) {
+        GGML_ASSERT(gm == nullptr); // the split mask is a block-diagonal prompt graph, which has no sel_mask
+        uint32_t t0 = 0;
+        for (ggml_tensor * mc : *mask_chunks) {
+            const uint32_t nt = (uint32_t) mc->ne[1];
+            if (mc->type == GGML_TYPE_F16) {
+                fill_mask_rows((ggml_fp16_t *) mc->data, t0, nt);
+            } else {
+                fill_mask_rows((float *) mc->data, t0, nt);
+            }
+            t0 += nt;
+        }
+        GGML_ASSERT(t0 == n_tokens);
+    } else if (pool_mask->type == GGML_TYPE_F16) {
+        fill_mask_rows((ggml_fp16_t *) pool_mask->data, 0, n_tokens);
     } else {
-        fill_mask((float *) pool_mask->data);
+        fill_mask_rows((float *) pool_mask->data, 0, n_tokens);
     }
 
     if (bd) {
