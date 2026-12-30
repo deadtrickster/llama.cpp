@@ -714,10 +714,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
     size_t pool_size = 0;
+    static inline int n_pools = 0;
+    int    id;
+    int64_t t_create;
 
     ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device) :
         ctx(ctx),
-        device(device) {
+        device(device),
+        id(++n_pools),
+        t_create(ggml_time_ms()) {
     }
 
     ~ggml_cuda_pool_leg() {
@@ -812,15 +817,17 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
         // the pool keeps its peak, so each new buffer is device memory for good: one line says what asked for it.
-        // WARN, not INFO: the server's default verbosity drops ggml's INFO lines
+        // WARN, not INFO: the server's default verbosity drops ggml's INFO lines. One pool per backend context and
+        // stream (the MTP draft has its own), so the line names its pool and the pool's age
         char what[192] = "";
         if (ctx.op_node != nullptr) {
             const ggml_tensor * n = ctx.op_node;
             snprintf(what, sizeof what, " for %s %s [%lld,%lld,%lld]", ggml_op_name(n->op), n->name,
                      (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2]);
         }
-        GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: new device buffer %.2f MiB%s, pool %.1f MiB, t %.1f s\n", device,
-                       look_ahead_size / 1024.0 / 1024.0, what, pool_size / 1024.0 / 1024.0, ggml_time_ms() / 1000.0);
+        GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d.%d] (age %.0f s): new device buffer %.2f MiB%s, pool %.1f MiB\n", device, id,
+                       (ggml_time_ms() - t_create) / 1000.0, look_ahead_size / 1024.0 / 1024.0, what,
+                       pool_size / 1024.0 / 1024.0);
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));

@@ -77,9 +77,10 @@ is dropped), and a freeing runtime still refreshed in place with 5 execs in all.
   after a fresh start). The candidates are the attention temporaries sized by the live KV length of a sequence
   and the query tile count (`ggml_cuda_pool_alloc` in `fattn-common.cuh`: `KV_max` at the sparse path, `dst_tmp`
   at `parallel_blocks * nelements(KQV)`), the dense f16 and MoE f16 scratches grown by `ggml_cuda_ctx_scratch`.
-  Not verified: attribution needs an allocation log on a GPU, which s12 has: the legacy pool logs each new
-  buffer (`ROCm pool[0]: new device buffer <MiB> for <op> <name> [ne], pool <MiB>, t <s>`), a rare event past warm-up.
+  Not verified: attribution needs an allocation log on a GPU, which this branch has: the legacy pool logs each new
+  buffer (`ROCm pool[<dev>.<id>] (age <s>): new device buffer <MiB> for <op> <name> [ne], pool <MiB>`), one pool
+  per backend context and stream, a rare event past warm-up.
 - GPU check before a deploy: with the fix, `mem_info_gtt_used` after the first 10 min of multi-seat decode flat
   while `cuda-graph-stats` still shows 100-250 `capture` a minute (before: 10-15 MiB/min), and the steps of
-  160 KiB gone from a 250 ms sampling. Then the one-off steps: read the pool's lines of the s12 journal next to
+  160 KiB gone from a 250 ms sampling. Then the one-off steps: read the pool's lines of the canary journal next to
   them, and size the warm-up for the shapes that reach past it.
