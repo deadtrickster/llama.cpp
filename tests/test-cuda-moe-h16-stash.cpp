@@ -226,7 +226,7 @@ int main() {
     const size_t max_need = stash_need(widths[n_widths - 1]);
 
     const result base = base_global(40);
-    printf("base registry: %zu MiB live from destroyed contexts, %d streams refused past the 64 slots\n",
+    printf("base registry: %.2f MiB live from destroyed contexts, %d streams refused past the 64 slots\n",
             base.leak_bytes / 1048576.0, base.slot_fail);
     if (base.slot_fail == 0 || base.leak_bytes == 0) {
         fprintf(stderr, "FAIL: the workload does not reproduce the process-global registry, the test proves nothing\n");

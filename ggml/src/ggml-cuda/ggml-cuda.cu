@@ -1212,6 +1212,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #endif
     ggml_cuda_l2warm_free(l2warm);
     ggml_cuda_ctx_state_drop(*this);
+    ggml_cuda_moe_h16_free(*this);
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
