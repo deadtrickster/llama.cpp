@@ -684,8 +684,8 @@ server_tokens::server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd) : 
         }
 
         const size_t n_tokens = mtmd_input_chunk_get_n_tokens(ref.meta.get());
-        const size_t start_idx = tokens.size();
-        tokens.insert(tokens.end(), n_tokens, LLAMA_TOKEN_NULL);
+        const size_t start_idx = mut().size();
+        mut().insert(mut().end(), n_tokens, LLAMA_TOKEN_NULL);
         map_idx_to_media[start_idx] = std::move(ref);
     }
 }
@@ -693,17 +693,39 @@ server_tokens::server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd) : 
 server_tokens::server_tokens(const llama_tokens & tokens, bool has_mtmd) : has_mtmd(has_mtmd), tokens(tokens) {
 }
 
+// [token-share] over a list held elsewhere: the map is empty - a prompt with media is never shared this way
+server_tokens::server_tokens(std::shared_ptr<const llama_tokens> shared, bool has_mtmd)
+        : has_mtmd(has_mtmd), shared_tokens(std::move(shared)) {
+}
+
+// [token-share] the owned list, copied out of the shared one if there is one: what every mutation goes through
+llama_tokens & server_tokens::mut() {
+    if (shared_tokens) {
+        tokens = *shared_tokens;
+        shared_tokens.reset();
+    }
+    return tokens;
+}
+
+// [token-share] the list as one immutable shared list, moved into it the first time
+std::shared_ptr<const llama_tokens> server_tokens::freeze() {
+    if (!shared_tokens) {
+        shared_tokens = std::make_shared<const llama_tokens>(std::move(tokens));
+    }
+    return shared_tokens;
+}
+
 llama_pos server_tokens::pos_next(int64_t n_tokens) const {
     if (!has_mtmd) {
         if (n_tokens < 0) {
-            return tokens.size();
+            return view().size();
         }
 
         return n_tokens;
     }
 
     if (n_tokens < 0) {
-        llama_pos res = tokens.size();
+        llama_pos res = view().size();
 
         for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
             const auto & chunk = it->second;
@@ -716,7 +738,7 @@ llama_pos server_tokens::pos_next(int64_t n_tokens) const {
     int64_t idx = 0;
     llama_pos pos = 0;
 
-    GGML_ASSERT(n_tokens <= (int64_t)tokens.size());
+    GGML_ASSERT(n_tokens <= (int64_t)view().size());
 
     while (idx < n_tokens) {
         const auto media_it = map_idx_to_media.find(idx);
@@ -738,13 +760,13 @@ llama_pos server_tokens::pos_next(int64_t n_tokens) const {
 
 size_t server_tokens::size_up_to_pos(llama_pos max_pos) const {
     if (!has_mtmd) {
-        return std::min((size_t)max_pos, tokens.size());
+        return std::min((size_t)max_pos, view().size());
     }
 
     size_t idx = 0;
     llama_pos pos = 0;
 
-    while (idx < tokens.size()) {
+    while (idx < view().size()) {
         const auto media_it = map_idx_to_media.find(idx);
         if (media_it != map_idx_to_media.end()) {
             const auto & chunk = media_it->second;
@@ -767,7 +789,7 @@ size_t server_tokens::size_up_to_pos(llama_pos max_pos) const {
 }
 
 llama_pos server_tokens::n_pos_of(size_t n) const {
-    n = std::min(n, tokens.size());
+    n = std::min(n, view().size());
     llama_pos pos = (llama_pos) n;
     for (const auto & [start, chunk] : map_idx_to_media) {
         if (start >= n) {
@@ -796,14 +818,14 @@ size_t server_tokens::n_tokens_below_pos(llama_pos p) const {
             return idx;
         }
     }
-    return std::min(tokens.size(), idx + (size_t) (p - pos));
+    return std::min(view().size(), idx + (size_t) (p - pos));
 }
 
 std::string server_tokens::str() const {
     std::ostringstream oss;
     oss << "tokens: ";
-    for (size_t idx = 0; idx < tokens.size(); ++idx) {
-        llama_token t = tokens[idx];
+    for (size_t idx = 0; idx < view().size(); ++idx) {
+        llama_token t = view()[idx];
         oss << "idx:" << idx << " ";
         if (t == LLAMA_TOKEN_NULL) {
             oss << "<embd> ";
@@ -843,13 +865,13 @@ void server_tokens::push_back(llama_token tok) {
     if (tok == LLAMA_TOKEN_NULL) {
         throw std::runtime_error("Invalid token");
     }
-    tokens.emplace_back(tok);
+    mut().emplace_back(tok);
 }
 
 void server_tokens::push_back(const server_media_ref & ref) {
     GGML_ASSERT(has_mtmd && ref);
-    const size_t start_idx = tokens.size();
-    tokens.insert(tokens.end(), mtmd_input_chunk_get_n_tokens(ref.get()), LLAMA_TOKEN_NULL);
+    const size_t start_idx = mut().size();
+    mut().insert(mut().end(), mtmd_input_chunk_get_n_tokens(ref.get()), LLAMA_TOKEN_NULL);
     map_idx_to_media[start_idx] = ref;
 }
 
@@ -868,14 +890,14 @@ void server_tokens::push_back_placeholder(const server_media_ref & ref) {
         GGML_ASSERT(ph != nullptr && "failed to create placeholder chunk");
         out.meta = server_media_chunk(ph, mtmd_input_chunk_free);
     }
-    const size_t start_idx = tokens.size();
-    tokens.insert(tokens.end(), mtmd_input_chunk_get_n_tokens(out.meta.get()), LLAMA_TOKEN_NULL);
+    const size_t start_idx = mut().size();
+    mut().insert(mut().end(), mtmd_input_chunk_get_n_tokens(out.meta.get()), LLAMA_TOKEN_NULL);
     map_idx_to_media[start_idx] = std::move(out);
 }
 
 void server_tokens::push_back(const server_tokens & other) {
-    const size_t start_idx = size();
-    tokens.insert(tokens.end(), other.tokens.begin(), other.tokens.end());
+    const size_t start_idx = mut().size();
+    mut().insert(mut().end(), other.view().begin(), other.view().end());
     if (!other.map_idx_to_media.empty()) {
         // Assert if we are copying MTMD chunks to a server_tokens that does not have mtmd.
         // We could also just check, but this will prevent silently dropping MTMD data.
@@ -887,16 +909,16 @@ void server_tokens::push_back(const server_tokens & other) {
 }
 
 void server_tokens::insert(const llama_tokens & inp_tokens) {
-    tokens.insert(tokens.end(), inp_tokens.begin(), inp_tokens.end());
+    mut().insert(mut().end(), inp_tokens.begin(), inp_tokens.end());
 }
 
 void server_tokens::insert(const llama_token * inp_tokens, size_t n) {
-    tokens.insert(tokens.end(), inp_tokens, inp_tokens + n);
+    mut().insert(mut().end(), inp_tokens, inp_tokens + n);
 }
 
 const llama_tokens & server_tokens::get_tokens() const {
     GGML_ASSERT(!has_mtmd);
-    return tokens;
+    return view();
 }
 
 std::vector<char> server_tokens::serialize() const {
@@ -905,7 +927,7 @@ std::vector<char> server_tokens::serialize() const {
     server_tokens_state_writer writer;
     writer.write((llama_token) LLAMA_TOKEN_NULL);
     writer.write(SERVER_TOKENS_STATE_VERSION);
-    writer.write(tokens);
+    writer.write(view());
 
     std::vector<uint32_t> media_keys;
     media_keys.reserve(map_idx_to_media.size());
@@ -970,8 +992,8 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
 
 llama_tokens server_tokens::get_text_tokens() const {
     llama_tokens res;
-    res.reserve(tokens.size());
-    for (llama_token t : tokens) {
+    res.reserve(view().size());
+    for (llama_token t : view()) {
         if (t != LLAMA_TOKEN_NULL) {
             res.push_back(t);
         }
@@ -981,7 +1003,7 @@ llama_tokens server_tokens::get_text_tokens() const {
 
 void server_tokens::get_text_tokens(llama_tokens & out) const {
     out.clear();
-    for (llama_token t : tokens) {
+    for (llama_token t : view()) {
         if (t != LLAMA_TOKEN_NULL) {
             out.push_back(t);
         }
@@ -992,15 +1014,15 @@ void server_tokens::set_token(llama_pos pos, llama_token id) {
     // this cannot keep map_idx_to_media in sync, so the prompt must hold no media
     // note: the cache reuse loop calls this for text-only prompts on a multimodal server
     GGML_ASSERT(!has_media());
-    tokens[pos] = id;
+    mut()[pos] = id;
 }
 
 void server_tokens::keep_first(size_t n) {
-    GGML_ASSERT(n <= tokens.size());
+    GGML_ASSERT(n <= view().size());
+    if (n == view().size()) {
+        return; // nothing to do
+    }
     if (has_mtmd) {
-        if (n == tokens.size()) {
-            return; // nothing to do
-        }
         // we throw an error if we try to remove a token in the middle of an image
         // for ex. with input of 5 text tokens and 2 images:
         //    [0] [1] [2] [3] [4] [img0] [img0] [img0] [img1] [img1]
@@ -1011,7 +1033,7 @@ void server_tokens::keep_first(size_t n) {
             // make sure we never remove tokens in the middle of an image
             // note that the case where we keep a full image at the end is allowed:
             //   tokens[n - 1] == LLAMA_TOKEN_NULL && tokens[n] != LLAMA_TOKEN_NULL
-            if (tokens[n - 1] == LLAMA_TOKEN_NULL && tokens[n] == LLAMA_TOKEN_NULL) {
+            if (view()[n - 1] == LLAMA_TOKEN_NULL && view()[n] == LLAMA_TOKEN_NULL) {
                 find_chunk(n); // will throw an error if the cut is not at a chunk boundary
             }
         }
@@ -1025,13 +1047,13 @@ void server_tokens::keep_first(size_t n) {
             }
         }
     }
-    tokens.resize(n);
+    mut().resize(n);
 }
 
 std::string server_tokens::detokenize(const llama_context * ctx, bool special) const {
     llama_tokens text_tokens;
-    text_tokens.reserve(tokens.size());
-    for (const auto & t : tokens) {
+    text_tokens.reserve(view().size());
+    for (const auto & t : view()) {
         if (t != LLAMA_TOKEN_NULL) {
             text_tokens.push_back(t);
         }
@@ -1040,11 +1062,13 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
 }
 
 size_t server_tokens::get_common_prefix(const server_tokens & b) const {
-    const size_t max_idx = std::min(tokens.size(), b.tokens.size());
+    const llama_tokens & a_toks = view();
+    const llama_tokens & b_toks = b.view();
+    const size_t max_idx = std::min(a_toks.size(), b_toks.size());
 
     if (!has_mtmd) {
         for (size_t i = 0; i < max_idx; ++i) {
-            if (tokens[i] == b.tokens[i]) {
+            if (a_toks[i] == b_toks[i]) {
                 continue;
             }
 
@@ -1055,8 +1079,8 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     }
 
     for (size_t i = 0; i < max_idx; ++i) {
-        const llama_token ai =   tokens[i];
-        const llama_token bi = b.tokens[i];
+        const llama_token ai = a_toks[i];
+        const llama_token bi = b_toks[i];
 
         if (ai == LLAMA_TOKEN_NULL && bi == LLAMA_TOKEN_NULL) {
             const auto & a_chunk =   find_chunk(i);
@@ -1098,9 +1122,9 @@ server_tokens::prompt_hash server_tokens::get_hash() const {
     };
 
     // the size first, so the media fields cannot pass for tokens
-    const uint64_t n_tokens = tokens.size();
+    const uint64_t n_tokens = view().size();
     append(&n_tokens, sizeof(n_tokens));
-    append(tokens.data(), tokens.size() * sizeof(llama_token));
+    append(view().data(), view().size() * sizeof(llama_token));
 
     for (const auto & [idx, chunk] : map_idx_to_media) {
         const std::string_view id = mtmd_input_chunk_get_id(chunk.get());
@@ -1117,7 +1141,7 @@ common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_de
     for (const auto & it : map_idx_to_media) {
         skips[it.first] = mtmd_input_chunk_get_n_tokens(it.second.get());
     }
-    return delims.split(tokens, skips);
+    return delims.split(view(), skips);
 }
 
 // [respell] The bytes a token list spells, from `i` on. A token boundary is not a byte boundary, so a suffix is
@@ -1293,8 +1317,8 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
     size_t n_media = 0;
 
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        const auto & t = tokens[i];
+    for (size_t i = 0; i < view().size(); ++i) {
+        const auto & t = view()[i];
         if (t == LLAMA_TOKEN_NULL) {
             try {
                 const auto & chunk = find_chunk(i);
@@ -1303,11 +1327,11 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
                 }
                 const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk.get());
                 const llama_pos n_pos = mtmd_input_chunk_get_n_pos(chunk.get());
-                if (n_tokens == 0 || n_pos <= 0 || n_tokens > tokens.size() - i) {
+                if (n_tokens == 0 || n_pos <= 0 || n_tokens > view().size() - i) {
                     return false;
                 }
                 for (size_t j = i; j < i + n_tokens; ++j) {
-                    if (tokens[j] != LLAMA_TOKEN_NULL) {
+                    if (view()[j] != LLAMA_TOKEN_NULL) {
                         return false;
                     }
                 }
@@ -1636,7 +1660,9 @@ void server_tokens::release_media() const {
 server_tokens server_tokens::clone(bool with_data) const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
+    // [token-share] a shared list stays shared, and an owned one is copied into a list of its own
     res.tokens   = tokens;
+    res.shared_tokens = shared_tokens;
     for (const auto & [idx, ref] : map_idx_to_media) {
         if (with_data || !ref.full || mtmd_input_chunk_is_placeholder(ref.get())) {
             res.map_idx_to_media[idx] = ref;
@@ -1655,7 +1681,13 @@ void server_tokens::assign(const server_tokens & other) {
         return;
     }
     has_mtmd         = other.has_mtmd;
-    tokens           = other.tokens;
+    if (other.shared_tokens) {
+        shared_tokens = other.shared_tokens;
+        tokens.clear();
+    } else {
+        shared_tokens = nullptr;
+        tokens        = other.tokens;
+    }
     map_idx_to_media = other.map_idx_to_media;
     // as clone(): a chunk whose data the store holds is shared without it
     for (auto & [idx, ref] : map_idx_to_media) {

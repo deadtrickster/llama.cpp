@@ -133,6 +133,15 @@ The refusals that need a render or a cache probe (`params_changed`, `prefix_chan
 `data: {"error":{"code":"resend_full","type":"delta_miss","reason":"...","message":"...","status":409}}`, and the
 stream ends. The client treats an `error` event with `code: resend_full` exactly as a `409`.
 
+## Records and the cache index
+
+A record's header carries its response record as fields and a window: the history messages a render of new
+messages needs, as the client sent them. The prompt cache's index of disk records keeps a record's id, its token
+count and hash, its seam and spans - not its window: the window is read back out of the header when the id is used
+(a restore of that record, or a delta lookup that matches it). A record does not copy its prompt token list while it
+rides a seat or an entry: the task that runs the prompt and the record hold one immutable list, which a mutation
+copies out of first, and the record's bytes are counted in the `[mem]` line's `delta` figure.
+
 ## Id stubs
 
 With a disk tier, each response that hands out an id also writes `dls-<key>-<id>.bin` into the tier's

@@ -25,6 +25,8 @@ static int64_t delta_now_ms() {
 size_t server_delta_record::bytes() const {
     size_t n = sizeof(*this) + id.size() + body_hash.size() + params_key.size() + seam.size();
     if (tokens) {
+        // [token-share] a shared list is counted by every record that names it: the figure is what a record holds
+        // when it holds one alone, and the [mem] sum is an upper bound on the bytes the records really cost
         n += tokens->size() * sizeof(llama_token);
     }
     // the windows are a few messages; their text is what costs
@@ -54,7 +56,7 @@ void server_delta_link::set_final() {
     final = true;
 }
 
-server_delta_record_ptr server_delta_link::get() {
+server_delta_record_ptr server_delta_link::get() const {
     std::lock_guard<std::mutex> lock(mtx);
     return final ? rec : nullptr;
 }
@@ -64,17 +66,17 @@ void server_delta_link::set_parent(server_delta_record_ptr r) {
     par = std::move(r);
 }
 
-server_delta_record_ptr server_delta_link::parent() {
+server_delta_record_ptr server_delta_link::parent() const {
     std::lock_guard<std::mutex> lock(mtx);
     return final ? par : nullptr;
 }
 
-bool server_delta_link::has_parent() {
+bool server_delta_link::has_parent() const {
     std::lock_guard<std::mutex> lock(mtx);
     return par != nullptr;
 }
 
-server_delta_record_ptr server_delta_link::prev() {
+server_delta_record_ptr server_delta_link::prev() const {
     std::lock_guard<std::mutex> lock(mtx);
     return par;
 }
@@ -114,6 +116,15 @@ struct delta_reader {
         p += n;
         return true;
     }
+    // [delta-lazy] a string this reader does not need: its bytes are stepped over, nothing allocated
+    bool skip_str() {
+        uint64_t n = 0;
+        if (!get(n) || (uint64_t) (end - p) < n) {
+            return false;
+        }
+        p += n;
+        return true;
+    }
     bool get_tokens(llama_tokens & v) {
         uint64_t n = 0;
         if (!get(n) || (uint64_t) (end - p) / sizeof(llama_token) < n) {
@@ -131,11 +142,13 @@ constexpr uint32_t DELTA_REC_VERSION = 3;
 
 // the record's prompt as the server tokenizes it: with its media chunks when it has any
 static server_tokens delta_prompt_of(const server_delta_record & rec, bool has_mtmd) {
-    return rec.media ? rec.media->clone() : server_tokens(*rec.tokens, has_mtmd);
+    // [token-share] over the record's own list, not a copy of it
+    return rec.media ? rec.media->clone() : server_tokens(rec.tokens, has_mtmd);
 }
 
 std::string server_delta_serialize(const server_delta_record & rec, const server_tokens & record_tokens) {
-    if (!rec.tokens || rec.id.empty()) {
+    if (!rec.tokens || rec.id.empty() || rec.window_lazy) {
+        // [delta-lazy] a window that was never read back would be written empty: no record is better than a wrong one
         return std::string();
     }
     server_tokens prompt;
@@ -235,6 +248,61 @@ server_delta_record_ptr server_delta_deserialize(const char * data, size_t n) {
     if (rec->window.is_discarded() || !rec->window.is_array()) {
         return nullptr;
     }
+    rec->n_keep = (size_t) n_keep;
+    rec->n_drop = (size_t) n_drop;
+    rec->n_hist = (size_t) n_hist;
+    for (uint64_t i = 0; i < n_spans; i++) {
+        int32_t  role = 0;
+        uint64_t pos = 0, len = 0;
+        if (!r.get(role) || !r.get(pos) || !r.get(len)) {
+            return nullptr;
+        }
+        rec->spans.add((common_chat_role) role, (size_t) pos, (size_t) len);
+    }
+    if (!r.get(rec->spans.preamble_end) || !r.get(n_lead) || n_lead > 2) {
+        return nullptr;
+    }
+    for (uint64_t i = 0; i < n_lead; i++) {
+        int32_t e = 0;
+        if (!r.get(e)) {
+            return nullptr;
+        }
+        rec->spans.lead_ends.push_back(e);
+    }
+    rec->t_made_ms = rec->t_used_ms = delta_now_ms();
+    return rec;
+}
+
+// [delta-lazy] the same record without what only a use needs: what a lookup compares (the id, the record's token
+// count and hash, the extra tokens) and its id fields. The seam and the window stay in the file; the index of four
+// thousand records then holds ids and lookups, not a text and two JSON message arrays per record
+server_delta_record_ptr server_delta_deserialize_lazy(const char * data, size_t n) {
+    delta_reader r { data, data + n };
+    auto rec = std::make_shared<server_delta_record>();
+    uint32_t version = 0;
+    uint8_t  single  = 0;
+    uint8_t  media   = 0;
+    uint64_t n_cuts = 0, n_keep = 0, n_drop = 0, n_hist = 0, n_spans = 0, n_lead = 0;
+    if (!r.get(version) || version != DELTA_REC_VERSION || !r.get_str(rec->id) || !r.get_str(rec->body_hash) ||
+        !r.get_str(rec->params_key) || !r.get(rec->n_tokens_rec) || rec->n_tokens_rec < 0 || !r.get(rec->hash_rec) || !r.get(media) || !r.get_tokens(rec->extra) ||
+        !r.get(rec->n_stable) || !r.skip_str() || !r.get(rec->seam_mark) || !r.get(rec->n_seam) ||
+        !r.get(single) || !r.get(n_cuts) || n_cuts > (uint64_t) (r.end - r.p) / 8) {
+        return nullptr;
+    }
+    rec->single    = single != 0;
+    rec->media_rec = media != 0;
+    for (uint64_t i = 0; i < n_cuts; i++) {
+        std::pair<int32_t, int32_t> c;
+        if (!r.get(c.first) || !r.get(c.second)) {
+            return nullptr;
+        }
+        rec->cuts.push_back(c);
+    }
+    if (!r.skip_str() || !r.get(n_keep) || !r.get(n_drop) || !r.get(n_hist) || !r.get(n_spans) ||
+        n_spans > (uint64_t) (r.end - r.p) / 20) {
+        return nullptr;
+    }
+    rec->window_lazy = true;
     rec->n_keep = (size_t) n_keep;
     rec->n_drop = (size_t) n_drop;
     rec->n_hist = (size_t) n_hist;
@@ -932,7 +1000,7 @@ server_delta_record_ptr server_delta_record_full(
         bool                          single,
         const server_delta_window &   win,
         size_t                        n_hist,
-        const llama_tokens &          tokens,
+        std::shared_ptr<const llama_tokens> tokens,
         const std::vector<size_t> *   part_ntok,
         const common_chat_msg_spans & spans,
         std::string &                 why) {
@@ -967,13 +1035,14 @@ server_delta_record_ptr server_delta_record_full(
     auto rec = std::make_shared<server_delta_record>();
     const int32_t n_bos = llama_vocab_get_add_bos(vocab) ? 1 : 0;
     const int32_t n_eos = llama_vocab_get_add_eos(vocab) ? 1 : 0;
-    const int32_t base  = part_ntok ? n_bos : (int32_t) tokens.size() - n_eos;
+    const int32_t base  = part_ntok ? n_bos : (int32_t) tokens->size() - n_eos;
     if (!delta_cut_seam(vocab, single, prompt.parts, part_ntok, base, suffix, *rec)) {
         why = "generation_prompt_not_a_suffix";
         return nullptr;
     }
     rec->params_key = server_delta_params_key(in);
-    rec->tokens     = std::make_shared<const llama_tokens>(tokens);
+    // [token-share] the caller's list, not a copy of it: the task that runs the prompt and this record ride one list
+    rec->tokens     = std::move(tokens);
     rec->window     = win.msgs;
     rec->n_keep     = win.n_keep;
     rec->n_drop     = win.n_drop;
@@ -989,7 +1058,7 @@ server_delta_record_ptr server_delta_record_full(
         const common_chat_prompt &   prompt,
         bool                         single,
         const json &                 messages,
-        const llama_tokens &         tokens,
+        std::shared_ptr<const llama_tokens> tokens,
         const std::vector<size_t> &  part_ntok,
         std::string &                why) {
     if (server_delta_has_media(messages)) {
@@ -997,7 +1066,7 @@ server_delta_record_ptr server_delta_record_full(
         return nullptr;
     }
     return server_delta_record_full(vocab, session, prompt, single, server_delta_select_window(messages),
-                                    messages.size(), tokens, &part_ntok, session.message_spans(), why);
+                                    messages.size(), std::move(tokens), &part_ntok, session.message_spans(), why);
 }
 
 bool server_delta_window_from_body(std::string_view body, server_delta_window & win, size_t & n_hist) {
@@ -1188,7 +1257,7 @@ server_delta_compose server_delta_compose_prompt(
 
     // the prompt: the previous one up to the seam part, then the seam and the new parts as the full render splits them
     const auto & prev_toks = *prev.tokens;
-    auto & toks = out.tokens;
+    llama_tokens toks;
     toks.reserve(seam_base + 4096);
     toks.assign(prev_toks.begin(), prev_toks.begin() + seam_base);
 
@@ -1227,6 +1296,8 @@ server_delta_compose server_delta_compose_prompt(
     if (llama_vocab_get_add_eos(vocab)) {
         toks.push_back(llama_vocab_eos(vocab));
     }
+    // [token-share] the whole prompt as one immutable list: the record of this response and the seat's prompt share it
+    out.tokens = std::make_shared<const llama_tokens>(std::move(toks));
     const int64_t t2 = ggml_time_us();
 
     // user-turn starts of the whole conversation: the history's from the previous record, the newest from the tail
@@ -1297,7 +1368,7 @@ server_delta_compose server_delta_compose_prompt(
     }
     auto win = server_delta_select_window(hist);
     rec->params_key = prev.params_key;
-    rec->tokens     = std::make_shared<const llama_tokens>(toks);
+    rec->tokens     = out.tokens;
     rec->window     = std::move(win.msgs);
     rec->n_keep     = win.n_keep;
     rec->n_drop     = win.n_drop;

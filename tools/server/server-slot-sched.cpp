@@ -1150,6 +1150,141 @@ struct l2_spill_index_entry {
     std::shared_ptr<server_delta_link> delta;
 };
 
+// [index-view] the tokens of one block of a view's prefix index. A view holds these and not the record's token list:
+// at 140k tokens the list is 0.68 MiB with its group ids, and the index of a thousand such records is RAM no budget
+// of this tier ever saw. The hash covers the token ids, and a media chunk's id where one starts - get_common_prefix()
+// compares media by id, and two different images are both LLAMA_TOKEN_NULL
+//
+// The block is the smallest granularity at or above 8 tokens that keeps the index at 512 hashes (4 KiB) whatever the
+// record's length: a 40-token record hashes every 8 tokens, a 140k one every 274. A view's match is exact for a
+// record the request covers whole and rounded down to a block otherwise, which is a lower bound
+static size_t l2_view_block_for(size_t n) {
+    const size_t b = (n + 511) / 512;
+    return b < 8 ? 8 : b;
+}
+
+static uint64_t l2_view_block_hash(const server_tokens & t, size_t from, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+
+    const auto feed = [&h](const void * p, size_t len) {
+        const uint8_t * b = (const uint8_t *) p;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= b[i];
+            h *= 0x100000001b3ull;
+        }
+    };
+
+    const uint64_t len = n;
+    feed(&len, sizeof(len));
+
+    // operator[] and not get_tokens(): a server with a projector marks every prompt has_mtmd, and get_tokens()
+    // refuses one of those even when the prompt carries no chunk
+    const size_t end = std::min(from + n, t.size());
+
+    for (size_t i = from; i < end; ++i) {
+        const llama_token & tok = t[i];
+        feed(&tok, sizeof(tok));
+
+        if (t.has_mtmd && tok == LLAMA_TOKEN_NULL) {
+            const auto &   chunk = t.find_chunk(i);
+            const char *   id    = mtmd_input_chunk_get_id(chunk.get());
+            const uint64_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
+            feed(&n_tok, sizeof(n_tok));
+            if (id != nullptr) {
+                feed(id, strlen(id));
+            }
+        }
+    }
+
+    return h;
+}
+
+// [peer-index] the blocks of a whole prompt: one hash per block of tokens, and the tail's over what is left
+static void l2_view_hash(const server_tokens & t, std::vector<uint64_t> & blocks, uint64_t & tail, size_t & block) {
+    const size_t n  = t.size();
+    block = l2_view_block_for(n);
+    const size_t nb = n / block;
+
+    blocks.resize(nb);
+    for (size_t b = 0; b < nb; ++b) {
+        blocks[b] = l2_view_block_hash(t, b * block, block);
+    }
+
+    tail = n % block != 0 ? l2_view_block_hash(t, nb * block, n % block) : 0;
+}
+
+// [index-view] the hashes of the given list: what a prefix match needs and the length, and the entry's own token
+// list is emptied
+static void l2_state_view_of(server_prompt_cache_state & st, const server_tokens & tokens) {
+    if (tokens.empty()) {
+        return;
+    }
+    st.view_tokens   = (int) tokens.size();
+    st.view_media    = tokens.has_media();
+    st.view_has_mtmd = tokens.has_mtmd;
+    l2_view_hash(tokens, st.view_blocks, st.view_tail, st.view_block);
+    st.prompt.tokens = server_tokens();
+}
+
+// [index-view] turn a disk-only entry into a view: the hashes a prefix match needs and the length, and the token list
+// goes. A view materialized for a restore has both, and this drops the list again while keeping the hashes it was
+// verified against
+static void l2_state_view(server_prompt_cache_state & st) {
+    if (st.view_indexed()) {
+        st.prompt.tokens = server_tokens();
+        return;
+    }
+    if (st.prompt.tokens.empty()) {
+        return;
+    }
+    l2_state_view_of(st, st.prompt.tokens);
+}
+
+// [delta-lazy] a link whose records keep what a lookup compares and no seam or window, the way the index holds a
+// record read from a file. A live link's records (with tokens) are kept: they are the state's own
+static std::shared_ptr<server_delta_link> l2_lazy_link(const std::shared_ptr<server_delta_link> & link) {
+    if (!link) {
+        return nullptr;
+    }
+    const auto lazy = [](const server_delta_record_ptr & r) -> server_delta_record_ptr {
+        if (!r || r->tokens || r->window_lazy) {
+            return r;
+        }
+        auto c = std::make_shared<server_delta_record>(*r);
+        c->window      = json::array();
+        c->seam        = std::string();
+        c->window_lazy = true;
+        return c;
+    };
+    const auto r = link->get();
+    if (!r) {
+        return link;   // a live link whose record is not final yet: it belongs to the state, not to the index
+    }
+    const auto p  = link->parent();
+    const auto lr = lazy(r);
+    const auto lp = lazy(p);
+    if (lr == r && lp == p) {
+        return link;
+    }
+    auto out = std::make_shared<server_delta_link>();
+    if (lr) {
+        out->set_record(lr);
+        out->set_final();
+    }
+    if (lp) {
+        out->set_parent(lp);
+    }
+    return out;
+}
+
+// [index-view] a disk-only entry a restore or a lookup materialized goes back to what the index holds: the token
+// list goes, and a record's seam and window with it
+static void l2_settle_view(server_prompt_cache_state & st) {
+    l2_state_view(st);
+    if (st.prompt.delta) {
+        st.prompt.delta = l2_lazy_link(st.prompt.delta);
+    }
+}
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
 static uint64_t l2_hash(const void * data, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     const uint8_t * p = static_cast<const uint8_t *>(data);
@@ -1442,9 +1577,10 @@ static constexpr uint64_t L2_HEADER_MAX_BYTES = 16ull << 20;
 // read magic + version + header section from an open file, leaving the stream at the first byte
 // of the bulk. `out` may be null when the caller only needs to skip the header; `version_out` is what a caller
 // that skips it still needs to know, because the layout of the bulk depends on it. `corrupt` tells a caller that
-// the file is damaged rather than short: those are the files worth putting aside
+// the file is damaged rather than short: those are the files worth putting aside. [delta-lazy] lazy_delta reads the
+// header's delta records without parsing their history windows, which are read back from the file when used
 static bool l2_read_header(std::istream & f, const std::string & path, bool has_mtmd, l2_spill_index_entry * out,
-        uint32_t * version_out = nullptr, bool * corrupt = nullptr) {
+        uint32_t * version_out = nullptr, bool * corrupt = nullptr, bool lazy_delta = true) {
     uint32_t magic = 0, version = 0;
     if (!f.read(reinterpret_cast<char *>(&magic),   sizeof(magic)) ||
         !f.read(reinterpret_cast<char *>(&version), sizeof(version)) ||
@@ -1654,14 +1790,17 @@ static bool l2_read_header(std::istream & f, const std::string & path, bool has_
     std::vector<char> blob;
     while (r.get(ext) && r.get_bytes(blob)) {
         if (ext == L2_DELTA_MAGIC) {
-            if (auto rec = server_delta_deserialize(blob.data(), blob.size())) {
+            // [delta-lazy] the index keeps the id and what a lookup compares; the windows stay in the file
+            if (auto rec = lazy_delta ? server_delta_deserialize_lazy(blob.data(), blob.size())
+                                      : server_delta_deserialize(blob.data(), blob.size())) {
                 out->delta = std::make_shared<server_delta_link>();
                 out->delta->set_record(std::move(rec));
                 out->delta->set_final();
             }
         } else if (ext == L2_DELTA_PARENT) {
             if (out->delta) {
-                if (auto par = server_delta_deserialize(blob.data(), blob.size())) {
+                if (auto par = lazy_delta ? server_delta_deserialize_lazy(blob.data(), blob.size())
+                                          : server_delta_deserialize(blob.data(), blob.size())) {
                     out->delta->set_parent(std::move(par));
                 }
             }
@@ -2298,7 +2437,7 @@ static bool l2_salvage_tmp(const std::string & tmp_path, const std::string & dir
     uint32_t              version = 0;
     l2_spill_index_entry  idx;
 
-    if (!f || !l2_read_header(f, tmp_path, has_mtmd, &idx, &version, nullptr) || idx.tokens.size() == 0) {
+    if (!f || !l2_read_header(f, tmp_path, has_mtmd, &idx, &version, nullptr, /*lazy_delta*/ false) || idx.tokens.size() == 0) {
         return false;
     }
 
@@ -3330,7 +3469,8 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
     if (it->spilled()) {
         // another entry naming this path keeps it alive: the write-through entry of a conversation and the one a
         // shutdown spill makes for the same tokens share it
-        bool shared = false;
+        bool      shared = false;
+        const int it_n   = it->n_tokens_indexed();
         for (const auto & other : states) {
             if (&other != &*it && other.spill_path == it->spill_path) {
                 shared = true;
@@ -3339,15 +3479,15 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
             // [session-release] a deferred unlink runs after the writer's current job, which may be landing these
             // same tokens under this same name
             if (defer_unlink && &other != &*it && other.writing && !other.spilled() &&
-                    other.prompt.tokens.size() == it->prompt.tokens.size() &&
-                    other.prompt.tokens.get_common_prefix(it->prompt.tokens) == it->prompt.tokens.size()) {
+                    (int) other.prompt.tokens.size() == it_n &&
+                    entry_lcp(*it, other.prompt.tokens) == it_n) {
                 shared = true;
                 break;
             }
         }
 
         SRV_INF(" - L2: dropping the file of %d tokens with the entry%s: %s\n",
-                (int) it->prompt.tokens.size(), shared ? " (kept: another entry names it)" : "",
+                it_n, shared ? " (kept: another entry names it)" : "",
                 it->spill_path.c_str());
 
         if (!shared && defer_unlink) {
@@ -3363,7 +3503,7 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
             std::error_code ec;
             if (std::filesystem::exists(it->spill_path, ec)) {
                 SRV_WRN(" - L2: the file of %d tokens could not be removed (%s): it stays until the next start "
-                        "indexes it\n", (int) it->prompt.tokens.size(), it->spill_path.c_str());
+                        "indexes it\n", it_n, it->spill_path.c_str());
             }
         }
         if (!shared) {
@@ -3654,6 +3794,8 @@ size_t server_prompt_cache::shed_recorded(size_t want) {
 
         state->data     = {};
         state->resident = false;
+        // [index-view] the file is the state now: the entry keeps the hashes a match needs and not its token list
+        l2_state_view(*state);
 
         // what RSS sees, not what the entry uses: the slab behind a 1 MiB state can be 4, and it goes back with it
         if (own > 0) {
@@ -3739,14 +3881,14 @@ server_prompt_cache_state * server_prompt_cache::readopt(const server_prompt & p
     const auto match = [&](const server_prompt_cache_state & st) {
         return !st.resident && st.spilled() && !st.dropped && !st.broken && !st.loading && !st.from_peer &&
                st.groups.empty() && !st.main_is_partial && !st.preamble && st.spill_bytes > 0 &&
-               st.prompt.tokens.size() == prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora) &&
-               st.prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size();
+               st.n_tokens_indexed() == (int) prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora) &&
+               entry_lcp(st, prompt.tokens) == (int) prompt.tokens.size();
     };
 
     // a write of this prompt still on its way lands first: it is the file the entry will name
     for (auto & st : states) {
-        if (st.writing && !st.resident && st.prompt.tokens.size() == prompt.tokens.size() &&
-                st.prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size()) {
+        if (st.writing && !st.resident && st.n_tokens_indexed() == (int) prompt.tokens.size() &&
+                entry_lcp(st, prompt.tokens) == (int) prompt.tokens.size()) {
             wait_write(st);
             break;
         }
@@ -4482,7 +4624,7 @@ int server_prompt_cache::stored_ckpt_depth(const server_prompt & prompt) const {
         if (top <= depth) {
             continue;
         }
-        const int lcp = (int) st.prompt.tokens.get_common_prefix(prompt.tokens);
+        const int lcp = entry_lcp(st, prompt.tokens);
         for (const auto & id : st.spilled_ckpt_named) {
             if ((id.hash_hi != 0 || id.hash_lo != 0) && id.key.pos_lo <= lcp && id.key.pos_lo > depth) {
                 depth = id.key.pos_lo;
@@ -4908,6 +5050,8 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
             state.data.main = common_state_buf();
             state.data.drft = common_state_buf();
             state.resident  = false;
+            // [index-view] the file is the state now: what the token list was for is its hashes
+            l2_state_view(state);
             return state.spill_bytes;
         }
         return 0;
@@ -5084,9 +5228,10 @@ void server_prompt_cache::keep_prefix_ckpts(server_prompt & prefix, std::vector<
 
     const size_t n = prefix.tokens.size();
     for (const auto & st : states) {
-        if (st.dropped || st.broken || st.from_peer || st.spilled_ckpt_named.empty() || st.prompt.tokens.size() > n ||
+        if (st.dropped || st.broken || st.from_peer || st.spilled_ckpt_named.empty() ||
+                (size_t) st.n_tokens_indexed() > n ||
                 !are_lora_equal(st.prompt.lora, prefix.lora) ||
-                st.prompt.tokens.get_common_prefix(prefix.tokens) != st.prompt.tokens.size()) {
+                entry_lcp(st, prefix.tokens) != st.n_tokens_indexed()) {
             continue;
         }
         for (size_t i = 0; i < st.spilled_ckpt_named.size() && i < st.spilled_checkpoints.size() &&
@@ -6370,7 +6515,8 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
                       // not here to be adopted, and a broken record names groups the store has dropped
         }
         // a media record is cut only at its tip, from the seat that held these rows
-        if (!state.groups.empty() && !record_at_tip && !state.tip_adoptable && !state.prompt.tokens.has_media()) {
+        const bool state_media = state.view_indexed() ? state.view_media : state.prompt.tokens.has_media();
+        if (!state.groups.empty() && !record_at_tip && !state.tip_adoptable && !state_media) {
             // a grouped record names its rows in the pack store, and a seat adopting it would inherit a group list
             // it did not compute, so a snapshot continuing from it could name another conversation's rows - the
             // eviction writes the whole state instead. The restore side reads these records fine
@@ -6381,9 +6527,9 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
             // very prompt being saved here
             continue;
         }
-        if (state.prompt.tokens.size() != prompt.tokens.size() ||
+        if (state.n_tokens_indexed() != (int) prompt.tokens.size() ||
             !are_lora_equal(state.prompt.lora, prompt.lora) ||
-            state.prompt.tokens.get_common_prefix(prompt.tokens) != prompt.tokens.size()) {
+            entry_lcp(state, prompt.tokens) != (int) prompt.tokens.size()) {
             continue;
         }
         uid = state.uid;
@@ -6442,12 +6588,12 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
 bool server_prompt_cache::ckpt_carried(const server_prompt & prompt, int64_t n_tokens) const {
     for (const auto & state : states) {
         if (state.dropped || state.resident || state.writing || state.broken || state.from_peer || state.salvaged ||
-                !state.spilled() || state.spill_bytes == 0 || (int64_t) state.prompt.tokens.size() < n_tokens ||
-                state.prompt.tokens.size() > prompt.tokens.size() || !are_lora_equal(state.prompt.lora, prompt.lora)) {
+                !state.spilled() || state.spill_bytes == 0 || (int64_t) state.n_tokens_indexed() < n_tokens ||
+                state.n_tokens_indexed() > (int) prompt.tokens.size() || !are_lora_equal(state.prompt.lora, prompt.lora)) {
             continue;
         }
         if (l2_ckpt_is_carried(state, n_tokens) &&
-                state.prompt.tokens.get_common_prefix(prompt.tokens) == state.prompt.tokens.size()) {
+                entry_lcp(state, prompt.tokens) == state.n_tokens_indexed()) {
             return true;
         }
     }
@@ -6461,16 +6607,16 @@ bool server_prompt_cache::record_holds(const server_prompt & prompt, bool count_
         // [rewrite-loop] a write of these same tokens on its way counts too when the caller only asks whether to write
         // them again: the re-seat save loop wrote one 170494-token record five times in 3 s while the first landed
         if (count_writing && state.writing && !state.dropped && !state.broken && !state.from_peer &&
-                state.prompt.tokens.size() == n && n > 0 && are_lora_equal(state.prompt.lora, prompt.lora) &&
-                state.prompt.tokens.get_common_prefix(prompt.tokens) == n) {
+                state.n_tokens_indexed() == (int) n && n > 0 && are_lora_equal(state.prompt.lora, prompt.lora) &&
+                entry_lcp(state, prompt.tokens) == (int) n) {
             return true;
         }
         // the same records covered_by() counts
         if (state.dropped || state.resident || state.writing || state.broken || state.from_peer || state.salvaged ||
-                !state.spilled() || state.spill_bytes == 0 || state.prompt.tokens.size() != n || n == 0) {
+                !state.spilled() || state.spill_bytes == 0 || state.n_tokens_indexed() != (int) n || n == 0) {
             continue;
         }
-        if (!are_lora_equal(state.prompt.lora, prompt.lora) || state.prompt.tokens.get_common_prefix(prompt.tokens) != n) {
+        if (!are_lora_equal(state.prompt.lora, prompt.lora) || entry_lcp(state, prompt.tokens) != (int) n) {
             continue;
         }
         const bool all = std::all_of(prompt.checkpoints.begin(), prompt.checkpoints.end(), [&](const auto & c) {
@@ -6509,7 +6655,7 @@ server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_promp
         // the shared prefix is what the record holds of this conversation, not the record's own length: a record
         // written at a reply's end carries the reply, and the next prompt re-tokenizes that text a few tokens
         // differently across the boundary. Below the shared prefix the rows are the same either way
-        const int lcp = state.prompt.tokens.get_common_prefix(prompt.tokens);
+        const int lcp = entry_lcp(state, prompt.tokens);
 
         if (lcp == 0 || lcp <= best.covered) {
             continue;
@@ -7910,6 +8056,8 @@ void server_prompt_cache::poll_writes() {
             state.draft_groups      = job->draft_groups;
             l2_set_spilled_ckpts(state, job->ckpt_meta, job->ckpt_sizes, job->ckpt_named);
             state.write_release = false;
+            // [index-view] the owner's record is the state now: the entry is a view of it, as a peer's is
+            l2_state_view(state);
             let_go();
             continue;
         }
@@ -8098,6 +8246,20 @@ void server_prompt_cache::poll_writes() {
         if (it->preamble) {
             save_preamble_list();
         }
+    }
+
+    // [index-view] the records that landed in this pass are settled - release_superseded compared their tokens - so
+    // a disk-only entry of ours keeps the hashes a match needs and not the token list
+    bool to_view = false;
+    for (auto & st : states) {
+        if (!st.from_peer && !st.resident && st.spilled() && !st.writing && !st.dropped && !st.loading &&
+                !st.prompt.tokens.empty()) {
+            l2_settle_view(st);
+            to_view = true;
+        }
+    }
+    if (to_view) {
+        trim_own_index();
     }
 
     for (const auto & r : releasing) {
@@ -8296,7 +8458,7 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
     for (auto it = states.begin(); it != states.end();) {
         if (&*it == &state || it->resident || !it->spilled() || it->writing || it->from_peer || it->preamble ||
                 entry_held_by_sequence(it->uid) ||
-                it->prompt.tokens.size() >= state.prompt.tokens.size()) {
+                it->n_tokens_indexed() >= (int) state.prompt.tokens.size()) {
             ++it;
             continue;
         }
@@ -8312,8 +8474,8 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
                 continue;
             }
         }
-        const size_t n_old = it->prompt.tokens.size();
-        const int len = n_old == 0 ? 0 : it->prompt.tokens.get_common_prefix(state.prompt.tokens);
+        const size_t n_old = it->n_tokens_indexed();
+        const int len = n_old == 0 ? 0 : entry_lcp(*it, state.prompt.tokens);
         const bool exact = (size_t) len == n_old;
         // [near-superseded] and the shape a client that re-tokenizes its own reply leaves behind: shared all the way
         // to within a few tokens of the older record's tip. The whole prompt is compared, images included
@@ -9000,7 +9162,7 @@ server_prompt_cache::l2_record_meta server_prompt_cache::l2_record_meta::of(cons
     m.spill_bytes       = st.spill_bytes;
     m.n_tokens          = st.n_tokens_indexed();
     m.salvaged          = st.salvaged;
-    m.has_mtmd          = st.prompt.tokens.has_mtmd;
+    m.has_mtmd          = st.view_indexed() ? st.view_has_mtmd : st.prompt.tokens.has_mtmd;
     m.spilled_tail      = st.spilled_tail;
     m.spilled_drft_tail = st.spilled_drft_tail;
     m.from_peer         = st.from_peer;
@@ -10388,16 +10550,14 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         // takes the entry's prompt whole and the index is written into the buffers of the prompt the seat held
         std::swap(prompt, it->prompt);
 
-        // the index lives as long as the file: a buffer more than twice its tokens is given back for an exact one
+        // the index lives as long as the file: what it keeps of the record is the hashes a match needs, and the
+        // seat holds the tokens now
         server_prompt & stub = it->prompt;
-        if (it->peer_indexed()) {
-            // [peer-index] a view keeps its block hashes and not the tokens: the seat holds them now, and the
-            // record's header has them for the next restore
-            stub.tokens = server_tokens();
-        } else if (stub.tokens.capacity() <= 2 * prompt.tokens.size()) {
-            stub.tokens.assign(prompt.tokens);
+        if (it->view_indexed()) {
+            l2_state_view(*it);
         } else {
-            stub.tokens = prompt.tokens.clone();
+            // [index-view] a resident entry's list is not the index's: the record's hashes are the prompt's
+            l2_state_view_of(*it, prompt.tokens);
         }
         stub.checkpoints.clear();
         // [lora-id] the index stands for the record, made under the entry's config: a cleared one read as base
@@ -10412,8 +10572,9 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         stub.n_system     = -1;
         stub.last_user_pos = -1;
         // [delta-durable] the file carries the record's id: a seat that takes the state for another conversation must
-        // not take the id away from the index of the file that holds it
-        stub.delta        = prompt.delta;
+        // not take the id away from the index of the file that holds it. [delta-lazy] the index's record keeps the
+        // lookup and not the seam or window the seat carries
+        stub.delta        = l2_lazy_link(prompt.delta);
         stub.sessions.clear();
 
         it->data        = {};
@@ -12387,69 +12548,6 @@ std::vector<l2_near_superseded_dir> l2_report_near_superseded(const std::vector<
     return out;
 }
 
-// [peer-index] the tokens of one block of a peer view's prefix index. A view of a peer's record holds these and
-// not the record's token list: at 140k tokens the list is 0.68 MiB with its group ids, and the index of a thousand
-// such records is RAM no budget of this tier ever saw. The hash covers the token ids, and a media chunk's id where
-// one starts - get_common_prefix() compares media by id, and two different images are both LLAMA_TOKEN_NULL
-//
-// The block is the smallest granularity at or above 8 tokens that keeps the index at 512 hashes (4 KiB) whatever the
-// record's length: a 40-token record hashes every 8 tokens, a 140k one every 274. A view's match is exact for a
-// record the request covers whole and rounded down to a block otherwise, which is a lower bound
-static size_t l2_peer_block_for(size_t n) {
-    const size_t b = (n + 511) / 512;
-    return b < 8 ? 8 : b;
-}
-
-static uint64_t l2_peer_block_hash(const server_tokens & t, size_t from, size_t n) {
-    uint64_t h = 0xcbf29ce484222325ull;
-
-    const auto feed = [&h](const void * p, size_t len) {
-        const uint8_t * b = (const uint8_t *) p;
-        for (size_t i = 0; i < len; ++i) {
-            h ^= b[i];
-            h *= 0x100000001b3ull;
-        }
-    };
-
-    const uint64_t len = n;
-    feed(&len, sizeof(len));
-
-    // [] and size(), not get_tokens(): a server with a projector marks every prompt has_mtmd, and get_tokens()
-    // asserts on that even for a text-only prompt - the peer index read back at startup aborted a reader server
-    const size_t end = std::min(from + n, t.size());
-
-    for (size_t i = from; i < end; ++i) {
-        const llama_token tok = t[i];
-        feed(&tok, sizeof(tok));
-
-        if (t.has_mtmd && tok == LLAMA_TOKEN_NULL) {
-            const auto &   chunk = t.find_chunk(i);
-            const char *   id    = mtmd_input_chunk_get_id(chunk.get());
-            const uint64_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
-            feed(&n_tok, sizeof(n_tok));
-            if (id != nullptr) {
-                feed(id, strlen(id));
-            }
-        }
-    }
-
-    return h;
-}
-
-// [peer-index] the blocks of a whole prompt: one hash per block of tokens, and the tail's over what is left
-static void l2_peer_hash(const server_tokens & t, std::vector<uint64_t> & blocks, uint64_t & tail, size_t & block) {
-    const size_t n  = t.size();
-    block = l2_peer_block_for(n);
-    const size_t nb = n / block;
-
-    blocks.resize(nb);
-    for (size_t b = 0; b < nb; ++b) {
-        blocks[b] = l2_peer_block_hash(t, b * block, block);
-    }
-
-    tail = n % block != 0 ? l2_peer_block_hash(t, nb * block, n % block) : 0;
-}
-
 void server_prompt_cache::index_disk() {
     if (disk_dir.empty()) {
         return;
@@ -12826,16 +12924,13 @@ void server_prompt_cache::index_disk() {
         // carries the state of the newest ones - kept below
         server_prompt_cache_state state;
 
-        if (c.from_peer) {
-            // [peer-index] a peer's record is a view, whether the peer listing at startup or a later refresh found
-            // it: a hash per block of its tokens and their number, not the token list - 0.68 MiB per record at 140k
-            // tokens, held for every record the other boxes have. materialize_peer() reads the tokens back when the
-            // entry is picked for a restore
-            state.peer_tokens = (int) c.idx->tokens.size();
-            l2_peer_hash(c.idx->tokens, state.peer_blocks, state.peer_tail, state.peer_block);
-        } else {
-            state.prompt.tokens = std::move(c.idx->tokens);
-        }
+        // [index-view] a record on disk is a view, ours as well as a peer's: a hash per block of its tokens and their
+        // number, not the token list - 0.49 GiB for the 4,876 records of a halo, charged to no budget.
+        // materialize_view() reads the tokens back out of the header when the entry is picked for a restore
+        state.view_tokens   = (int) c.idx->tokens.size();
+        state.view_media    = c.idx->tokens.has_media();
+        state.view_has_mtmd = c.idx->tokens.has_mtmd;
+        l2_view_hash(c.idx->tokens, state.view_blocks, state.view_tail, state.view_block);
 
         state.prompt.deep_reuse = c.idx->deep_reuse;
         state.prompt.delta      = c.idx->delta;
@@ -12899,8 +12994,9 @@ void server_prompt_cache::index_disk() {
         states.push_back(std::move(state));
     }
 
-    // [peer-index] the views the cap allows: a peer's directory is listed here in full, and only the cap decides how
+    // [index-view] the views the caps allow: the directories are listed here in full, and only the caps decide how
     // many of those records this replica keeps in RAM
+    trim_own_index();
     trim_peer_index();
 
     if (found.empty()) {
@@ -12939,7 +13035,7 @@ struct l2_peer_probe {
         std::vector<uint64_t> out(nb);
 
         for (size_t b = 0; b < nb; ++b) {
-            out[b] = l2_peer_block_hash(*t, b * block, block);
+            out[b] = l2_view_block_hash(*t, b * block, block);
         }
 
         return cache.emplace(block, std::move(out)).first->second;
@@ -12951,7 +13047,7 @@ struct l2_peer_probe {
 // is a lower bound. The entry is materialized before anything is installed, and its lcp is recomputed from the
 // tokens then, so a restore never takes rows for tokens the request does not have
 static int l2_entry_lcp(const server_prompt_cache_state & st, const server_tokens & tokens, l2_peer_probe & probe) {
-    if (!st.peer_indexed()) {
+    if (!st.view_indexed()) {
         return (int) st.prompt.tokens.get_common_prefix(tokens);
     }
 
@@ -12959,25 +13055,25 @@ static int l2_entry_lcp(const server_prompt_cache_state & st, const server_token
         probe.build(tokens);
     }
 
-    const size_t        block = st.peer_block != 0 ? st.peer_block : l2_peer_block_for(st.peer_tokens);
+    const size_t        block = st.view_block != 0 ? st.view_block : l2_view_block_for(st.view_tokens);
     const auto &        pb    = probe.blocks(block);
-    const size_t        nb    = st.peer_blocks.size();
+    const size_t        nb    = st.view_blocks.size();
     size_t              k     = 0;
 
-    while (k < nb && k < pb.size() && st.peer_blocks[k] == pb[k]) {
+    while (k < nb && k < pb.size() && st.view_blocks[k] == pb[k]) {
         k++;
     }
 
     if (k == nb) {
-        const size_t r = (size_t) st.peer_tokens % block;
+        const size_t r = (size_t) st.view_tokens % block;
 
         if (r == 0) {
-            return std::min(st.peer_tokens, (int) probe.n_tokens);   // exact: the record is whole blocks and all of them matched
+            return std::min(st.view_tokens, (int) probe.n_tokens);   // exact: the record is whole blocks and all of them matched
         }
 
-        if (probe.n_tokens >= (size_t) st.peer_tokens &&
-                l2_peer_block_hash(tokens, nb * block, r) == st.peer_tail) {
-            return st.peer_tokens;   // exact: the record is a prefix of the request
+        if (probe.n_tokens >= (size_t) st.view_tokens &&
+                l2_view_block_hash(tokens, nb * block, r) == st.view_tail) {
+            return st.view_tokens;   // exact: the record is a prefix of the request
         }
 
         return (int) (nb * block);
@@ -12992,12 +13088,12 @@ int server_prompt_cache::entry_lcp(const server_prompt_cache_state & st, const s
     return l2_entry_lcp(st, tokens, probe);
 }
 
-// [peer-index] what one view costs: the state object and the vectors it owns. The RAM budget sees mapped slabs only,
-// so this is the figure its own cap is held against
-static size_t l2_peer_state_bytes(const server_prompt_cache_state & st) {
+// [index-view] what one view costs: the state object and the vectors it owns. The RAM budget sees mapped slabs only,
+// so this is the figure its cap is held against
+static size_t l2_view_state_bytes(const server_prompt_cache_state & st) {
     size_t b = sizeof(server_prompt_cache_state);
 
-    b += st.peer_blocks.capacity() * sizeof(uint64_t);
+    b += st.view_blocks.capacity() * sizeof(uint64_t);
     b += st.prompt.tokens.capacity() * sizeof(llama_token);
     b += (st.groups.capacity() + st.draft_groups.capacity()) * sizeof(cache_group_id);
     b += st.spilled_ckpt_named.capacity() * sizeof(cache_group_id);
@@ -13053,11 +13149,13 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 
     server_prompt_cache_state state;
 
-    // [peer-index] the record's token list is not kept: a view holds a hash per block of tokens and the length, and
-    // materialize_peer() reads the list back out of the header when the entry is picked. The bytes of a token list
+    // [index-view] the record's token list is not kept: a view holds a hash per block of tokens and the length, and
+    // materialize_view() reads the list back out of the header when the entry is picked. The bytes of a token list
     // were the whole of this index's memory (0.68 MiB at 140k tokens) and nothing of this tier budgeted them
-    state.peer_tokens       = (int) idx.tokens.size();
-    l2_peer_hash(idx.tokens, state.peer_blocks, state.peer_tail, state.peer_block);
+    state.view_tokens       = (int) idx.tokens.size();
+    state.view_media        = idx.tokens.has_media();
+    state.view_has_mtmd     = idx.tokens.has_mtmd;
+    l2_view_hash(idx.tokens, state.view_blocks, state.view_tail, state.view_block);
 
     state.prompt.deep_reuse = idx.deep_reuse;
     state.prompt.delta      = idx.delta;
@@ -13087,8 +13185,8 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 // [peer-index] read a view's record header back into it. The index holds no tokens, and a restore needs them: the
 // seat takes the record's prompt as its own, and the decision to restore is made on the real shared prefix. False
 // when the record cannot be read now, or is no longer the one that was indexed
-bool server_prompt_cache::materialize_peer(server_prompt_cache_state & st) {
-    if (!st.peer_indexed() || !st.prompt.tokens.empty()) {
+bool server_prompt_cache::materialize_view(server_prompt_cache_state & st) {
+    if (!st.view_indexed() || !st.prompt.tokens.empty()) {
         return true;
     }
 
@@ -13098,19 +13196,32 @@ bool server_prompt_cache::materialize_peer(server_prompt_cache_state & st) {
 
     l2_spill_index_entry idx;
 
-    if (!f || !l2_read_header(f, st.spill_path, has_mtmd, &idx, &version, nullptr)) {
+    // [delta-lazy] an entry that carries a delta record holds no window: the header read for the tokens reads the
+    // record's window back too, so the seat the restore installs carries a whole record
+    const auto same_delta = [](const server_delta_record_ptr & a, const server_delta_record_ptr & b) {
+        return a && b && !b->window_lazy && a->id == b->id && a->n_tokens_rec == b->n_tokens_rec &&
+               a->hash_rec == b->hash_rec;
+    };
+    bool need_delta = false;
+    if (st.prompt.delta) {
+        const auto r = st.prompt.delta->get();
+        const auto p = st.prompt.delta->parent();
+        need_delta = (r && r->window_lazy) || (p && p->window_lazy);
+    }
+
+    if (!f || !l2_read_header(f, st.spill_path, has_mtmd, &idx, &version, nullptr, !need_delta)) {
         return false;
     }
 
     // the record must still be the one the index was built from: the name carries the tokens' hash, and the blocks
     // say the same thing a second time. A salvaged entry is the whole windows the store still holds, cut below the
-    // length the header names: the tokens of the entry are the header's first peer_tokens, and the blocks were
+    // length the header names: the tokens of the entry are the header's first view_tokens, and the blocks were
     // hashed over those
-    if (st.salvaged ? (int) idx.tokens.size() < st.peer_tokens : (int) idx.tokens.size() != st.peer_tokens) {
+    if (st.salvaged ? (int) idx.tokens.size() < st.view_tokens : (int) idx.tokens.size() != st.view_tokens) {
         return false;
     }
-    if ((int) idx.tokens.size() != st.peer_tokens) {
-        idx.tokens.keep_first((size_t) st.peer_tokens);
+    if ((int) idx.tokens.size() != st.view_tokens) {
+        idx.tokens.keep_first((size_t) st.view_tokens);
     }
 
     {
@@ -13118,9 +13229,9 @@ bool server_prompt_cache::materialize_peer(server_prompt_cache_state & st) {
         uint64_t              tail  = 0;
         size_t                block = 0;
 
-        l2_peer_hash(idx.tokens, blocks, tail, block);
+        l2_view_hash(idx.tokens, blocks, tail, block);
 
-        if (block != st.peer_block || tail != st.peer_tail || blocks != st.peer_blocks) {
+        if (block != st.view_block || tail != st.view_tail || blocks != st.view_blocks) {
             return false;
         }
     }
@@ -13135,23 +13246,118 @@ bool server_prompt_cache::materialize_peer(server_prompt_cache_state & st) {
         }
     }
 
-    if (grouped_record(idx) && peer_store(false) == nullptr) {
+    if (grouped_record(idx) && (st.from_peer ? peer_store(false) == nullptr : packs == nullptr)) {
         return false;
     }
 
     // the entry's tail flags were decided when it was indexed; what a restore takes from the header is the tokens
     st.prompt.tokens = std::move(idx.tokens);
 
+    if (need_delta && idx.delta) {
+        if (same_delta(st.prompt.delta->get(), idx.delta->get())) {
+            st.prompt.delta->set_record(idx.delta->get());
+        }
+        if (same_delta(st.prompt.delta->parent(), idx.delta->parent())) {
+            st.prompt.delta->set_parent(idx.delta->parent());
+        }
+    }
+
     return true;
 }
 
-// [peer-index] what the peers' views hold, in bytes. Read by the [mem] line and by the cap that evicts them
+// [delta-lazy] read a lazy record's window back from the file it was indexed from. The record keeps its identity:
+// the id, the record's token count and its hash must be the ones the file carries, or this is another record and
+// nothing is filled
+bool server_prompt_cache::hydrate_delta(const std::string & path, const server_delta_record_ptr & rec) {
+    if (!rec || !rec->window_lazy) {
+        return true;
+    }
+
+    const auto     fp = cache_vfs_istream(path);
+    std::istream & f  = *fp;
+    uint32_t       version = 0;
+
+    l2_spill_index_entry idx;
+
+    if (!f || !l2_read_header(f, path, has_mtmd, &idx, &version, nullptr, /*lazy_delta*/ false) || !idx.delta) {
+        return false;
+    }
+
+    for (const server_delta_record_ptr & full : { idx.delta->get(), idx.delta->parent() }) {
+        if (!full || full->window_lazy || full->id != rec->id || full->n_tokens_rec != rec->n_tokens_rec ||
+                full->hash_rec != rec->hash_rec) {
+            continue;
+        }
+        // [delta-lazy] everything a use reads, back from the file the index read only the lookup from
+        rec->body_hash   = full->body_hash;
+        rec->params_key  = full->params_key;
+        rec->n_stable    = full->n_stable;
+        rec->seam        = full->seam;
+        rec->seam_mark   = full->seam_mark;
+        rec->n_seam      = full->n_seam;
+        rec->single      = full->single;
+        rec->cuts        = full->cuts;
+        rec->window      = full->window;
+        rec->n_keep      = full->n_keep;
+        rec->n_drop      = full->n_drop;
+        rec->n_hist      = full->n_hist;
+        rec->spans       = full->spans;
+        rec->window_lazy = false;
+        return true;
+    }
+
+    return false;
+}
+
+// [index-view] a lookup that materialized a view leaves it as the index keeps it: a view and lazy records
+void server_prompt_cache::settle_view(server_prompt_cache_state & st) {
+    if (!st.view_indexed() || st.resident || st.loading || st.writing) {
+        return;
+    }
+    l2_settle_view(st);
+}
+
+// [index-view] what the peers' views hold, in bytes. Read by the [mem] line and by the cap that evicts them
 size_t server_prompt_cache::peer_index_bytes() const {
     size_t total = 0;
 
     for (const auto & st : states) {
-        if (st.from_peer || st.peer_indexed()) {
-            total += l2_peer_state_bytes(st);
+        if (st.from_peer) {
+            total += l2_view_state_bytes(st);
+        }
+    }
+
+    return total;
+}
+
+// [index-view] the same figure over our own disk-only records
+size_t server_prompt_cache::own_index_bytes() const {
+    size_t total = 0;
+
+    for (const auto & st : states) {
+        if (!st.from_peer && st.view_indexed()) {
+            total += l2_view_state_bytes(st);
+        }
+    }
+
+    return total;
+}
+
+// [token-share] what the delta records the entries carry hold: each record's bytes, its window and its [delta-lazy]
+// state included. A token list two records share is counted by each of them
+size_t server_prompt_cache::delta_records_bytes() const {
+    size_t total = 0;
+    std::set<const server_delta_link *> seen;
+
+    for (const auto & st : states) {
+        if (!st.prompt.delta || !seen.insert(st.prompt.delta.get()).second) {
+            continue;
+        }
+        if (auto r = st.prompt.delta->get()) {
+            total += r->bytes();
+        }
+        if (auto r = st.prompt.delta->parent()) {
+            total += r->bytes();
         }
     }
 
@@ -13196,7 +13402,7 @@ void server_prompt_cache::trim_peer_index() {
 
         const std::string path         = victim->spill_path;
         const size_t      record_bytes = victim->spill_bytes;
-        const int         n_tokens     = victim->peer_tokens;
+        const int         n_tokens     = victim->view_tokens;
 
         SRV_INF(" - L2: peer index over its cap (%.1f / %.1f MiB): dropping the view of %s (%d tokens)\n",
                 total / (1024.0 * 1024.0), cap / (1024.0 * 1024.0), path.c_str(), n_tokens);
@@ -13204,6 +13410,53 @@ void server_prompt_cache::trim_peer_index() {
         peer_evicted[path] = record_bytes;
         erase(victim);
         total = peer_index_bytes();
+    }
+}
+
+// [index-view] hold our own views under own_index_cap, least recently used out. An own view is the index of a file
+// this replica owns: dropping it is dropping the cached conversation, file and row groups with it, as the disk
+// budget's eviction is. A record a restore holds, a write in flight, a preamble entry and one a sequence names stay
+void server_prompt_cache::trim_own_index() {
+    // test hook: the cap in bytes, so a test with records of a few hundred tokens can reach it
+    static const size_t bytes_override = [] {
+        const char * e = std::getenv("LLAMA_CACHE_OWN_INDEX_BYTES");
+        return e != nullptr ? (size_t) std::strtoull(e, nullptr, 10) : (size_t) 0;
+    }();
+
+    const size_t cap = bytes_override != 0 ? bytes_override : own_index_cap;
+
+    if (cap == 0) {
+        return;
+    }
+
+    size_t total = own_index_bytes();
+
+    while (total > cap) {
+        auto victim = states.end();
+
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (it->from_peer || !it->view_indexed() || it->resident || it->loading || it->writing || it->dropped ||
+                    it->preamble || entry_held_by_sequence(it->uid) || !it->prompt.tokens.empty()) {
+                continue;   // a materialized view is a restore in flight: not a view the cap may take
+            }
+
+            if (victim == states.end() || it->t_last_used < victim->t_last_used) {
+                victim = it;
+            }
+        }
+
+        if (victim == states.end()) {
+            break;   // every view is held by a restore in flight: the next pass takes one
+        }
+
+        const std::string path     = victim->spill_path;
+        const int         n_tokens = victim->view_tokens;
+
+        SRV_INF(" - L2: own index over its cap (%.1f / %.1f MiB): dropping the record of %s (%d tokens)\n",
+                total / (1024.0 * 1024.0), cap / (1024.0 * 1024.0), path.c_str(), n_tokens);
+
+        erase(victim);
+        total = own_index_bytes();
     }
 }
 
@@ -13822,8 +14075,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
 bool server_prompt_cache::has_preamble(const server_tokens & tokens, const std::vector<std::string> * sessions) {
     for (auto & st : states) {
-        if (st.preamble && !st.dropped && !st.broken && st.prompt.tokens.size() == tokens.size()
-                && st.prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
+        if (st.preamble && !st.dropped && !st.broken && st.n_tokens_indexed() == (int) tokens.size()
+                && entry_lcp(st, tokens) == (int) tokens.size()) {
             st.t_last_used = ggml_time_us();
             entry_add_sessions(st, sessions != nullptr && !sessions->empty() ? *sessions
                                                                             : std::vector<std::string> { "*" });
@@ -13834,6 +14087,8 @@ bool server_prompt_cache::has_preamble(const server_tokens & tokens, const std::
 }
 
 void server_prompt_cache::supersede_contained(const server_prompt & prompt, std::vector<std::string> * sessions_out) {
+    l2_peer_probe probe;
+
     for (auto it = states.begin(); it != states.end();) {
         // a preamble entry is the head every conversation of a client shares: a longer one never replaces it
         if (it->preamble) {
@@ -13853,9 +14108,10 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt, std:
             continue;
         }
 
-        // a peer's view has no tokens to compare: this save never supersedes one, the record is the peer's to keep
-        // and its index is not this conversation's copy
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+        // a view has no token list to compare: the blocks answer for an entry this prompt covers whole, which is the
+        // only case where an entry is superseded; a peer's view matches no own prompt and stays, the record is the
+        // peer's to keep and its index is not this conversation's copy
+        const int len = l2_entry_lcp(*it, prompt.tokens, probe);
 
         if (len == it->n_tokens_indexed() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             if (sessions_out != nullptr) {
@@ -13883,6 +14139,10 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt, std:
                 it->prompt.pinned_n_tokens.clear();
                 it->prompt.turn_start_n_tokens.clear();
                 it->resident = false;
+                // [index-view] a restore in flight still reads the tokens; otherwise the file is the state
+                if (!it->loading) {
+                    l2_state_view(*it);
+                }
                 ++it;
                 continue;
             }
@@ -14376,21 +14636,34 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             return true; // nothing read and nothing taken: the entry stays for a request that goes past its tip
         }
 
-        // [peer-index] a view of a peer's record holds no token list: its header is read back now that it is the
-        // entry chosen. The seat takes the record's prompt for its own, and the decision below is made on the real
+        // [index-view] a view of a record holds no token list: its header is read back now that it is the entry
+        // chosen. The seat takes the record's prompt for its own, and the decision below is made on the real
         // shared prefix - the index only ever gave a lower bound of it
-        if (it_best->peer_indexed() && it_best->prompt.tokens.empty()) {
-            if (!materialize_peer(*it_best)) {
-                SRV_WRN(" - L2: %s could not be read back for its tokens - the view is dropped, this turn prefills\n",
-                        it_best->spill_path.c_str());
+        if (it_best->view_indexed() && it_best->prompt.tokens.empty()) {
+            if (!materialize_view(*it_best)) {
+                if (it_best->from_peer) {
+                    SRV_WRN(" - L2: %s could not be read back for its tokens - the view is dropped, this turn prefills\n",
+                            it_best->spill_path.c_str());
 
-                if (peer_dead != nullptr) {
+                    if (peer_dead != nullptr) {
+                        std::error_code ec_gone;
+                        *peer_dead = !std::filesystem::exists(it_best->spill_path, ec_gone);
+                    }
+
+                    erase(it_best);
+                } else {
+                    // our own record: the file is not ours to lose on a header that would not read now. Gone, the
+                    // entry goes with it; otherwise it is marked not a match and keeps what it names
+                    SRV_WRN(" - L2: %s could not be read back for its tokens - this turn prefills\n",
+                            it_best->spill_path.c_str());
                     std::error_code ec_gone;
-                    *peer_dead = !std::filesystem::exists(it_best->spill_path, ec_gone);
+                    if (!std::filesystem::exists(it_best->spill_path, ec_gone)) {
+                        erase(it_best);
+                    } else {
+                        it_best->broken = true;
+                    }
                 }
-
-                erase(it_best);
-                return true; // a record this process cannot read is not a match: the next listing indexes it anew
+                return true; // a record this process cannot read is not a match
             }
 
             lcp_best = (int) it_best->prompt.tokens.get_common_prefix(tokens_new);
@@ -14402,6 +14675,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (!l2_keep_candidate(n_entry, lcp_best, restorable, state_recurrent) || restorable < restore_min_tokens) {
                 SRV_INF(" - L2: %s of %d tokens shares %d with this request: not a match, it stays for one that shares more\n",
                         it_best->spill_path.c_str(), n_entry, lcp_best);
+                l2_settle_view(*it_best);
                 return true;
             }
         }
@@ -16093,6 +16367,10 @@ void server_prompt_cache::poll_ingest() {
             if (!state.broken) {
                 release_superseded(state);
             }
+
+            // [index-view] the record is the state now: the entry keeps the hashes and not the token list
+            l2_state_view(state);
+            trim_own_index();
         } else {
             SRV_WRN(" - L2: a forwarded record does not read back: %s\n", in.path.c_str());
         }
@@ -16197,7 +16475,15 @@ void server_prompt_cache::poll_release() {
             if (it->from_peer || !it->spilled() || std::filesystem::path(it->spill_path).filename().string() != name) {
                 continue;
             }
-            SRV_INF(" - L2: released %d tokens to their new owner: %s\n", it->prompt.n_tokens(), name.c_str());
+            SRV_INF(" - L2: released %d tokens to their new owner: %s\n", it->n_tokens_indexed(), name.c_str());
+            // [index-view] the prefix the release holds is the record's token list: read back when the index
+            // holds a view of it
+            if (it->view_indexed() && it->prompt.tokens.empty()) {
+                if (!materialize_view(*it)) {
+                    SRV_WRN(" - L2: %s could not be read back for its tokens: the release is not recognized later\n",
+                            it->spill_path.c_str());
+                }
+            }
             released.emplace_back(now, it->prompt.tokens.clone());
             erase(it);
             break;
@@ -16481,14 +16767,15 @@ server_prompt_cache::session_release_result server_prompt_cache::release_session
         // a record is named by its tokens: another entry naming the file, or writing the same tokens to it now,
         // keeps it
         bool shared = false;
+        const int st_n = st.n_tokens_indexed();
         if (st.spilled()) {
             for (const auto & other : states) {
                 if (&other == &st) {
                     continue;
                 }
                 if (other.spill_path == st.spill_path ||
-                        (other.writing && !other.spilled() && other.prompt.tokens.size() == st.prompt.tokens.size() &&
-                         other.prompt.tokens.get_common_prefix(st.prompt.tokens) == st.prompt.tokens.size())) {
+                        (other.writing && !other.spilled() && (int) other.prompt.tokens.size() == st_n &&
+                         entry_lcp(st, other.prompt.tokens) == st_n)) {
                     shared = true;
                     break;
                 }
@@ -16507,7 +16794,7 @@ server_prompt_cache::session_release_result server_prompt_cache::release_session
         unref = unref || !st.groups.empty() || !st.draft_groups.empty() || !st.ckpt_groups.empty() ||
                 !st.ckpt_trail.empty() || !st.wt_trail.empty();
 
-        SRV_INF(" - L2: session %s released: %d tokens%s%s\n", id.c_str(), st.prompt.n_tokens(),
+        SRV_INF(" - L2: session %s released: %d tokens%s%s\n", id.c_str(), st_n,
                 st.resident ? ", RAM" : "", st.spilled() && !shared ? ", record" : "");
 
         it = erase(it, /*defer_unlink*/ true);

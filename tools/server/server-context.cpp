@@ -4983,6 +4983,9 @@ private:
             // [peer-index] the byte cap on the views of the peers' records: nought leaves them uncapped
             prompt_cache->peer_index_cap  = params_base.cache_peer_index_mib > 0
                     ? (size_t) params_base.cache_peer_index_mib << 20 : 0;
+            // [index-view] and the cap on the views of our own records
+            prompt_cache->own_index_cap   = params_base.cache_own_index_mib > 0
+                    ? (size_t) params_base.cache_own_index_mib << 20 : 0;
             // [eta-data] the estimate's training set beside the cache: off with LLAMA_SERVER_ETA_DATASET=0
             {
                 const char * e = std::getenv("LLAMA_SERVER_ETA_DATASET");
@@ -11602,7 +11605,7 @@ private:
         // launch asks, asked quietly: this runs on every seat handover and must not log per entry
         if (prompt_cache) {
             for (const auto & st : prompt_cache->states) {
-                const int lcp = (int) st.prompt.tokens.get_common_prefix(task.tokens);
+                const int lcp = prompt_cache->entry_lcp(st, task.tokens);
                 if (lcp == 0) {
                     continue;
                 }
@@ -11965,6 +11968,10 @@ private:
         take(slot.prompt.tokens);
 
         if (const auto * st = prompt_cache->best_for(task.tokens, get_task_lora_id(task))) {
+            if (st->view_indexed() && st->prompt.tokens.empty()) {
+                // [index-view] the spelling the record holds is its token list: read back when the index keeps a view
+                prompt_cache->materialize_view(*const_cast<server_prompt_cache_state *>(st));
+            }
             take(st->prompt.tokens);
         }
 
@@ -13111,13 +13118,20 @@ private:
     server_delta_record_ptr delta_find(const std::string & id, server_lora_id * lora_out = nullptr) {
         server_delta_record_ptr best;
         size_t best_n = 0;
-        const auto consider = [&](const server_prompt & p) {
+        // [delta-lazy] `path` is the record file a lazy window is read back from: the state's when it is a cache
+        // entry, null for a seat or a sequence, whose records are live
+        const auto consider = [&](const server_prompt & p, const std::string * path) {
             if (!p.delta || (best && p.tokens.size() <= best_n)) {
                 return;
             }
             for (const server_delta_record_ptr & r : { p.delta->get(), p.delta->parent() }) {
                 if (!r || r->id != id) {
                     continue;
+                }
+                if (r->window_lazy) {
+                    if (path == nullptr || !prompt_cache->hydrate_delta(*path, r)) {
+                        continue;
+                    }
                 }
                 if (auto rr = server_delta_resolve(r, p.tokens)) {
                     best   = std::move(rr);
@@ -13130,10 +13144,10 @@ private:
             }
         };
         for (const auto & slot : slots) {
-            consider(slot.prompt);
+            consider(slot.prompt, nullptr);
         }
         for (const auto & s : seqs) {
-            consider(s.prompt);
+            consider(s.prompt, nullptr);
         }
         if (prompt_cache) {
             // [session-release] an entry of a released session still being written goes when the write lands: its
@@ -13156,10 +13170,16 @@ private:
                     }
                     // [peer-index] a delta record is resolved against the entry's tokens, and a view of a peer's
                     // record holds none: its header is read back here
-                    if (st.peer_indexed() && st.prompt.delta && st.prompt.tokens.empty()) {
-                        prompt_cache->materialize_peer(st);
+                    bool materialized = false;
+                    if (st.view_indexed() && st.prompt.delta && st.prompt.tokens.empty()) {
+                        materialized = prompt_cache->materialize_view(st);
                     }
-                    consider(st.prompt);
+                    consider(st.prompt, &st.spill_path);
+                    if (st.view_indexed() && st.prompt.delta && (materialized || !st.prompt.tokens.empty())) {
+                        // [index-view] [delta-lazy] the resolved record is the lookup's own copy: the index entry
+                        // goes back to a view and its records to lookups without windows
+                        prompt_cache->settle_view(st);
+                    }
                 }
             }
         }
@@ -13857,7 +13877,7 @@ private:
             }
         }
         for (const auto & st : prompt_cache->states) {
-            if (!st.dropped && (int64_t) st.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens) {
+            if (!st.dropped && prompt_cache->entry_lcp(st, head.tokens) >= n_tokens) {
                 shared = true;
                 server_sessions_union(head.sessions, readers_of(st.sessions));
             }
@@ -17363,7 +17383,7 @@ private:
         if (prompt_cache && cached + 8192 < tokens.size()) {
             const auto * st = prompt_cache->best_for(tokens, get_task_lora_id(task));
             if (st != nullptr) {
-                const int    lcp = (int) st->prompt.tokens.get_common_prefix(tokens);
+                const int    lcp = prompt_cache->entry_lcp(*st, tokens);
                 const size_t d   = (size_t) std::max(0, prompt_cache->restorable_depth(*st, lcp));
                 if (d > cached) {
                     cached = d;
@@ -18202,11 +18222,14 @@ private:
                 // [peer-index] the views of the peers' records, and the buffers an ingest body stages in (KiB:
                 // both are small next to a cache, and a cap is held in bytes)
                 const size_t peer_index_kib = prompt_cache ? prompt_cache->peer_index_bytes() >> 10 : 0;
+                // [index-view] the views of our own disk records, and [token-share] the delta records' own bytes
+                const size_t own_index_kib  = prompt_cache ? prompt_cache->own_index_bytes() >> 10 : 0;
+                const size_t delta_recs_kib = prompt_cache ? prompt_cache->delta_records_bytes() >> 10 : 0;
                 const size_t ingest_kib = prompt_cache ? (prompt_cache->ingest_stage_cap + prompt_cache->ingest_rec_cap) >> 10 : 0;
                 if (sched_obs.on()) {
                     SRV_INF("[sched] %s\n", sched_obs.summary(ggml_time_ms()).c_str());
                 }
-                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, sequence copies %zu, peer index %zu, ingest %zu\n",
+                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, sequence copies %zu, peer index %zu, own index %zu, delta %zu, ingest %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
                         cache_held / G, n_held, prompt_cache ? prompt_cache->limit_size / (1024.0 * 1024.0) : 0.0,
                         slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
@@ -18217,7 +18240,7 @@ private:
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20,
-                        peer_index_kib, ingest_kib);
+                        peer_index_kib, own_index_kib, delta_recs_kib, ingest_kib);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
                         "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans, "
                         "%llu installs asked again, %llu installs waited in place for cells\n",
@@ -20121,10 +20144,10 @@ private:
 
                                 if (prompt_cache) {
                                     for (const auto & st : prompt_cache->states) {
-                                        if (st.prompt.tokens.empty()) {
+                                        if (st.dropped || (!st.view_indexed() && st.prompt.tokens.empty())) {
                                             continue;
                                         }
-                                        const int lcp = (int) st.prompt.tokens.get_common_prefix(input_tokens);
+                                        const int lcp = prompt_cache->entry_lcp(st, input_tokens);
                                         if (lcp > shared) {
                                             shared    = lcp;
                                             from_seat = -1;
@@ -26147,7 +26170,8 @@ json server_routes::delta_probe(const server_http_req & req, server_tokens token
 
 // [delta] a record's prompt as the server tokenizes it: with its media chunks when it has any
 static server_tokens delta_record_tokens(const server_delta_record & rec, bool has_mtmd) {
-    return rec.media ? rec.media->clone() : server_tokens(*rec.tokens, has_mtmd);
+    // [token-share] over the record's own list, not a copy of it
+    return rec.media ? rec.media->clone() : server_tokens(rec.tokens, has_mtmd);
 }
 
 // the token list of a prompt with media: LLAMA_TOKEN_NULL where a chunk sits, as server_tokens keeps it
@@ -26805,7 +26829,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             std::string why = "not_text_only";
             server_delta_record_ptr rec;
             if (*mtoks && messages && messages->is_array() && !messages->empty() && !server_delta_has_media(json::array({ messages->back() }))) {
-                const llama_tokens view = delta_token_view(**mtoks);
+                auto view = std::make_shared<const llama_tokens>(delta_token_view(**mtoks));
                 const json marked = server_delta_media_to_markers(*messages, session.media_marker());
                 rec = server_delta_record_full(vocab, session, server_delta_chat_prompt(session, params.chat_input_special),
                                                params.chat_input_special, server_delta_select_window(marked),
@@ -26835,8 +26859,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             have_tokens = true;
         }
         if (have_tokens && files.empty()) {
-            // the task takes the tokens; the record needs its own copy
-            auto toks_copy = std::make_shared<const llama_tokens>(tokens.get_text_tokens());
+            // [token-share] the task and the record ride one list: the record takes this state's own, frozen, and
+            // `tokens` shares it from here to the task
+            auto toks_copy = tokens.has_media() ? std::make_shared<const llama_tokens>(tokens.get_text_tokens())
+                                                : tokens.freeze();
             dreq.after_post = [&, toks_copy]() {
                 std::string why;
                 server_delta_window win;
@@ -26846,7 +26872,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                     why = "media";
                 } else {
                     rec = server_delta_record_full(vocab, session, server_delta_chat_prompt(session, params.chat_input_special),
-                                                   params.chat_input_special, win, n_hist, *toks_copy, nullptr,
+                                                   params.chat_input_special, win, n_hist, toks_copy, nullptr,
                                                    have_spans ? spans : session.message_spans(), why);
                 }
                 finish(rec, why);
@@ -26869,15 +26895,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (tokenize_chat_text_only(ctx_server.mctx, session, files, params.chat_input_special)) {
             auto ntok   = std::make_shared<std::vector<size_t>>();
             auto prompt = std::make_shared<common_chat_prompt>(server_delta_chat_prompt(session, params.chat_input_special));
-            auto toks   = std::make_shared<llama_tokens>(tokenize_chat_parts(vocab, *prompt, ntok.get()));
+            auto toks   = std::make_shared<const llama_tokens>(tokenize_chat_parts(vocab, *prompt, ntok.get()));
             const int64_t t2 = ggml_time_us();
-            tokens      = server_tokens(*toks, ctx_server.mctx != nullptr);
+            // [token-share] the task and the record ride the same list
+            tokens      = server_tokens(toks, ctx_server.mctx != nullptr);
             have_tokens = true;
             t_tokenize_ms = (t2 - t1) / 1000.0;
             // the record is for the next turn: it is made while the prompt is being processed
             dreq.after_post = [&, ntok, prompt, toks, messages]() {
                 std::string why;
-                auto rec = server_delta_record_full(vocab, session, *prompt, params.chat_input_special, messages, *toks, *ntok, why);
+                auto rec = server_delta_record_full(vocab, session, *prompt, params.chat_input_special, messages, toks, *ntok, why);
                 if (rec && delta_verify()) {
                     rec->history = messages;
                 }
@@ -26949,11 +26976,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (prev->media) {
             dtoks = prev->media->clone();
             dtoks.keep_first(prev->n_stable);
-            dtoks.insert(comp.tokens.data() + prev->n_stable, comp.tokens.size() - prev->n_stable);
+            dtoks.insert(comp.tokens->data() + prev->n_stable, comp.tokens->size() - prev->n_stable);
             if (comp.next) {
                 comp.next->media = std::make_shared<const server_tokens>(dtoks.clone());
             }
         } else {
+            // [token-share] the composed prompt, its record and this seat's prompt are one list
             dtoks = server_tokens(comp.tokens, ctx_server.mctx != nullptr);
         }
 
@@ -26993,13 +27021,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             common_chat_session     s3;
             oaicompat_chat_params_parse(vocab, body3, meta->chat_params, files3, s3);
             const llama_tokens full = tokenize_chat_parts(vocab, server_delta_chat_prompt(s3, params.chat_input_special));
-            if (full != comp.tokens) {
+            if (full != *comp.tokens) {
                 size_t i = 0;
-                while (i < full.size() && i < comp.tokens.size() && full[i] == comp.tokens[i]) {
+                while (i < full.size() && i < comp.tokens->size() && full[i] == (*comp.tokens)[i]) {
                     i++;
                 }
                 SRV_WRN("[delta] verify: the delta prompt (%zu tokens) differs from the full render (%zu) at %zu\n",
-                        comp.tokens.size(), full.size(), i);
+                        comp.tokens->size(), full.size(), i);
                 return miss("verify_mismatch", string_format("the delta prompt differs from the full render at token %zu", i));
             }
             if (comp.next) {
@@ -27029,7 +27057,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
         hit = tier;
         dreq.depth = depth;
-        dreq.gap   = std::max(0, (int) comp.tokens.size() - depth);
+        dreq.gap   = std::max(0, (int) comp.tokens->size() - depth);
         prev->t_used_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
 
@@ -27043,7 +27071,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
         SRV_INF("[delta] %s -> %s: hit %s depth %d gap %d, prompt %zu tokens (%d from the record, %zu new), render %.1f ms, "
                 "tokenize %.1f ms, probe %.1f ms\n", prev_id.c_str(), dreq.cmpl_id.c_str(), hit.c_str(), depth, dreq.gap,
-                comp.tokens.size(), comp.n_prefix, comp.tokens.size() - comp.n_prefix, t_render_ms, t_tokenize_ms, t_probe_ms);
+                comp.tokens->size(), comp.n_prefix, comp.tokens->size() - comp.n_prefix, t_render_ms, t_tokenize_ms, t_probe_ms);
     }
 
     const double host_ms = (ggml_time_us() - t_start) / 1000.0;
