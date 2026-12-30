@@ -7018,7 +7018,8 @@ private:
         }
 
         server_prompt_cache_state & st = prompt_cache->states.back();
-        if ((int) st.prompt.n_tokens() != n || st.uid == 0) {
+        // [index-view] a disk-only entry is a view: its length is view_tokens, not prompt.tokens.size()
+        if ((int) st.n_tokens_indexed() != n || st.uid == 0) {
             SRV_INF("[move] sequence %d (task %d, %d tokens): the newest entry is not its record\n", s.seq_id,
                     s.task->id, n);
             return false;
@@ -7184,7 +7185,7 @@ private:
             if (st != nullptr && st->writing) {
                 return -1;   // its landing wakes the loop
             }
-            if (st == nullptr || !st->spilled() || st->resident || (int) st->prompt.n_tokens() != n) {
+            if (st == nullptr || !st->spilled() || st->resident || (int) st->n_tokens_indexed() != n) {
                 SRV_INF("[move] sequence %d (task %d, %d tokens): its staged record did not land, staging again\n",
                         s.seq_id, s.task->id, n);
                 s.move_uid = 0;
@@ -7254,7 +7255,7 @@ private:
         }
 
         const server_prompt_cache_state & st = prompt_cache->states.back();
-        if ((int) st.prompt.n_tokens() != n || st.uid == 0) {
+        if ((int) st.n_tokens_indexed() != n || st.uid == 0) {
             return 0;
         }
         s.move_uid   = st.uid;
@@ -7480,9 +7481,9 @@ private:
                 // granted are not free to it, and a later resume pass tries again
                 if (prompt_cache->install_reserved_cells() > 0) {
                     const int64_t own = std::max<int64_t>(0, llama_memory_seq_n_cells(llama_get_memory(ctx_tgt), id));
-                    if ((size_t) st.prompt.n_tokens() > pool_cells_free() + (size_t) own) {
+                    if ((size_t) st.n_tokens_indexed() > pool_cells_free() + (size_t) own) {
                         SRV_WRN("[install-cells] task %d's record of %d tokens waits: %zu cells are free beside the "
-                                "installs in flight\n", s.task->id, st.prompt.n_tokens(), pool_cells_free());
+                                "installs in flight\n", s.task->id, st.n_tokens_indexed(), pool_cells_free());
                         return SEQ_CACHE_TRANSIENT;
                     }
                 }
@@ -13482,9 +13483,9 @@ private:
             if (!st.writing && st.resident && !st.spilled()) {
                 const size_t staged = prompt_cache->spill(st, /*release_ram*/ false, L2_WEAR_TIP);
                 SRV_INF("[delta-peer] a peer asks for %s: writing its RAM entry (%zu tokens, %.1f MiB staged)\n",
-                        id.c_str(), st.prompt.tokens.size(), staged / (1024.0 * 1024.0));
+                        id.c_str(), (size_t) st.n_tokens_indexed(), staged / (1024.0 * 1024.0));
             }
-            return answer("writing", st.prompt.tokens.size());
+            return answer("writing", st.n_tokens_indexed());
         }
         return answer("none", 0);
     }

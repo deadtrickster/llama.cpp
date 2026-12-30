@@ -693,7 +693,7 @@ size_t server_prompt_cache::n_tokens() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        res += state.prompt.n_tokens();
+        res += (size_t) state.n_tokens_indexed();
     }
 
     return res;
