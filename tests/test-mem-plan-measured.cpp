@@ -41,15 +41,16 @@ int main() {
     m.dev_pools       = 700 << 20;
     m.dev_graph       = 18 << 20;
     m.dev_graphs      = 12;
+    m.arena_peak      = 3392ll << 20;
     common_mem_plan_measured_write(params, m);
     CHECK(fs::exists(params.mem_plan_measured), "the file is written");
 
     common_mem_plan_measured r;
     CHECK(common_mem_plan_measured_read(params, r), "read back");
     CHECK(r.kept_graph_host == m.kept_graph_host && r.dev_warm == m.dev_warm && r.dev_pools == m.dev_pools &&
-          r.dev_graph == m.dev_graph && r.dev_graphs == m.dev_graphs,
-          "read %lld %lld %lld %lld %d", (long long) r.kept_graph_host, (long long) r.dev_warm, (long long) r.dev_pools,
-          (long long) r.dev_graph, r.dev_graphs);
+          r.dev_graph == m.dev_graph && r.dev_graphs == m.dev_graphs && r.arena_peak == m.arena_peak,
+          "read %lld %lld %lld %lld %d %lld", (long long) r.kept_graph_host, (long long) r.dev_warm, (long long) r.dev_pools,
+          (long long) r.dev_graph, r.dev_graphs, (long long) r.arena_peak);
 
     // a warm-up that kept no new graph, or ran without a device, measures nothing for those lines: the file keeps them
     common_mem_plan_measured n;
@@ -65,16 +66,18 @@ int main() {
     CHECK(r.dev_graph == m.dev_graph, "the graph figure was kept: %lld", (long long) r.dev_graph);
     CHECK(r.dev_warm == n.dev_warm && r.dev_graphs == n.dev_graphs, "the measured lines are the new ones: %lld %d",
           (long long) r.dev_warm, r.dev_graphs);
+    CHECK(r.arena_peak == m.arena_peak, "the arena peak the warm-up did not measure was kept: %lld", (long long) r.arena_peak);
 
     // a zero is no measurement either: a warm-up whose host pages shrank while it ran, and one without a device
     n.kept_graph_host = 0;
     n.dev_warm        = -1;
     n.dev_graph       = 0;
+    n.arena_peak      = 4096ll << 20;
     common_mem_plan_measured_write(params, n);
     CHECK(common_mem_plan_measured_read(params, r) && r.kept_graph_host == m.kept_graph_host && r.dev_warm == (300 << 20) &&
-          r.dev_graph == m.dev_graph,
-          "a zero or a -1 keeps the last figure: %lld %lld %lld", (long long) r.kept_graph_host, (long long) r.dev_warm,
-          (long long) r.dev_graph);
+          r.dev_graph == m.dev_graph && r.arena_peak == (4096ll << 20),
+          "a zero or a -1 keeps the last figure: %lld %lld %lld %lld", (long long) r.kept_graph_host, (long long) r.dev_warm,
+          (long long) r.dev_graph, (long long) r.arena_peak);
 
     // another shape: not used, and said
     common_params other = params;

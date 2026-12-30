@@ -1809,8 +1809,8 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // through a free list. std::vector zero-fills pages the copy overwrites anyway,
 // and its pages fault during DMA. Locked pages let the driver DMA straight in:
 // 6.17 -> 24.94 GiB/s on gfx1201. The state arena (LLAMA_STATE_BUF_ARENA_MIB)
-// is a reservation: only the bytes a taken block asked for are locked and
-// resident, and they go back to the OS when the block is given.
+// is one mapping prefaulted and locked at load: the serving path never takes
+// memory from the OS. Its size is the measured peak plus a margin, not the cap.
 // thrown by common_state_buf::resize when the state arena is strict and cannot place the request: nothing was
 // allocated and the buffer is as it was. The caller's answer is "not now"
 struct common_state_buf_full : std::bad_alloc {
@@ -1904,9 +1904,11 @@ struct common_mem_plan_measured {
     int64_t dev_pools       = -1; // device bytes the runtime alloc sites hold after the warm-up: pools and scratches
     int64_t dev_graph       = -1; // device bytes one captured target graph holds in the device graph map
     int32_t dev_graphs      = 0;  // device graphs the graph warm-up captured
+    int64_t arena_peak      = -1; // state arena bytes in use at its peak since start
 };
 // read: false when there is no file or it was measured for another shape.
-// write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0) keeps the file's own value
+// write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0,
+// arena_peak <= 0) keeps the file's own value
 bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
 void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
 std::string common_mem_plan_measured_path(const common_params & params);
@@ -1915,6 +1917,9 @@ std::string common_mem_plan_measured_path(const common_params & params);
 // exact: a block is the run of granules a request needs, best fit, instead of a power-of-two block. strict: a request
 // it cannot place is refused (common_state_buf_full), never mapped on its own. False when it already exists or failed
 bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict);
+// [mem-static] the arena bytes from the measured peak and a margin, rounded up to 2 MiB granules and capped: an arena
+// prefaulted and locked at load pays for its whole size, so it is the measured peak plus a margin, never the cap
+size_t common_state_buf_arena_bytes_for_peak(size_t peak_bytes, size_t margin_bytes, size_t cap_bytes);
 // the largest block the arena could place now, and whether it runs exact
 void common_state_buf_arena_frag(size_t & largest_free, bool & exact);
 // whether `p` lies inside the state arena's mapping (false with no arena)

@@ -3531,6 +3531,7 @@ private:
     int64_t t_avail_min_ms    = 0;
     size_t  avail_min         = SIZE_MAX;
     size_t  rss_at_avail_min  = 0;
+    int64_t arena_peak_written = 0; // [mem-static] the state arena peak last written to the measured file
     bool    plan_measured     = false;
     double  plan_cell_bytes   = 0.0;
     size_t  plan_dev_model    = 0, plan_dev_ctx = 0, plan_dev_compute = 0, plan_host = 0;
@@ -5369,6 +5370,21 @@ private:
             SRV_ERR("%s", "[mem-static] needs a state arena: --state-arena-mib N (or LLAMA_STATE_BUF_ARENA_MIB)\n");
             return false;
         }
+        // the arena is prefaulted and locked at load, so its whole size is paid for the whole run: size it from the peak
+        // the last run measured plus a margin, capped by the configured size, instead of locking the cap
+        constexpr double MiB = 1024.0 * 1024.0;
+        constexpr size_t ARENA_PEAK_MARGIN = 512ull << 20;
+        size_t arena_bytes = (size_t) arena_mib << 20;
+        common_mem_plan_measured meas_arena;
+        if (common_mem_plan_measured_read(params_base, meas_arena) && meas_arena.arena_peak > 0) {
+            const size_t peak      = (size_t) meas_arena.arena_peak;
+            const size_t from_peak = common_state_buf_arena_bytes_for_peak(peak, ARENA_PEAK_MARGIN, arena_bytes);
+            if (from_peak < arena_bytes) {
+                SRV_INF("[mem-static] state arena from the measured peak: %.1f MiB peak + %zu MiB margin = %.1f MiB "
+                        "(cap %lld MiB)\n", peak / MiB, ARENA_PEAK_MARGIN >> 20, from_peak / MiB, (long long) arena_mib);
+                arena_bytes = from_peak;
+            }
+        }
         const size_t read_bytes = params_base.read_buf_mib >= 0 ? (size_t) params_base.read_buf_mib << 20
                                                                 : cache_buf_pool::readers_cap();
         if (read_bytes == 0) {
@@ -5376,8 +5392,8 @@ private:
             return false;
         }
         const int64_t t0 = ggml_time_us();
-        if (!common_state_buf_arena_init((size_t) arena_mib << 20, /*exact*/ true, /*strict*/ true)) {
-            SRV_ERR("[mem-static] cannot make the state arena of %lld MiB (or it was made before)\n", (long long) arena_mib);
+        if (!common_state_buf_arena_init(arena_bytes, /*exact*/ true, /*strict*/ true)) {
+            SRV_ERR("[mem-static] cannot make the state arena of %zu MiB (or it was made before)\n", arena_bytes >> 20);
             return false;
         }
         if (!cache_buf_pool::make_shared_static(read_bytes)) {
@@ -5394,8 +5410,8 @@ private:
             SRV_WRN("%s", "[mem-static] --no-warmup: the device pools grow under the first long prompt\n");
         }
         params_base.warmup_ubatch = true;
-        SRV_INF("[mem-static] state arena %lld MiB (exact runs, strict), group-read region %zu MiB, direct-write "
-                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", (long long) arena_mib,
+        SRV_INF("[mem-static] state arena %zu MiB (exact runs, strict), group-read region %zu MiB, direct-write "
+                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", arena_bytes >> 20,
                 read_bytes >> 20, n_direct, CACHE_DIRECT_BUF_CAP >> 20, (ggml_time_us() - t0) / 1000.0);
         return true;
     }
@@ -18625,6 +18641,17 @@ private:
                                 "asked %zu MiB, peak %zu MiB in use, %zu MiB asked | largest free %zu MiB (%s)\n",
                                 ar_used >> 20, ar_size >> 20, ar_fb, ar_need >> 20, ar_peak_used >> 20, ar_peak_need >> 20,
                                 ar_largest >> 20, ar_exact ? "exact" : "buddy");
+                        // the next load sizes the arena from this peak, so it pays for the peak and not the cap
+                        const size_t ar_peak = std::max(ar_peak_used, ar_peak_need);
+                        if ((int64_t) ar_peak > arena_peak_written) {
+                            common_mem_plan_measured pm;
+                            if (!common_mem_plan_measured_read(params_base, pm)) {
+                                pm = common_mem_plan_measured();
+                            }
+                            pm.arena_peak = (int64_t) ar_peak;
+                            common_mem_plan_measured_write(params_base, pm);
+                            arena_peak_written = (int64_t) ar_peak;
+                        }
                     }
                 }
                 if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
