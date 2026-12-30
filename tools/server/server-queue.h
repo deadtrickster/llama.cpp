@@ -417,7 +417,7 @@ public:
     }
     size_t   task_queue_bytes() const { return queued_task_bytes.load(std::memory_order_relaxed); }
     uint64_t task_queue_refused() const { return n_task_refused.load(std::memory_order_relaxed); }
-    int64_t  task_queue_entries() const {
+    int64_t  task_queue_entries() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return (int64_t) (queue_tasks.size() + queue_tasks_deferred.size() + queue_tasks_unhandled.size());
     }
@@ -491,7 +491,7 @@ private:
     std::unordered_map<int, size_t> result_bytes_by_task;
     size_t                          result_bytes_total = 0;
 
-    std::mutex mutex_results;
+    mutable std::mutex mutex_results;
 
     // a reader blocked in recv*(): send() wakes only the readers of the result's task, so a token does not wake
     // every request waiting for a seat. Guarded by mutex_results
