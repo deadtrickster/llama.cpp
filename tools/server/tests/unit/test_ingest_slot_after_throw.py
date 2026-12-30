@@ -10,13 +10,10 @@ from utils import *
 # conversation mutex, so these tests time out there. The hook does not exist on the base either, which makes
 # the first assertion (a throw that kills the connection without a response) fail there as well.
 
-FILLER = "the caravan crossed the desert counting wells and arguing about maps; water was rationed\n"
-
-
 def _server(rings, throw):
     s = ServerPreset.tinyllama2()
     s.n_slots = 1
-    s.n_ctx = 4096
+    s.n_ctx = 2048
     s.n_batch = 512
     s.n_predict = 1
     s.jinja = True
@@ -31,8 +28,9 @@ def _server(rings, throw):
 
 
 def _post(s, seed, key=None, timeout=10):
+    # a short body: the test model caps the context at 2048 tokens and a 400 would hide the throw's effect
     body = json.dumps(
-        {"model": "x", "messages": [{"role": "user", "content": f"hi {seed}\n" + FILLER}],
+        {"model": "x", "messages": [{"role": "user", "content": f"hi {seed}"}],
          "temperature": 0, "max_tokens": 1},
         separators=(",", ":"), ensure_ascii=False).encode()
     h = {"Content-Type": "application/json"}

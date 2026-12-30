@@ -12,13 +12,16 @@ from utils import *
 # conv_cap to /ingest/stats (off by default: same bytes as before). On the base there is no byte cap and no
 # conv_bytes field: the small-cap server hits on the second turn and the field lookups raise KeyError.
 
-FILLER = "the caravan crossed the desert counting wells and arguing about maps; water was rationed\n"
+# Bodies stay under the test model's 2048-token training context (about 1 token per byte there) while the
+# bytes one turn keeps stay above the small cap: turn 1 is ~1.2K tokens, ~5 KB of retained state.
+FILLER = "the caravan crossed the desert counting wells; " * 8
 
 
 def _server(conv_bytes=None):
     s = ServerPreset.tinyllama2()
+    s.chat_input_special = False  # per-part tokenization: the only mode where the tail path can match here
     s.n_slots = 1
-    s.n_ctx = 16384
+    s.n_ctx = 2048
     s.n_batch = 512
     s.n_predict = 1
     s.jinja = True
@@ -38,8 +41,8 @@ def _msgs(n):
     msgs = [{"role": "system", "content": "You are careful.\n" + FILLER},
             {"role": "user", "content": "Find the bug in src/main.c"}]
     for i in range(n):
-        msgs.append({"role": "assistant", "content": f"looking at {i}: " + "x" * 300})
-        msgs.append({"role": "user", "content": f"and {i}? " + "y" * 300})
+        msgs.append({"role": "assistant", "content": f"looking at {i}: " + "x" * 80})
+        msgs.append({"role": "user", "content": f"and {i}? " + "y" * 80})
     return msgs
 
 
