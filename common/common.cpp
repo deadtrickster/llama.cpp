@@ -3594,9 +3594,13 @@ void common_prompt_checkpoint::clear() {
     pos_min = 0;
     pos_max = 0;
 
+    // the checkpoint is being dropped, not refilled: give its slab back instead of keeping the deepest one mapped
     data_tgt.clear();
     data_dft.clear();
     data_spec.clear();
+    data_tgt.shrink_to_fit();
+    data_dft.shrink_to_fit();
+    data_spec.shrink_to_fit();
 }
 
 void common_prompt_checkpoint::update_pos(
@@ -4339,8 +4343,9 @@ void common_state_buf::detach() {
     // Someone else shares this payload: take a private copy of the live bytes.
     // Only reached when a shared checkpoint is written to, which in practice
     // does not happen - captures write to freshly created checkpoints.
-    auto old = buf_;
-    buf_.reset();
+    // The old payload may still be held by the other owner, so its block can only be given back once the copy is
+    // made; what this avoids is a second reference of our own (the move keeps the count at the one we own)
+    auto old = std::move(buf_);
     const size_t n = size_;
     size_ = 0;
     resize(n);
@@ -4370,6 +4375,14 @@ void common_state_buf::resize(size_t n, bool pin) {
     if (buf_ && buf_.use_count() == 1 && pool().grow(buf_->ptr, n, buf_->cap)) {
         size_ = n;
         return;
+    }
+
+    // a block we alone hold is given back before the new one is taken: under a strict arena the two blocks live
+    // at once would refuse a grow the room for which exists once the old one is freed (nothing reads the old
+    // bytes here - resize() never preserved them across a new mapping)
+    if (buf_ && buf_.use_count() == 1) {
+        buf_.reset();
+        size_ = 0;
     }
 
     auto p = std::make_shared<payload>();

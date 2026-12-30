@@ -148,6 +148,24 @@ int main() {
         CHECK(bytes == 0 && n_slabs == 0, "cap 0 still pooled %zu MiB in %zu slabs", bytes / MIB, n_slabs);
     }
 
+    // 8. a checkpoint dropped with clear() gives its slab back: the slot's spec_ckpt is cleared on every reset and
+    //    used to keep the deepest state it ever held mapped, and counted live, for the slot's whole life
+    {
+        size_t n_live = 0, live0 = 0, live = 0;
+        common_state_buf_live_stats(n_live, live0);
+        {
+            common_prompt_checkpoint ck;
+            ck.data_tgt.resize(64 * MIB);
+            ck.data_tgt.data()[0] = 1;
+            ck.clear();
+            CHECK(ck.data_tgt.capacity() == 0, "checkpoint clear() kept %zu MiB mapped", ck.data_tgt.capacity() / MIB);
+            common_state_buf_live_stats(n_live, live);
+            CHECK(live == live0, "a cleared checkpoint still counts %zu MiB live", (live - live0) / MIB);
+        }
+        common_state_buf_live_stats(n_live, live);
+        CHECK(live == live0, "the checkpoint's slab stayed live after it was cleared");
+    }
+
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
