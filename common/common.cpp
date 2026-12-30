@@ -2286,8 +2286,8 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             map_host / MiB);
     }
     if (ple > 0) {
-        b += string_format("[mem-plan]  - PLE row prefetch                             %10.1f MiB (8 jobs and 2 spares of %d positions)\n",
-            ple / MiB, params.n_batch + 16);
+        b += string_format("[mem-plan]  - PLE row prefetch                             %10.1f MiB (jobs and spares capped in bytes)\n",
+            ple / MiB);
     }
     if (heap > 0) {
         b += string_format("[mem-plan]  - request path growth (arenas, stacks)      %10.1f MiB (--mem-plan-heap-mib; the audit's "

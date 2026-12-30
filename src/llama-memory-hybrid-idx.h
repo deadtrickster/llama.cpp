@@ -273,7 +273,7 @@ public:
     uint32_t get_n_stream() const;
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
-    uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+    uint32_t get_n_kpool    () const; // Padded pool count of the graph: the most pools a ubatch of this layout can hold.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
 
@@ -284,7 +284,7 @@ public:
         uint32_t nt;
         uint32_t lead;
     };
-    uint32_t get_n_kpool_seq() const; // padded pool count of the widest sequence of the ubatch, the last always unused
+    uint32_t get_n_kpool_seq() const; // padded graph width of the widest sequence's pools, fixed by the layout
     // empty for the reserve, which is one run of every token at the per-sequence cap
     const std::vector<kpool_run> & get_kpool_runs() const;
 
@@ -339,3 +339,7 @@ private:
     llama_memory_hybrid_idx::stale_gen_t mem_idx_stale_gen_batch = {};
     bool stale_read = false;
 };
+
+// bytes one thread still holds in the k-pool spare state and the cell scratch (observation for the cap test)
+size_t llama_kpool_spare_bytes();
+size_t llama_kpool_cell_state_bytes();

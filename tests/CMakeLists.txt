@@ -469,6 +469,34 @@ set_tests_properties(test-kpool-resize-qwen4exp PROPERTIES
     FIXTURES_REQUIRED generate-models
 )
 
+# the k-pool graph tensors are sized by the ubatch layout, not by the pools it holds, so a deeper
+# conversation keeps one graph shape and its tensor bytes stay flat
+llama_build(test-kpool-shape.cpp)
+llama_test(
+    test-kpool-shape
+    NAME test-kpool-shape-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-kpool-shape-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+
+# the thread-local PLE scratch and k-pool spare/cell scratch are capped in bytes, not kept as high-water marks
+llama_build(test-kpool-caps.cpp)
+llama_test(
+    test-kpool-caps
+    NAME test-kpool-caps-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-kpool-caps-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+
+# the PLE row prefetch keeps a byte cap of queued jobs and spares, not a high-water mark of the largest job
+llama_build_and_test(test-ple-prefetch-cap.cpp LABEL main)
+
 # warm decode steps reuse their graph with every node in place, so a captured device graph replays
 llama_build(test-graph-replay.cpp)
 llama_test(

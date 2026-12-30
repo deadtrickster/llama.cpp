@@ -50,6 +50,10 @@ private:
 #include <thread>
 #include <vector>
 
+// host byte caps of the PLE row prefetch: queued jobs and the spares kept between ubatches
+size_t llama_pread_prefetch_spare_cap_bytes();
+size_t llama_pread_prefetch_jobs_cap_bytes();
+
 // LLAMA_PLE_PREFETCH_NEXT=1: rows of positions announced ahead (llama_ple_hint) are gathered on a
 // worker while the current ubatch's graph runs. A ubatch takes a position's rows only when its own
 // ids equal the announced ones, so the floats handed over are the same gather of the same ids.
@@ -76,11 +80,17 @@ struct llama_pread_prefetch {
     // drop jobs of seq that end at or before pos_end
     void release(int32_t seq, int32_t pos_end);
 
-    // host bytes held at most when an announce covers up to n_pos positions: 8 queued jobs and spares of twice
-    // the largest job
+    // host bytes held at most: the queued jobs and the spares are capped in bytes
     size_t bytes_max(int64_t n_pos) const {
-        return 10 * (size_t) n_pos * (size_t) n_per_pos * ((size_t) ne0 * sizeof(float) + sizeof(int32_t));
+        const size_t one = (size_t) n_pos * (size_t) n_per_pos * ((size_t) ne0 * sizeof(float) + sizeof(int32_t));
+        const size_t raw = 10*one;
+        const size_t cap = llama_pread_prefetch_jobs_cap_bytes() + llama_pread_prefetch_spare_cap_bytes();
+        return raw < cap ? raw : cap;
     }
+
+    // observation for the cap test
+    size_t spare_bytes_now() const { return spare_bytes; }
+    size_t jobs_bytes_now()  const { return jobs_bytes; }
 
 private:
     struct job {
@@ -89,6 +99,7 @@ private:
         std::vector<float>   rows;
         std::thread          th;
         bool                 started = false;
+        size_t               bytes = 0; // capacity bytes accounted in jobs_bytes
     };
 
     void finish(job & j); // waits for a started gather
@@ -103,8 +114,8 @@ private:
     int64_t n_per_pos;
     std::vector<std::unique_ptr<job>> jobs;
 
-    // finished jobs, at most 8 and twice the largest job in bytes, so steady ubatches allocate no rows
+    // finished jobs, at most 8 and capped in bytes, so steady ubatches allocate no rows
     std::vector<std::unique_ptr<job>> spare;
     size_t spare_bytes = 0;
-    size_t max_job_bytes = 0;
+    size_t jobs_bytes  = 0;
 };
