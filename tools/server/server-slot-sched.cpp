@@ -4785,7 +4785,10 @@ bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key
 }
 
 bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int n_key, uint8_t retention) {
-    if (!spill_cost) {
+    // the same exemption spill_write_ok gives: the gates choose between writes, not whether an exiting process
+    // keeps its state. Without it a refusal recorded at an earlier cut of the same key (a tip cut, which a hybrid
+    // model makes of every record) skipped the flush at shutdown for good
+    if (!spill_cost || shutdown_flush) {
         return false;
     }
     return spill_key_refused(spill_entry_key_of(tokens, n_key, nullptr), retention);
@@ -13100,9 +13103,14 @@ bool server_prompt_cache::materialize_peer(server_prompt_cache_state & st) {
     }
 
     // the record must still be the one the index was built from: the name carries the tokens' hash, and the blocks
-    // say the same thing a second time
-    if ((int) idx.tokens.size() != st.peer_tokens) {
+    // say the same thing a second time. A salvaged entry is the whole windows the store still holds, cut below the
+    // length the header names: the tokens of the entry are the header's first peer_tokens, and the blocks were
+    // hashed over those
+    if (st.salvaged ? (int) idx.tokens.size() < st.peer_tokens : (int) idx.tokens.size() != st.peer_tokens) {
         return false;
+    }
+    if ((int) idx.tokens.size() != st.peer_tokens) {
+        idx.tokens.keep_first((size_t) st.peer_tokens);
     }
 
     {
