@@ -178,7 +178,8 @@ def test_a_slow_stream_is_bounded_and_loses_nothing():
 def test_the_result_pools_stay_within_their_byte_caps():
     server.start()
 
-    # n_probs puts a large vector into every partial result: the pooled objects must not keep it
+    # n_probs puts the largest vector the request path allows into every partial result: the pooled objects must not
+    # keep it. N_PROBS is the ceiling the schema sets (n_probs above 20 is a 400)
     body = {
         "prompt": "Once upon a time",
         "n_predict": 4,
@@ -187,7 +188,7 @@ def test_the_result_pools_stay_within_their_byte_caps():
         "ignore_eos": True,
         "stream": True,
         "cache_prompt": False,
-        "n_probs": 1000,
+        "n_probs": N_PROBS,
     }
     stream_request(body, slow=False)
 
