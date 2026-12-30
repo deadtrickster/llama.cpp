@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <limits>
 
 static constexpr double ETA_INF = std::numeric_limits<double>::infinity();
@@ -387,6 +389,22 @@ void eta_dataset::start(const std::string & dir) {
         return;
     }
     dir_ = dir;
+    const auto env_bytes = [](const char * bytes_name, const char * mib_name, size_t def_mib) {
+        const auto parse = [](const char * v, size_t scale, size_t def) {
+            if (v == nullptr || *v == '\0') {
+                return def;
+            }
+            char * end = nullptr;
+            const unsigned long long x = std::strtoull(v, &end, 10);
+            return end != v && x > 0 ? (size_t) x * scale : def;
+        };
+        if (const char * b = std::getenv(bytes_name); b != nullptr && *b != '\0') {
+            return parse(b, 1, def_mib << 20);
+        }
+        return parse(std::getenv(mib_name), 1ull << 20, def_mib << 20);
+    };
+    max_file_bytes_  = env_bytes("LLAMA_SERVER_ETA_DATASET_FILE_BYTES", "LLAMA_SERVER_ETA_DATASET_FILE_MIB", max_file_bytes_ >> 20);
+    max_total_bytes_ = env_bytes("LLAMA_SERVER_ETA_DATASET_TOTAL_BYTES", "LLAMA_SERVER_ETA_DATASET_TOTAL_MIB", max_total_bytes_ >> 20);
     buf_.assign(SLOT * SLOTS, 0);
     started_ = true;
     th_      = std::thread([this] { run(); });
@@ -422,9 +440,71 @@ void eta_dataset::push(const char * s, size_t n) {
     cv_.notify_one();
 }
 
+// [pipeline-memory] move the full active file aside to the next free eta-YYYYMMDD-NNN.jsonl so a new one can
+// start; the suffixed names sort before the active one, so a replay of the directory is in time order
+bool eta_dataset::rotate(const char * day) {
+    std::error_code ec;
+    const std::string active = dir_ + "/eta-" + day + ".jsonl";
+    if (!std::filesystem::exists(active, ec)) {
+        return false;
+    }
+    for (int seq = 0; seq < 1000; seq++) {
+        char suffix[32];
+        std::snprintf(suffix, sizeof(suffix), "-%03d.jsonl", seq);
+        const std::string dst = dir_ + "/eta-" + day + suffix;
+        if (std::filesystem::exists(dst, ec)) {
+            continue;
+        }
+        std::filesystem::rename(active, dst, ec);
+        return !ec;
+    }
+    return false;
+}
+
+// [pipeline-memory] delete the oldest files (suffixed names, then older days) until the directory fits the total
+void eta_dataset::trim_total(const std::string & keep) {
+    std::error_code ec;
+    struct file_t { std::string path; std::string name; uint64_t bytes; };
+    std::vector<file_t> files;
+    uint64_t total = 0;
+    for (const auto & e : std::filesystem::directory_iterator(dir_, ec)) {
+        if (ec) {
+            break;
+        }
+        const std::string name = e.path().filename().string();
+        if (name.size() < 10 || name.compare(0, 4, "eta-") != 0 ||
+                name.compare(name.size() - 6, 6, ".jsonl") != 0) {
+            continue;
+        }
+        uint64_t sz = 0;
+        if (const auto s = e.file_size(ec); !ec) {
+            sz = s;
+        }
+        files.push_back({ e.path().string(), name, sz });
+        total += sz;
+    }
+    std::sort(files.begin(), files.end(), [](const file_t & a, const file_t & b) { return a.name < b.name; });
+    size_t alive = files.size();
+    for (const auto & f : files) {
+        if (total <= max_total_bytes_ || alive <= 1) {
+            break;
+        }
+        if (f.path == keep) {
+            continue;
+        }
+        std::filesystem::remove(f.path, ec);
+        if (!ec) {
+            total -= std::min<uint64_t>(total, f.bytes);
+            alive--;
+        }
+    }
+}
+
 void eta_dataset::run() {
-    FILE * f = nullptr;
-    char   day[16] = "";
+    FILE *      f          = nullptr;
+    char        day[16]    = "";
+    std::string cur_path;
+    size_t      file_bytes = 0;
     for (;;) {
         size_t i = 0, n = 0;
         {
@@ -444,14 +524,32 @@ void eta_dataset::run() {
         if (f == nullptr || std::strcmp(d, day) != 0) {
             if (f != nullptr) {
                 std::fclose(f);
+                f = nullptr;
             }
             std::strcpy(day, d);
-            const std::string path = dir_ + "/eta-" + day + ".jsonl";
-            f = std::fopen(path.c_str(), "a");
+            cur_path = dir_ + "/eta-" + day + ".jsonl";
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(cur_path, ec);
+            file_bytes = ec ? 0 : (size_t) sz;
+            if (file_bytes >= max_file_bytes_ && rotate(day)) {
+                file_bytes = 0;
+            }
+            f = std::fopen(cur_path.c_str(), "a");
+            trim_total(cur_path);
         }
         if (f != nullptr) {
-            std::fwrite(buf_.data() + i * SLOT, 1, n, f);
+            const size_t wrote = std::fwrite(buf_.data() + i * SLOT, 1, n, f);
             std::fflush(f);
+            file_bytes += wrote;
+            if (file_bytes >= max_file_bytes_) {
+                std::fclose(f);
+                f = nullptr;
+                if (rotate(day)) {
+                    file_bytes = 0;
+                }
+                f = std::fopen(cur_path.c_str(), "a");
+                trim_total(cur_path);
+            }
         }
         std::lock_guard<std::mutex> lk(wmtx_);
         tail_++;

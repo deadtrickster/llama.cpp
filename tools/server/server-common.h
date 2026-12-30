@@ -753,6 +753,20 @@ struct server_l2_wear {
     uint64_t ram_resident_bytes  = 0;
     uint64_t tokens_processed    = 0;
 
+    // [pipeline-memory] gauges of the bounded scheduler structures: what the peer-forward dedup sets hold now,
+    // the per-entry session id lists and their log, the inline checkpoint copies in flight, the owner-now list
+    uint64_t fwd_sent_bytes          = 0;
+    uint64_t fwd_sent_entries        = 0;
+    uint64_t fwd_records_bytes       = 0;
+    uint64_t fwd_records_entries     = 0;
+    uint64_t sessions_bytes          = 0;
+    uint64_t sessions_entries        = 0;
+    uint64_t sessions_max_entry_bytes = 0;
+    uint64_t sessions_log_bytes      = 0;
+    uint64_t ckpt_inline_bytes       = 0;
+    uint64_t ckpt_inline_peak_bytes  = 0;
+    uint64_t owner_now_bytes         = 0;
+
     uint64_t written() const {
         uint64_t res = 0;
         for (int i = 0; i < L2_WEAR_KIND_COUNT; i++) {

@@ -170,6 +170,15 @@ inline bool server_sessions_union(std::vector<std::string> & dst, const std::vec
     return added;
 }
 
+// the bytes an entry's session id list holds, as the caps count them: each string object plus its id
+inline size_t server_sessions_bytes(const std::vector<std::string> & ids) {
+    size_t res = 0;
+    for (const auto & id : ids) {
+        res += sizeof(std::string) + id.size();
+    }
+    return res;
+}
+
 struct server_prompt_data {
     common_state_buf main;
     common_state_buf drft;
@@ -693,6 +702,15 @@ struct server_prompt_cache {
     std::deque<std::shared_ptr<l2_write_job>>   l2_queue;
     std::vector<std::shared_ptr<l2_write_job>>  l2_done;
     size_t                                      l2_in_flight = 0;
+    // [pipeline-memory] the inline checkpoint bytes of jobs queued, in flight or waiting to be polled: a deep
+    // copy of the entry's checkpoint states when the checkpoint store is absent. Counted with the RAM that
+    // in-flight spills will release, so pending_release_cap() bounds them too
+    std::atomic<size_t>                         l2_ckpt_inflight_bytes{0};
+    std::atomic<size_t>                         l2_ckpt_inflight_peak{0};
+    size_t pending_ckpt_bytes() const { return l2_ckpt_inflight_bytes.load(); }
+    // may a job carry `bytes` of inline checkpoint state now: bounded by the pending-release cap, one job of any
+    // size while nothing else holds a copy so a single big snapshot still goes
+    bool   l2_ckpt_copy_ok(size_t bytes) const;
     bool                                        l2_stop      = false;
     uint64_t                                    uid_next     = 1;
     void l2_worker();
@@ -727,6 +745,9 @@ struct server_prompt_cache {
     };
     std::mutex            ingest_mtx;
     std::vector<ingested> ingest_done;
+    // records whose body was taken and are waiting for poll_ingest(): bounded, a full queue refuses the body
+    size_t                ingest_inflight = 0;
+    size_t                ingest_done_max = 256; // LLAMA_SERVER_INGEST_QUEUE_MAX
 
     // [ingest] one forwarded body at a time, streamed through two buffers kept for the next one: the group frames
     // (flushed to the stores when the next does not fit; at least the largest frame) and the record frame
@@ -737,19 +758,28 @@ struct server_prompt_cache {
     size_t                  ingest_rec_cap = 0;
 
     // [shard] what this box already forwarded and the owner took: a later forward names these instead of sending
-    // them again (the owner's index as listed here lags until the next miss re-lists it)
-    mutable std::mutex       fwd_mtx;
-    std::set<cache_group_id> fwd_sent;
-    std::set<std::string>    fwd_records;
-    bool fwd_has(cache_pack_store * owner_store, const cache_group_id & id) const {
-        if (owner_store != nullptr && owner_store->exists(id)) {
-            return true;
-        }
-        std::lock_guard<std::mutex> lk(fwd_mtx);
-        cache_group_id k = id;
-        k.key.model_key.clear();
-        return fwd_sent.count(k) != 0;
-    }
+    // them again (the owner's index as listed here lags until the next miss re-lists it). Bounded in bytes and
+    // age: the owner treats a re-send as a no-op (groups dedup in the store, an existing record answers "ok
+    // exists"), so an expired entry costs nothing and neither set can grow for the process's life
+    struct fwd_sent_entry { cache_group_id id; int64_t t_us; size_t bytes; };
+    struct fwd_rec_entry  { std::string key; int64_t t_us; size_t bytes; };
+    mutable std::mutex                 fwd_mtx;
+    mutable std::set<cache_group_id>   fwd_sent;
+    mutable std::deque<fwd_sent_entry> fwd_sent_fifo;
+    mutable size_t                     fwd_sent_bytes = 0;
+    mutable std::set<std::string>      fwd_records;
+    mutable std::deque<fwd_rec_entry>  fwd_records_fifo;
+    mutable size_t                     fwd_records_bytes = 0;
+    size_t  fwd_bytes_cap = 8ull << 20;       // per set, LLAMA_CACHE_FWD_BYTES
+    int64_t fwd_window_us = 3600ll * 1000 * 1000; // LLAMA_CACHE_FWD_WINDOW_S
+    bool fwd_has(cache_pack_store * owner_store, const cache_group_id & id) const;
+    // under fwd_mtx: drop entries past the window or the byte cap, then answer/mark. Called on every forward
+    void fwd_prune_locked() const;
+    bool fwd_sent_has_locked(const cache_group_id & k) const;
+    bool fwd_record_has_locked(const std::string & key) const;
+    void fwd_sent_mark_locked(const cache_group_id & k);
+    void fwd_record_mark_locked(const std::string & key);
+    void fwd_clear_locked();
 
     // [shard] the owner directory a job for this prompt is forwarded to, "" when this box writes it
     std::string forward_of(const server_prompt & prompt) const {
@@ -944,6 +974,24 @@ struct server_prompt_cache {
                 w.ram_resident++;
                 w.ram_resident_bytes += st.size();
             }
+            const uint64_t sb = server_sessions_bytes(st.sessions);
+            w.sessions_bytes += sb;
+            w.sessions_entries += st.sessions.size();
+            w.sessions_max_entry_bytes = std::max<uint64_t>(w.sessions_max_entry_bytes, sb);
+        }
+        w.sessions_log_bytes = sessions_log_bytes;
+        {
+            std::lock_guard<std::mutex> lk(fwd_mtx);
+            w.fwd_sent_bytes      = fwd_sent_bytes;
+            w.fwd_sent_entries    = fwd_sent.size();
+            w.fwd_records_bytes   = fwd_records_bytes;
+            w.fwd_records_entries = fwd_records.size();
+        }
+        w.ckpt_inline_bytes      = l2_ckpt_inflight_bytes.load(std::memory_order_relaxed);
+        w.ckpt_inline_peak_bytes = l2_ckpt_inflight_peak.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(owner_now_mtx);
+            w.owner_now_bytes = owner_now_bytes;
         }
         return w;
     }
@@ -1149,6 +1197,8 @@ struct server_prompt_cache {
     };
     mutable std::mutex           owner_now_mtx;
     std::list<owner_now_entry>   owner_now;
+    size_t                       owner_now_bytes = 0;      // token list bytes held by the entries
+    size_t                       owner_now_cap_bytes = 4ull << 20; // LLAMA_CACHE_OWNER_NOW_BYTES
     void        note_owner_now(const server_tokens & tokens, const std::string & was);
     // "" when the request is not one of them; else this box's URL, and `was` the old owner
     std::string owner_now_for(const server_tokens & tokens, std::string & was) const;
@@ -1940,6 +1990,14 @@ struct server_prompt_cache {
         return std::find(wt_chunk_failed_seqs.begin(), wt_chunk_failed_seqs.end(), seq) != wt_chunk_failed_seqs.end();
     }
 
+    // one entry per failed sequence: a failure repeated while the mark is pending adds nothing, so a later
+    // seq-id reuse cannot clear a list twice and the vector stays bounded by the sequence count
+    void mark_wt_chunk_failure(int seq) {
+        if (std::find(wt_chunk_failed_seqs.begin(), wt_chunk_failed_seqs.end(), seq) == wt_chunk_failed_seqs.end()) {
+            wt_chunk_failed_seqs.push_back(seq);
+        }
+    }
+
     bool take_wt_chunk_failure(int seq) {
         auto it = std::find(wt_chunk_failed_seqs.begin(), wt_chunk_failed_seqs.end(), seq);
 
@@ -1995,6 +2053,20 @@ struct server_prompt_cache {
     // the same for one session: nothing is allocated when the entry already names it
     void entry_add_session(server_prompt_cache_state & state, const std::string & id);
 
+    // [pipeline-memory] the ids per entry and across entries are bounded in bytes, and the log on disk is
+    // rewritten from the live entries past its cap: a shared preamble entry cannot collect one id per reader for
+    // the process's life. Limits: LLAMA_CACHE_SESSIONS_ENTRY_BYTES (default 8 KiB), LLAMA_CACHE_SESSIONS_BYTES
+    // (default 4 MiB), LLAMA_CACHE_SESSIONS_LOG_BYTES (default 8 MiB)
+    size_t sessions_entry_cap_bytes = 8192;
+    size_t sessions_cap_bytes       = 4ull << 20;
+    size_t sessions_log_cap_bytes   = 8ull << 20;
+    size_t sessions_log_bytes       = 0;     // the log on disk, last measured on the server thread
+    size_t sessions_log_queued      = 0;     // queued lines since then (server thread)
+    bool   sessions_log_rewrite_due = false;
+    void   entry_sessions_trim(server_prompt_cache_state & state, bool log = true);
+    void   sessions_trim_global(bool log = true);
+    void   compact_sessions_log_if_due();
+
     // sessions released while a write of theirs was in flight: what lands for them is dropped in poll_writes(),
     // before a restore can pick it. Kept by the server until the release is done
     std::vector<std::pair<std::string, bool>> releasing;
@@ -2009,11 +2081,22 @@ struct server_prompt_cache {
     void        load_sessions_log();
     void        log_sessions(const server_prompt_cache_state & state, char op, const std::vector<std::string> & ids);
 
-    // file work the server thread hands the writer: unlinks, log lines, a punch. Drained between jobs
+    // file work the server thread hands the writer: unlinks, log lines, a punch. Drained between jobs; both
+    // pending vectors are capped in bytes/count so a stuck writer cannot grow them without bound. A log past the
+    // cap sets sessions_log_rewrite_due instead: the rewrite is the whole live state, bounded by sessions_cap_bytes
     std::vector<std::string> side_unlink;
     std::vector<std::string> side_log;
+    size_t                   side_log_pending_bytes = 0;
+    size_t                   side_unlink_max        = 4096;
+    size_t                   side_log_max_bytes     = 4ull << 20;
+    size_t                   side_unlink_dropped    = 0;
+    size_t                   side_log_dropped       = 0;
+    bool                     side_log_rewrite_set  = false;
+    std::string              side_log_rewrite;
     bool                     side_punch = false;
-    bool side_pending() const { return !side_unlink.empty() || !side_log.empty() || side_punch; } // under l2_mtx
+    bool side_pending() const {
+        return !side_unlink.empty() || !side_log.empty() || side_punch || side_log_rewrite_set;
+    } // under l2_mtx
     void side_drain();
     void side_kick();
 
