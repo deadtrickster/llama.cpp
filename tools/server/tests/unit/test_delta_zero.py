@@ -77,7 +77,8 @@ def test_a_delta_turn_on_a_stopping_server_is_503_not_409(tmp_path):
             time.sleep(0.05)
         assert got is None or got.status_code != 409, f"a stopping server answered 409: {got.text[:300]}"
         if got is not None and got.status_code != 200:
-            assert got.status_code == 503 and "shutting down" in got.text, got.text[:300]
+            # the stop refused the turn, or it reached the queue just as the flag went up and the probe was not answered
+            assert got.status_code == 503 and ("shutting down" in got.text or "not answered" in got.text), got.text[:300]
         # the flush behind the stop lands before anything reads the directory again (a second signal would cut it)
         server.process.wait(timeout=120)
     finally:

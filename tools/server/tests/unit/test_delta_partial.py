@@ -13,15 +13,16 @@ from test_delta_turns import SYSTEM, body_bytes, error_of, make_server, post, st
 
 # the reply-end record is not written: the state that answered is in the seat only
 HOLD_TIP = ["--cache-tier-hold-tip"]
-# write-through every 256 tokens: the records of a prompt of ~1500 tokens stay below 90% of the next one
-GROUPS = ["--cache-tier-wt-tokens", "256", "--cache-tier-group-tokens", "256"]
+# write-through every 1024 tokens: the one record of a prompt of ~1500 tokens sits at 68% of it, under the 90% floor
+# on any chat template (the floor is of the record's own prompt, not of the delta's)
+GROUPS = ["--cache-tier-wt-tokens", "1024", "--cache-tier-group-tokens", "256"]
 # the next user turn is long enough that the previous prompt is under 90% of the delta's, on any template
 LONG_TAIL = "And then? " + "More detail here. " * 60
 
 
 def make_disk_server(tmp_path, env: dict | None = None, extra: list | None = None) -> ServerProcess:
     srv = make_server(tmp_path, disk=True, disk_mib=8192, extra_env=env)
-    srv.cache_wt_tokens = 256
+    srv.cache_wt_tokens = 1024
     srv.cache_group_tokens = 256
     srv.extra_args += HOLD_TIP + GROUPS + (extra or [])
     return srv
