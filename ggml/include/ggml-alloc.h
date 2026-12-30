@@ -78,6 +78,9 @@ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_i
 // graphs of allocators that share buffers must not be computed at the same time, the caller orders them
 GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
 
+// the allocator's own host memory (its arrays and hash table, not the compute buffers it shares)
+GGML_API size_t ggml_gallocr_bytes(ggml_gallocr_t galloc);
+
 // false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
 GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
 

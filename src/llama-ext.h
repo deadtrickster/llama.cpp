@@ -124,12 +124,26 @@ struct llama_memory_breakdown_data {
 // [mem-plan] the graphs a context keeps by batch shape (LLAMA_GRAPH_WIDTH_CACHE) and what each holds on the host
 struct llama_graph_keep_info {
     uint32_t n_keep_max = 0; // kept graphs at most, 0 = keeps none
-    bool     capped     = true; // false: LLAMA_GRAPH_WIDTH_CACHE_MAX=0, n_keep_max is every key of one sequence set
+    bool     capped     = true; // false: no cap on the kept graphs; n_keep_max is every key of one sequence set
     uint32_t width_max  = 0; // batches of up to this many tokens keep their graph
     uint32_t n_kept     = 0; // kept now
+    size_t   kept_bytes = 0; // host bytes of the kept graphs now (meta buffers + child schedulers)
+    size_t   bytes_cap  = 0; // most bytes the kept graphs may hold, 0 = no byte cap (LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB)
     size_t   meta_bytes = 0; // the host meta buffer of one graph result, see llm_graph_result::reset
     uint32_t n_nodes    = 0; // nodes of the largest graph reserved so far
 };
+
+// [mem] counters of the host-side caches a context keeps, for the tests that hold their growth
+struct llama_context_mem_info {
+    uint32_t ubatch_pool_entries  = 0; // entries of llama_batch_allocr's ubatch data pool
+    size_t   ubatch_pool_bytes    = 0; // the vector capacity those entries hold
+    uint32_t state_device_entries = 0; // sequences whose memory is copied on the device (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)
+    size_t   state_device_bytes   = 0; // their buffers and tensor contexts
+    size_t   parent_hash_used     = 0; // slots in use in the parent scheduler's tensor table
+    size_t   parent_hash_size     = 0; // slots the parent scheduler's tensor table has
+};
+
+LLAMA_API llama_context_mem_info llama_get_context_mem_info(const struct llama_context * ctx);
 
 struct llama_device_memory_data {
     int64_t total;

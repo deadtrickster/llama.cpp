@@ -197,6 +197,12 @@ struct llama_memory_i {
     // [stream] held shared by a plan read on another thread, exclusive while the buffers are resized
     std::shared_mutex  layout_mtx;
 
+    // notified by llama_memory_seq_rm/keep/cp when a sequence stops holding its memory, so the context can drop
+    // the device copy it keeps for that sequence (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE). seq_id < 0: every sequence
+    std::function<void(llama_seq_id)> on_seq_gone;
+    // every sequence except seq_id kept (llama_memory_seq_keep)
+    std::function<void(llama_seq_id)> on_seq_kept;
+
     // this callback is used to filter out layers that should not be included in the cache
     using layer_filter_cb = std::function<bool(int32_t il)>;
 

@@ -297,6 +297,10 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const;
     llama_pos seq_pos_max(llama_seq_id seq_id) const;
 
+    // how many entries the ubatch data pool holds and the vector capacity those entries keep
+    uint32_t udata_pool_size() const;
+    size_t   udata_pool_bytes() const;
+
     // call once before splitting the batch to reset the internal state
     void split_reset();
 
@@ -422,8 +426,8 @@ private:
     std::vector<int32_t>   split_idxs;
     std::vector<std::pair<llama_seq_id, uint32_t>> split_whole_seqs;
 
-    // ubatch data: an entry is reused once no ubatch refers to it any more (use_count() == 1). The pool grows to
-    // the number of ubatches alive at once, which the graph caches bound
+    // ubatch data: an entry is reused once no ubatch refers to it any more (use_count() == 1). The pool holds the
+    // entries the live graph results keep plus one; free entries beyond that are dropped in udata_get()
     std::vector<std::shared_ptr<llama_ubatch::data_t>> udata_pool;
     std::shared_ptr<llama_ubatch::data_t> udata_get();
 

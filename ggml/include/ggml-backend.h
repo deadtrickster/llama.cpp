@@ -402,6 +402,11 @@ extern "C" {
     // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
     GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
 
+    // the scheduler's own host memory (hash table, graph copy, splits, tensor-creation chunks), not the shared compute buffers
+    GGML_API size_t               ggml_backend_sched_bytes(ggml_backend_sched_t sched);
+    // how many tensor slots of the scheduler's table are in use and how many it has
+    GGML_API void                 ggml_backend_sched_get_hash_info(ggml_backend_sched_t sched, size_t * used, size_t * size);
+
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
 
