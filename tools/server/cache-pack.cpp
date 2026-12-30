@@ -968,6 +968,10 @@ bool cache_pack_store::open(std::string & err) {
         return false;
     }
 
+    // the marks of a pack this store no longer has could never be honoured again: the packs and their journals are
+    // what was just read, so a location no live pack covers is dead weight in a set that outlives the packs
+    prune_dead_locs();
+
     return true;
 }
 
@@ -1230,7 +1234,19 @@ size_t cache_pack_store::refresh(std::string & err) {
         const auto it_j    = sizes.find(p.journal);
 
         if (it_file == sizes.end()) {
-            continue;   // gone, or unreadable: its groups fail their read, which the caller takes as a miss
+            // [dead-packs] the peer removed the pack: its groups fail their read, which the caller takes as a miss,
+            // and a store that kept the pack and its index entries would hold them for the process life. The
+            // listing of that directory answered without it, so nothing of it is readable there any more
+            const size_t n_dropped = drop_pack_entries((int) i);
+
+            forget_dead_locs(p.path);
+            drop_pack(p);
+
+            if (n_dropped > 0) {
+                LOG_INF("cache pack: %s is gone from its peer: %zu group(s) left the index\n", p.path.c_str(), n_dropped);
+            }
+
+            continue;
         }
 
         p.file = it_file->second;
@@ -1258,7 +1274,50 @@ size_t cache_pack_store::refresh(std::string & err) {
         n_added += replay(p, p.journal_pos, (int) i, /*quiet*/ true);
     }
 
+    // [dead-locs] a pack that was truncated, or one whose file went without the listing saying so: the marks past
+    // every live pack's bytes are dropped with the passes that made them unreachable
+    prune_dead_locs();
+
+    // [retire] the packs this store dropped leave the list, so a peer that removes packs does not leave one slot
+    // and one journal tail per pack it ever had
+    retire_removed_packs();
+
     return n_added;
+}
+
+// [dead-packs] every copy of a group that lives in pack `pack_index` leaves the index: another copy is promoted,
+// and a group whose last copy was there goes. Under mtx_
+size_t cache_pack_store::drop_pack_entries(int pack_index) {
+    size_t n = 0;
+
+    for (auto it = index_.begin(); it != index_.end();) {
+        entry & e = it->second;
+
+        e.more.erase(std::remove_if(e.more.begin(), e.more.end(), [&](const entry::copy & c) {
+            return c.pack == pack_index;
+        }), e.more.end());
+
+        if (e.pack != pack_index) {
+            ++it;
+            continue;
+        }
+
+        if (e.more.empty()) {
+            it = index_.erase(it);
+            drops_++;
+            n++;
+            continue;
+        }
+
+        e.pack   = e.more.front().pack;
+        e.offset = e.more.front().offset;
+        e.size   = e.more.front().size;
+        e.more.erase(e.more.begin());
+        n++;
+        ++it;
+    }
+
+    return n;
 }
 
 size_t cache_pack_store::least_busy_dir() {
@@ -1423,6 +1482,49 @@ void cache_pack_store::drop_pack(cache_pack_store::pack & p) {
     p.removed = true;
     p.cursor  = 0;
     p.file    = 0;
+
+    // [dead-locs] a location of a pack that is gone can never be read again: the mark goes with the pack
+    forget_dead_locs(p.path);
+}
+
+// [dead-locs] drop the marks of one pack path. A dead location is per (path, offset) and only means something
+// while that file is there for a replay to read again
+void cache_pack_store::forget_dead_locs(const std::string & path) {
+    for (auto it = dead_locs_.lower_bound({ path, 0 }); it != dead_locs_.end() && it->first == path;) {
+        it = dead_locs_.erase(it);
+    }
+}
+
+// [dead-locs] the marks no live pack file covers: its pack is not in this store, or its bytes end at or below the
+// offset. A replay only reads a location a live journal names, so a mark outside every live pack is unreachable
+size_t cache_pack_store::prune_dead_locs() {
+    if (dead_locs_.empty()) {
+        return 0;
+    }
+
+    std::map<std::string, uint64_t> live; // path -> the file's bytes, per pack of this store
+
+    for (const auto & p : packs_) {
+        if (!p.removed) {
+            live[p.path] = p.file;
+        }
+    }
+
+    size_t n = 0;
+
+    for (auto it = dead_locs_.begin(); it != dead_locs_.end();) {
+        const auto f = live.find(it->first);
+
+        if (f != live.end() && it->second < f->second) {
+            ++it;
+            continue;
+        }
+
+        it = dead_locs_.erase(it);
+        n++;
+    }
+
+    return n;
 }
 
 cache_pack_store::pack & cache_pack_store::current_pack() {
@@ -1451,6 +1553,10 @@ cache_pack_store::pack & cache_pack_store::current_pack() {
     p.file   = 0;
     p.cursor = 0;
 
+    // [retire] the slots of packs dropped at their first group leave the list before the new one takes the last
+    // one: a device that refuses the bytes opens one pack per attempt, and its slots would stay for the run
+    retire_removed_packs();
+
     packs_.push_back(p);
     current_[d] = (int) packs_.size() - 1;
 
@@ -1458,6 +1564,44 @@ cache_pack_store::pack & cache_pack_store::current_pack() {
             d + 1, dirs_.size(), appended_[d] / (1024.0 * 1024.0));
 
     return packs_.back();
+}
+
+// [retire] the dropped packs at the end of the list leave it, so a store that drops a pack per refused device does
+// not keep one slot per attempt. Only the end: a pack ahead of a live one keeps its slot, and with it every
+// entry's pack index, so nothing has to be renumbered. Under mtx_
+size_t cache_pack_store::retire_removed_packs() {
+    size_t n = 0;
+
+    while (!packs_.empty() && packs_.back().removed) {
+        const int last = (int) packs_.size() - 1;
+
+        // an entry still naming the slot keeps it - it would be renumbered underneath its read
+        bool used = false;
+
+        for (const auto & [id, e] : index_) {
+            if (e.pack == last || std::any_of(e.more.begin(), e.more.end(), [&](const entry::copy & c) {
+                    return c.pack == last;
+                })) {
+                used = true;
+                break;
+            }
+        }
+
+        if (used) {
+            break;
+        }
+
+        for (auto & c : current_) {
+            if (c == last) {
+                c = -1;
+            }
+        }
+
+        packs_.pop_back();
+        n++;
+    }
+
+    return n;
 }
 
 bool cache_pack_store::journal_append(pack & p, const record & rec, std::string & err) {
@@ -1511,6 +1655,9 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
 namespace {
 struct pack_direct_bufs {
     static constexpr size_t CAP = CACHE_DIRECT_BUF_CAP;
+    // [direct-keep] the buffers kept for reuse when the writers are done. A writer that takes a 9th allocates one,
+    // and the pool gives it back on release, so a pool of eight serves the writers that run at once
+    static constexpr size_t KEEP = 8;
     std::mutex              mtx;
     std::condition_variable cv;
     std::vector<uint8_t *>  free;
@@ -1539,9 +1686,18 @@ struct pack_direct_bufs {
     }
 
     void give(uint8_t * b) {
+        // [direct-keep] the pool holds the peak of concurrent direct writers and no more: a burst of writers that
+        // left their buffers back would otherwise pin 8 MiB each for the process life, taken by nobody
         {
-            std::lock_guard<std::mutex> lk(mtx);
-            free.push_back(b);
+            std::unique_lock<std::mutex> lk(mtx);
+
+            if (fixed || free.size() < KEEP) {
+                free.push_back(b);
+            } else {
+                lk.unlock();
+                ::free(b);
+                return;
+            }
         }
         cv.notify_one();
     }

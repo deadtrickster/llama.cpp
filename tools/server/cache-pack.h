@@ -766,6 +766,13 @@ private:
     void add_copy_locked(entry & have, const entry & e);
     // [copies] apply a pack's .holes past holes_pos. Under mtx_
     size_t apply_holes(pack & p, int pack_index);
+    // [dead-locs] drop the marks of one pack path, or every mark no live pack file covers. Under mtx_
+    void   forget_dead_locs(const std::string & path);
+    size_t prune_dead_locs();
+    // [dead-packs] every copy of a group that lives in pack `pack_index` leaves the index. Under mtx_
+    size_t drop_pack_entries(int pack_index);
+    // [retire] the dropped packs at the end of packs_ leave the list: no entry's pack slot moves. Under mtx_
+    size_t retire_removed_packs();
     // [copies] append the punched ids of one pack to its .holes. Under mtx_
     void note_holes(const pack & p, const std::vector<std::pair<cache_group_id, std::pair<uint64_t, uint64_t>>> & punched);
 
@@ -821,7 +828,8 @@ private:
     std::vector<pack> packs_;
     // [copies] locations a read found gone (410, zeros, another hash): kept across open() and refresh(), which
     // replay journals that still name them, so a copy that failed once is never located again. By location, not by
-    // id: another box's copy of the same bytes stays readable
+    // id: another box's copy of the same bytes stays readable. Pruned with the pack lifecycle: a mark of a pack this
+    // store no longer has, or one past its file's bytes, is unreachable - open() and refresh() drop those
     std::set<std::pair<std::string, uint64_t>> dead_locs_;
     std::vector<int> current_;   // the pack being appended to, per directory
     std::vector<char> dead_;     // 1 while a device is out of placement: it refused the bytes and its wait has not run out
