@@ -63,6 +63,16 @@ static void kpool_mask_row(
     }
 }
 
+// a memo vector holds exactly the extent it was computed for: resize()/assign() keep capacity, so a vector sized
+// for a larger mask (a bigger pool, a padded prefill extent) would stay there after the extent falls
+static void kpool_scan_assign(std::vector<int32_t> & v, size_t n, int32_t fill) {
+    if (v.size() == n && v.capacity() == n) {
+        std::fill(v.begin(), v.end(), fill);
+        return;
+    }
+    std::vector<int32_t>(n, fill).swap(v);
+}
+
 // Bring a sequence's memoized scan up to date. Pass 1 (positions, pool index range) is keyed on
 // the cells' generation, the extent and the pool size; pass 2 (the cell -> pool map) additionally
 // on n_run, which the caller only knows after rebalancing the runs of a stream. n_run < 0 asks
@@ -89,7 +99,11 @@ static void kpool_scan_update(
         sc.b_min = 0;
         sc.b_max = 0;
 
-        sc.pos_at.resize(n_kv);
+        if (sc.pos_at.size() != (size_t) n_kv || sc.pos_at.capacity() != (size_t) n_kv) {
+            std::vector<llama_pos>((size_t) n_kv, -1).swap(sc.pos_at);
+        } else {
+            std::fill(sc.pos_at.begin(), sc.pos_at.end(), -1);
+        }
 
         for (int64_t j = 0; j < n_kv; ++j) {
             const bool mine = !cells.is_empty(j) && cells.seq_has(j, seq);
@@ -117,9 +131,9 @@ static void kpool_scan_update(
     // anchor that keeps a pool's identity stable from prefill to the decodes that read it
     sc.b_base = std::max(sc.b_min, sc.b_max - (n_run - 1));
 
-    sc.pool_of.assign(n_kv, -1);
-    sc.filled .assign(n_run, 0);
-    sc.cells  .assign(n_run*r, 0);
+    kpool_scan_assign(sc.pool_of, (size_t) n_kv, -1);
+    kpool_scan_assign(sc.filled, (size_t) n_run, 0);
+    kpool_scan_assign(sc.cells, (size_t) n_run*r, 0);
 
     for (int64_t j = 0; j < n_kv; ++j) {
         if (sc.pos_at[j] < 0) {

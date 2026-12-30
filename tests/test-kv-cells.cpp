@@ -1210,6 +1210,86 @@ static void bench() {
     }
 }
 
+// the cells' host bookkeeping is bounded by the live sequences and the pool: seq_bits is counted in bytes()
+// (the memory plan sees it), a cleared or shrunken cells object gives its seq_bits and its shared-cell node
+// chunks back, and a removed sequence leaves no bitset behind
+static int test_bookkeeping_bytes() {
+    const uint32_t n_cells = 4096;
+    const size_t   bits    = ((size_t) n_cells + 63)/64 * sizeof(uint64_t);
+    const size_t   node    = 40; // one set node
+
+    llama_kv_cells cells;
+    cells.resize(n_cells);
+    const size_t base = cells.bytes();
+
+    cells.pos_set(0, 0);
+    cells.seq_add(0, 0);
+    const size_t with_one = cells.bytes();
+    if (with_one < base + bits) {
+        fprintf(stderr, "bytes() did not count seq_bits: %zu -> %zu, expected at least +%zu\n", base, with_one, bits);
+        return 1;
+    }
+
+    // reset releases the bitset, so the bookkeeping is back to the pool-sized slab it started at
+    cells.reset();
+    if (cells.bytes() >= with_one) {
+        fprintf(stderr, "reset kept the seq_bits slab: %zu (was %zu)\n", cells.bytes(), with_one);
+        return 1;
+    }
+
+    // a pool resize (same size here: the release is what is checked) drops the bitset's capacity too
+    llama_kv_cells c2;
+    c2.resize(n_cells);
+    c2.pos_set(0, 0);
+    c2.seq_add(0, 0);
+    const size_t c2_before = c2.bytes();
+    c2.resize(n_cells);
+    if (c2_before < c2.bytes() + bits) {
+        fprintf(stderr, "resize kept seq_bits: %zu -> %zu (expected a drop of %zu)\n", c2_before, c2.bytes(), bits);
+        return 1;
+    }
+
+    // the last cell of a sequence releases its bitset
+    llama_kv_cells c3;
+    c3.resize(256);
+    const size_t bits256 = (256u/64)*sizeof(uint64_t);
+    c3.pos_set(0, 0);
+    c3.seq_add(0, 0);
+    const size_t c3_before = c3.bytes();
+    c3.seq_rm(0, -1, std::numeric_limits<llama_pos>::max());
+    if (c3_before < c3.bytes() + bits256) {
+        fprintf(stderr, "seq_rm kept the bitset of an emptied sequence: %zu -> %zu\n", c3_before, c3.bytes());
+        return 1;
+    }
+
+    // the seq_pos node slab: one node per cell for one sequence, a second chunk for shared cells, and both
+    // the extra chunk and every chunk go back once the cells are reset
+    llama_kv_cells c4;
+    c4.resize(1024);
+    for (uint32_t i = 0; i < 1024; ++i) {
+        c4.pos_set(i, (llama_pos) i);
+        c4.seq_add(i, 0);
+    }
+    const size_t one_seq = c4.bytes();
+    for (uint32_t i = 0; i < 1024; ++i) {
+        c4.seq_add(i, 1);
+    }
+    const size_t shared = c4.bytes();
+    if (shared < one_seq + 1024*node) {
+        fprintf(stderr, "shared cells did not grow the node slab: %zu -> %zu\n", one_seq, shared);
+        return 1;
+    }
+    c4.reset();
+    if (c4.bytes() + 1024*node > shared) {
+        fprintf(stderr, "reset kept the shared-cell node chunks: %zu (was %zu)\n", c4.bytes(), shared);
+        return 1;
+    }
+
+    printf("bookkeeping: %zu B/cell with one live seq (seq_bits %zu), slab trims on reset\n",
+            (with_one - base) / n_cells + (base / n_cells), bits);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc > 1 && std::string(argv[1]) == "bench") {
         bench();
@@ -1226,6 +1306,7 @@ int main(int argc, char ** argv) {
     res |= test_differential(4096, n_ops, 2);
     res |= test_differential(130,  n_ops, 3);
     res |= test_no_alloc();
+    res |= test_bookkeeping_bytes();
 
     printf("%s\n", res == 0 ? "OK" : "FAILED");
     return res;

@@ -401,6 +401,12 @@ private:
     // memoized pooled-indexer scans, one per sequence; same consumer, same reason for mutable
     mutable std::map<llama_seq_id, llama_kpool_scan> kpool_scans;
 
+    // [mem-plan] the memo lives exactly as long as its sequence does: a removed id leaves nothing behind
+    void kpool_scan_erase(llama_seq_id seq_id) const;
+    void kpool_scan_erase_others(llama_seq_id seq_id) const;
+    void kpool_scan_prune() const;
+    void kpool_scan_clear() const;
+
     uint32_t n_seq_max = 1; // [seq-max] mutable under a unified cache, see seq_max_resize()
 
     // [pool] a dry-run cap on the n_kv the full-memory context reports; 0 = none. see set_n_kv_limit()
@@ -454,8 +460,16 @@ private:
         int    fd   = -1;
         ~kv_file_map();
     };
+    struct kv_file_alloc {
+        std::unique_ptr<kv_file_map> file;
+        ggml_backend_buffer_ptr      buf;   // non-owning: the mapping belongs to `file`
+    };
     std::unique_ptr<kv_file_map> kv_file;
     std::set<int32_t>            kv_file_layers;
+    std::string                  kv_file_dir; // --kv-offload-dir, for a resize that maps new file-backed tensors
+
+    // map the root tensors of `ctx` in a fresh file in `dir`, at page-padded offsets
+    kv_file_alloc kv_file_attach(const char * dir, ggml_context * ctx) const;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;

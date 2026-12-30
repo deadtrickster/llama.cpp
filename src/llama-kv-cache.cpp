@@ -217,6 +217,7 @@ llama_kv_cache::llama_kv_cache(
     // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
     // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
     const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
+    kv_file_dir = file_dir != nullptr ? file_dir : "";
     ggml_context_ptr ctx_file;
 
     for (uint32_t il = 0; il < n_layer; il++) {
@@ -373,60 +374,9 @@ llama_kv_cache::llama_kv_cache(
         }
         ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
     } else if (ctx_file) {
-#if !defined(__linux__) && !defined(__APPLE__)
-        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
-#else
-        const size_t page = 4096;
-
-        size_t size = 0;
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
-            if (t->view_src == nullptr) {
-                size += GGML_PAD(ggml_nbytes(t), page);
-            }
-        }
-
-        std::string path = std::string(file_dir) + "/llama-kv-XXXXXX";
-        kv_file = std::make_unique<kv_file_map>();
-        kv_file->fd = mkstemp(path.data());
-        if (kv_file->fd < 0) {
-            throw std::runtime_error("kv_offload_dir: cannot create " + path);
-        }
-        unlink(path.c_str());
-
-        // sparse file: reads as zeros, uses no disk space until written
-        if (ftruncate(kv_file->fd, size) != 0) {
-            throw std::runtime_error("kv_offload_dir: ftruncate failed");
-        }
-        kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
-        if (kv_file->addr == MAP_FAILED) {
-            kv_file->addr = nullptr;
-            throw std::runtime_error("kv_offload_dir: mmap failed");
-        }
-        kv_file->size = size;
-
-        // decode reads few rows per layer: no readahead
-        madvise(kv_file->addr, size, MADV_RANDOM);
-
-        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(kv_file->addr, size);
-
-        size_t offs = 0;
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
-            if (t->view_src == nullptr) {
-                ggml_backend_tensor_alloc(buf, t, (char *) kv_file->addr + offs);
-                offs += GGML_PAD(ggml_nbytes(t), page);
-            }
-        }
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
-            if (t->view_src != nullptr) {
-                ggml_backend_view_init(t);
-            }
-        }
-
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, file-backed in %s)\n", __func__,
-                "mmap", size/1024.0/1024.0, kv_file_layers.size(), file_dir);
-
-        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
-#endif
+        kv_file_alloc fa = kv_file_attach(file_dir, ctx_file.get());
+        kv_file = std::move(fa.file);
+        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), std::move(fa.buf));
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
@@ -599,6 +549,8 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    kpool_scan_clear();
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
 #if defined(__linux__) || defined(__APPLE__)
@@ -645,6 +597,67 @@ llama_kv_cache::kv_file_map::~kv_file_map() {
 #endif
 }
 
+// one file per set of file-backed tensors (the constructor's, and each layout a resize builds): the maps are
+// unlinked once opened, so a resize's new file is invisible on disk and the old one goes when its mapping does
+llama_kv_cache::kv_file_alloc llama_kv_cache::kv_file_attach(const char * dir, ggml_context * ctx) const {
+    kv_file_alloc ret;
+#if !defined(__linux__) && !defined(__APPLE__)
+    GGML_UNUSED(dir);
+    GGML_UNUSED(ctx);
+    throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#else
+    const size_t page = 4096;
+
+    size_t size = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src == nullptr) {
+            size += GGML_PAD(ggml_nbytes(t), page);
+        }
+    }
+
+    std::string path = std::string(dir) + "/llama-kv-XXXXXX";
+    ret.file = std::make_unique<kv_file_map>();
+    ret.file->fd = mkstemp(path.data());
+    if (ret.file->fd < 0) {
+        throw std::runtime_error("kv_offload_dir: cannot create " + path);
+    }
+    unlink(path.c_str());
+
+    // sparse file: reads as zeros, uses no disk space until written
+    if (ftruncate(ret.file->fd, size) != 0) {
+        throw std::runtime_error("kv_offload_dir: ftruncate failed");
+    }
+    ret.file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, ret.file->fd, 0);
+    if (ret.file->addr == MAP_FAILED) {
+        ret.file->addr = nullptr;
+        throw std::runtime_error("kv_offload_dir: mmap failed");
+    }
+    ret.file->size = size;
+
+    // decode reads few rows per layer: no readahead
+    madvise(ret.file->addr, size, MADV_RANDOM);
+
+    ret.buf.reset(ggml_backend_cpu_buffer_from_ptr(ret.file->addr, size));
+
+    size_t offs = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src == nullptr) {
+            ggml_backend_tensor_alloc(ret.buf.get(), t, (char *) ret.file->addr + offs);
+            offs += GGML_PAD(ggml_nbytes(t), page);
+        }
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr) {
+            ggml_backend_view_init(t);
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, file-backed in %s)\n", __func__,
+            "mmap", size/1024.0/1024.0, kv_file_layers.size(), dir);
+#endif
+    return ret;
+}
+
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -667,6 +680,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         auto & head  = v_heads[seq_to_stream[seq_id]];
 
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
+
+        // the memo of a sequence that holds no cells any more is gone, not kept at its last extent
+        if (cells.seq_pos_get(seq_id).empty()) {
+            kpool_scan_erase(seq_id);
+        }
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
@@ -696,7 +714,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+
+            cells.release_empty_seq_bits();
         }
+
+        kpool_scan_prune();
     }
 
     return true;
@@ -819,6 +841,9 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+
+    cells.release_empty_seq_bits();
+    kpool_scan_erase_others(seq_id);
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -1555,6 +1580,15 @@ bool llama_kv_cache::seq_max_resize(uint32_t n_seq_max_new) {
 
     n_seq_max = n_seq_max_new;
 
+    // ids above the ceiling hold no cells (checked above), so their memos go too
+    for (auto it = kpool_scans.begin(); it != kpool_scans.end(); ) {
+        if ((uint32_t) it->first >= n_seq_max_new) {
+            it = kpool_scans.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     return true;
 }
 
@@ -1689,6 +1723,10 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         const ggml_tensor * t = k ? k : v;
         GGML_ASSERT(t != nullptr);
         buft_l[i]  = buft_pref_l.size() == n_layer && buft_pref_l[i] ? buft_pref_l[i] : ggml_backend_buffer_get_type(t->buffer);
+        if (kv_file_layers.count((int32_t) layers[i].il) > 0) {
+            // a file-backed layer stays in the file: its rows never move to a device or the host
+            buft_l[i] = kv_file_buft();
+        }
         shape_l[i] = { k ? k->type : GGML_TYPE_F32, k ? k->ne[0] : 0, k ? k->name : "",
                        v ? v->type : GGML_TYPE_F32, v ? v->ne[0] : 0, v ? v->name : "" };
     }
@@ -1772,7 +1810,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
 
     using ctxs_bufs_t = std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>>;
 
-    auto build = [&](uint32_t n_cells, ctxs_bufs_t & out, std::vector<kv_layer> & out_layers, ggml_backend_buffer_type_t buft_override = nullptr) -> bool {
+    auto build = [&](uint32_t n_cells, ctxs_bufs_t & out, std::vector<kv_layer> & out_layers, std::unique_ptr<kv_file_map> & out_file, ggml_backend_buffer_type_t buft_override = nullptr) -> bool {
         std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
 
         // [grow] a growable type keeps one buffer per tensor, here as in the constructor: a grow maps pages at the
@@ -1781,15 +1819,21 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> ctx_own;
 
         out.clear();
+        out_file.reset();
         out_layers = layers; // il and the per-layer shape come from the old ones; the tensors are replaced below
         const int64_t t_build = ggml_time_us();
 
+        // the file-backed layers keep their file: their tensors are built in one context and mapped in a fresh
+        // file at the new cell count, as the constructor did (see kv_file_attach)
+        ggml_context_ptr ctx_file;
+
         for (size_t i = 0; i < n_layer; ++i) {
+            const bool in_file = kv_file_layers.count((int32_t) layers[i].il) > 0;
             const ggml_backend_buffer_type_t buft_il = buft_override ? buft_override : buft_l[i];
 
             // a growable type needs a buffer per tensor, so k and v each get a context of their own; the types that
             // cannot grow keep sharing one context (and one buffer) per type
-            const bool growable_il = ggml_backend_buft_growable(buft_il) != nullptr;
+            const bool growable_il = !in_file && ggml_backend_buft_growable(buft_il) != nullptr;
 
             auto ctx_new = [&]() -> ggml_context * {
                 ggml_init_params params = {
@@ -1821,13 +1865,25 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
                 return it->second.get();
             };
 
+            auto ctx_in_file = [&]() -> ggml_context * {
+                if (!ctx_file) {
+                    ggml_init_params params = {
+                        /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                        /*.mem_buffer =*/ NULL,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ctx_file.reset(ggml_init(params));
+                }
+                return ctx_file.get();
+            };
+
             const shape & sh = shape_l[i];
 
-            ggml_context * ctx_k = sh.ne0_k > 0 ? (growable_il ? ctx_new() : ctx_shared()) : nullptr;
+            ggml_context * ctx_k = sh.ne0_k > 0 ? (in_file ? ctx_in_file() : growable_il ? ctx_new() : ctx_shared()) : nullptr;
             if (sh.ne0_k > 0 && ctx_k == nullptr) {
                 return false;
             }
-            ggml_context * ctx_v = sh.ne0_v > 0 ? (growable_il ? ctx_new() : (ctx_k ? ctx_k : ctx_shared())) : nullptr;
+            ggml_context * ctx_v = sh.ne0_v > 0 ? (in_file ? ctx_in_file() : growable_il ? ctx_new() : (ctx_k ? ctx_k : ctx_shared())) : nullptr;
             if (sh.ne0_v > 0 && ctx_v == nullptr) {
                 return false;
             }
@@ -1857,6 +1913,16 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         }
 
         prof.ctx += ggml_time_us() - t_build;
+
+        // the file-backed layers' tensors: one fresh file in the same directory, mapped at the new cell count
+        if (ctx_file) {
+            const int64_t t_alloc = ggml_time_us();
+            kv_file_alloc fa = kv_file_attach(kv_file_dir.c_str(), ctx_file.get());
+            prof.alloc += ggml_time_us() - t_alloc;
+            out_file = std::move(fa.file);
+            out.emplace_back(std::move(ctx_file), std::move(fa.buf));
+            prof.n_buf++;
+        }
 
         // [grow] the bytes one tensor of this context would take at `n_want` cells. A growable context holds exactly
         // one root tensor - its stream views have no storage of their own - so a scratch tensor of the same shape is
@@ -1915,12 +1981,14 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         for (auto & [buft, ctx] : ctx_map) {
             if (!alloc_one(std::move(ctx), buft)) {
                 out.clear();
+                out_file.reset();
                 return false;
             }
         }
         for (auto & [buft, ctx] : ctx_own) {
             if (!alloc_one(std::move(ctx), buft)) {
                 out.clear();
+                out_file.reset();
                 return false;
             }
         }
@@ -2361,6 +2429,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
 
     ctxs_bufs_t new_ctxs_bufs;
     std::vector<kv_layer> new_layers;
+    std::unique_ptr<kv_file_map> new_kv_file; // the resize's file mapping, swapped in once its tensors are installed
 
     uint32_t n_install = n_new;
     bool     moved_on_device = false;
@@ -2417,7 +2486,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         // a probe: the device said yes, but its accounting is not the allocator's, so a failure here is
         // a fallback and not an error - the backends log it as such (ggml_backend_alloc_probe_begin)
         ggml_backend_alloc_probe_begin();
-        const bool built = build(n_new, new_ctxs_bufs, new_layers);
+        const bool built = build(n_new, new_ctxs_bufs, new_layers, new_kv_file);
         ggml_backend_alloc_probe_end();
         if (built) {
             move_on_device(layers, n_old, new_layers, n_new);
@@ -2446,15 +2515,15 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
             layer.v_stream.clear();
         }
 
-        if (build(n_new, new_ctxs_bufs, new_layers)) {
+        if (build(n_new, new_ctxs_bufs, new_layers, new_kv_file)) {
             unstage(new_layers, n_new, ar_k, ar_v, cps_k, cps_v, /*at_dst*/ true);
         } else {
             LLAMA_LOG_ERROR("%s: failed to allocate KV tensors for %u cells, restoring the previous %u\n", __func__, n_new, n_old);
             n_install = n_old;
-            if (!build(n_old, new_ctxs_bufs, new_layers)) {
+            if (!build(n_old, new_ctxs_bufs, new_layers, new_kv_file)) {
                 ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
                 LLAMA_LOG_ERROR("%s: could not rebuild the previous %u cells where they were; rebuilding them in %s\n", __func__, n_old, ggml_backend_buft_name(buft_host));
-                if (!build(n_old, new_ctxs_bufs, new_layers, buft_host)) {
+                if (!build(n_old, new_ctxs_bufs, new_layers, new_kv_file, buft_host)) {
                     throw std::runtime_error("failed to restore the KV tensors after a refused resize: no device and no host memory for them");
                 }
             }
@@ -2469,6 +2538,10 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         prof.free = ggml_time_us() - t_free;
     }
     layers         = std::move(new_layers);
+    // the old tensors are gone; a file-backed cache now maps the new file, and the old mapping goes with it
+    if (new_kv_file || kv_file) {
+        kv_file = std::move(new_kv_file);
+    }
 
     if (n_install != n_new) {
         report(true); // restored the old layout after a refused allocation
@@ -2487,6 +2560,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     }
 
     v_heads[0] = 0; // a search hint only
+    kpool_scan_clear(); // the cells were replaced: every memo of the old layout goes with them
 
     if (compact) {
         // pooled keys are grouped by cell index in the kpool cache; a move regroups them
@@ -2552,6 +2626,37 @@ void llama_kv_cache::set_kpool_dirty() {
 
 llama_kpool_scan & llama_kv_cache::kpool_scan_for(llama_seq_id seq_id) const {
     return kpool_scans[seq_id];
+}
+
+void llama_kv_cache::kpool_scan_erase(llama_seq_id seq_id) const {
+    kpool_scans.erase(seq_id);
+}
+
+void llama_kv_cache::kpool_scan_erase_others(llama_seq_id seq_id) const {
+    for (auto it = kpool_scans.begin(); it != kpool_scans.end(); ) {
+        if (it->first != seq_id) {
+            it = kpool_scans.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// drop the memo of every id that holds no cells any more (the multi-id seq_rm branch cannot say which)
+void llama_kv_cache::kpool_scan_prune() const {
+    for (auto it = kpool_scans.begin(); it != kpool_scans.end(); ) {
+        const llama_seq_id s = it->first;
+
+        if (s < 0 || (size_t) s >= seq_to_stream.size() || v_cells[seq_to_stream[s]].seq_pos_get(s).empty()) {
+            it = kpool_scans.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void llama_kv_cache::kpool_scan_clear() const {
+    kpool_scans.clear();
 }
 
 bool llama_kv_cache::get_kpool_dirty() const {
@@ -4753,6 +4858,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
                 cells_attempted.rm(idx);
             }
         }
+
+        cells_attempted.release_empty_seq_bits();
+        kpool_scan_prune();
     }
 
     // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells

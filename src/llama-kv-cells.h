@@ -258,10 +258,23 @@ public:
         return sets[s];
     }
 
+    // true when no sequence holds a node: every node is free, so the slab may be trimmed to the pool size
+    bool empty() const {
+        for (const auto & sp : sets) {
+            if (!sp.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // every node is back to the slab once the sets are cleared: the chunk(s) grown for shared cells go and the
+    // slab is back to the pool's own size, which is what the next grow() allocates again
     void clear() {
         for (auto & sp : sets) {
             sp.clear();
         }
+        pool->release(pool->get_hint());
     }
 
     // empty every set and size the slab for a new cell count
@@ -327,7 +340,7 @@ public:
         seq_pos.clear();
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
-            std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
+            std::vector<uint64_t>().swap(seq_bits[s]);
         }
     }
 
@@ -355,22 +368,29 @@ public:
 
         seq_pos.reset_capacity(n);
 
+        // a cleared vector keeps its capacity: the bitset of every id is dropped here and allocated again at the
+        // new pool's size on the first cell of the id (seq_pos_inc), never at the old pool's
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
-            seq_bits[s].clear();
+            std::vector<uint64_t>().swap(seq_bits[s]);
         }
 
         reset();
     }
 
     // [mem-plan] the heap this holds beside the cells' buffers, a few hundred bytes per cell: the plan that sizes a
-    // pool from memory counts them as the cells' host cost
+    // pool from memory counts them as the cells' host cost, seq_bits (one bit per cell per live id) included
     size_t bytes() const {
+        size_t bits = 0;
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            bits += seq_bits[s].capacity() * sizeof(uint64_t);
+        }
         return pos.capacity() * sizeof(llama_pos)
              + ext.capacity() * sizeof(llama_kv_cell_ext)
              + shift.capacity() * sizeof(llama_pos)
              + seq.capacity() * sizeof(seq_set_t)
              + used_bits.capacity() * sizeof(uint64_t)
-             + seq_pos.bytes();
+             + seq_pos.bytes()
+             + bits;
     }
 
     bool is_empty(uint32_t i) const {
@@ -625,6 +645,16 @@ public:
         return false;
     }
 
+    // free the bitset of every sequence id that holds no cells any more: an id churn (or a pool shrink) leaves
+    // nothing allocated, and the next cell of the id allocates its bitset at the current pool size again
+    void release_empty_seq_bits() {
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (seq_pos[s].empty() && !seq_bits[s].empty()) {
+                std::vector<uint64_t>().swap(seq_bits[s]);
+            }
+        }
+    }
+
     // remove seq_id from its cells at positions in [p0, p1)
     // return the lowest index of a cell that becomes empty, or size() if none does
     uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -641,6 +671,16 @@ public:
             if (seq_rm(i, seq_id)) {
                 res = std::min(res, i);
             }
+        }
+
+        if (seq_pos[seq_id].empty()) {
+            std::vector<uint64_t>().swap(seq_bits[seq_id]);
+        }
+
+        // the last sequence is gone: every node is free, so the chunks grown for shared cells go with it and the
+        // slab is back to one node per cell of the pool
+        if (seq_pos.empty()) {
+            seq_pos.reset_capacity(size());
         }
 
         return res;
