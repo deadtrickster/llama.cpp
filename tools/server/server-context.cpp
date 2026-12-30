@@ -4510,6 +4510,10 @@ private:
         queue_tasks.seat_priority_max_passes = params_base.seat_priority_max_passes;
         // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
         queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
+        // [drain] the queue's hooks, all on the loop thread
+        queue_tasks.on_drain_begin = [this]() { drain_begin_pass(); };
+        queue_tasks.on_drain_poll  = [this]() { return drain_work_left(); };
+        queue_tasks.on_stopped     = [this]() { on_loop_stopped(); };
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
@@ -5137,6 +5141,254 @@ private:
             }
         }
         return false;
+    }
+
+    // [drain] LLAMA_ARG_DRAIN_MODE: the stop that lets the requests in flight finish. The loop thread owns all of
+    // it but the request flag
+    std::atomic<bool> drain_report_requested{false}; // the stop was asked for: say what a drain would have done
+    bool drain_started = false;                     // the drain began: drain_runners is what may still run
+    std::unordered_set<int> drain_runners;          // the tasks in flight when the drain began, children included
+    int     n_drain_cut     = 0;
+    int64_t t_drain_begin_ms = 0;
+    int64_t t_drain_end_ms   = 0;
+    std::vector<int> drain_queued, drain_deferred; // the tasks that waited for a seat when the stop was asked for
+
+    // [drain] what a request in flight still needs and when it would end at the rate it runs at. ms < 0: its end is not known
+    struct drain_forecast {
+        bool    decoding = false; // false: it is still processing its prompt
+        int64_t n_left   = 0;     // tokens it still needs, -1: no token limit
+        int64_t n_prompt = 0;     // prefilling: the prompt tokens among them
+        int32_t n_gen    = 0;     // prefilling: the tokens it generates after the prompt
+        double  tps      = 0.0;   // tok/s: its decode rate, or its prefill rate while it prefills
+        double  tps_gen  = 0.0;   // prefilling: the decode rate its generation is priced at
+        double  ms       = -1.0;
+    };
+
+    drain_forecast drain_forecast_of(const server_slot & slot) const {
+        drain_forecast f;
+        f.decoding = slot.state == SLOT_STATE_GENERATING;
+        const double tps_gen = metrics.predict.n_per_second();
+        if (f.decoding) {
+            f.n_left = slot.n_remaining();
+            f.tps    = slot.stats.n_gen_tps();
+            if (f.tps <= 0.0) {
+                f.tps = tps_gen;
+            }
+            if (f.n_left >= 0 && f.tps > 0.0) {
+                f.ms = f.n_left * 1000.0 / f.tps;
+            }
+            return f;
+        }
+        const int32_t n_total = (int32_t) slot.task->n_tokens();
+        f.n_prompt = std::max(0, n_total - (int32_t) slot.prompt.tokens.size());
+        f.n_gen    = std::max(0, slot.n_predict_max);
+        f.n_left   = slot.n_predict_max < 0 ? -1 : f.n_prompt + f.n_gen;
+        f.tps      = slot.stats.n_prompt_tps();
+        if (f.tps <= 0.0) {
+            f.tps = metrics.prompt.n_per_second();
+        }
+        f.tps_gen = tps_gen;
+        if (f.n_left >= 0 && f.tps > 0.0 && f.tps_gen > 0.0) {
+            f.ms = f.n_prompt * 1000.0 / f.tps + f.n_gen * 1000.0 / f.tps_gen;
+        }
+        return f;
+    }
+
+    static void drain_log_slot(const char * tag, const server_slot & slot, const drain_forecast & f, int64_t bound_ms) {
+        const char * verdict = f.ms < 0.0 ? "end not known" : f.ms <= bound_ms ? "within the bound" : "past the bound";
+        const long long ms = (long long) (f.ms + 0.5);
+        if (!f.decoding) {
+            SRV_INF("%s slot %d task %d: prefilling, %lld of %d prompt tokens left at %.1f tok/s, then %d tokens at %.1f tok/s, about %lld ms, %s\n",
+                    tag, slot.id, slot.task->id, (long long) f.n_prompt, (int) slot.task->n_tokens(), f.tps, f.n_gen, f.tps_gen, ms, verdict);
+        } else if (f.n_left < 0) {
+            SRV_INF("%s slot %d task %d: decoding, no token limit at %.1f tok/s, %llu generated: %s\n",
+                    tag, slot.id, slot.task->id, f.tps, (unsigned long long) slot.stats.n_gen, verdict);
+        } else {
+            SRV_INF("%s slot %d task %d: decoding, %lld of %d tokens left at %.1f tok/s, about %lld ms, %s\n",
+                    tag, slot.id, slot.task->id, (long long) f.n_left, slot.n_predict_max, f.tps, ms, verdict);
+        }
+    }
+
+    static std::string drain_waiting_line(const std::vector<int> & queued, const std::vector<int> & deferred) {
+        constexpr size_t cap = 32;
+        std::string out;
+        const auto add = [&out](const char * where, const std::vector<int> & ids) {
+            for (size_t i = 0; i < ids.size() && i < cap; i++) {
+                out += out.empty() ? "" : ", ";
+                out += string_format("%s task %d", where, ids[i]);
+            }
+            if (ids.size() > cap) {
+                out += string_format(", ... %zu more", ids.size() - cap);
+            }
+        };
+        add("queued", queued);
+        add("deferred", deferred);
+        return out.empty() ? "nothing waits" : out;
+    }
+
+    // [drain] one line per request in flight, what waits, and the summary of a drain to the bound
+    void drain_report(bool live) {
+        const char * tag = live ? "[drain]" : "[drain-shadow]";
+        int n_seats = 0, n_suspended = 0, n_within = 0;
+        double longest_ms = -1.0;
+        for (const auto & slot : slots) {
+            // a realtime seat waiting for audio has no work in flight, as the loop's own idle test reads it
+            if (!slot.is_processing() || slot.audio_wait || !slot.task) {
+                continue;
+            }
+            n_seats++;
+            const drain_forecast f = drain_forecast_of(slot);
+            drain_log_slot(tag, slot, f, params_base.drain_ms);
+            if (f.ms >= 0.0) {
+                longest_ms = std::max(longest_ms, f.ms);
+                n_within += f.ms <= params_base.drain_ms ? 1 : 0;
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && !s.seated()) {
+                n_suspended++;
+            }
+        }
+        const int n_running = n_seats + n_suspended;
+        const int n_waiting = (int) (drain_queued.size() + drain_deferred.size());
+
+        SRV_INF("%s %s: running %d, waiting %d, bound %d ms%s\n", tag, live ? "draining" : "stopping now", n_running, n_waiting,
+                params_base.drain_ms,
+                n_suspended > 0 ? string_format(", %d of them off their seat", n_suspended).c_str() : "");
+        SRV_INF("%s %s 503: %s\n", tag, live ? "answers" : "would answer", drain_waiting_line(drain_queued, drain_deferred).c_str());
+        if (!live) {
+            SRV_INF("%s would finish %d of %d within %d ms, cut %d, reject %d (%s)\n", tag, n_within, n_running, params_base.drain_ms,
+                    n_running - n_within, n_waiting,
+                    longest_ms >= 0.0 ? string_format("longest predicted %lld ms", (long long) (longest_ms + 0.5)).c_str() : "no end predicted");
+        }
+    }
+
+    // [drain] a draining server starts no work that was not in flight when the drain began: the tasks on the seats
+    // and the ones off them that wait to resume
+    void drain_begin_pass() {
+        // the queue's wait and a task's arrival both lead here: the first one counts
+        if (drain_started) {
+            return;
+        }
+        drain_started    = true;
+        t_drain_begin_ms = ggml_time_ms();
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.task) {
+                drain_note_runner(*slot.task, drain_runners);
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && s.task) {
+                drain_note_runner(*s.task, drain_runners);
+            }
+        }
+        // back in line now, to be refused at once rather than when a seat would have freed
+        queue_tasks.pop_all_deferred();
+        drain_report(/*live*/ true);
+    }
+
+    static void drain_note_runner(const server_task & task, std::unordered_set<int> & ids) {
+        ids.insert(task.id);
+        for (const auto & child : task.child_tasks) {
+            ids.insert(child.id);
+        }
+    }
+
+    bool drain_admits(const server_task & task) {
+        if (!queue_tasks.is_draining() || !task.is_work()) {
+            return true;
+        }
+        if (!drain_started) {
+            drain_begin_pass();
+        }
+        return drain_runners.count(task.id) != 0;
+    }
+
+    // [drain] the answer of a task a draining server does not start: the reader gets the error the stop gives
+    void refuse_task(const server_task & task) {
+        SRV_INF("[drain] task %d: 503 server is shutting down\n", task.id);
+        auto res       = std::make_unique<server_task_result_error>();
+        res->id       = task.id;
+        res->err_type = ERROR_TYPE_UNAVAILABLE;
+        res->err_msg  = "server is shutting down";
+        queue_results.send(std::move(res));
+    }
+
+    // [drain] is a request the drain began with still in flight? The loop thread asks, it owns the seats
+    bool drain_work_left() const {
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !slot.audio_wait) {
+                return true;
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && !s.seated()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // [drain] the stop was asked for: true when the loop ends it itself. Any thread
+    bool drain_begin(int64_t bound_ms) {
+        if (params_base.drain_mode == COMMON_DRAIN_OFF) {
+            return false;
+        }
+        // the stop wakes the handlers of the waiting tasks and they cancel them: what waits is read before that
+        queue_tasks.waiting_work(drain_queued, drain_deferred);
+        if (params_base.drain_mode != COMMON_DRAIN_LIVE || !queue_tasks.begin_drain(bound_ms)) {
+            // the stop is the old one: the loop says what a drain would have done when it ends
+            drain_report_requested.store(true);
+            return false;
+        }
+        return true;
+    }
+
+    // [drain] the loop ends by terminate(), the stop without a drain: count a drain that ran, else the shadow report
+    void on_loop_stopped() {
+        if (params_base.drain_mode == COMMON_DRAIN_OFF) {
+            return;
+        }
+        if (!drain_started) {
+            if (drain_report_requested.exchange(false)) {
+                drain_report(/*live*/ false);
+            }
+            return;
+        }
+        t_drain_end_ms = ggml_time_ms();
+        std::unordered_set<int> left;
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.task) {
+                drain_note_runner(*slot.task, left);
+            }
+        }
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && s.task) {
+                drain_note_runner(*s.task, left);
+            }
+        }
+        n_drain_cut = 0;
+        for (const int id : drain_runners) {
+            n_drain_cut += left.count(id) != 0 ? 1 : 0;
+        }
+        // what the bound cut is answered now, as the stop without a drain answers it
+        queue_results.terminate();
+    }
+
+    // [drain] the end line, once the flush that follows the drain is over
+    void drain_flushed(int64_t flush_ms, int n_refused) {
+        if (!drain_started) {
+            return;
+        }
+        std::string how = "all running work ended";
+        if (n_drain_cut > 0) {
+            how = t_drain_end_ms >= queue_tasks.drain_deadline()
+                ? string_format("bound of %d ms reached", params_base.drain_ms)
+                : "stopped with work in flight";
+        }
+        SRV_INF("[drain] done: finished %d, cut %d, %s after %lld ms, flush %lld ms, %d new requests refused\n",
+                (int) drain_runners.size() - n_drain_cut, n_drain_cut, how.c_str(),
+                (long long) (t_drain_end_ms - t_drain_begin_ms), (long long) flush_ms, n_refused);
     }
 
     // [seq] a finished conversation leaves the KV: into the prompt cache when there is one and it takes it,
@@ -11139,6 +11391,11 @@ private:
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
+        }
+        // [drain] a draining server starts no work that was not in flight when the drain began
+        if (!drain_admits(task)) {
+            refuse_task(task);
+            return true;
         }
 
         struct actx_guard {
@@ -18124,6 +18381,14 @@ void server_context::begin_shutdown() {
     impl->queue_tasks.begin_shutdown();
 }
 
+bool server_context::drain_begin(int64_t bound_ms) {
+    return impl->drain_begin(bound_ms);
+}
+
+void server_context::drain_flushed(int64_t flush_ms, int n_refused) {
+    impl->drain_flushed(flush_ms, n_refused);
+}
+
 void server_context::terminate() {
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
@@ -19025,6 +19290,13 @@ void server_routes::init_routes() {
     this->get_health = [this](const server_http_req &) {
         // error and loading states are handled by middleware
         auto res = create_response(true);
+
+        // [drain] a draining server is not where work is placed: 503 until the listener stops
+        if (queue_tasks.is_draining()) {
+            res->status = 503;
+            res->data   = safe_json_to_str({{"status", "draining"}});
+            return res;
+        }
 
         // this endpoint can be accessed during sleeping
         // the next LOC is to avoid someone accidentally use ctx_server

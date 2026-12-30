@@ -5868,6 +5868,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--drain-mode"}, "MODE",
+        string_format(
+            "[drain] what SIGTERM does while requests run. 'off': stop now, the answers in flight are cut after the flush. "
+            "'shadow' (default): the same stop, and one [drain-shadow] line per request saying what a drain would have done. "
+            "'live': refuse new work (503, /health says draining) and let the requests already running finish, for at most "
+            "--drain-ms, then flush and exit. A router's child always stops now: the router kills it after its own stop timeout (default: %s)",
+            params.drain_mode == COMMON_DRAIN_OFF ? "off" : params.drain_mode == COMMON_DRAIN_LIVE ? "live" : "shadow"),
+        [](common_params & params, const std::string & value) {
+            if (value == "off") {
+                params.drain_mode = COMMON_DRAIN_OFF;
+            } else if (value == "shadow") {
+                params.drain_mode = COMMON_DRAIN_SHADOW;
+            } else if (value == "live") {
+                params.drain_mode = COMMON_DRAIN_LIVE;
+            } else {
+                throw std::invalid_argument("error: --drain-mode must be 'off', 'shadow' or 'live'\n");
+            }
+        }
+    ).set_env("LLAMA_ARG_DRAIN_MODE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--drain-ms"}, "N",
+        string_format(
+            "[drain] how long --drain-mode live lets the running requests finish before they are cut and the cache is "
+            "flushed, and the bound the shadow lines predict against. A service's stop timeout needs this plus the flush "
+            "(default: %d)", params.drain_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--drain-ms must be >= 0");
+            }
+            params.drain_ms = value;
+        }
+    ).set_env("LLAMA_ARG_DRAIN_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",
         [](common_params & params) {

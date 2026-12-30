@@ -594,11 +594,32 @@ bool server_http_context::init_listener(const common_params & params) {
         return true;
     };
 
+    // [drain] a draining server takes no new work: every POST is answered at once, before its body is read, except
+    // the exempt paths
+    auto middleware_draining = [this](const httplib::Request & req, httplib::Response & res) {
+        if (req.method != "POST" || !draining.load(std::memory_order_relaxed) || drain_exempt.count(req.path) != 0) {
+            return false;
+        }
+        n_drain_refused.fetch_add(1, std::memory_order_relaxed);
+        res.status = 503;
+        res.set_content(
+            safe_json_to_str(json {
+                {"error", {
+                    {"message", "server is shutting down"},
+                    {"type", "unavailable_error"},
+                    {"code", 503}
+                }}
+            }),
+            "application/json; charset=utf-8"
+        );
+        return true;
+    };
+
     // a router child has no API key; the router strips the browser headers, so only a browser sends them here
     const bool managed_by_router = std::getenv(SERVER_ENV_ROUTER_PORT) != nullptr;
 
     // register server middlewares
-    srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+    srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state, middleware_draining](const httplib::Request & req, httplib::Response & res) {
         if (managed_by_router && (req.has_header("Origin") || req.has_header("Sec-Fetch-Site") || req.has_header("Sec-Fetch-Mode"))) {
             SRV_WRN("rejected browser request on router child: %s %s\n", req.method.c_str(), req.path.c_str());
             res.status = 403;
@@ -660,6 +681,9 @@ bool server_http_context::init_listener(const common_params & params) {
             return httplib::Server::HandlerResponse::Handled;
         }
         if (!middleware_validate_api_key(req, res)) {
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (middleware_draining(req, res)) {
             return httplib::Server::HandlerResponse::Handled;
         }
         return httplib::Server::HandlerResponse::Unhandled;

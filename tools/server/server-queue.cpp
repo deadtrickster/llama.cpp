@@ -350,6 +350,57 @@ bool server_queue::is_shutting_down() {
     return shutting_down;
 }
 
+bool server_queue::begin_drain(int64_t bound_ms) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    // asleep there is nothing to let finish, and a wake would load the model the stop is about to free
+    if (!loop_running || sleeping || !running || shutting_down) {
+        return false;
+    }
+    drain_deadline_ms = ggml_time_ms() + bound_ms;
+    draining.store(true, std::memory_order_relaxed);
+    condition_tasks.notify_all();
+    return true;
+}
+
+void server_queue::waiting_work(std::vector<int> & queued, std::vector<int> & deferred) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    for (const auto * q : { &queue_tasks, &queue_tasks_unhandled }) {
+        for (const auto & t : *q) {
+            if (t.is_work()) {
+                queued.push_back(t.id);
+            }
+        }
+    }
+    for (const auto & t : queue_tasks_deferred) {
+        if (t.is_work()) {
+            deferred.push_back(t.id);
+        }
+    }
+}
+
+bool server_queue::drain_check(std::unique_lock<std::mutex> & lock) {
+    if (!drain_begun) {
+        drain_begun = true;
+        lock.unlock();
+        if (on_drain_begin) {
+            on_drain_begin();
+        }
+        lock.lock();
+    }
+    bool over = ggml_time_ms() >= drain_deadline_ms;
+    if (!over) {
+        lock.unlock();
+        const bool left = on_drain_poll && on_drain_poll();
+        lock.lock();
+        over = !left;
+    }
+    if (over) {
+        running = false;
+        condition_tasks.notify_all();
+    }
+    return over;
+}
+
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (sleeping && !shutting_down) {
@@ -387,6 +438,12 @@ bool server_queue::process_new_tasks(bool is_yielding) {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         if (!running) {
             QUE_DBG("%s", "terminate\n");
+            if (!is_yielding) {
+                lock.unlock();
+                if (on_stopped) {
+                    on_stopped();
+                }
+            }
             return true;
         }
         if (queue_tasks.empty()) {
@@ -532,11 +589,15 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
     worker.busy     = false;
     worker.yielding = false;
     worker.thread = std::thread([this]() { worker_loop(); });
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        loop_running = true;
+    }
 
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
-        if (idle_sleep_ms < 0 || n_inflight > 0) {
+        if (idle_sleep_ms < 0 || n_inflight > 0 || draining.load(std::memory_order_relaxed)) {
             return false;
         }
         // [sleep-pressure] idle alone is not enough: the sleep unloads the model
@@ -573,6 +634,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
+            // [drain] the loop thread owns the seats, so it is the one that sees when the drain is over
+            if (draining.load(std::memory_order_relaxed)) {
+                drain_check(lock);
+            }
             if (!running || !queue_tasks.empty() || next_response || wake_requested) {
                 wake_requested = false;
                 break; // go back to process new tasks or terminate
@@ -600,6 +665,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
                 });
                 if (!running || shutting_down) { // may have changed during sleep
                     sleeping = false;
+                    lock.unlock();
+                    if (on_stopped) {
+                        on_stopped();
+                    }
                     break; // terminate: the spill is on disk, nothing is loaded again
                 }
                 QUE_INF("%s", "exiting sleeping state\n");
@@ -617,8 +686,16 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
                 break; // process new tasks
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || next_response || !running || wake_requested);
+                const auto max_wait = std::chrono::duration_cast<std::chrono::milliseconds>(max_wait_time);
+                auto wait_time = max_wait;
+                if (draining.load(std::memory_order_relaxed)) {
+                    // [drain] never asleep past the drain's bound
+                    wait_time = std::min(max_wait, std::max(std::chrono::milliseconds(1),
+                                                           std::chrono::milliseconds(drain_deadline_ms - ggml_time_ms())));
+                }
+                bool res = condition_tasks.wait_for(lock, wait_time, [&]{
+                    return (!queue_tasks.empty() || next_response || !running || wake_requested
+                            || draining.load(std::memory_order_relaxed));
                 });
                 if (res) {
                     wake_requested = false;
@@ -642,6 +719,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
     }
 
     worker_stop();
+
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        loop_running = false;
+    }
 }
 
 void server_queue::wake() {

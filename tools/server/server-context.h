@@ -81,6 +81,13 @@ struct server_context {
     void begin_shutdown();
     void terminate();
 
+    // [drain] LLAMA_ARG_DRAIN_MODE live: the stop lets the requests in flight finish. Call once, from the thread the
+    // stop runs on. True: the loop ends the stop itself and new work must be refused from here on. False: the caller
+    // stops the server as before
+    bool drain_begin(int64_t bound_ms);
+    // [drain] the flush of a stop that drained is over: its last log line
+    void drain_flushed(int64_t flush_ms, int n_refused);
+
     // [l2-spill] flush the prompt cache to disk NOW, while the llama_context and
     // the backend are still alive. Idempotent and safe to call when there is no
     // cache. Call this before tearing anything else down: the only other path to
