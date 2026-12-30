@@ -313,6 +313,8 @@ struct common_params_sampling {
     // reasoning budget sampler parameters
     // these are populated by the server/CLI based on chat template params
     int32_t                   reasoning_budget_tokens   = -1;  // -1 = disabled, >= 0 = token budget
+    int32_t                   reasoning_budget_low      = -1;  // budget for effort minimal/low without a request budget, -1 = off
+    int32_t                   reasoning_budget_medium   = -1;  // budget for effort medium without a request budget, -1 = off
     std::vector<llama_token>  reasoning_budget_start;          // start tag token sequence
     std::vector<llama_tokens> reasoning_budget_end;            // end tag token sequences; the first tag is used as the forcing sequence
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
@@ -1030,6 +1032,10 @@ struct common_params {
     // that shares only the preamble (a compaction, a new thread on the same prompt) resumes there instead of
     // re-prefilling it. Off: no such checkpoint, and the grid/min-step placement alone
     bool cache_pin_preamble = true;
+    bool cache_salt         = false; // [salt] a request's cache_salt keys its cached state
+    int32_t prompt_logprobs_rows = 0; // [prompt-logprobs] rows a batch may score for prompt_logprobs, 0 = off
+    int32_t boot_digest          = 0; // [boot-digest] repeats of the logits digest of fixed windows at load, 0 = off
+    int32_t expert_tap      = 0; // [expert-tap] log distinct experts a layer by window rows every N decodes, 0 = off
     // [cache-ladder] whether the pressure rung that sheds RAM leaves the entry its MTP draft state. The draft is not
     // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
     // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM
@@ -1113,6 +1119,7 @@ struct common_params {
     bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
     bool tool_grammar_lazy = false; // hand the tool grammar to the sampler lazily: it masks only once a tool call starts
     bool tool_none_strip   = false; // [tool-none-strip] tool_choice=none drops tool-call blocks from the reply; see --tool-none-strip
+    bool tool_none_reminder = false; // tool_choice=none adds a latest_reminder that calls are off; see --tool-none-reminder
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
     bool sleep_on_ram_pressure = false; // the idle sleep is also gated on the prompt cache being near --cache-ram
     common_drain_mode drain_mode = COMMON_DRAIN_SHADOW; // [drain] what SIGTERM does while requests run, see --drain-mode

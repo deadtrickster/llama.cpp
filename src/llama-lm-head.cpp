@@ -155,8 +155,10 @@ const screen_t * screen_for(ggml_tensor * head, ggml_type type) {
     }
     sc.w     = w;
     sc.bound = bound;
-    LLAMA_LOG_INFO("%s: [lm-head-2stage] %s screen of %s, %" PRId64 " rows, %.1f MiB (head %.1f MiB)\n", __func__,
-            ggml_type_name(type), head->name, n_rows, ggml_nbytes(w) / 1048576.0, ggml_nbytes(head) / 1048576.0);
+    // stderr like the counts: llama-server drops library INFO lines, and this line is the proof the head engaged
+    fprintf(stderr, "[lm-head-2stage] %s screen of %s, %" PRId64 " rows, %.1f MiB (head %.1f MiB) on %s\n",
+            ggml_type_name(type), head->name, n_rows, ggml_nbytes(w) / 1048576.0, ggml_nbytes(head) / 1048576.0,
+            ggml_backend_buffer_name(sc.buf));
     return &sc;
 }
 
@@ -207,6 +209,10 @@ counts & check_counts(bool draft) {
 
 bool llama_lm_head_2stage_enabled() {
     return cfg().type_target != GGML_TYPE_COUNT;
+}
+
+bool llama_lm_head_2stage_draft_enabled() {
+    return cfg().type_draft != GGML_TYPE_COUNT;
 }
 
 ggml_tensor * llama_lm_head_2stage_build(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * head_w, ggml_tensor * cur,

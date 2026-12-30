@@ -11,11 +11,14 @@
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1302,6 +1305,165 @@ struct case_attn_chunk : ctx_test {
     }
 };
 
+// LLAMA_DSV4_IDX_SKIP=1 replaces the indexer with the all-rows selection while every compressed row fits in top-k: the
+// logits must keep every byte, below and above the threshold, over streams, gap ubatches and chunks. The compressed
+// view is padded to 256 rows, so a top-k of 256 or 512 crosses it. Sets the variables, so run it on its own.
+struct case_idx_skip : ctx_test {
+    const char * name() const override { return "idx_skip"; }
+
+    const char * description() const override {
+        return "DeepSeek V4.1 indexer skip at n_comp <= top-k: byte-equal logits, fewer indexer scores";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    struct env_scope {
+        const char * name;
+        env_scope(const char * name, const char * v) : name(name) { if (v) { setenv(name, v, 1); } else { unsetenv(name); } }
+        ~env_scope() { unsetenv(name); }
+    };
+
+    // counts evaluated indexer score nodes per layer; asks for no data, so the splits stay as without a callback
+    static bool count_scores(ggml_tensor * t, bool ask, void * user_data) {
+        if (ask && std::strncmp(t->name, "idx_score", 9) == 0) {
+            ++(*(std::map<std::string, int64_t> *) user_data)[t->name];
+        }
+        return !ask;
+    }
+
+    struct shape {
+        const char * label;
+        uint32_t     n_seq_max;
+        uint32_t     n_ubatch;
+        const char * gap_split;
+        const char * attn_chunk;
+    };
+
+    // prefill each sequence past 512 rows in ubatches, then verify-like steps of 3 rows (the gather path); every row out
+    static bool run_shape(model_run & mr, const shape & sh, bool skip, bool count, std::vector<float> & logits, std::map<std::string, int64_t> & n_scores) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        env_scope e_skip("LLAMA_DSV4_IDX_SKIP", skip ? "1" : "0");
+        env_scope e_gap("LLAMA_DSV4_GAP_SPLIT", sh.gap_split);
+        env_scope e_chunk("LLAMA_DSV4_ATTN_CHUNK", sh.attn_chunk);
+
+        common_params p = mr.params;
+        p.cb_eval           = count ? count_scores : nullptr;
+        p.cb_eval_user_data = count ? &n_scores : nullptr;
+
+        ctx_opts opts;
+        opts.n_ctx     = 1024*sh.n_seq_max;
+        opts.n_batch   = 4096;
+        opts.n_ubatch  = sh.n_ubatch;
+        opts.n_seq_max = sh.n_seq_max;
+        opts.fill      = mr.fill;
+
+        auto ctx = make_ctx(mr.model, p, opts);
+        if (!ctx) {
+            return false;
+        }
+
+        const auto collect = [&](int32_t n) {
+            for (int32_t j = 0; j < n; ++j) {
+                const float * l = llama_get_logits_ith(ctx.get(), j);
+                if (!l) {
+                    return false;
+                }
+                logits.insert(logits.end(), l, l + n_vocab);
+            }
+            return true;
+        };
+
+        std::vector<llama_pos> pos(sh.n_seq_max);
+        {
+            common_batch batch(ctx.get());
+            for (llama_seq_id s = 0; s < (llama_seq_id) sh.n_seq_max; ++s) {
+                for (; pos[s] < 600 + 40*s; ++pos[s]) {
+                    batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                }
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !collect(batch.size())) {
+                return false;
+            }
+        }
+
+        // with a gap split the middle sequence idles: the running ids have a hole
+        std::vector<llama_seq_id> run_ids;
+        for (llama_seq_id s = 0; s < (llama_seq_id) sh.n_seq_max; ++s) {
+            if (!(sh.gap_split && sh.n_seq_max > 2 && s == 1)) {
+                run_ids.push_back(s);
+            }
+        }
+        for (int step = 0; step < 4; ++step) {
+            common_batch batch(ctx.get());
+            for (const llama_seq_id s : run_ids) {
+                for (int i = 0; i < 3; ++i, ++pos[s]) {
+                    batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                }
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0 || !collect(batch.size())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    case_result run(model_run & mr) const override {
+        char top_k_str[32] = {};
+        llama_model_meta_val_str(mr.model, "deepseek41.attention.indexer.top_k", top_k_str, sizeof(top_k_str));
+        int64_t top_k = std::atoll(top_k_str);
+        for (const auto & o : mr.params.kv_overrides) {
+            if (std::strcmp(o.key, "deepseek41.attention.indexer.top_k") == 0 && o.tag == LLAMA_KV_OVERRIDE_TYPE_INT) {
+                top_k = o.val_i64;
+            }
+        }
+
+        const shape shapes[] = {
+            { "one stream",    1,  64, nullptr, nullptr },
+            { "two streams",   2,  64, nullptr, nullptr },
+            { "gap ubatches",  4, 128, "16",    nullptr },
+            { "query chunks",  2, 128, nullptr, "16"    },
+        };
+        for (const auto & sh : shapes) {
+            std::vector<float> logits[4];
+            std::map<std::string, int64_t> n_scores[4];
+            for (int arm = 0; arm < 4; ++arm) {
+                CTX_REQUIRE(run_shape(mr, sh, arm & 1, arm & 2, logits[arm], n_scores[arm]), std::string("decode failed: ") + sh.label);
+            }
+            // a skipping layer scores less often; with a top-k under the prompt it still scores above the threshold
+            int n_skipped = 0;
+            int n_crossed = 0;
+            std::string per_layer;
+            for (const auto & [name, n_off] : n_scores[2]) {
+                const int64_t n_on = n_scores[3].count(name) ? n_scores[3].at(name) : 0;
+                n_skipped += n_on < n_off;
+                n_crossed += n_on < n_off && n_on > 0;
+                per_layer += " " + name + " " + std::to_string(n_off) + "/" + std::to_string(n_on);
+            }
+            TLOG_INF("%s: %s, top-k %" PRId64 ": %zu logits, indexer scores off/skip:%s\n", __func__, sh.label,
+                    top_k, logits[0].size(), per_layer.c_str());
+            int bad_arm = 0;
+            for (int arm = 1; arm < 4; ++arm) {
+                CTX_REQUIRE(logits[arm].size() == logits[0].size(), std::string("different logit counts: ") + sh.label);
+                if (std::memcmp(logits[arm].data(), logits[0].data(), logits[0].size()*sizeof(float)) != 0) {
+                    const logits_diff diff = compare_logits(logits[0].data(), logits[arm].data(), logits[0].size());
+                    TLOG_ERR("%s: %s, arm %d (skip %d, counted %d): max diff %g, nmse %g\n", __func__, sh.label, arm, arm & 1,
+                            (arm & 2) != 0, diff.diff_max, diff.nmse());
+                    bad_arm = bad_arm ? bad_arm : arm;
+                }
+            }
+            CTX_REQUIRE(bad_arm == 0, std::string("the indexer skip changed the logits: ") + sh.label + ", arm " + std::to_string(bad_arm));
+            CTX_REQUIRE(n_skipped > 0, std::string("the indexer skip never fired: ") + sh.label);
+            CTX_REQUIRE(top_k > 512 || n_crossed > 0, std::string("no ubatch above the threshold: ") + sh.label);
+        }
+
+        return case_result::pass();
+    }
+};
+
 // the row store's round trip: read a position window's rows, write them into a sequence that already holds other
 // rows, generate, compare. A span carries no recurrent state (a hybrid needs its PARTIAL_ONLY state alongside),
 // arrival order must not matter, and a window's bytes must not depend on how the pool placed the rows.
@@ -1860,6 +2022,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_skipped_rows>());
     cases.push_back(std::make_unique<case_attn_chunk>());
     cases.push_back(std::make_unique<case_seq_gap>());
+    cases.push_back(std::make_unique<case_idx_skip>());
     cases.push_back(std::make_unique<case_keep_per_seq>());
     cases.push_back(std::make_unique<case_engram_ahead>());
 

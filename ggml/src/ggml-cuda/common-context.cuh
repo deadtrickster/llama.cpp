@@ -4,6 +4,7 @@
 #include "lookahead.cuh"
 #include "l2-warm.cuh"
 #include "moe-h16.h"
+#include "graph-cache.h"
 
 #include <array>
 #include <memory>
@@ -257,6 +258,7 @@ struct ggml_backend_cuda_context {
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
+    ggml_graph_retry graph_retry; // [graph-degrade]
 
     // the graph a capture is open for; the pool notes in it the buffers its kernels name, and holds releases
     ggml_cuda_graph * capturing_graph = nullptr;

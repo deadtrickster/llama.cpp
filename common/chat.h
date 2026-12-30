@@ -342,6 +342,7 @@ struct common_chat_templates_inputs {
     bool                                  force_pure_content = false;
     bool                                  tool_grammar_lazy  = false; // hand the tool grammar to the sampler lazily
     bool                                  tool_none_strip    = false; // tool_choice=none: drop tool-call blocks from the reply
+    bool                                  tool_none_reminder = false; // tool_choice=none: a latest_reminder says calls are off
 };
 
 // marks of common_chat_prompt_part, bit 0 is the same as jinja::MARK_INPUT

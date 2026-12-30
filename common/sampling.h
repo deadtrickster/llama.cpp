@@ -73,6 +73,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+// common_sampler_sample with grammar_first over candidates the caller read itself, as a backend top-k hands them over
+llama_token common_sampler_sample_candidates(struct common_sampler * gsmpl, const llama_token_data * cand, size_t n);
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match

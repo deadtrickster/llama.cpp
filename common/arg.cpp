@@ -3452,6 +3452,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_PIN_PREAMBLE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-salt"},
+        {"--no-cache-salt"},
+        string_format("[salt] take a request's `cache_salt`: its prompt shares no prefix - seat, prompt cache or disk "
+            "record - with a prompt of another salt or of none (default: %s). Off, the field is ignored",
+            params.cache_salt ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_salt = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_SALT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prompt-logprobs-rows"}, "N",
+        string_format("[prompt-logprobs] for measuring: a request's `prompt_logprobs` (0-20 alternatives) scores up "
+            "to the last N prompt rows it computes, read as the server reads any prompt. Reserves N more output rows "
+            "(N x n_vocab floats on host and device); a scored request samples on the host. 0 = off (default: %d)",
+            params.prompt_logprobs_rows),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prompt-logprobs-rows must be >= 0");
+            }
+            params.prompt_logprobs_rows = value;
+        }
+    ).set_env("LLAMA_ARG_PROMPT_LOGPROBS_ROWS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--boot-digest"}, "N",
+        string_format("[boot-digest] after the model loads, decode fixed windows (1-16 rows in one sequence, 2-16 over "
+            "two, 17-32 over four) N times and log the SHA-256 of the logits of each sequence's last rows, as many as "
+            "a verify round reads: two boots of the same build that log the same digests computed the same bits. "
+            "0 = off (default: %d)", params.boot_digest),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 50) {
+                throw std::invalid_argument("--boot-digest must be in [0, 50]");
+            }
+            params.boot_digest = value;
+        }
+    ).set_env("LLAMA_ARG_BOOT_DIGEST").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--expert-tap"}, "N",
+        string_format("[expert-tap] debug: read every MoE layer's expert picks of the target and log, every N decodes, "
+            "the mean distinct experts a layer by window rows (1-64). It sets an eval callback, so graphs run in "
+            "pieces, uncaptured and unfused: slow. 0 = off (default: %d)", params.expert_tap),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--expert-tap must be >= 0");
+            }
+            params.expert_tap = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_TAP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--state-buf-pool-max-mib"}, "N",
         string_format("[state-buf-pool] freed state-buffer slabs, kept mapped and mlocked for reuse, above N MiB are "
             "unmapped back to the OS on the server's periodic pass. 0 = off, the pool keeps up to "
@@ -6047,6 +6095,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET"));
     add_opt(common_arg(
+        {"--reasoning-budget-low", "--thinking-budget-low"}, "N",
+        "token budget for thinking of a request with reasoning effort 'minimal' or 'low' and no budget of its own,\n"
+        "-1 to use --reasoning-budget (default: -1)",
+        [](common_params & params, int value) {
+            if (value < -1) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_low = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THINK_BUDGET_LOW"));
+    add_opt(common_arg(
+        {"--reasoning-budget-medium", "--thinking-budget-medium"}, "N",
+        "token budget for thinking of a request with reasoning effort 'medium' and no budget of its own,\n"
+        "-1 to use --reasoning-budget (default: -1)",
+        [](common_params & params, int value) {
+            if (value < -1) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_medium = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THINK_BUDGET_MEDIUM"));
+    add_opt(common_arg(
         {"--reasoning-budget-message"}, "MESSAGE",
         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
         [](common_params & params, const std::string & value) {
@@ -6150,6 +6216,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.tool_none_strip = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOL_NONE_STRIP"));
+    add_opt(common_arg(
+        {"--tool-none-reminder"},
+        string_format(
+            "with tool_choice=none, add a latest_reminder message after the last message that says tool calls are "
+            "off for this reply. It renders after every kept prefix, so cached turns stay warm (default: %s). "
+            "DeepSeek V4.1 templates with a latest_reminder role only",
+            params.tool_none_reminder ? "enabled" : "disabled"
+        ),
+        [](common_params & params) {
+            params.tool_none_reminder = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOL_NONE_REMINDER"));
     add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),

@@ -268,6 +268,9 @@ private: // disallow accessing these members directly, risking out-of-sync
     const llama_tokens & view() const { return shared_tokens ? *shared_tokens : tokens; }
     llama_tokens &       mut();
 
+    // [salt] a request's cache_salt: no prefix is shared with tokens of another salt, 0 = none
+    uint64_t salt_ = 0;
+
     // for ex. with input of 5 text tokens and 2 images (each image occupies 3 tokens and 2 pos):
     //      [0] [1] [2] [3] [4] [img0] [img0] [img0] [img1] [img1] [img1]
     // idx  0   1   2   3   4   5      6      7      8      9      10
@@ -380,6 +383,9 @@ public:
 
     size_t size() const { return view().size(); }
     size_t capacity() const { return view().capacity(); }
+
+    uint64_t salt() const { return salt_; }
+    void set_salt(uint64_t salt) { salt_ = salt; }
 
     bool empty() const { return view().empty(); }
 
@@ -551,11 +557,17 @@ struct server_chat_params {
     bool tool_grammar_lazy = false;   // hand a tool grammar to the sampler lazily (--tool-grammar-lazy)
     std::string json_schema;
     bool tool_none_strip = false;     // tool_choice=none drops tool-call blocks from the reply (--tool-none-strip)
+    bool tool_none_reminder = false;  // tool_choice=none adds a no-call latest_reminder (--tool-none-reminder)
     bool prompt_hints = false;
+    int  reasoning_budget_low    = -1; // effort minimal/low without a request budget (--reasoning-budget-low)
+    int  reasoning_budget_medium = -1; // effort medium without a request budget (--reasoning-budget-medium)
 };
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
+
+// the reasoning budget of a request that sets none, from its reasoning_effort kwarg
+int server_effort_budget(const server_chat_params & opt, const std::map<std::string, std::string> & kwargs);
 
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(

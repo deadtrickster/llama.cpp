@@ -1648,6 +1648,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     params.specials              = tmpls->specials;
     params.tool_grammar_lazy     = inputs.tool_grammar_lazy;
     params.tool_none_strip       = inputs.tool_none_strip;
+    params.tool_none_reminder    = inputs.tool_none_reminder;
 
     params.continue_final_message = inputs.continue_final_message;
     if (params.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {

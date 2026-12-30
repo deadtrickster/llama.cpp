@@ -172,7 +172,9 @@ static ggml_cuda_lookahead * la_get(ggml_backend_cuda_context & ctx) {
                   cudaEventCreateWithFlags(&la->fork, cudaEventDisableTiming) == cudaSuccess &&
                   cudaEventCreateWithFlags(&la->join, cudaEventDisableTiming) == cudaSuccess &&
                   cudaMalloc((void **) &la->state, sizeof(la_state)) == cudaSuccess &&
-                  cudaMemset(la->state, 0, sizeof(la_state)) == cudaSuccess;
+                  // a legacy-stream memset is not ordered before the non-blocking streams that use the state
+                  cudaMemsetAsync(la->state, 0, sizeof(la_state), la->stream) == cudaSuccess &&
+                  cudaStreamSynchronize(la->stream) == cudaSuccess;
         if (ok && (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ctx.device) != hipSuccess || khz <= 0)) {
             khz = 100000;
         }

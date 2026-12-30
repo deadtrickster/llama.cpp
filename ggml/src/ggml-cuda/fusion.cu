@@ -766,7 +766,9 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
 
         // src of bias add is the unreshaped probs (-2 instead of -1)
         const ggml_tensor * selection = nodes[node_idx - 2];
-        if (nodes[node_idx]->op == GGML_OP_ADD && nodes[node_idx]->src[0] == selection) {
+        // the fused kernel reads one bias row for all tokens: a per-row bias (non-BOS guard) runs unfused
+        if (nodes[node_idx]->op == GGML_OP_ADD && nodes[node_idx]->src[0] == selection &&
+                ggml_nrows(nodes[node_idx]->src[1]) == 1) {
             args.prob_bias = true;
             selection = nodes[node_idx];
             node_idx++;

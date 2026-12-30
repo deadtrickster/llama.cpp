@@ -276,3 +276,66 @@ typename Map::mapped_type::element_type * ggml_graph_cache_get(Map & graphs, con
     it->second->last_used_time = now;
     return it->second.get();
 }
+
+// evicts the least recently used entry other than key that holds a captured graph; false when there is none
+template <typename Map, typename Key>
+bool ggml_graph_cache_evict_lru_captured(Map & graphs, const Key & key, ggml_graph_cache_spares<Map> * spares = nullptr) {
+    auto victim = graphs.end();
+    for (auto it = graphs.begin(); it != graphs.end(); ++it) {
+        if (it->first != key && !it->second->instances.empty() &&
+                (victim == graphs.end() || it->second->last_used_time < victim->second->last_used_time)) {
+            victim = it;
+        }
+    }
+    if (victim == graphs.end()) {
+        return false;
+    }
+    ggml_graph_cache_erase(graphs, victim, spares);
+    return true;
+}
+
+// [graph-degrade] GGML_CUDA_GRAPH_DEGRADE=1: after a failed instantiation, new captures wait retry_steps << (failures - 1)
+// computes while held graphs replay; give_up failures in a row stop new captures for good
+struct ggml_graph_retry {
+    static constexpr uint32_t give_up     = 8;
+    static constexpr uint64_t retry_steps = 64;
+
+    uint64_t tick     = 0; // computes of the context
+    uint64_t retry_at = 0;
+    uint32_t failures = 0; // instantiations in a row whose first attempt failed
+    bool     off      = false;
+
+    bool may_capture() const {
+        return !off && tick >= retry_at;
+    }
+    void succeeded() {
+        failures = 0;
+    }
+    void failed() {
+        if (++failures >= give_up) {
+            off = true;
+            return;
+        }
+        retry_at = tick + (retry_steps << (failures - 1));
+    }
+};
+
+// try_once() until it succeeds, freeing the least recently used held graph of another key before each new attempt.
+// Returns the entries freed, or -1 when none was left to free and the last attempt failed
+template <typename Map, typename Key, typename Try>
+int ggml_graph_cache_instantiate_degrade(Map & graphs, const Key & key, ggml_graph_retry & retry,
+        ggml_graph_cache_spares<Map> * spares, Try && try_once) {
+    if (try_once()) {
+        retry.succeeded();
+        return 0;
+    }
+    retry.failed();
+    int n = 0;
+    while (ggml_graph_cache_evict_lru_captured(graphs, key, spares)) {
+        n++;
+        if (try_once()) {
+            return n;
+        }
+    }
+    return -1;
+}

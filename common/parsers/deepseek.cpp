@@ -77,10 +77,13 @@ struct deepseek_dialect final : common_chat_dialect {
     bool is_v4;
     // V4.1: DSML tag names carry a leading space, e.g. <｜DSML｜ calls>
     bool is_v41;
+    // the template renders a latest_reminder message (V4.1 GGUFs)
+    bool has_reminder;
 
     explicit deepseek_dialect(const std::string & src)
         : is_v4(src.find("function_calls") == std::string::npos)
-        , is_v41(is_v4 && src.find("｜DSML｜ calls>") != std::string::npos) {}
+        , is_v41(is_v4 && src.find("｜DSML｜ calls>") != std::string::npos)
+        , has_reminder(is_v41 && src.find("latest_reminder") != std::string::npos) {}
 
     const char * name() const override { return "DeepSeek V3.2/V4/V4.1"; }
 
@@ -165,8 +168,21 @@ common_chat_params deepseek_dialect::init(
         { COMMON_CHAT_ROLE_USER, "<｜User｜>" },
     };
 
+    // tool_choice=none keeps the tools in the prompt, so the model still reaches for them. A latest_reminder after
+    // the last message says calls are off. It renders after every kept prefix, and the parser never sees it
+    std::optional<json> prompt_messages = adjusted_messages;
+    if (inputs.tool_none_reminder && has_reminder && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE &&
+        tools.is_array() && !tools.empty() && inputs.add_generation_prompt && !inputs.has_continuation()) {
+        json msgs = adjusted_messages.has_value() ? *adjusted_messages : inputs.messages;
+        msgs.push_back({
+            { "role", "latest_reminder" },
+            { "content", "Tool calls are disabled for this reply. Do not call any tool; answer in plain text." },
+        });
+        prompt_messages = std::move(msgs);
+    }
+
     data.prompt = common_chat_template_direct_apply_impl(
-        tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
+        tmpl, inputs, prompt_messages, std::nullopt, additional_context);
     data.generation_prompt = common_chat_template_generation_prompt_impl(
         tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
     data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
@@ -246,9 +262,20 @@ common_chat_params deepseek_dialect::init(
                         return p.tool_arg_open(p.literal(PARAM_START + " name=\"") + p.tool_arg_name(p.literal(param.name)) +
                                                p.literal(flag));
                     };
-                    auto arg = p.tool_arg(is_string ?
-                        (open("\" string=\"true\">") | open("\">")) + string_value :
-                        (open("\" string=\"false\">") + json_value) | (open("\">") + (json_value | string_value)));
+                    // string="false" text that is not JSON is taken as a string (V4.1 writes 256M there). The
+                    // grammar keeps only the forms it allowed before, so the fallback is parse-only. A JSON value
+                    // that may still turn into text streams whole, or "256" would go out before "256M"
+                    const std::string arg_name = "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index);
+                    auto typed_text = open("\" string=\"false\">") + string_value;
+                    common_peg_parser arg_body = p.eps();
+                    if (is_string) {
+                        auto strict = p.rule(arg_name + "-text", (open("\" string=\"true\">") | open("\">")) + string_value);
+                        arg_body = p.gbnf(strict | (open("\" string=\"false\">") + p.atomic(json_value)) | typed_text, arg_name + "-text");
+                    } else {
+                        auto strict = p.rule(arg_name + "-typed", open("\" string=\"false\">") + p.atomic(json_value));
+                        arg_body = p.gbnf(strict | typed_text, arg_name + "-typed") | (open("\">") + (p.atomic(json_value) | string_value));
+                    }
+                    auto arg = p.tool_arg(arg_body);
 
                     auto named_arg = p.rule("tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index), arg);
                     if (param.required) {

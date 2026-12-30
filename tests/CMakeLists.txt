@@ -207,6 +207,8 @@ llama_build_and_test(test-cuda-graph-exec.cpp LABEL behavior)
 llama_build_and_test(test-cuda-scratch-free.cpp LABEL behavior)
 llama_build_and_test(test-cuda-moe-h16-stash.cpp LABEL behavior)
 llama_build_and_test(test-cuda-pool.cpp LABEL behavior)
+llama_build_and_test(test-fate-threads.cpp LINK ggml LABEL behavior)
+llama_build_and_test(test-cuda-graph-retry.cpp LABEL behavior)
 # compiles llama-pread.cpp in: the prefetch is internal to libllama
 if (NOT WIN32)
     llama_build_and_test(test-pread-prefetch.cpp ${PROJECT_SOURCE_DIR}/src/llama-pread.cpp LINK ggml LABEL behavior)
@@ -401,6 +403,16 @@ foreach(arch deepseek41 hy_v4_flash)
     )
     set_tests_properties(test-llama-context-yield-topk-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
 endforeach()
+
+# the indexer skip below and above the threshold: the compressed view is padded to 256 rows
+llama_test(
+    test-llama-context
+    NAME test-llama-context-idx-skip-deepseek41
+    LABEL "main behavior backend"
+    ARGS -m "${MODEL_DIR}/deepseek41-moe.gguf" --override-kv deepseek41.attention.indexer.top_k=int:256
+         --test "^idx_skip$"
+)
+set_tests_properties(test-llama-context-idx-skip-deepseek41 PROPERTIES FIXTURES_REQUIRED generate-models)
 
 llama_build(test-memory-can-shift.cpp)
 # every cache shifts positions (attention-only, recurrent, hybrid) except one that cannot apply a K-shift (M-RoPE)

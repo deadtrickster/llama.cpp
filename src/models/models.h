@@ -9,6 +9,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <tuple>
 
 class llama_memory_hybrid_idx_context;
@@ -1611,6 +1612,16 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     // module e's row ids of one token at pos; prev[n_prev - s] is the token s positions back, tok < 0 for an embedding
     void engram_hash_one(int e, llama_token tok, const llama_token * prev, llama_pos pos, int32_t * out) const;
 
+    // LLAMA_DSV4_NON_BOS_GUARD: experts that hold the begin-of-text activations, closed to rows at position != 0.
+    // non_bos_col[il] is layer il's column of non_bos_bias ([n_expert, n_cols], -10000 on its experts), -1 if none
+    std::vector<int32_t> non_bos_col;
+    std::vector<float>   non_bos_bias;
+    int32_t              non_bos_n_cols = 0;
+    bool                 non_bos_verify = false; // the gate rows must be the 1214 release's before the guard engages
+    mutable std::once_flag non_bos_once;
+    void non_bos_setup();
+    void non_bos_check() const;
+
     struct graph : public llama_model_deepseek4::graph {
         graph(const llm_graph_params & params);
         // helpers only (no graph built): base of graph_dsv41
@@ -1643,6 +1654,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         struct attn_chunk_t { int64_t s, t0, nc; };
         int64_t attn_chunk = 0;
         int64_t index_tp_shard = 0; // LLAMA_DSV4_INDEX_TP_SHARD: min rows per chunk to shard, 0 = off
+        bool    idx_skip       = false; // LLAMA_DSV4_IDX_SKIP: all-rows selection without the indexer while n_comp <= top-k
         std::vector<attn_chunk_t> attn_chunks(int64_t n_tok, int64_t n_stream) const;
         ggml_tensor * input_rows(ggml_tensor * t, const attn_chunk_t & c);
         std::map<std::tuple<ggml_tensor *, int64_t, int64_t, int64_t>, ggml_tensor *> input_rows_of;
@@ -1853,7 +1865,7 @@ struct llama_model_dflash : public llama_model_base {
         void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
         ggml_tensor * build_inp_tokens();
         ggml_tensor * build_layers(ggml_tensor * inp_tokens);
-        ggml_tensor * build_logits(ggml_tensor * cur);
+        ggml_tensor * build_logits(ggml_tensor * cur, bool head_2stage = false);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
     };
 

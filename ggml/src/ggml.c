@@ -243,6 +243,136 @@ void ggml_print_backtrace(void) {
 }
 #endif
 
+#if defined(__linux__)
+#include <dirent.h>
+#include <sys/syscall.h>
+
+static bool ggml_fate_read(char * buf, size_t size, const char * path) {
+    FILE * f = fopen(path, "r");
+    if (f == NULL) {
+        return false;
+    }
+    const size_t n = fread(buf, 1, size - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char * nl = strchr(buf, '\n');
+    if (nl != NULL) {
+        *nl = 0;
+    }
+    return true;
+}
+
+struct ggml_fate_call {
+    long         nr;
+    const char * name;
+    bool         fd; // the first argument is a file descriptor
+};
+
+static const struct ggml_fate_call ggml_fate_calls[] = {
+#define GGML_FATE_CALL(n, fd) { SYS_##n, #n, fd },
+#ifdef SYS_read
+    GGML_FATE_CALL(read, true) GGML_FATE_CALL(write, true) GGML_FATE_CALL(readv, true) GGML_FATE_CALL(writev, true)
+    GGML_FATE_CALL(pread64, true) GGML_FATE_CALL(pwrite64, true) GGML_FATE_CALL(ioctl, true) GGML_FATE_CALL(fsync, true)
+    GGML_FATE_CALL(fdatasync, true) GGML_FATE_CALL(futex, false) GGML_FATE_CALL(nanosleep, false)
+    GGML_FATE_CALL(clock_nanosleep, false) GGML_FATE_CALL(sched_yield, false) GGML_FATE_CALL(wait4, false)
+    GGML_FATE_CALL(ppoll, false) GGML_FATE_CALL(pselect6, false) GGML_FATE_CALL(epoll_pwait, true)
+    GGML_FATE_CALL(recvfrom, true) GGML_FATE_CALL(recvmsg, true) GGML_FATE_CALL(sendto, true)
+    GGML_FATE_CALL(sendmsg, true) GGML_FATE_CALL(accept4, true) GGML_FATE_CALL(connect, true)
+#endif
+#ifdef SYS_poll
+    GGML_FATE_CALL(poll, false)
+#endif
+#ifdef SYS_epoll_wait
+    GGML_FATE_CALL(epoll_wait, true)
+#endif
+#ifdef SYS_io_uring_enter
+    GGML_FATE_CALL(io_uring_enter, true)
+#endif
+#undef GGML_FATE_CALL
+};
+
+// GGML_FATE_THREADS=1: one line a thread of what it waits for, so a hang that ends in an abort shows the
+// thread the aborting one was waiting on (a drive, a socket, a lock, the GPU driver)
+static void ggml_print_fate_threads(void) {
+    DIR * dir = opendir("/proc/self/task");
+    if (dir == NULL) {
+        fprintf(stderr, "fate: the threads of this process could not be read\n");
+        return;
+    }
+    struct dirent * de;
+    while ((de = readdir(dir)) != NULL) {
+        char * end = NULL;
+        const long tid = strtol(de->d_name, &end, 10);
+        if (end == de->d_name || *end != 0) {
+            continue;
+        }
+        char path[64], comm[64], stat[1024], wchan[128] = "", call[256] = "";
+        snprintf(path, sizeof(path), "/proc/self/task/%ld/comm", tid);
+        if (!ggml_fate_read(comm, sizeof(comm), path)) {
+            continue; // it ended meanwhile
+        }
+        snprintf(path, sizeof(path), "/proc/self/task/%ld/stat", tid);
+        if (!ggml_fate_read(stat, sizeof(stat), path)) {
+            continue;
+        }
+        snprintf(path, sizeof(path), "/proc/self/task/%ld/wchan", tid);
+        ggml_fate_read(wchan, sizeof(wchan), path);
+        snprintf(path, sizeof(path), "/proc/self/task/%ld/syscall", tid);
+        ggml_fate_read(call, sizeof(call), path);
+
+        // proc(5): the name may hold spaces and parentheses, so the fields start after the last ") ";
+        // the state is field 3 and the CPU it last ran on field 39
+        char state[8] = "?", cpu[16] = "?";
+        char * tail = strrchr(stat, ')');
+        if (tail != NULL && tail[1] == ' ') {
+            int field = 3;
+            char * save = NULL;
+            for (char * tok = strtok_r(tail + 2, " ", &save); tok != NULL; tok = strtok_r(NULL, " ", &save), ++field) {
+                if (field == 3) {
+                    snprintf(state, sizeof(state), "%s", tok);
+                } else if (field == 39) {
+                    snprintf(cpu, sizeof(cpu), "%s", tok);
+                    break;
+                }
+            }
+        }
+
+        // "<nr> <args...> <sp> <pc>", "running", or "-1 <sp> <pc>" when not in a call
+        char name[32] = "in user code", arg0[24] = "", arg1[24] = "", target[256] = "";
+        if (strncmp(call, "running", 7) != 0) {
+            long nr = -1;
+            if (sscanf(call, "%ld %23s %23s", &nr, arg0, arg1) < 1) {
+                snprintf(name, sizeof(name), "unreadable");
+            } else if (nr < 0) {
+                snprintf(name, sizeof(name), "no call");
+                arg0[0] = arg1[0] = 0;
+            } else {
+                snprintf(name, sizeof(name), "syscall %ld", nr);
+                for (size_t i = 0; i < sizeof(ggml_fate_calls)/sizeof(ggml_fate_calls[0]); ++i) {
+                    if (ggml_fate_calls[i].nr != nr) {
+                        continue;
+                    }
+                    snprintf(name, sizeof(name), "%s", ggml_fate_calls[i].name);
+                    if (ggml_fate_calls[i].fd) {
+                        snprintf(path, sizeof(path), "/proc/self/fd/%llu", strtoull(arg0, NULL, 0));
+                        const ssize_t n = readlink(path, target, sizeof(target) - 1);
+                        target[n > 0 ? n : 0] = 0;
+                    }
+                    break;
+                }
+            }
+        }
+        fprintf(stderr, "fate: %ld %s %s cpu %s at %s in %s %s %s%s%s\n", tid, comm, state, cpu,
+                wchan[0] == 0 || strcmp(wchan, "0") == 0 ? "-" : wchan, name, arg0, arg1, target[0] ? " -> " : "", target);
+    }
+    closedir(dir);
+}
+#else
+static void ggml_print_fate_threads(void) {
+    fprintf(stderr, "fate: GGML_FATE_THREADS needs /proc\n");
+}
+#endif
+
 static ggml_abort_callback_t g_abort_callback = NULL;
 
 // Set the abort callback (passing null will restore original abort functionality: printing a message to stdout)
@@ -262,6 +392,13 @@ void ggml_abort(const char * file, int line, const char * fmt, ...) {
     va_start(args, fmt);
     vsnprintf(message + offset, sizeof(message) - offset, fmt, args);
     va_end(args);
+
+    // before the callback and the backtrace: either may wait on the thread that is stuck
+    const char * fate = getenv("GGML_FATE_THREADS");
+    if (fate != NULL && atoi(fate) != 0) {
+        fprintf(stderr, "fate: %s\n", message);
+        ggml_print_fate_threads();
+    }
 
     if (g_abort_callback) {
         g_abort_callback(message);

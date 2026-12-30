@@ -546,6 +546,7 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
 namespace {
 
 constexpr uint32_t SERVER_TOKENS_STATE_VERSION = 1;
+constexpr uint32_t SERVER_TOKENS_STATE_SALT    = 0x544c4153; // "SALT": a trailer an older reader refuses
 
 uint32_t server_tokens_state_u32(size_t value) {
     if (value > std::numeric_limits<uint32_t>::max()) {
@@ -945,6 +946,11 @@ std::vector<char> server_tokens::serialize() const {
         writer.write_media_chunk(item.second.get());
     }
 
+    if (salt_ != 0) {
+        writer.write(SERVER_TOKENS_STATE_SALT);
+        writer.write(salt_);
+    }
+
     return writer.take();
 }
 
@@ -986,6 +992,13 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
         server_media_ref ref;
         ref.meta = server_media_chunk(chunk, mtmd_input_chunk_free);
         result.map_idx_to_media[start_idx] = std::move(ref);
+    }
+
+    if (reader.remaining() >= sizeof(uint32_t) + sizeof(uint64_t)) {
+        if (reader.read<uint32_t>() != SERVER_TOKENS_STATE_SALT) {
+            throw std::runtime_error("Trailing data in server tokens state");
+        }
+        result.salt_ = reader.read<uint64_t>();
     }
 
     if (reader.remaining() >= sizeof(llama_token)) {
@@ -1067,6 +1080,10 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
 }
 
 size_t server_tokens::get_common_prefix(const server_tokens & b) const {
+    if (salt_ != b.salt_) {
+        return 0;
+    }
+
     const llama_tokens & a_toks = view();
     const llama_tokens & b_toks = b.view();
     const size_t max_idx = std::min(a_toks.size(), b_toks.size());
@@ -1136,6 +1153,12 @@ server_tokens::prompt_hash server_tokens::get_hash() const {
         const uint64_t fields[]   = { idx, mtmd_input_chunk_get_n_tokens(chunk.get()), id.size() };
         append(fields, sizeof(fields));
         append(id.data(), id.size());
+    }
+
+    // unsalted prompts hash as they always did, so their records keep their names
+    if (salt_ != 0) {
+        append(&SERVER_TOKENS_STATE_SALT, sizeof(SERVER_TOKENS_STATE_SALT));
+        append(&salt_, sizeof(salt_));
     }
 
     return hash_sha256(buf.data(), buf.size());
@@ -1668,6 +1691,7 @@ server_tokens server_tokens::clone(bool with_data) const {
     // [token-share] a shared list stays shared, and an owned one is copied into a list of its own
     res.tokens   = tokens;
     res.shared_tokens = shared_tokens;
+    res.salt_    = salt_;
     for (const auto & [idx, ref] : map_idx_to_media) {
         if (with_data || !ref.full || mtmd_input_chunk_is_placeholder(ref.get())) {
             res.map_idx_to_media[idx] = ref;
@@ -2462,6 +2486,26 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
 }
 
 // used by /chat/completions endpoint
+// the server budget of a request without one: its effort's (asked, or --reasoning-effort), else --reasoning-budget.
+// The effort is read before the dialect maps it to the template's levels
+int server_effort_budget(const server_chat_params & opt, const std::map<std::string, std::string> & kwargs) {
+    const auto it = kwargs.find("reasoning_effort");
+    if (it != kwargs.end() && (opt.reasoning_budget_low >= 0 || opt.reasoning_budget_medium >= 0)) {
+        const json value = json::parse_no_throw(it->second);
+        if (value.is_string()) {
+            std::string effort = value.get<std::string>();
+            std::transform(effort.begin(), effort.end(), effort.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            if ((effort == "minimal" || effort == "low") && opt.reasoning_budget_low >= 0) {
+                return opt.reasoning_budget_low;
+            }
+            if (effort == "medium" && opt.reasoning_budget_medium >= 0) {
+                return opt.reasoning_budget_medium;
+            }
+        }
+    }
+    return opt.reasoning_budget;
+}
+
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
     json & body, /* openai api json semantics */
@@ -2605,6 +2649,7 @@ json oaicompat_chat_params_parse(
     inputs.enable_thinking = opt.enable_thinking;
     inputs.tool_grammar_lazy = opt.tool_grammar_lazy;
     inputs.tool_none_strip = opt.tool_none_strip;
+    inputs.tool_none_reminder = opt.tool_none_reminder;
     if (!inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
         if (body.contains("grammar")) {
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
@@ -2670,7 +2715,7 @@ json oaicompat_chat_params_parse(
         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
                                json_value(body, "thinking_budget_tokens", -1));
         if (reasoning_budget == -1) {
-            reasoning_budget = opt.reasoning_budget;
+            reasoning_budget = server_effort_budget(opt, inputs.chat_template_kwargs);
         }
 
         if (!out_session.thinking_end_tags().empty()) {
