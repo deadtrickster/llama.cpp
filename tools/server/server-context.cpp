@@ -5264,6 +5264,7 @@ private:
         const int64_t host0 = (int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10;
         const int64_t dev0  = dev_used();
         int32_t n_shapes = 0, n_kept = 0, n_new = 0, n_fail = 0;
+        std::string wide_desc;
         for (llama_context * c : { ctx_tgt, ctx_dft }) {
             if (c == nullptr) {
                 continue;
@@ -5271,6 +5272,25 @@ private:
             const llama_graph_keep_info info = llama_get_graph_keep_info(c);
             const bool    tgt     = c == ctx_tgt;
             const int32_t out_max = tgt && params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : 1;
+
+            // the widest shapes, run first and kept by nothing (the width cache stops at 8): a prefill ubatch and a
+            // decode batch with every seat verifying, so the pools and scratches of this context reach their peak
+            // here and not under the first prompt of that shape
+            const auto   lim   = server_output_limits(params_base);
+            const int32_t w_pre = std::max(1, std::min({ (int32_t) llama_n_ubatch(c), params_base.n_batch,
+                (int32_t) (llama_n_ctx(c) / std::max(1u, llama_n_seq_max(c))) }));
+            const int32_t w_dec = std::max(1, std::min({ (int32_t) llama_n_ubatch(c), params_base.n_batch,
+                (int32_t) params_base.n_seq_max_eff() * lim.per_seq }));
+            std::vector<std::pair<int32_t, int32_t>> wide = { { w_pre, 1 }, { w_dec, std::min(tgt ? w_dec : 1, lim.total) } };
+            if (w_dec == w_pre && wide[1].second == 1) {
+                wide.pop_back();
+            }
+            llama_context * other = c == ctx_tgt ? ctx_dft : ctx_tgt;
+            n_fail   += common_warm_graphs(c, 0, wide, 1, other);
+            for (const auto & [n_tokens, n_outputs] : wide) {
+                wide_desc += (wide_desc.empty() ? "" : ", ") + std::string(tgt ? "target" : "draft") + " " +
+                    std::to_string(n_tokens) + " tokens x " + std::to_string(n_outputs) + " outputs";
+            }
             std::vector<std::pair<int32_t, int32_t>> verify, tails;
             for (int32_t w = n_verify; w >= 1; w--) {
                 verify.push_back({ w, std::min(tgt ? w : 1, out_max) });
@@ -5297,7 +5317,8 @@ private:
         const int64_t host  = ((int64_t) server_proc_field_kib("/proc/self/status", "RssAnon:") << 10) - host0;
         const int64_t dev   = dev_used() - dev0;
         SRV_INF("[mem-plan] warmed %d graphs: host %.1f MiB, device %.1f MiB in %.1f ms (%d kept by shape, %d of them new, "
-                "%d failed)\n", n_shapes, host / MiB, dev / MiB, ms, n_kept, n_new, n_fail);
+                "%d failed); the widest shapes before them, kept by nothing: %s\n", n_shapes, host / MiB, dev / MiB, ms, n_kept, n_new,
+                n_fail, wide_desc.c_str());
         const std::string planned_kept = params_base.mem_plan_kept_graph > 0
             ? string_format("%.1f MiB planned", params_base.mem_plan_kept_graph / MiB) : std::string("not planned");
         const std::string planned_map = params_base.mem_plan_graph_map > 0

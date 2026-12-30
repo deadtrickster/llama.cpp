@@ -118,6 +118,35 @@ def test_static_warms_the_kept_graphs(tmp_path):
     assert runs["static"] == runs["plain"], "the warm-up changed the greedy tokens"
 
 
+WIDEST = re.compile(r"the widest shapes before them, kept by nothing: (.*)")
+
+
+def test_static_warms_the_widest_shapes(tmp_path):
+    """--mem-static: before the kept graphs the warm-up runs the widest shapes of the context, a prefill ubatch and
+    a decode batch of every seat's verify, kept by nothing. The line names them and the tokens are the same"""
+    runs = {}
+    for name, extra in (("plain", []),
+                        ("static", ["--mem-static", "--state-arena-mib", "64", "--read-buf-mib", "16"])):
+        log = str(tmp_path / f"{name}.log")
+        sp = _mk(log, extra)
+        sp.n_batch = 128
+        sp.n_ubatch = 128
+        sp.start(timeout_seconds=120)
+        try:
+            runs[name] = _greedy(sp)
+        finally:
+            sp.stop()
+        if name == "static":
+            text = _log(log)
+            m = WIDEST.search(text)
+            assert m, "no widest-shapes line"
+            # a prefill ubatch of 128 with one output, then a decode batch of the two seats' one token each
+            assert m.group(1) == "target 128 tokens x 1 outputs, target 2 tokens x 2 outputs", m.group(0)
+            w = WARMED.search(text)
+            assert w and int(w.group(7)) == 0, w.group(0) if w else "no warm-up line"
+    assert runs["static"] == runs["plain"], "the widest shapes changed the greedy tokens"
+
+
 def test_static_rss_flat_after_warmup(tmp_path):
     """--mem-static: once the server is up, requests of many shapes leave RssAnon where the warm-up left it. Every
     prompt length ends in a different tail, which keeps a graph of its own"""
@@ -190,4 +219,8 @@ def test_static_warms_the_mtp_context(tmp_path):
             assert m, "no warm-up line"
             # the target: 4 verify widths and 4 tails; the MTP context: up to 8 of its widths
             assert int(m.group(7)) == 0 and int(m.group(5)) > 8, m.group(0)
+            w = WIDEST.search(_log(log))
+            # the widest shapes ran on both contexts: a full ubatch each, then the widest decode batch
+            assert w and w.group(1) == "target 512 tokens x 1 outputs, target 8 tokens x 8 outputs, " \
+                "draft 512 tokens x 1 outputs, draft 8 tokens x 1 outputs", w.group(0) if w else "no widest-shapes line"
     assert runs["static"] == runs["plain"], "the warm-up changed the drafted greedy tokens"
