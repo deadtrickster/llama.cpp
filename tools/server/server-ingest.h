@@ -270,6 +270,26 @@ void          ingest_release_slot(ingest_slot * s);
 void          ingest_release_slot_if(ingest_slot * s, uint64_t lease);
 uint64_t      ingest_slot_lease(ingest_slot * s);
 
+// RAII for an acquired slot: every exit between the acquire and the handler's release gives the slot back,
+// and with it the conversation lock the request took (ingest_request::release drops it). The lease counter
+// keeps the late release a no-op once the handler released the slot through posted()
+struct ingest_slot_guard {
+    ingest_slot * slot  = nullptr;
+    uint64_t      lease = 0;
+
+    explicit ingest_slot_guard(ingest_slot * s);
+    ingest_slot_guard(const ingest_slot_guard &) = delete;
+    ingest_slot_guard & operator=(const ingest_slot_guard &) = delete;
+    ~ingest_slot_guard();
+
+    ingest_slot * get() const { return slot; }
+    explicit operator bool() const { return slot != nullptr; }
+    // give it back now: a second release() and the destructor do nothing
+    void release();
+    // hand the slot to the caller: this guard stops owning it
+    ingest_slot * dismiss();
+};
+
 // the conversation for a key, found or recycled (LRU), returned locked
 ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mutex> & lock);
 

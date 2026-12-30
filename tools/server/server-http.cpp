@@ -9,11 +9,14 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <mutex>
@@ -1119,11 +1122,26 @@ static void set_admit_refusal(httplib::Response & res, int status) {
     }), "application/json; charset=utf-8");
 }
 
+// test hook (LLAMA_SERVER_TEST_INGEST_THROW=N): throw once per count from the ingest receive path, after a
+// request took its ring slot and the conversation lock, to test what a throw leaves behind. Off by default
+static void ingest_test_after_acquire() {
+    static std::atomic<int> left = [] {
+        const char * e = getenv("LLAMA_SERVER_TEST_INGEST_THROW");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    if (left.load() > 0 && left.fetch_sub(1) > 0) {
+        throw std::runtime_error("ingest test throw");
+    }
+}
+
 // run the handler on an admitted body (with ingest, in the slot's ring); a form is translated first
 static void run_handler(const server_http_context::handler_t & handler, const httplib::Request & req,
                         std::string body, std::map<std::string, uploaded_file> files, server_http_admit admit,
                         ingest_slot * slot, int64_t t_arrive_us, server_http_req_ptr & request,
                         server_http_res_ptr & response) {
+    // RAII: a throw below (the request's allocations, the handler) gives the slot back with its conversation
+    // lock; the explicit release after the handler stays, so a streaming response never holds the ring
+    ingest_slot_guard slot_guard(slot);
     server_req_metrics_handler_start();
     if (slot == nullptr && req.is_multipart_form_data()) {
         // translate text fields to a JSON object and use it as the body
@@ -1163,8 +1181,8 @@ static void run_handler(const server_http_context::handler_t & handler, const ht
         req.is_connection_closed,
         std::move(admit)
     });
-    const uint64_t lease = slot != nullptr ? ingest_slot_lease(slot) : 0;
-    request->ingest       = slot;
+    const uint64_t lease = slot_guard.lease;
+    request->ingest       = slot_guard.get();
     request->ingest_lease = lease;
     request->t_arrive_us  = t_arrive_us;
     request->t_gate_us    = t_gate_us;
@@ -1177,7 +1195,7 @@ static void run_handler(const server_http_context::handler_t & handler, const ht
     // the handler is done with the ring and the conversation (it may have let them go already); the response
     // may stream on without them
     request->ingest = nullptr;
-    ingest_release_slot_if(slot, lease);
+    slot_guard.release();
     request->admit.release();
     // a stream outlives the handler; its raw body is not read again
     if (response && response->is_stream()) {
@@ -1231,13 +1249,15 @@ struct gate_stream {
 
     // the body goes into an ingest ring as it would have from the socket
     ingest_slot * fill_ring() {
-        ingest_slot * slot = ingest_acquire_slot(req->is_connection_closed);
-        if (slot == nullptr) {
+        ingest_slot_guard guard(ingest_acquire_slot(req->is_connection_closed));
+        if (!guard) {
             return nullptr;
         }
+        ingest_slot * slot = guard.get();
         ingest_request & ir = slot->req;
         ir.key = req->get_header_value("X-Session-Id");
         ingest_conv * conv = ingest_find_conv(ir.key, ir.conv_lock);
+        ingest_test_after_acquire();
         ir.begin(&slot->ring, body.size(), conv);
         for (size_t off = 0; off < body.size(); off += 64u << 10) {
             const size_t len = std::min<size_t>(64u << 10, body.size() - off);
@@ -1247,7 +1267,8 @@ struct gate_stream {
         }
         ir.finish();
         std::string().swap(body);
-        return slot;
+        // next() takes the ownership with its own backstop guard
+        return guard.dismiss();
     }
 
     bool next(std::string & out) {
@@ -1291,6 +1312,8 @@ struct gate_stream {
                 return false;
             }
         }
+        // run_handler releases the slot itself; this guard only covers a throw before its own one
+        const ingest_slot_guard backstop(slot);
         run_handler(*handler, *req, use_ring ? std::string() : std::move(body), {}, std::move(admit), slot,
                     t_arrive_us, inner_req, inner_res);
         if (inner_res->is_stream()) {
@@ -1540,14 +1563,18 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
                 return;
             }
         }
-        ingest_slot * slot = ingest_acquire_slot(req.is_connection_closed);
-        if (slot == nullptr) {
+        // the slot is RAII from here: a throw before the handler's release gives it back, and with it the
+        // conversation lock the request takes. run_handler releases it first; after that the guard is a no-op
+        ingest_slot_guard slot_guard(ingest_acquire_slot(req.is_connection_closed));
+        if (!slot_guard) {
             set_admit_refusal(res, 499);
             return;
         }
+        ingest_slot * slot = slot_guard.get();
         ingest_request & ir = slot->req;
         ir.key = req.get_header_value("X-Session-Id");
         ingest_conv * conv = ingest_find_conv(ir.key, ir.conv_lock);
+        ingest_test_after_acquire();
         ir.begin(&slot->ring, n, conv);
         const bool ok = reader([&](const char * data, size_t len) {
             if (ir.size + len > n) {
@@ -1559,7 +1586,6 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
             return true;
         });
         if (!ok || ir.size != n) {
-            ingest_release_slot(slot);
             res.status = 400;
             return;
         }

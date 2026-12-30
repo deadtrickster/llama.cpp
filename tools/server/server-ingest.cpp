@@ -1029,6 +1029,25 @@ void ingest_release_slot_if(ingest_slot * s, uint64_t lease) {
     g.ring_cv.notify_one();
 }
 
+ingest_slot_guard::ingest_slot_guard(ingest_slot * s) : slot(s), lease(s != nullptr ? ingest_slot_lease(s) : 0) {}
+
+ingest_slot_guard::~ingest_slot_guard() {
+    release();
+}
+
+void ingest_slot_guard::release() {
+    if (slot != nullptr) {
+        ingest_release_slot_if(slot, lease);
+        slot = nullptr;
+    }
+}
+
+ingest_slot * ingest_slot_guard::dismiss() {
+    ingest_slot * s = slot;
+    slot = nullptr;
+    return s;
+}
+
 ingest_conv * ingest_find_conv(const std::string & key, std::unique_lock<std::mutex> & lock) {
     auto & g = G();
     if (key.empty() || g.convs.empty()) {
