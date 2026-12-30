@@ -25,12 +25,12 @@ struct graph {
     ggml_cgraph  * gf  = nullptr;
     ggml_backend_buffer_t buf = nullptr;
 
-    // b = a + one, every tensor in one buffer of the backend
+    // b = a + one, every tensor in one buffer of the backend. F32: the CUDA/HIP add kernel takes no integer types.
     void build() {
         ctx = ggml_init({ size_t(4*ggml_tensor_overhead()) + ggml_graph_overhead_custom(16, false) + 4096, nullptr, true });
         CHECK(ctx != nullptr, "ggml_init failed");
-        a   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
-        one = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
+        a   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+        one = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
         b   = ggml_add(ctx, a, one);
         ggml_set_name(a, "a");
         ggml_set_name(one, "one");
@@ -43,23 +43,23 @@ struct graph {
     void alloc(ggml_backend_t backend, int32_t a0, int32_t da, int32_t c) {
         buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
         CHECK(buf != nullptr, "allocating the tensors failed");
-        std::vector<int32_t> va(N), vc(N, c);
+        std::vector<float> va(N), vc(N, (float) c);
         for (int i = 0; i < N; ++i) {
-            va[i] = a0 + i * da;
+            va[i] = (float) (a0 + i * da);
         }
-        ggml_backend_tensor_set(a, va.data(), 0, N * sizeof(int32_t));
-        ggml_backend_tensor_set(one, vc.data(), 0, N * sizeof(int32_t));
+        ggml_backend_tensor_set(a, va.data(), 0, N * sizeof(float));
+        ggml_backend_tensor_set(one, vc.data(), 0, N * sizeof(float));
     }
 
     // eager (a new graph), capture, then a replay: each must leave b = a + one
     void run(ggml_backend_t backend, int32_t a0, int32_t da, int32_t c, const char * what) {
-        std::vector<int32_t> vb(N);
+        std::vector<float> vb(N);
         for (int step = 0; step < 3; ++step) {
             ggml_backend_graph_compute(backend, gf);
             ggml_backend_synchronize(backend);
-            ggml_backend_tensor_get(b, vb.data(), 0, N * sizeof(int32_t));
+            ggml_backend_tensor_get(b, vb.data(), 0, N * sizeof(float));
             for (int i = 0; i < N; ++i) {
-                CHECK(vb[i] == a0 + i * da + c, "%s, step %d: b[%d] = %d, expected %d", what, step, i, vb[i], a0 + i * da + c);
+                CHECK(vb[i] == (float) (a0 + i * da + c), "%s, step %d: b[%d] = %g, expected %d", what, step, i, vb[i], a0 + i * da + c);
             }
         }
     }
@@ -68,6 +68,14 @@ struct graph {
         if (buf) {
             ggml_backend_buffer_free(buf);
             buf = nullptr;
+            // the tensors keep the pointers of the freed buffer: the ctx cannot be allocated again until they go,
+            // the same clearing a KV pool resize does before it rebuilds its views
+            a->data = nullptr;
+            a->buffer = nullptr;
+            one->data = nullptr;
+            one->buffer = nullptr;
+            b->data = nullptr;
+            b->buffer = nullptr;
         }
     }
 
