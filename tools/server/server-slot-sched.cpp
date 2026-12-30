@@ -4879,15 +4879,16 @@ bool server_prompt_cache::spill_write_ok(const server_tokens & tokens, int n_key
     if (!spill_cost) {
         return true;
     }
-    if (shutdown_flush) {
-        // [shutdown-flush] worth and budget choose between writes, not whether an exiting process keeps its state,
-        // and a refusal recorded at an earlier cut of the same key (a tip cut, which a hybrid model makes of every
-        // record) is not remembered here. Retention is a property of the conversation - does it come back - and
-        // does not change because this process exits, so it still speaks
-        return (int) retention >= spill_min_retention;
-    }
     uint64_t conv = 0;
     const uint64_t key = spill_entry_key_of(tokens, n_key, &conv);
+    if (shutdown_flush) {
+        // [shutdown-flush] the gates choose between writes, not whether an exiting process keeps its state: retention,
+        // worth and budget do not speak here. What a pass refused for the very same key still holds, so a
+        // conversation that never came back stays off the disk (test_cache_spill_cost); a refusal another cut of the
+        // same conversation recorded does not (test_restore_install_keeps_cells, whose mid-request attempt and flush
+        // are cut differently)
+        return !spill_key_refused(key, retention);
+    }
     if (spill_key_refused(key, retention)) {
         return false;
     }
@@ -4950,11 +4951,8 @@ bool server_prompt_cache::spill_write_refused(const server_tokens & tokens, int 
     if (!spill_cost) {
         return false;
     }
-    if (shutdown_flush) {
-        // [shutdown-flush] the exemption spill_write_ok gives, for the two gates it exempts: retention still holds,
-        // so a conversation that never came back stays off the disk
-        return (int) retention < spill_min_retention;
-    }
+    // the same rule spill_write_ok gives at shutdown: a refusal this key recorded (the same extent, the same
+    // retention) still holds there, a refusal recorded at another cut of the conversation does not
     return spill_key_refused(spill_entry_key_of(tokens, n_key, nullptr), retention);
 }
 
@@ -14487,14 +14485,20 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         if (state_recurrent) {
             // rank by the depth the entry can serve from: the keep fraction asks how much of the *entry*
             // survives, which says nothing about how much of the *request* is already computed. On equal depth
-            // the wider overlap wins, so two pure prefixes of different lengths still resolve to the longer one
-            // on equal depth among entries the smaller install wins: a 224k conversation with a checkpoint at the
-            // same depth as a short entry's tip resumes alike and reads many times the bytes
+            // the wider overlap wins, so two pure prefixes of different lengths still resolve to the longer one.
+            // A view's lcp is a lower bound rounded down to a block, so there the overlap is what separates an
+            // entry that resumes at the depth from one whose block matches but whose tokens diverge inside it:
+            // the exact lcp after materialize decides which install happens. Among entries of equal overlap the
+            // smaller install wins: a 224k conversation with a checkpoint at the same depth as a short entry's tip
+            // resumes alike and reads many times the bytes
             const bool smaller = it_best != states.cend() && it->n_tokens_indexed() < it_best->n_tokens_indexed();
             const bool same    = it_best == states.cend() || it->n_tokens_indexed() == it_best->n_tokens_indexed();
+            const bool wider   = f_sim_best < f_sim_cur;
+            const bool view    = it->view_indexed() || (it_best != states.cend() && it_best->view_indexed());
+            const bool better  = view ? wider : (smaller || (same && wider));
 
             if (restorable_cur > restorable_best
-                    || (restorable_cur == restorable_best && !best_is_seat && (smaller || (same && f_sim_best < f_sim_cur)))) {
+                    || (restorable_cur == restorable_best && !best_is_seat && better)) {
                 restorable_best = restorable_cur;
                 f_keep_best     = f_keep_cur;
                 f_sim_best      = f_sim_cur;
