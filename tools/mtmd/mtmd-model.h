@@ -318,16 +318,14 @@ struct mtmd_hparams {
         warmup_image_size = n_tok_per_side * patch_size * merge;
     }
 
-    // the encoder patch count every accepted image is held to: the larger of the pixel cap in patches and
-    // the warm-up square, which is sized to cover the preprocessors' alignment rounding; 0 means no bound
+    // the encoder patch count an image of a pixel-capped preprocessor is held to: the larger of the pixel cap
+    // in patches and the warm-up square, which covers the preprocessors' alignment rounding; 0 means the model
+    // sizes its images itself (fixed size, tiles), so there is nothing to clamp
     int32_t image_max_patches() const {
-        if (patch_size <= 0) {
+        if (patch_size <= 0 || image_max_pixels <= 0) {
             return 0;
         }
-        int64_t cap = 0;
-        if (image_max_pixels > 0) {
-            cap = image_max_pixels / (patch_size * patch_size);
-        }
+        int64_t cap = image_max_pixels / (patch_size * patch_size);
         if (warmup_image_size > 0) {
             const int64_t side = warmup_image_size / patch_size;
             cap = std::max(cap, side * side);

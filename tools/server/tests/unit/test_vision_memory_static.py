@@ -23,7 +23,7 @@ def _png(w, h):
     rows = b"".join(b"\x00" + b"".join(bytes(((x * 7 + y * 13) % 256, (x * 3 + y) % 256, (x + y * 5) % 256))
                                           for x in range(w)) for y in range(h))
     raw = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) \
-        + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+        + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
     return "data:image/png;base64," + base64.b64encode(raw).decode()
 
 
