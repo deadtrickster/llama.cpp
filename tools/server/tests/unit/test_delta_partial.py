@@ -25,13 +25,15 @@ def make_disk_server(tmp_path, env: dict | None = None, extra: list | None = Non
     return srv
 
 
-def first_turn(server: ServerProcess):
+def first_turn(server: ServerProcess, session: str | None = None):
     history = [SYSTEM, {"role": "user", "content": "Tell me about a box that dies. " + "Some context here. " * 60}]
-    r1 = post(server, body_bytes(history)[0])
+    headers = {"X-Session-Id": session} if session else None
+    b1, h1 = body_bytes(history)
+    r1 = post(server, b1, headers)
     id1 = state_of(r1)["response_id"]
     assert id1
     reply1 = {"role": "assistant", "content": r1.json()["choices"][0]["message"]["content"]}
-    return history, reply1, id1
+    return history, reply1, id1, h1
 
 
 def kill(srv: ServerProcess) -> None:
@@ -51,8 +53,7 @@ def test_a_delta_after_its_owner_was_killed_runs_partial_and_answers_like_the_fu
     server = make_disk_server(tmp_path)
     server.start()
     try:
-        history, reply1, id1 = first_turn(server)
-        _, h1 = body_bytes(history)
+        history, reply1, id1, h1 = first_turn(server)
         time.sleep(1.0)     # turn 1's write-through records land; the tip is held
         assert stubs(server), "precondition: no stub was written at the turn's end"
         kill(server)
@@ -88,8 +89,7 @@ def test_a_stub_resolves_an_id_whose_server_died_right_after_the_final(tmp_path)
     server = make_disk_server(tmp_path, env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "30000"})
     server.start()
     try:
-        history, reply1, id1 = first_turn(server)
-        _, h1 = body_bytes(history)
+        history, reply1, id1, h1 = first_turn(server)
         kill(server)
         found = stubs(server)
         assert len(found) == 1, found
@@ -115,8 +115,7 @@ def test_the_window_is_written_once_for_turns_that_share_it(tmp_path):
     server = make_disk_server(tmp_path)
     server.start()
     try:
-        history, reply1, id1 = first_turn(server)
-        _, h1 = body_bytes(history)
+        history, reply1, id1, h1 = first_turn(server)
         b2, _ = body_bytes([reply1, {"role": "user", "content": "One more."}], None, previous_response_id=id1,
                            conversation_hash=h1)
         assert state_of(post(server, b2))["response_id"]
@@ -131,8 +130,7 @@ def test_min_reuse_is_opt_in_and_restores_the_409(tmp_path):
     server = make_disk_server(tmp_path, env={"LLAMA_DELTA_MIN_REUSE": "0.9"})
     server.start()
     try:
-        history, reply1, id1 = first_turn(server)
-        _, h1 = body_bytes(history)
+        history, reply1, id1, h1 = first_turn(server)
         time.sleep(1.0)
         kill(server)
     finally:
@@ -142,5 +140,22 @@ def test_min_reuse_is_opt_in_and_restores_the_409(tmp_path):
         b2, _ = body_bytes([reply1, {"role": "user", "content": "And then?"}], None, previous_response_id=id1,
                            conversation_hash=h1)
         assert error_of(post(server, b2))["reason"] == "gone"
+    finally:
+        server.stop()
+
+
+def test_a_released_session_drops_its_stubs(tmp_path):
+    server = make_disk_server(tmp_path)
+    server.start()
+    try:
+        _, reply1, id1, h1 = first_turn(server, session="s-drop")
+        assert stubs(server), "precondition: no stub was written"
+        res = server.make_request("DELETE", "/v1/sessions/s-drop")
+        assert res.status_code == 200, res.body
+        assert not stubs(server), "the released session's stub is still there"
+        # the id went with its session: a delta on it is a 409, never a partial run from the stub
+        b2, _ = body_bytes([reply1, {"role": "user", "content": "Go on."}], None, previous_response_id=id1,
+                           conversation_hash=h1)
+        assert error_of(post(server, b2))["reason"] == "unknown_id"
     finally:
         server.stop()

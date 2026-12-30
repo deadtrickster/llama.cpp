@@ -21043,6 +21043,36 @@ void server_routes::delta_stub_write(const std::shared_ptr<server_delta_record> 
     }
 }
 
+int server_routes::delta_stub_drop_session(const std::string & session) const {
+    if (!ctx_server.prompt_cache || session.empty()) {
+        return 0;
+    }
+    const std::string lead = "dls-" + ctx_server.prompt_cache->model_key + "-";
+    int dropped = 0;
+    for (const auto & dir : ctx_server.prompt_cache->own_dirs()) {
+        std::error_code ec;
+        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fn = e.path().filename().string();
+            if (fn.rfind(lead, 0) != 0 || fn.size() < 4 || fn.compare(fn.size() - 4, 4, ".bin") != 0) {
+                continue;
+            }
+            // the header only: magic, window hash, session
+            std::string head(37 + 255, '\0');
+            std::ifstream f(e.path(), std::ios::binary);
+            f.read(head.data(), (std::streamsize) head.size());
+            head.resize((size_t) f.gcount());
+            if (server_delta_stub_session(head) == session) {
+                std::error_code ec2;
+                dropped += std::filesystem::remove(e.path(), ec2) ? 1 : 0;
+            }
+        }
+    }
+    if (dropped > 0) {
+        SRV_INF("[delta-stub] session %s released: %d stubs dropped\n", session.c_str(), dropped);
+    }
+    return dropped;
+}
+
 std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::string & id) const {
     if (!ctx_server.prompt_cache || !delta_stub_id_ok(id)) {
         return nullptr;
@@ -21628,6 +21658,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_session_release(cons
     }
 
     out.lineage += lineage;
+    // a released session's ids stay released: its stubs go with it
+    if (!id.empty() && id != "*") {
+        delta_stub_drop_session(id);
+    }
     res->ok(out.to_json());
     return res;
 }
