@@ -72,13 +72,14 @@ def disk_bytes(d: str) -> int:
     return sum(payload_files(d).values())
 
 
-def write_record(cache_dir: str, log: str, extra: list[str] | None = None, model: str = MODEL) -> None:
+def write_record(cache_dir: str, log: str, extra: list[str] | None = None, model: str = MODEL,
+                 prompt: str = PROMPT) -> None:
     """a conversation on the owner's disk: written at the reply end and flushed by a clean stop"""
     for i in range(3):
         server = make_server(cache_dir, f"{log}.{i}", extra, model)
         server.start()
         try:
-            complete(server, PROMPT)
+            complete(server, prompt)
             complete(server, "Hi.", n_predict=1)
         finally:
             server.stop()
@@ -416,7 +417,9 @@ def test_wire_zstd_restores_the_same_state(tmp_path, owner_z, reader_z):
 def test_striped_fetch_uses_every_path_and_survives_a_dead_one(tmp_path):
     owner_dir = str(tmp_path / "owner")
     reader_dir = str(tmp_path / "reader")
-    write_record(owner_dir, str(tmp_path / "w.log"))
+    prompts = ["Alpha. " + FOX * 2, "Bravo. " + FOX * 2, PROMPT]
+    for i, prompt in enumerate(prompts):
+        write_record(owner_dir, str(tmp_path / f"w{i}.log"), prompt=prompt)
     ref = own_reference(tmp_path, owner_dir, PROMPT)
 
     port = free_port()
@@ -432,7 +435,11 @@ def test_striped_fetch_uses_every_path_and_survives_a_dead_one(tmp_path):
         reader.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "50", "LLAMA_SERVER_L2_READ_DEPTH": "8"}
         reader.start()
         try:
-            got = complete(reader, PROMPT)
+            # three restores cross the 4 MiB grace, so path 1 is picked even when the reads do not overlap
+            got = None
+            for prompt in prompts:
+                got = complete(reader, prompt)
+                assert got["timings"]["cache_n"] > 0, f"the striped restore failed: {got['timings']}"
         finally:
             reader.stop()
     finally:
