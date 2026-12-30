@@ -3511,62 +3511,12 @@ struct llama_sampler_dry {
     const int32_t dry_allowed_length;
     const int32_t dry_penalty_last_n;
 
-    std::unordered_multimap<llama_token, std::vector<llama_token>> dry_processed_breakers;
+    // shared with every sampler built on the same vocabulary and breaker list (llama_vocab::dry_breakers)
+    std::shared_ptr<const llama_dry_breakers> dry_processed_breakers;
     std::vector<int> dry_repeat_count;
     std::unordered_map<llama_token, int> dry_max_token_repeat;
     ring_buffer<llama_token> last_tokens;
 };
-
-// Ported from Koboldcpp, original PR: https://github.com/LostRuins/koboldcpp/pull/982 (Original author: pi6am)
-static void get_overlapping_token_sequences(const llama_vocab & vocab, const std::vector<std::string> & vocab_words, const std::string& str, std::unordered_multimap<llama_token, std::vector<llama_token>>& token_sequences, int max_tail_len = -1) {
-    // the tail tokenization only depends on how many characters of str were matched, so compute each one at most once
-    std::vector<std::vector<llama_token>> tail_cache(str.size() + 1);
-    std::vector<bool> tail_cached(str.size() + 1, false);
-
-    for (llama_token token_id = 0; token_id < (llama_token) vocab_words.size(); token_id++) {
-        const std::string & word = vocab_words[token_id];
-        if (word.find(str) != std::string::npos) {
-            token_sequences.emplace(token_id, std::vector<llama_token>());
-        } else {
-            size_t word_len = word.size();
-            size_t str_len = str.size();
-            size_t pos = -1;
-            while ((pos = word.find(str[0], pos + 1)) != std::string::npos) {
-                bool match = true;
-                size_t i;
-                for (i = 1; i < str_len && i + pos < word_len; ++i) {
-                    if (word[pos + i] != str[i]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) {
-                    if (!tail_cached[i]) {
-                        tail_cache[i] = vocab.tokenize(str.substr(i), false, false);
-                        if (max_tail_len >= 0 && tail_cache[i].size() > (size_t)max_tail_len) {
-                            tail_cache[i].resize(max_tail_len);
-                        }
-                        tail_cached[i] = true;
-                    }
-                    const std::vector<llama_token> & tokenization = tail_cache[i];
-
-                    // Ensure we don't already have a duplicate matching tokenization
-                    auto its = token_sequences.equal_range(token_id);
-                    bool found = false;
-                    for (auto it = its.first; it != its.second; ++it) {
-                        if (tokenization == it->second) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        token_sequences.emplace(token_id, tokenization);
-                    }
-                }
-            }
-        }
-    }
-}
 
 static const char * llama_sampler_dry_name(const struct llama_sampler * /*smpl*/) {
     return "dry";
@@ -3623,8 +3573,8 @@ static void llama_sampler_dry_apply(struct llama_sampler * smpl, llama_token_dat
     int rep_limit = last_n_repeat;
     for (int i = 0; i < last_n_repeat; ++i) {
         llama_token token = ctx->last_tokens.rat(i);
-        auto its = ctx->dry_processed_breakers.equal_range(token);
-        if (its.first == ctx->dry_processed_breakers.end()) {
+        auto its = ctx->dry_processed_breakers->entries.equal_range(token);
+        if (its.first == ctx->dry_processed_breakers->entries.end()) {
             continue;
         }
         int longest_match = -1;
@@ -3764,7 +3714,7 @@ static void llama_sampler_dry_apply(struct llama_sampler * smpl, llama_token_dat
         const auto& af_kvp = ctx->dry_max_token_repeat.find(cur_p->data[i].id);
         if (af_kvp != ctx->dry_max_token_repeat.end()) {
             // Check all sequence breakers starting with this token
-            auto range = ctx->dry_processed_breakers.equal_range(cur_p->data[i].id);
+            auto range = ctx->dry_processed_breakers->entries.equal_range(cur_p->data[i].id);
             bool is_single_token_breaker = false;
 
             for (auto it = range.first; it != range.second; ++it) {
@@ -3820,7 +3770,7 @@ static void llama_sampler_dry_free(struct llama_sampler * smpl) {
     delete (llama_sampler_dry *) smpl->ctx;
 }
 
-// assignment reuses the destination's nodes and capacity, so a copy between samplers of one lineage does not allocate
+// the breakers are shared and immutable; the token state is assigned into the destination's nodes and capacity
 static void llama_sampler_dry_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
     const auto * s = (const llama_sampler_dry *) src->ctx;
     auto       * d = (llama_sampler_dry *) dst->ctx;
@@ -3848,9 +3798,8 @@ static struct llama_sampler_i llama_sampler_dry_i = {
 struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const char** seq_breakers, size_t num_breakers) {
     // a client-supplied window sizes the history ring (4 B a slot) for the sampler's life, so it is clamped
     dry_penalty_last_n = std::min(std::max(dry_penalty_last_n, 0), LLAMA_SAMPLER_PENALTY_LAST_N_MAX);
-    std::unordered_multimap<llama_token, std::vector<llama_token>> processed_breakers;
+    std::shared_ptr<const llama_dry_breakers> processed_breakers = std::make_shared<llama_dry_breakers>();
     const int MAX_CHAR_LEN = 40;
-    const int MAX_SEQ_LEN = 20;
 
     const bool dry_enabled = (dry_multiplier != 0.0f && dry_base >= 1.0f && dry_penalty_last_n != 0);
 
@@ -3858,13 +3807,11 @@ struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, 
         return llama_sampler_init_empty("?dry");
     }
 
-    if (dry_enabled && seq_breakers != nullptr && num_breakers > 0) {
+    if (seq_breakers != nullptr && num_breakers > 0) {
         // Process sequence breakers
         // each distinct breaker costs a full vocabulary scan: drop duplicates and stop at the cap
         std::unordered_set<std::string> seen_breakers;
-
-        // the vocabulary as the breakers scan it: detokenized once per model, not per request
-        const std::vector<std::string> & vocab_words = vocab->dry_vocab_words();
+        std::vector<std::string> breakers;
 
         for (size_t i = 0; i < num_breakers; ++i) {
             if (seq_breakers[i] == nullptr || std::strlen(seq_breakers[i]) == 0) {
@@ -3888,7 +3835,13 @@ struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, 
                 break;
             }
 
-            get_overlapping_token_sequences(*vocab, vocab_words, sequence_break, processed_breakers, MAX_SEQ_LEN);
+            breakers.push_back(std::move(sequence_break));
+        }
+
+        // the vocabulary as the breakers scan it: detokenized once per model, and the matrix built once for the
+        // breaker list and shared by every request that asks for it
+        if (!breakers.empty()) {
+            processed_breakers = vocab->dry_breakers(breakers);
         }
     }
 
@@ -3914,7 +3867,7 @@ struct llama_sampler * llama_sampler_init_dry_testing(float dry_multiplier, floa
     auto * ctx = (llama_sampler_dry *) result->ctx;
 
     // Process the token-based sequence breakers
-    ctx->dry_processed_breakers.clear();
+    auto matrix = std::make_shared<llama_dry_breakers>();
     if (seq_breakers.empty()) {
         LLAMA_LOG_WARN("empty DRY sequence breakers list in llama_sampler_init_dry_testing\n");
     } else {
@@ -3925,13 +3878,14 @@ struct llama_sampler * llama_sampler_init_dry_testing(float dry_multiplier, floa
             }
             llama_token head_token = breaker[0];
             std::vector<llama_token> tail_tokens(breaker.begin() + 1, breaker.end());
-            ctx->dry_processed_breakers.emplace(head_token, std::move(tail_tokens));
+            matrix->entries.emplace(head_token, std::move(tail_tokens));
         }
 
-        if (ctx->dry_processed_breakers.empty()) {
+        if (matrix->entries.empty()) {
             LLAMA_LOG_WARN("no valid DRY sequence breakers processed in llama_sampler_init_dry_testing\n");
         }
     }
+    ctx->dry_processed_breakers = std::move(matrix);
 
     return result;
 }

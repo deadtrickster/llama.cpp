@@ -2509,6 +2509,10 @@ struct llama_vocab::impl {
     mutable std::unique_ptr<const llama_grammar_vocab>   grammar_vocab;
     mutable std::once_flag                               dry_vocab_words_once;
     mutable std::unique_ptr<std::vector<std::string>>    dry_vocab_words;
+    // one breaker matrix per vocabulary is kept across requests: bounded by dry_breakers_budget
+    mutable std::mutex                                   dry_breakers_mutex;
+    mutable std::string                                  dry_breakers_key;
+    mutable std::shared_ptr<const llama_dry_breakers>    dry_breakers_cache;
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
         size_t operator()(const bpe_rank_key & p) const {
@@ -5072,6 +5076,94 @@ const std::vector<std::string> & llama_vocab::dry_vocab_words() const {
 
 int32_t llama_vocab::token_to_piece(llama_token token, char * buf, int32_t length, int32_t lstrip, bool special) const {
     return pimpl->token_to_piece(token, buf, length, lstrip, special);
+}
+
+// Ported from Koboldcpp, original PR: https://github.com/LostRuins/koboldcpp/pull/982 (Original author: pi6am)
+static void get_overlapping_token_sequences(const llama_vocab & vocab, const std::vector<std::string> & vocab_words,
+                                            const std::string & str, llama_dry_breakers & out, int max_tail_len) {
+    // the tail tokenization only depends on how many characters of str were matched, so compute each one at most once
+    std::vector<std::vector<llama_token>> tail_cache(str.size() + 1);
+    std::vector<bool> tail_cached(str.size() + 1, false);
+
+    for (llama_token token_id = 0; token_id < (llama_token) vocab_words.size(); token_id++) {
+        const std::string & word = vocab_words[token_id];
+        if (word.find(str) != std::string::npos) {
+            out.entries.emplace(token_id, std::vector<llama_token>());
+            out.bytes += 64;
+        } else {
+            size_t word_len = word.size();
+            size_t str_len = str.size();
+            size_t pos = -1;
+            while ((pos = word.find(str[0], pos + 1)) != std::string::npos) {
+                bool match = true;
+                size_t i;
+                for (i = 1; i < str_len && i + pos < word_len; ++i) {
+                    if (word[pos + i] != str[i]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    if (!tail_cached[i]) {
+                        tail_cache[i] = vocab.tokenize(str.substr(i), false, false);
+                        if (max_tail_len >= 0 && tail_cache[i].size() > (size_t) max_tail_len) {
+                            tail_cache[i].resize(max_tail_len);
+                        }
+                        tail_cached[i] = true;
+                    }
+                    const std::vector<llama_token> & tokenization = tail_cache[i];
+
+                    // Ensure we don't already have a duplicate matching tokenization
+                    auto its = out.entries.equal_range(token_id);
+                    bool found = false;
+                    for (auto it = its.first; it != its.second; ++it) {
+                        if (tokenization == it->second) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        out.entries.emplace(token_id, tokenization);
+                        out.bytes += 64 + tokenization.capacity() * sizeof(llama_token);
+                    }
+                }
+            }
+        }
+    }
+}
+
+std::shared_ptr<const llama_dry_breakers> llama_vocab::dry_breakers(const std::vector<std::string> & breakers) const {
+    // a breaker matrix depends only on the vocabulary and the (already deduplicated, truncated) breaker list
+    std::string key;
+    for (const std::string & breaker : breakers) {
+        key += std::to_string(breaker.size());
+        key += ':';
+        key += breaker;
+    }
+
+    constexpr size_t k_cache_budget_bytes = 4ull << 20;
+
+    std::lock_guard<std::mutex> lock(pimpl->dry_breakers_mutex);
+    if (pimpl->dry_breakers_cache && pimpl->dry_breakers_key == key) {
+        return pimpl->dry_breakers_cache;
+    }
+
+    auto matrix = std::make_shared<llama_dry_breakers>();
+    const std::vector<std::string> & words = dry_vocab_words();
+    for (const std::string & breaker : breakers) {
+        get_overlapping_token_sequences(*this, words, breaker, *matrix, 20);
+    }
+
+    // keep one matrix per vocabulary, and only while it fits the budget: a larger one lives with its request
+    if (matrix->bytes <= k_cache_budget_bytes) {
+        pimpl->dry_breakers_cache = matrix;
+        pimpl->dry_breakers_key = std::move(key);
+    } else {
+        pimpl->dry_breakers_cache.reset();
+        pimpl->dry_breakers_key.clear();
+    }
+
+    return matrix;
 }
 
 int32_t llama_vocab::detokenize(

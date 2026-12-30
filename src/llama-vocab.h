@@ -5,8 +5,15 @@
 
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <memory>
+
+// DRY sequence breakers resolved against a vocabulary
+struct llama_dry_breakers {
+    std::unordered_multimap<llama_token, std::vector<llama_token>> entries;
+    size_t bytes = 0; // approximate heap the map holds, for the cache budget
+};
 
 // pre-tokenization types
 enum llama_vocab_pre_type {
@@ -222,6 +229,11 @@ struct llama_vocab {
     // every token detokenized with specials (detokenize({id}, true)), the form the DRY sampler scans: built once
     // per model instead of per request
     const std::vector<std::string> & dry_vocab_words() const;
+
+    // the DRY sequence breakers resolved against this vocabulary: head token -> every matched tail sequence. Built
+    // once per vocabulary and breaker set, shared by every request that asks for the same breakers while the
+    // matrix fits the cache budget (a larger one is built for its request and released with the sampler)
+    std::shared_ptr<const struct llama_dry_breakers> dry_breakers(const std::vector<std::string> & breakers) const;
 
     int32_t detokenize(
             const llama_token * tokens,

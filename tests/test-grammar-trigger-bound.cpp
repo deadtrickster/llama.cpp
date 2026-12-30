@@ -24,8 +24,11 @@ static const char * k_grammar =
     "call ::= \"<tool_call>\"\n"
     "ws ::= [ \\n]*";
 
-// the same, for the anchored full-match guard test
-static const char * k_grammar_small = "root ::= \"to\" ws\nws ::= [ \\n]*";
+// the same, with the whitespace the anchored pattern matches part of the grammar
+static const char * k_grammar_small = "root ::= ws \"to\" ws\nws ::= [ \\n]*";
+
+// the anchored start-of-text case: the text is exactly the trigger word
+static const char * k_grammar_to = "root ::= \"to\" ws\nws ::= [ \\n]*";
 
 static llama_grammar * make_lazy(const llama_vocab * vocab, const char * grammar_str, const std::vector<const char *> & patterns) {
     std::vector<const char *> pats = patterns;
@@ -143,6 +146,54 @@ static void test_anchored_does_not_match_a_trimmed_tail(const llama_vocab * voca
     llama_grammar_free_impl(s);
 }
 
+// the same token stream through the fixed lazy grammar (a trimmed window) and through the same grammar with an
+// unbounded trigger buffer (trigger_buffer_max = SIZE_MAX: what the base did) has to accept and reject identically:
+// same awaiting_trigger and same allowed set for every token, anchored patterns included
+static void check_differential(const llama_vocab * vocab, const char * grammar_str,
+                               const std::vector<const char *> & patterns, const std::vector<std::string> & chunks) {
+    llama_grammar * fixed = make_lazy(vocab, grammar_str, patterns);
+    llama_grammar * base  = make_lazy(vocab, grammar_str, patterns);
+    assert(fixed != nullptr && base != nullptr);
+    base->trigger_buffer_max = (size_t) -1; // never trims
+
+    for (const std::string & text : chunks) {
+        for (const llama_token t : tokenize(vocab, text)) {
+            llama_grammar_accept_impl(*fixed, t);
+            llama_grammar_accept_impl(*base, t);
+            assert(fixed->awaiting_trigger == base->awaiting_trigger);
+            assert(allowed_mask(*fixed, vocab) == allowed_mask(*base, vocab));
+        }
+    }
+
+    llama_grammar_free_impl(fixed);
+    llama_grammar_free_impl(base);
+}
+
+static void test_trigger_window_matches_base(const llama_vocab * vocab) {
+    const std::string chatter = "the quick brown fox jumps over the lazy dog and keeps on running far away ";
+
+    // a bounded literal trigger: trimming must not move where it fires, nor what the grammar takes afterwards
+    {
+        const std::vector<const char *> patterns = { "<tool_call>" };
+        check_differential(vocab, k_grammar, patterns,
+                { chatter, chatter, "<tool_call>", " {\"name\": \"foo\"} </tool_call>" });
+    }
+
+    // an anchored full match with a bounded repetition, on a long text (does not match) and on the short one (does)
+    {
+        const std::vector<const char *> patterns = { "^\\s{1,4}to$" };
+        check_differential(vocab, k_grammar_small, patterns, { chatter, chatter, " to" });
+        check_differential(vocab, k_grammar_small, patterns, { " to" });
+    }
+
+    // an anchored start: a trimmed tail that starts with the trigger must not fire, a text that starts with it must
+    {
+        const std::vector<const char *> patterns = { "^to" };
+        check_differential(vocab, k_grammar_to, patterns, { chatter, "to" });
+        check_differential(vocab, k_grammar_to, patterns, { "to" });
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <vocab gguf>\n", argv[0]);
@@ -160,6 +211,7 @@ int main(int argc, char ** argv) {
 
     test_buffer_bounded(vocab);
     test_anchored_does_not_match_a_trimmed_tail(vocab);
+    test_trigger_window_matches_base(vocab);
 
     llama_model_free(model);
     llama_backend_free();
