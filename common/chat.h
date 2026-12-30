@@ -504,8 +504,8 @@ struct common_chat_span_chars {
     size_t              full_size  = 0;
 };
 
-// the output parser's state of one session, see common_chat_session::feed(): kept in a pool so a session allocates
-// nothing once a state of the pool has served a message as long as this one
+// the output parser's state of one session, see common_chat_session::feed(): kept in a bounded pool so a session
+// allocates nothing once a state of the pool has served a message as long as this one
 struct common_chat_vm_state;
 
 class common_chat_vm_handle {
@@ -523,6 +523,17 @@ class common_chat_vm_handle {
   private:
     common_chat_vm_state * p = nullptr;
 };
+
+// the output parser state pool: states and buffer bytes it holds between sessions, and the limits it keeps to
+struct common_chat_vm_pool_stats {
+    size_t states          = 0;
+    size_t bytes           = 0;
+    size_t max_states      = 0;
+    size_t max_bytes       = 0;
+    size_t max_state_bytes = 0;
+};
+
+common_chat_vm_pool_stats common_chat_vm_pool_stats_get();
 
 class common_chat_session {
   public:

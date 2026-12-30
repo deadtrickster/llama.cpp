@@ -1298,6 +1298,56 @@ void common_chat_peg_vm_mapper::assign_msg(common_chat_msg & dst, const common_c
     }
 }
 
+// buffer bytes the state keeps across sessions, and the release of what the pool would rather not hold
+static size_t call_bytes(const common_chat_tool_call & c) {
+    return c.name.capacity() + c.arguments.capacity() + c.id.capacity();
+}
+
+static void call_release(common_chat_tool_call & c) {
+    std::string().swap(c.name);
+    std::string().swap(c.arguments);
+    std::string().swap(c.id);
+}
+
+size_t common_chat_peg_vm_mapper::bytes() const {
+    size_t n = effects.capacity() + walk.capacity() * sizeof(uint32_t) + call_bytes(pending) + args_buffer.capacity() +
+               scratch.capacity() + spare_calls.capacity() * sizeof(common_chat_tool_call);
+    for (const auto & e : escaped) {
+        n += e.out.capacity();
+    }
+    for (const auto & c : spare_calls) {
+        n += call_bytes(c);
+    }
+    return n;
+}
+
+void common_chat_peg_vm_mapper::release() {
+    effects_for  = nullptr;
+    effects_size = 0;
+    std::vector<uint8_t>().swap(effects);
+    std::vector<uint32_t>().swap(walk);
+    call_release(pending);
+    has_pending           = false;
+    cur                   = CUR_NONE;
+    arg_count             = 0;
+    closing_quote_pending = false;
+    std::string().swap(args_buffer);
+    std::string().swap(scratch);
+    n_tools = 0;
+    for (auto & e : escaped) {
+        e.pid   = UINT32_MAX;
+        e.start = 0;
+        e.end   = 0;
+        e.used  = 0;
+        std::string().swap(e.out);
+    }
+    escaped_clock = 0;
+    for (auto & c : spare_calls) {
+        call_release(c);
+    }
+    std::vector<common_chat_tool_call>().swap(spare_calls);
+}
+
 // the text of the node with every invalid run replaced by U+FFFD, as common_peg_ast_node::sanitized_text()
 static void vm_append_sanitized(std::string & out, const common_peg_vm & vm, const common_peg_vm_node & nd) {
     std::string_view text;

@@ -389,14 +389,15 @@ struct parser_executor {
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos);
         }
 
-        if (start_pos >= ctx.tokens.size() || ctx.tokens[start_pos] != p.token) {
+        const auto tokens = ctx.token_map();
+        if (tokens.at(start_pos) != p.token) {
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
         }
 
         // Skip the rest of the piece, up to the next token or the end of the input
-        auto pos = start_pos + 1;
-        while (pos < ctx.input.size() && ctx.tokens[pos] == LLAMA_TOKEN_NULL) {
-            ++pos;
+        auto pos = tokens.next_start_after(start_pos);
+        if (pos > ctx.input.size()) {
+            pos = ctx.input.size();
         }
 
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
@@ -410,15 +411,16 @@ struct parser_executor {
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos);
         }
 
-        if (start_pos >= ctx.tokens.size() || ctx.tokens[start_pos] == LLAMA_TOKEN_NULL ||
-            std::find(p.tokens.begin(), p.tokens.end(), ctx.tokens[start_pos]) != p.tokens.end()) {
+        const auto   tokens = ctx.token_map();
+        const auto   token  = tokens.at(start_pos);
+        if (token == LLAMA_TOKEN_NULL || std::find(p.tokens.begin(), p.tokens.end(), token) != p.tokens.end()) {
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
         }
 
         // Skip the rest of the piece, up to the next token or the end of the input
-        auto pos = start_pos + 1;
-        while (pos < ctx.input.size() && ctx.tokens[pos] == LLAMA_TOKEN_NULL) {
-            ++pos;
+        auto pos = tokens.next_start_after(start_pos);
+        if (pos > ctx.input.size()) {
+            pos = ctx.input.size();
         }
 
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
@@ -825,9 +827,10 @@ struct parser_executor {
         size_t pos = start_pos;
         size_t last_valid_pos = start_pos;
         std::vector<common_peg_invalid_utf8> invalid_utf8;
+        const auto                           tokens = ctx.token_map();
 
         while (pos < ctx.input.size()) {
-            auto step = matcher.next(ctx.input, ctx.tokens, pos);
+            auto step = matcher.next(ctx.input, tokens, pos);
 
             if (step.status == utf8_parse_result::INCOMPLETE && ctx.is_lenient()) {
                 // The rest of the sequence may still arrive, return what we have so far
@@ -844,7 +847,7 @@ struct parser_executor {
             }
 
             // Check if a delimiter starts at this position
-            auto match = matcher.check_at(ctx.input, ctx.tokens, pos);
+            auto match = matcher.check_at(ctx.input, tokens, pos);
 
             if (match == common_trie::COMPLETE_MATCH) {
                 // Found a complete delimiter, return everything before it

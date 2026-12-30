@@ -225,6 +225,25 @@ struct common_peg_parse_context {
         GGML_ASSERT(this->tokens.empty() || this->tokens.size() == this->input.size());
     }
 
+    // the per-byte token vector as the token map common_trie reads: LLAMA_TOKEN_NULL where no token starts
+    struct token_map_view {
+        const std::vector<llama_token> * v = nullptr;
+
+        llama_token at(size_t pos) const { return v != nullptr && pos < v->size() ? (*v)[pos] : LLAMA_TOKEN_NULL; }
+        size_t      size() const { return v != nullptr ? v->size() : 0; }
+        size_t      next_start_after(size_t pos) const {
+            const size_t n = size();
+            for (size_t i = pos + 1; i < n; i++) {
+                if ((*v)[i] != LLAMA_TOKEN_NULL) {
+                    return i;
+                }
+            }
+            return n;
+        }
+    };
+
+    token_map_view token_map() const { return { &tokens }; }
+
     bool is_lenient() const { return flags & COMMON_PEG_PARSE_FLAG_LENIENT; }
     bool is_debug() const { return flags & COMMON_PEG_PARSE_FLAG_DEBUG; }
     bool is_complete() const { return flags & COMMON_PEG_PARSE_FLAG_COMPLETE; }

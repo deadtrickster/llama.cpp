@@ -57,6 +57,10 @@ class common_chat_peg_vm_mapper {
     // dst = src, keeping the buffers of dst's tool calls for later
     void assign_msg(common_chat_msg & dst, const common_chat_msg & src);
 
+    // buffer bytes kept by this mapper, and their release for a state going back to the pool
+    size_t bytes() const;
+    void   release();
+
   private:
     enum effect : uint8_t {
         E_NONE, E_REASONING, E_CONTENT, E_TOOL_OPEN, E_TOOL_CLOSE, E_TOOL_NAME, E_TOOL_ID, E_TOOL_ARGS,
