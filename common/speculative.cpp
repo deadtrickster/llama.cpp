@@ -1,5 +1,7 @@
 #include "speculative.h"
 
+#include "spec-verify-rows.h"
+
 #include "common.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -630,16 +632,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     // KV is behind ctx_tgt's by the length of that media span
     std::vector<bool> desync;
 
-    // [per-seq] snapshot of the most recent process()'s encoder output
-    std::vector<std::vector<float>> verify_g;         // [n_seq][n_rows * n_embd_dec]
+    // [per-seq] snapshot of the most recent process()'s encoder output, (n_max + 1) rows a sequence
+    std::vector<common_spec_verify_rows> verify_g;     // [n_seq]
     std::vector<llama_pos>          verify_pos_first; // [n_seq] — pos of verify_g[seq][0]
-    std::vector<int32_t>            verify_g_rows;    // [n_seq] — number of rows
 
     // scratch buffer for concatenated target features [n_tokens, n_embd_enc]
     std::vector<float> features_buf;
     std::vector<float> g_embd_buf;
     int32_t            n_tokens_cap = 0; // rows features_buf/g_embd_buf hold, fixed at init: the widest target batch
-    int32_t            verify_g_cap = 0; // rows verify_g[seq] holds, fixed at init: the most accept() can read
 
     common_speculative_impl_draft_eagle3(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, n_seq, params.draft.n_max)
@@ -722,10 +722,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         g_embd_buf.assign((size_t) n_tokens_cap * n_embd_dec, 0.0f);
 
         // accept() reads row min(n_accepted, n_rows - 1) of verify_g and n_accepted never passes n_max
-        verify_g_cap = std::max(this->params.n_max, 0) + 1;
-        verify_g.assign(n_seq, std::vector<float>());
+        verify_g.assign(n_seq, {});
         verify_pos_first.assign(n_seq, -1);
-        verify_g_rows.assign(n_seq, 0);
     }
 
     ~common_speculative_impl_draft_eagle3() override {
@@ -782,7 +780,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 desync[seq_id]           = true;
                 pending_pos_last[seq_id] = -1;
-                verify_g_rows[seq_id]    = 0;
+                verify_g[seq_id].batch(0);
             }
 
             return true;
@@ -926,12 +924,13 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             const int32_t n_rows = end - beg + 1;
             verify_pos_first[seq_id] = batch_in.tokens[beg].pos[0];
             pending_pos_last[seq_id] = batch_in.tokens[end].pos[0];
-            verify_g_rows[seq_id]    = n_rows;
-            if (verify_g[seq_id].size() != (size_t) verify_g_cap * n_embd_dec) {
-                verify_g[seq_id].assign((size_t) verify_g_cap * n_embd_dec, 0.0f);
+            auto & vg = verify_g[seq_id];
+            vg.batch(n_rows);
+            if (vg.cap == 0) {
+                vg.init(this->params.n_max, n_embd_dec);
             }
-            const int32_t rows_kept = std::min(n_rows, verify_g_cap);
-            std::memcpy(verify_g[seq_id].data(),       g_embd + (size_t) beg * n_embd_dec, row_bytes * rows_kept);
+            const int32_t rows_kept = vg.keep();
+            std::memcpy(vg.data.data(),          g_embd + (size_t) beg * n_embd_dec, row_bytes * rows_kept);
             std::memcpy(pending_g_last[seq_id].data(), g_embd + (size_t) end * n_embd_dec, row_bytes);
         }
 
@@ -1078,17 +1077,16 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             return;
         }
 
-        const int32_t n_rows = verify_g_rows[seq_id];
+        const int32_t n_rows = verify_g[seq_id].n_rows;
         if (n_rows <= 0) {
             return;
         }
 
         const int32_t i_g = std::min<int32_t>(n_accepted, n_rows - 1);
         pending_pos_last[seq_id] = verify_pos_first[seq_id] + i_g;
-        // only rows [0, verify_g_cap) were stashed: the read stays inside the buffer process() sized
-        const int32_t i_row = std::min<int32_t>(i_g, verify_g_cap - 1);
+        // only rows [0, cap) were stashed: the read stays inside the store process() sized
         std::memcpy(pending_g_last[seq_id].data(),
-                    verify_g[seq_id].data() + (size_t) i_row * n_embd_dec,
+                    verify_g[seq_id].row(verify_g[seq_id].index(i_g)),
                     (size_t) n_embd_dec * sizeof(float));
     }
 
@@ -2235,10 +2233,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int32_t> i_batch_end;
 
     // Hidden rows from the most recent target verification batch, grouped by seq.
-    // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
-    std::vector<std::vector<float>> verify_h;
-    std::vector<int32_t> verify_h_rows;
-    int32_t verify_h_cap = 0; // rows verify_h[seq] holds, fixed at init: the most accept() can read
+    // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token. (n_max + 1) rows a sequence,
+    // sized once: accept() never reads further (common/spec-verify-rows.h)
+    std::vector<common_spec_verify_rows> verify_h;
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -2248,7 +2245,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
-    std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+    std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2328,10 +2325,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // the host verify rows cost (n_max + 1) x n_embd floats a sequence, not one prefill batch's worth: accept()
         // takes row min(n_accepted, n_rows - 1) and n_accepted never passes n_max, and the last row goes to
-        // pending_h straight from the batch. rows past the cap are not stashed
-        verify_h_cap = std::max(this->n_max, 0) + 1;
+        // pending_h straight from the batch. the stores are allocated on their first batch, never grown
         verify_h.assign(n_seq, {});
-        verify_h_rows.assign(n_seq, 0);
 
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
@@ -2418,7 +2413,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         i_batch_end.resize(n_seq_new, -1);
 
         verify_h.resize(n_seq_new);
-        verify_h_rows.resize(n_seq_new, 0);
         verify_row0.resize(n_seq_new, -1);
 
         n_seq = n_seq_new;
@@ -2564,7 +2558,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
             if (is_mem_shared && !batch_in.tokens[i_batch_end[seq_id]].output) {
-                verify_h_rows[seq_id] = 0;
+                verify_h[seq_id].batch(0);
                 continue;
             }
 
@@ -2575,7 +2569,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int32_t h_rows = is_mem_shared && !all_rows_output ? 1 : n_rows;
             const int32_t h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
 
-            verify_h_rows[seq_id] = h_rows;
+            auto & vh = verify_h[seq_id];
+            vh.batch(h_rows);
 
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
@@ -2584,20 +2579,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            // rows [0, verify_h_cap) go where accept() can read them, the last row seeds pending_h from the batch:
-            // a 2048-row prefill no longer leaves 42 MB a sequence behind, and nothing here resizes past the cap
-            if (verify_h[seq_id].size() != (size_t) verify_h_cap * n_embd) {
-                verify_h[seq_id].assign((size_t) verify_h_cap * n_embd, 0.0f);
+            // rows [0, cap) go where accept() can read them, the last row seeds pending_h from the batch: a 2048-row
+            // prefill leaves (n_max + 1) rows a sequence, not one per batch row
+            if (vh.cap == 0) {
+                vh.init(this->n_max, n_embd);
             }
 
-            const int32_t rows_kept = std::min(h_rows, verify_h_cap);
+            const int32_t rows_kept = vh.keep();
             for (int32_t i = 0; i < rows_kept; ++i) {
                 const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+                std::memcpy(vh.row(i), h, row_bytes);
             }
 
             const float * h_last = rows_kept == h_rows
-                ? verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd
+                ? vh.row(h_rows - 1)
                 : llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + h_rows - 1);
             std::memcpy(pending_h[seq_id].data(), h_last, row_bytes);
         }
@@ -3023,7 +3018,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
-        const int32_t n_rows = verify_h_rows[seq_id];
+        const int32_t n_rows = verify_h[seq_id].n_rows;
         if (n_rows <= 0) {
             return;
         }
@@ -3037,9 +3032,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        // only rows [0, verify_h_cap) were stashed: the read stays inside the buffer process() sized
-        const int32_t i_row = std::min<int32_t>(i_h, verify_h_cap - 1);
-        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_row * n_embd, row_bytes);
+        // only rows [0, cap) were stashed: the read stays inside the store process() sized
+        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].row(verify_h[seq_id].index(i_h)), row_bytes);
     }
 
     bool get_state(llama_seq_id seq_id, common_state_buf & data) const override {

@@ -211,8 +211,8 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Set the random number generator (RNG) seed (-1 = random)"));
 
     add((new field_num("n_probs", params.sampling.n_probs))
-        ->add_alias("logprobs") // use "logprobs" if "n_probs" wasn't provided
         ->set_hard_limits(0, N_PROBS_MAX)
+        ->add_alias("logprobs") // use "logprobs" if "n_probs" wasn't provided
         ->set_desc("If greater than 0, output the probabilities of top N tokens for each generated token (at most 20)"));
 
     add((new field_num("min_keep", params.sampling.min_keep))
