@@ -2,6 +2,9 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -15,6 +18,189 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams.n_head_kv_arr.fill(1);
     std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
     model.layers.resize(n_layer);
+}
+
+static void kv_add_tokens(llama_kv_cache & kv, llama_seq_id seq_id, llama_pos p0, uint32_t n) {
+    std::vector<llama_token>    token(n, 1);
+    std::vector<llama_pos>      pos(n);
+    std::vector<int32_t>        n_seq_id(n, 1);
+    std::vector<llama_seq_id *> seq_ids(n, &seq_id);
+    std::iota(pos.begin(), pos.end(), p0);
+
+    llama_ubatch ubatch = {};
+    ubatch.n_tokens     = n;
+    ubatch.n_seq_tokens = n;
+    ubatch.n_seqs       = 1;
+    ubatch.n_seqs_unq   = 1;
+    ubatch.n_pos        = 1;
+    ubatch.token        = token.data();
+    ubatch.pos          = pos.data();
+    ubatch.n_seq_id     = n_seq_id.data();
+    ubatch.seq_id       = seq_ids.data();
+    ubatch.seq_id_unq   = &seq_id;
+
+    const auto sinfo = kv.find_slot(ubatch, false);
+    GGML_ASSERT(!sinfo.empty());
+    kv.apply_ubatch(sinfo, ubatch);
+}
+
+// [kv-file] a pool resize rebuilds the layout at the new cell count; the layers the constructor mapped in the
+// --kv-offload-dir file must be mapped in the file again, not rebuilt on a device or the host, and the live
+// rows must arrive in the new mapping unchanged
+static int test_kv_file_resize() {
+#if !defined(__linux__) && !defined(__APPLE__)
+    printf("kv-file: skipped (no mmap file on this platform)\n");
+    return 0;
+#else
+    char tmpl[] = "/tmp/kv-file-XXXXXX";
+    char * dir = mkdtemp(tmpl);
+    if (dir == nullptr) {
+        fprintf(stderr, "mkdtemp failed\n");
+        return 1;
+    }
+
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 2);
+
+    llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            false, false, true, 256, 4, 0, LLAMA_SWA_TYPE_NONE,
+            nullptr, nullptr, nullptr, nullptr, "", false, false, dir,
+            [](uint32_t) { return true; });
+
+    if (kv.n_layers_in_file() != 2) {
+        fprintf(stderr, "expected 2 file-backed layers, got %u\n", kv.n_layers_in_file());
+        return 1;
+    }
+    for (int il = 0; il < 2; ++il) {
+        if (!kv.layer_in_file(il)) {
+            fprintf(stderr, "layer %d is not file-backed\n", il);
+            return 1;
+        }
+    }
+
+    kv_add_tokens(kv, 0, 0, 4);
+
+    ggml_tensor * k = kv.get_k_storage(0);
+    if (!llama_kv_cache::tensor_in_file(k)) {
+        fprintf(stderr, "the layer tensor is not in the file before the resize\n");
+        return 1;
+    }
+    const size_t row = k->nb[1];
+    std::vector<uint8_t> pat(4*row);
+    for (size_t i = 0; i < pat.size(); ++i) {
+        pat[i] = (uint8_t) (i*7 + 3);
+    }
+    ggml_backend_tensor_set(k, pat.data(), 0, pat.size());
+
+    for (uint32_t n_new : { 512u, 256u }) {
+        if (!kv.n_ctx_resize(n_new)) {
+            fprintf(stderr, "resize to %u refused\n", n_new);
+            return 1;
+        }
+        // the file is the only storage of these layers: after a resize it still has to be the file
+        if (!kv.layer_in_file(0) || !kv.layer_in_file(1) || kv.n_layers_in_file() != 2) {
+            fprintf(stderr, "resize to %u lost the file-backed layers (n_layers_in_file = %u)\n", n_new, kv.n_layers_in_file());
+            return 1;
+        }
+        ggml_tensor * kn = kv.get_k_storage(0);
+        if (!llama_kv_cache::tensor_in_file(kn) || !llama_kv_cache::tensor_in_file(kv.get_k_storage(1))) {
+            fprintf(stderr, "resize to %u rebuilt the file-backed tensors outside the file\n", n_new);
+            return 1;
+        }
+        std::vector<uint8_t> got(pat.size());
+        ggml_backend_tensor_get(kn, got.data(), 0, got.size());
+        if (got != pat) {
+            fprintf(stderr, "resize to %u changed the live rows of the file-backed layer\n", n_new);
+            return 1;
+        }
+    }
+
+    // clear(true) recognizes the file by the mapping it now holds and leaves it usable
+    kv.clear(true);
+    if (!llama_kv_cache::tensor_in_file(kv.get_k_storage(0))) {
+        fprintf(stderr, "clear() lost the file backing\n");
+        return 1;
+    }
+
+    printf("kv-file: the file-backed layers stay in the file across a grow and a shrink\n");
+    return 0;
+#endif
+}
+
+// [kpool-scan] the pooled-indexer memo of a sequence is bound to that sequence: removing the sequence, keeping
+// another, clearing, a sequence-ceiling shrink and a pool resize all leave no memo behind
+static int test_kpool_scans_bounded() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 2);
+
+    llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            false, false, true, 256, 8, 0, LLAMA_SWA_TYPE_NONE,
+            nullptr, nullptr, nullptr, nullptr);
+
+    auto set_memo = [&](llama_seq_id s) {
+        auto & sc = kv.kpool_scan_for(s);
+        sc.pos_at.assign(1024, 0);
+        sc.pool_of.assign(1024, -1);
+    };
+    auto empty_memo = [&](llama_seq_id s) {
+        auto & sc = kv.kpool_scan_for(s);
+        return sc.pos_at.empty() && sc.pool_of.empty();
+    };
+
+    // 1. the sequence is removed: its memo goes with it
+    kv_add_tokens(kv, 3, 0, 4);
+    set_memo(3);
+    GGML_ASSERT(kv.seq_rm(3, -1, -1));
+    if (!empty_memo(3)) {
+        fprintf(stderr, "seq_rm left the memo of the removed sequence behind\n");
+        return 1;
+    }
+
+    // 2. seq_keep keeps only its own sequence's memo
+    kv_add_tokens(kv, 4, 0, 4);
+    kv_add_tokens(kv, 5, 0, 4);
+    set_memo(4);
+    set_memo(5);
+    kv.seq_keep(4);
+    if (!empty_memo(5)) {
+        fprintf(stderr, "seq_keep left the memo of a sequence it dropped behind\n");
+        return 1;
+    }
+
+    // 3. clear() drops every memo
+    set_memo(4);
+    kv.clear(false);
+    if (!empty_memo(4)) {
+        fprintf(stderr, "clear() left a memo behind\n");
+        return 1;
+    }
+
+    // 4. a pool resize replaces the cells: every memo of the old layout is stale and dropped
+    kv_add_tokens(kv, 4, 0, 4);
+    set_memo(4);
+    if (!kv.n_ctx_resize(512)) {
+        fprintf(stderr, "resize refused\n");
+        return 1;
+    }
+    if (!empty_memo(4)) {
+        fprintf(stderr, "a pool resize left a memo behind\n");
+        return 1;
+    }
+
+    // 5. a sequence-ceiling shrink drops the ids above the new ceiling
+    kv.clear(false);
+    set_memo(6);
+    if (!kv.seq_max_resize(4)) {
+        fprintf(stderr, "seq_max_resize refused\n");
+        return 1;
+    }
+    if (!empty_memo(6)) {
+        fprintf(stderr, "seq_max_resize left the memo of an id above the ceiling behind\n");
+        return 1;
+    }
+
+    printf("kpool-scan: a memo lives no longer than its sequence and its cells\n");
+    return 0;
 }
 
 int main() {
@@ -271,6 +457,15 @@ int main() {
         }
     }
 
+    int fails = 0;
+    fails += test_kv_file_resize();
+    fails += test_kpool_scans_bounded();
+
     llama_backend_free();
+    if (fails) {
+        fprintf(stderr, "test-kv-cache: %d failure(s)\n", fails);
+        return 1;
+    }
+    printf("test-kv-cache: OK\n");
     return 0;
 }
