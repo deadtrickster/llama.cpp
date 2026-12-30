@@ -745,7 +745,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
+            // LLAMA_DSV4_HEAD_SPLIT=1: each rank computes its vocab slice of the head and the logits are gathered.
+            // Off by default: a draft that borrows the target's head (DFlash/DSpark) expects it mirrored
+            static const bool dsv4_head_split = [] {
+                const char * v = getenv("LLAMA_DSV4_HEAD_SPLIT");
+                return v != nullptr && atoi(v) != 0;
+            }();
+            if (is_dsv4 && !(dsv4_head_split && ud->model->arch != LLM_ARCH_DFLASH)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
