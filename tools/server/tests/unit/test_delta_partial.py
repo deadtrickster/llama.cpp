@@ -16,8 +16,11 @@ from test_delta_zero import plain_body, post_body
 # production: finals are not held for their record, the crash window is open
 PROD = {"LLAMA_ARG_DELTA_DURABLE_MS": "0"}
 
-# write-through every 256 tokens: a prompt of ~450 tokens leaves its records well below 90% of it
-GROUPS = ["--cache-tier-wt-tokens", "256", "--cache-tier-group-tokens", "256"]
+# write-through every 1024 tokens: the one record of a prompt of ~1500 tokens sits at 68% of it, under the 90% floor
+# on any chat template (the floor is of the record's own prompt, not of the delta's)
+GROUPS = ["--cache-tier-wt-tokens", "1024", "--cache-tier-group-tokens", "256"]
+# the next user turn is long enough that the previous prompt is under 90% of the delta's, on any template
+LONG_TAIL = "And then? " + "More detail here. " * 60
 
 
 def make_pool(tmp_path, env: dict | None = None, extra_y: list | None = None) -> Pool:
@@ -26,7 +29,8 @@ def make_pool(tmp_path, env: dict | None = None, extra_y: list | None = None) ->
 
 
 def first_turn(pool: Pool):
-    history = [SYSTEM, {"role": "user", "content": "Tell me about a box that dies. " + "Some context here. " * 60}]
+    # long enough that a mid-prefill write-through record leaves a gap over the 90% floor, on any template
+    history = [SYSTEM, {"role": "user", "content": "Tell me about a box that dies. " + "Some context here. " * 220}]
     b1, h1 = plain_body(history)
     r1 = post_body(pool.srv("x"), b1)
     id1 = state_of(r1)["response_id"]
@@ -52,7 +56,7 @@ def test_a_delta_after_its_owner_was_killed_runs_partial_and_answers_like_the_fu
         assert stubs(pool, "x"), "precondition: no stub was written at the turn's end"
         kill(pool.srv("x"))
 
-        tail = [reply1, {"role": "user", "content": "And then?"}]
+        tail = [reply1, {"role": "user", "content": LONG_TAIL}]
         b2, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1)
         r2 = post_body(pool.srv("y"), b2)
         st = state_of(r2)
@@ -94,7 +98,8 @@ def test_a_stub_resolves_an_id_whose_box_died_right_after_the_final(tmp_path):
         n_tokens = st["depth"] + st["gap"]
         print(f"stub {size} bytes for a {n_tokens}-token prompt ({size / max(1, n_tokens):.2f} B/token), "
               f"window {os.path.getsize(windows[0])} bytes")
-        assert size < 4 * n_tokens + 4096, size
+        # a token is 4 bytes in the record and the blob holds the prompt's tokens, not its state (KiB a token)
+        assert size < 16 * n_tokens + 8192, size
     finally:
         pool.stop()
 
@@ -121,7 +126,7 @@ def test_min_reuse_is_opt_in_and_restores_the_409(tmp_path):
         history, h1, id1, reply1 = first_turn(pool)
         time.sleep(1.0)
         kill(pool.srv("x"))
-        tail = [reply1, {"role": "user", "content": "And then?"}]
+        tail = [reply1, {"role": "user", "content": LONG_TAIL}]
         b2, _ = plain_body(tail, previous_response_id=id1, conversation_hash=h1)
         assert error_of(post_body(pool.srv("y"), b2))["reason"] == "gone"
     finally:
