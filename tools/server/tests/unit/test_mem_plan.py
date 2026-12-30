@@ -260,7 +260,8 @@ def test_plan_prices_kept_graphs_from_the_last_warmup(tmp_path):
 
 
 NEXT_START = re.compile(r"\[mem-plan\] for the next start: kept graph ([\d.]+) MiB( \(not measured\))?, "
-                        r"device pools and graphs ([\d.]+) MiB( \(not measured\))?, kept in (.*)")
+                        r"runtime pools ([\d.]+) MiB, device graph ([\d.]+) MiB target / ([\d.]+) MiB draft"
+                        r"( \(not measured\))?, kept in (.*)")
 NO_MEAS = re.compile(r"\[mem-plan\] no measurements from a warm-up yet \((.*)\)")
 
 
@@ -282,9 +283,9 @@ def test_plan_measured_file_by_name(tmp_path):
         text = _log(log)
         k, n = KEPT_PER.search(text), NEXT_START.search(text)
         assert k and n, "no kept graphs line or no line for the next start"
-        assert n.group(5) == str(meas), n.group(0)
+        assert n.group(7) == str(meas), n.group(0)
         assert n.group(2) is None and float(n.group(1)) > 0.0, n.group(0)
-        assert n.group(4) is not None, f"a CPU build measured device pools: {n.group(0)}"
+        assert n.group(6) is not None, f"a CPU build measured device pools: {n.group(0)}"
         seen.append(k.group(4) is not None)
         assert (NO_MEAS.search(text) is not None) == (run == 0), "only the first start finds no measurements"
     assert seen == [False, True], seen

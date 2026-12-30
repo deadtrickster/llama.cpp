@@ -1193,7 +1193,7 @@ public:
         }
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, pool_cells_seq, pool_lead);
+                              ubatch, new_pool_pos, pool_cells_seq, pool_lead, &mask_chunks);
         if (all_ids != nullptr) {
             std::vector<int32_t> ids(ggml_nelements(all_ids));
             for (size_t i = 0; i < ids.size(); ++i) {
@@ -1293,7 +1293,15 @@ public:
         res &= (all_ids != nullptr) == all_pools(mctx->get_n_kpool(), kpool, top_k);
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+        if (!mask_chunks.empty()) {
+            uint32_t rows = 0;
+            for (ggml_tensor * mc : mask_chunks) {
+                rows += (uint32_t) mc->ne[1];
+            }
+            res &= rows == params.ubatch.n_tokens;
+        } else {
+            res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+        }
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
@@ -1341,6 +1349,21 @@ public:
         }();
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : prompt_group;
     }
+
+    // [qsa-bd] LLAMA_QSA_BD_CHUNK: rows scored in one indexer pass of a prompt graph, rounded up to 64 (256 by
+    // default, 0 scores a run at once). The score [n_pool_seq, rows] f32 and the mask [n_pool_seq, rows] f16 are
+    // then one chunk at a time: at the per-slot cap 256 rows cost 64 + 32 MiB instead of 517 + 258
+    static int64_t bd_chunk() {
+        static const int64_t rows = [] {
+            const char * e = getenv("LLAMA_QSA_BD_CHUNK");
+            const int v = e != nullptr ? atoi(e) : 256;
+            return (int64_t) (v > 0 ? GGML_PAD(v, 64) : 0);
+        }();
+        return rows;
+    }
+
+    // [qsa-bd] the mask of each run chunk, in token order: one host input per chunk (pool_mask when not chunked)
+    std::vector<ggml_tensor *> mask_chunks;
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
@@ -1390,7 +1413,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool_mask, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     if (bd) {
         for (const auto & r : mctx_hyb->get_kpool_runs()) {
@@ -1409,10 +1431,25 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         ggml_set_input(inp->pool_lead);
         ggml_build_forward_expand(gf, inp->pool_cells_seq);
         ggml_build_forward_expand(gf, inp->pool_lead);
+        // the mask is read one chunk of rows at a time (see bd_chunk): one host input per run chunk
+        const int64_t chunk = llm_graph_input_kpool::bd_chunk() > 0 ? llm_graph_input_kpool::bd_chunk() : (int64_t) n_tokens;
+        for (const auto & [t0, nt] : inp->runs) {
+            for (uint32_t r = 0; r < nt; r += (uint32_t) chunk) {
+                const uint32_t rows = std::min<uint32_t>((uint32_t) chunk, nt - r);
+                ggml_tensor * mc = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool_mask, (int64_t) rows);
+                ggml_set_input(mc);
+                ggml_set_name(mc, "kpool_pool_mask");
+                inp->mask_chunks.push_back(mc);
+            }
+        }
+        GGML_ASSERT(!inp->mask_chunks.empty());
+        inp->pool_mask = inp->mask_chunks.front();
+    } else {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool_mask, n_tokens);
+        ggml_set_input(inp->pool_mask);
     }
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them; a graph that only writes the
@@ -1420,7 +1457,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     if (!cache_only) {
         ggml_build_forward_expand(gf, inp->pool_cells);
         ggml_build_forward_expand(gf, inp->pool_idxs);
-        ggml_build_forward_expand(gf, inp->pool_mask);
+        if (inp->mask_chunks.empty()) {
+            ggml_build_forward_expand(gf, inp->pool_mask);
+        } else {
+            for (ggml_tensor * mc : inp->mask_chunks) {
+                ggml_build_forward_expand(gf, mc);
+            }
+        }
         ggml_build_forward_expand(gf, inp->tail_idxs);
     }
 
@@ -1600,34 +1643,47 @@ static ggml_tensor * qsa_top_k_lead(ggml_context * ctx, ggml_tensor * score, ggm
 }
 
 // [qsa-bd] the picks of each run of one sequence's tokens, scored against that sequence's pools only: the score of a
-// prompt is n_tokens x n_seq instead of n_tokens x the pools of every sequence in the ubatch
+// prompt is n_tokens x n_seq instead of n_tokens x the pools of every sequence in the ubatch, in chunks of bd_chunk
+// rows so only one chunk's score is live (see bd_chunk)
 static ggml_tensor * qsa_top_k_block_diag(
         ggml_context * ctx,
          ggml_tensor * q,          // [idx_dim, n_idx_h, n_tokens]
          const std::vector<ggml_tensor *> & pooled, // per run [idx_dim, 1, n_seq]
          ggml_tensor * weights,    // [n_idx_h, n_tokens]
-         ggml_tensor * pool_mask,  // F16 [n_seq, n_tokens]
+         const std::vector<ggml_tensor *> & mask_chunks, // per run chunk F16 [n_seq, rows], in token order
          ggml_tensor * pool_lead,  // I32 [n_tokens]
          const std::vector<std::pair<uint32_t, uint32_t>> & runs,
              int64_t   n_top,
              int64_t   n_pool,
                  int   il) {
     std::vector<ggml_tensor *> parts;
+    size_t   ic = 0;
+    uint32_t t  = 0; // first token of the chunk at ic
     for (size_t r = 0; r < runs.size(); ++r) {
-        const int64_t t0 = runs[r].first;
-        const int64_t nt = runs[r].second;
+        const uint32_t t0 = runs[r].first;
+        const uint32_t t1 = t0 + runs[r].second;
+        GGML_ASSERT(t0 == t);
 
-        ggml_tensor * q_c = ggml_view_3d(ctx, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], t0*q->nb[2]);
-        ggml_tensor * w_c = ggml_view_2d(ctx, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
-        ggml_tensor * m_c = ggml_view_2d(ctx, pool_mask, pool_mask->ne[0], nt, pool_mask->nb[1], t0*pool_mask->nb[1]);
-        ggml_tensor * l_c = ggml_view_1d(ctx, pool_lead, nt, t0*pool_lead->nb[0]);
+        while (t < t1) {
+            GGML_ASSERT(ic < mask_chunks.size());
+            const int64_t nt = mask_chunks[ic]->ne[1];
+            GGML_ASSERT(t + nt <= t1);
 
-        ggml_tensor * score = ggml_lightning_indexer(ctx, q_c, pooled[r], w_c, m_c); // [n_seq, nt]
-        ggml_format_name(score, "indexer_score-%d", il);
-        ggml_tensor * pick = qsa_top_k_lead(ctx, score, l_c, n_top, n_pool); // [n_top, nt]
-        ggml_format_name(pick, "indexer_top_k_live-%d", il);
-        parts.push_back(pick);
+            ggml_tensor * q_c = ggml_view_3d(ctx, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], (size_t) t*q->nb[2]);
+            ggml_tensor * w_c = ggml_view_2d(ctx, weights, weights->ne[0], nt, weights->nb[1], (size_t) t*weights->nb[1]);
+            ggml_tensor * l_c = ggml_view_1d(ctx, pool_lead, nt, (size_t) t*pool_lead->nb[0]);
+
+            ggml_tensor * score = ggml_lightning_indexer(ctx, q_c, pooled[r], w_c, mask_chunks[ic]); // [n_seq, nt]
+            ggml_format_name(score, "indexer_score-%d", il);
+            ggml_tensor * pick = qsa_top_k_lead(ctx, score, l_c, n_top, n_pool); // [n_top, nt]
+            ggml_format_name(pick, "indexer_top_k_live-%d", il);
+            parts.push_back(pick);
+
+            t += (uint32_t) nt;
+            ++ic;
+        }
     }
+    GGML_ASSERT(ic == mask_chunks.size() && t == (uint32_t) q->ne[2]);
 
     while (parts.size() > 1) {
         std::vector<ggml_tensor *> next;
@@ -1712,6 +1768,8 @@ void llama_model_qwen4exp::graph::build_qsa_kstore(
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+    // named so the size dump prices the reserve's new-pool list apart from the rest of the graph
+    ggml_set_name(rows, "indexer_pool_k_rows");
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
     // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
@@ -1823,7 +1881,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
         if (pooled_runs != nullptr) {
             GGML_ASSERT(inp_kpool->n_group > 1 && pooled_runs->size() == inp_kpool->runs.size());
-            top_k = qsa_top_k_block_diag(ctx0, q, *pooled_runs, weights, inp_kpool->pool_mask, inp_kpool->pool_lead,
+            top_k = qsa_top_k_block_diag(ctx0, q, *pooled_runs, weights, inp_kpool->mask_chunks, inp_kpool->pool_lead,
                     inp_kpool->runs, n_top_pool, n_pool, il);
             // dead picks are -1 already, as in the chunked path
             ggml_tensor * zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pool), 0.0f);

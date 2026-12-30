@@ -205,6 +205,9 @@ struct ggml_backend_cuda_context;
 // cover is the library's (its kernels and workspaces). WARN, not INFO: the server's default verbosity drops INFO.
 void ggml_cuda_runtime_alloc_log(const char * site, int device, size_t bytes, size_t freed, const ggml_backend_cuda_context * ctx);
 
+// [runtime-alloc] the device bytes every runtime-alloc site holds now, net of what it freed, over all devices
+extern "C" int64_t ggml_cuda_runtime_bytes();
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
