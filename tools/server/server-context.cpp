@@ -10741,13 +10741,24 @@ private:
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints &&
                slot.prompt.checkpoints.size() > 2) {
             // make room for the new checkpoint, if needed. The one nearest the tip goes, not the deepest: the
-            // depths are what a truncation resumes from, and the tip has a state of its own next pass anyway
-            const auto & cur = *slot.prompt.checkpoints.back();
+            // depths are what a truncation resumes from, and the tip has a state of its own next pass anyway. A
+            // pinned or turn-start state just made stays: a re-rendered last message diverges below the tail states
+            const auto marked = [&](const auto & c) {
+                const auto & pins  = slot.prompt.pinned_n_tokens;
+                const auto & turns = slot.prompt.turn_start_n_tokens;
+                return std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ||
+                       std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end();
+            };
+            auto victim = std::prev(slot.prompt.checkpoints.end());
+            if (marked(*victim) && std::prev(victim) != slot.prompt.checkpoints.begin() && !marked(*std::prev(victim))) {
+                victim = std::prev(victim);
+            }
+            const auto & cur = **victim;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.pop_back();
+            slot.prompt.checkpoints.erase(victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
