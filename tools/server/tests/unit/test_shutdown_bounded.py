@@ -77,9 +77,10 @@ def test_stop_does_not_wait_for_a_client_that_stopped_reading(tmp_path):
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     sp.start()
 
-    # a big chunk per token and a small receive window: the server's writes block once the buffers are full
-    body = json.dumps({"prompt": "Once upon a time", "n_predict": 4000, "ignore_eos": True, "stream": True,
-                       "n_probs": 500, "temperature": 1.0}).encode()
+    # a big chunk per token and a small receive window: the server's writes block once the buffers are full. n_probs
+    # is capped at 20 (the top_logprobs ceiling), so the chunk is the 20 probabilities and the token's piece
+    body = json.dumps({"prompt": "Once upon a time", "n_predict": 20000, "ignore_eos": True, "stream": True,
+                       "n_probs": 20, "temperature": 1.0}).encode()
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.connect((sp.server_host, sp.server_port))

@@ -23658,7 +23658,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     ctx_server.vocab,
                     params,
                     meta->logit_bias_eog,
-                    data);
+                    data,
+                    meta->slot_n_ctx);
 
             task.apply_chat_session(chat_session);
             if (spans != nullptr) {

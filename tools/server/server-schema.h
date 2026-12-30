@@ -19,6 +19,9 @@ struct field_eval_context {
     task_params & params;
     const llama_vocab * vocab = nullptr;
     const std::vector<llama_logit_bias> * logit_bias_eog = nullptr;
+    // the context one sequence holds, when the caller knows it (0 = use --ctx-size): a penalty window past it is
+    // memory for tokens the sequence cannot have
+    int32_t n_ctx_seq = 0;
     field_eval_context(task_params & params) : params(params) {}
 };
 
@@ -99,7 +102,8 @@ task_params eval_llama_cmpl_schema(
                     const llama_vocab * vocab,
                     const common_params & params_base,
                     const std::vector<llama_logit_bias> & logit_bias_eog,
-                    const json & data);
+                    const json & data,
+                    int32_t n_ctx_seq = 0);
 
 std::vector<std::unique_ptr<field>> make_tts_schema(server_task & task);
 
