@@ -219,6 +219,10 @@ struct llama_vocab {
     // the pieces decoded for grammar matching, built on first use
     const struct llama_grammar_vocab & grammar_vocab() const;
 
+    // every token detokenized with specials (detokenize({id}, true)), the form the DRY sampler scans: built once
+    // per model instead of per request
+    const std::vector<std::string> & dry_vocab_words() const;
+
     int32_t detokenize(
             const llama_token * tokens,
                       int32_t   n_tokens,

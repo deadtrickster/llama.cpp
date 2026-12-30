@@ -2507,6 +2507,8 @@ struct llama_vocab::impl {
 
     mutable std::once_flag                               grammar_vocab_once;
     mutable std::unique_ptr<const llama_grammar_vocab>   grammar_vocab;
+    mutable std::once_flag                               dry_vocab_words_once;
+    mutable std::unique_ptr<std::vector<std::string>>    dry_vocab_words;
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
         size_t operator()(const bpe_rank_key & p) const {
@@ -5054,6 +5056,18 @@ const llama_grammar_vocab & llama_vocab::grammar_vocab() const {
         pimpl->grammar_vocab = std::make_unique<const llama_grammar_vocab>(*this);
     });
     return *pimpl->grammar_vocab;
+}
+
+const std::vector<std::string> & llama_vocab::dry_vocab_words() const {
+    std::call_once(pimpl->dry_vocab_words_once, [this] {
+        auto words = std::make_unique<std::vector<std::string>>();
+        words->reserve(n_tokens());
+        for (llama_token id = 0; id < (llama_token) n_tokens(); ++id) {
+            words->push_back(detokenize({ id }, true));
+        }
+        pimpl->dry_vocab_words = std::move(words);
+    });
+    return *pimpl->dry_vocab_words;
 }
 
 int32_t llama_vocab::token_to_piece(llama_token token, char * buf, int32_t length, int32_t lstrip, bool special) const {

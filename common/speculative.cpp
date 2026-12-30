@@ -638,6 +638,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     // scratch buffer for concatenated target features [n_tokens, n_embd_enc]
     std::vector<float> features_buf;
     std::vector<float> g_embd_buf;
+    int32_t            n_tokens_cap = 0; // rows features_buf/g_embd_buf hold, fixed at init: the widest target batch
+    int32_t            verify_g_cap = 0; // rows verify_g[seq] holds, fixed at init: the most accept() can read
 
     common_speculative_impl_draft_eagle3(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, n_seq, params.draft.n_max)
@@ -713,6 +715,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         pending_pos_last.assign(n_seq, -1);
         desync.assign(n_seq, false);
 
+        // the per-batch scratch is sized once for the widest batch the target context takes (a ubatch): nothing
+        // grows past it, a wider batch is refused instead of allocated
+        n_tokens_cap = (int32_t) llama_n_ubatch(ctx_tgt);
+        features_buf.assign((size_t) n_tokens_cap * n_embd_enc, 0.0f);
+        g_embd_buf.assign((size_t) n_tokens_cap * n_embd_dec, 0.0f);
+
+        // accept() reads row min(n_accepted, n_rows - 1) of verify_g and n_accepted never passes n_max
+        verify_g_cap = std::max(this->params.n_max, 0) + 1;
         verify_g.assign(n_seq, std::vector<float>());
         verify_pos_first.assign(n_seq, -1);
         verify_g_rows.assign(n_seq, 0);
@@ -779,6 +789,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.size();
+        if (n_tokens > n_tokens_cap) {
+            // the scratch is sized once at init for the widest batch the target context takes: a wider one is not
+            // allocated, the batch goes without speculation
+            SPC_ERR("EAGLE3: batch of %d tokens does not fit the %d-token scratch\n", (int) n_tokens, (int) n_tokens_cap);
+            return false;
+        }
 
         // i_batch_beg[seq] / i_batch_end[seq]: inclusive batch indices of this seq's
         // first/last token in batch_in. Assumes per-seq tokens are contiguous within
@@ -817,7 +833,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // Interleave each extract_layer's hidden state into a contiguous buffer of
         // shape [n_tokens, target_layer_ids_n * n_embd_tgt]. Then run EAGLE3 encoder
         // to get one g_embd row per token.
-        features_buf.resize((size_t) n_tokens * n_embd_enc, 0.0f);
+        // features_buf and g_embd_buf are sized at init for n_tokens_cap rows: the first n_tokens rows are in use
 
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             const float * layer = target_layer_ids[k] < n_layer_tgt
@@ -832,8 +848,6 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
             }
         }
-
-        g_embd_buf.resize((size_t) n_tokens * n_embd_dec);
 
         // llama_process() requires the full encoder batch to fit in n_ubatch.
         // Allow batch > ubatch: eagle3's per-token encoder can be chunked safely.
@@ -907,13 +921,17 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 batch.set_embd(idx, { g_embd + (size_t) k * n_embd_dec, 1, (size_t) n_embd_dec });
             }
 
-            // refresh deferred state
+            // refresh deferred state: verify_g holds the rows accept() can read, the last row is kept in
+            // pending_g_last straight from this batch
             const int32_t n_rows = end - beg + 1;
             verify_pos_first[seq_id] = batch_in.tokens[beg].pos[0];
             pending_pos_last[seq_id] = batch_in.tokens[end].pos[0];
             verify_g_rows[seq_id]    = n_rows;
-            verify_g[seq_id].resize((size_t) n_rows * n_embd_dec, 0.0f);
-            std::memcpy(verify_g[seq_id].data(),       g_embd + (size_t) beg * n_embd_dec, row_bytes * n_rows);
+            if (verify_g[seq_id].size() != (size_t) verify_g_cap * n_embd_dec) {
+                verify_g[seq_id].assign((size_t) verify_g_cap * n_embd_dec, 0.0f);
+            }
+            const int32_t rows_kept = std::min(n_rows, verify_g_cap);
+            std::memcpy(verify_g[seq_id].data(),       g_embd + (size_t) beg * n_embd_dec, row_bytes * rows_kept);
             std::memcpy(pending_g_last[seq_id].data(), g_embd + (size_t) end * n_embd_dec, row_bytes);
         }
 
@@ -1067,8 +1085,10 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
         const int32_t i_g = std::min<int32_t>(n_accepted, n_rows - 1);
         pending_pos_last[seq_id] = verify_pos_first[seq_id] + i_g;
+        // only rows [0, verify_g_cap) were stashed: the read stays inside the buffer process() sized
+        const int32_t i_row = std::min<int32_t>(i_g, verify_g_cap - 1);
         std::memcpy(pending_g_last[seq_id].data(),
-                    verify_g[seq_id].data() + (size_t) i_g * n_embd_dec,
+                    verify_g[seq_id].data() + (size_t) i_row * n_embd_dec,
                     (size_t) n_embd_dec * sizeof(float));
     }
 
@@ -2218,6 +2238,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t> verify_h_rows;
+    int32_t verify_h_cap = 0; // rows verify_h[seq] holds, fixed at init: the most accept() can read
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -2305,6 +2326,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         i_batch_beg.assign(n_seq, -1);
         i_batch_end.assign(n_seq, -1);
 
+        // the host verify rows cost (n_max + 1) x n_embd floats a sequence, not one prefill batch's worth: accept()
+        // takes row min(n_accepted, n_rows - 1) and n_accepted never passes n_max, and the last row goes to
+        // pending_h straight from the batch. rows past the cap are not stashed
+        verify_h_cap = std::max(this->n_max, 0) + 1;
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
 
@@ -2559,15 +2584,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            verify_h[seq_id].resize((size_t) h_rows * n_embd);
+            // rows [0, verify_h_cap) go where accept() can read them, the last row seeds pending_h from the batch:
+            // a 2048-row prefill no longer leaves 42 MB a sequence behind, and nothing here resizes past the cap
+            if (verify_h[seq_id].size() != (size_t) verify_h_cap * n_embd) {
+                verify_h[seq_id].assign((size_t) verify_h_cap * n_embd, 0.0f);
+            }
 
-            for (int32_t i = 0; i < h_rows; ++i) {
+            const int32_t rows_kept = std::min(h_rows, verify_h_cap);
+            for (int32_t i = 0; i < rows_kept; ++i) {
                 const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
             }
 
-            std::memcpy(pending_h[seq_id].data(),
-                    verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
+            const float * h_last = rows_kept == h_rows
+                ? verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd
+                : llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + h_rows - 1);
+            std::memcpy(pending_h[seq_id].data(), h_last, row_bytes);
         }
 
         return true;
@@ -3005,7 +3037,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+        // only rows [0, verify_h_cap) were stashed: the read stays inside the buffer process() sized
+        const int32_t i_row = std::min<int32_t>(i_h, verify_h_cap - 1);
+        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_row * n_embd, row_bytes);
     }
 
     bool get_state(llama_seq_id seq_id, common_state_buf & data) const override {
@@ -3335,6 +3369,13 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
 
     uint16_t n_draft;
 
+    // the context cache is a window of the conversation and is bounded in bytes: one distinct n-gram costs its map
+    // node, its key and the following-token counts (~192 B), and a token adds at most one n-gram per size. Past the
+    // budget, or at a new conversation, the cache is rebuilt from the tail of the window
+    static constexpr size_t k_context_max_bytes = 4ull << 20;
+    static constexpr size_t k_entry_bytes       = 192;
+    static constexpr size_t k_context_max_tokens = k_context_max_bytes / (k_entry_bytes * (LLAMA_NGRAM_MAX - LLAMA_NGRAM_MIN + 1));
+
     struct seq_info {
         size_t cache_size = 0; // number of tokens in n-gram cache
 
@@ -3413,7 +3454,10 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        // a new conversation starts from an empty context cache: the previous one's n-grams are not its history,
+        // and the map only ever grew before this
         sinfos[seq_id].cache_size = 0;
+        sinfos[seq_id].ngram_cache_context.clear();
     }
 
     void draft_one(
@@ -3439,6 +3483,20 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                     LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
                     inp, inp.size() - sinfo.cache_size, false);
             sinfo.cache_size = inp.size();
+
+            // the map has no eviction: past the byte budget it is rebuilt from the tail of the conversation it can
+            // hold, so its size is bounded by the window and not by the conversation
+            if (sinfo.ngram_cache_context.size() > k_context_max_bytes / k_entry_bytes) {
+                const size_t n_keep = std::min(inp.size(), k_context_max_tokens);
+                llama_tokens tail(inp.end() - (ptrdiff_t) n_keep, inp.end());
+
+                sinfo.ngram_cache_context.clear();
+                common_ngram_cache_update(
+                        sinfo.ngram_cache_context,
+                        LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+                        tail, tail.size(), false);
+                sinfo.cache_size = inp.size();
+            }
         }
 
         result.push_back(dparams.id_last);
