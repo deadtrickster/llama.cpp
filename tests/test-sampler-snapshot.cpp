@@ -216,7 +216,7 @@ static std::vector<llama_token> run(const llama_vocab * vocab, int grammar_kind,
 static common_params_sampling server_params() {
     common_params_sampling sp;
     sp.samplers = {
-        COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_DIST,
+        COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE,
     };
     sp.top_k = 40;
     sp.top_p = 0.95f;
