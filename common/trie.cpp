@@ -4,61 +4,8 @@
 
 #include <deque>
 
-common_trie::step common_trie::next(std::string_view sv, const std::vector<int32_t> & token_map, size_t pos) const {
-    if (!tokens.empty() && pos < token_map.size()) {
-        const int32_t id = token_map[pos];
-        if (id >= 0 && tokens.find(id) != tokens.end()) {
-            size_t end = pos + 1;
-            while (end < token_map.size() && token_map[end] < 0) {
-                ++end;
-            }
-            return { utf8_parse_result::SUCCESS, symbol::token(id), end - pos };
-        }
-    }
-
-    auto result = common_parse_utf8_codepoint(sv, pos);
-    return { result.status, symbol::codepoint(result.codepoint), result.bytes_consumed };
-}
-
 common_trie::match_result common_trie::check_at(std::string_view sv, size_t start_pos) const {
-    return check_at(sv, {}, start_pos);
-}
-
-common_trie::match_result common_trie::check_at(std::string_view sv, const std::vector<int32_t> & token_map, size_t start_pos) const {
-    size_t current = 0; // Start at root
-    size_t pos = start_pos;
-
-    // LOG_DBG("%s: checking at pos %zu, sv='%s'\n", __func__, start_pos, std::string(sv).c_str());
-
-    while (pos < sv.size()) {
-        auto step = next(sv, token_map, pos);
-        if (step.status != utf8_parse_result::SUCCESS) {
-            break;
-        }
-
-        auto it = nodes[current].children.find(step.symbol);
-        if (it == nodes[current].children.end()) {
-            // Can't continue matching
-            return match_result{match_result::NO_MATCH};
-        }
-
-        current = it->second;
-        pos += step.bytes_consumed;
-
-        // Check if we've matched a complete word
-        if (nodes[current].pattern >= 0) {
-            return match_result{match_result::COMPLETE_MATCH};
-        }
-    }
-
-    // Reached end of input while still in the trie (not at root)
-    if (current != 0) {
-        // We're in the middle of a potential match
-        return match_result{match_result::PARTIAL_MATCH};
-    }
-
-    // Reached end at root (no match)
-    return match_result{match_result::NO_MATCH};
+    return check_at(sv, common_no_token_map{}, start_pos);
 }
 
 int32_t common_trie::insert(const std::string & word) {

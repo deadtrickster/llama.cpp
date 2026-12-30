@@ -2522,6 +2522,41 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
 // allocation-free output parser
 //
 
+static size_t chat_vm_msg_bytes(const common_chat_msg & msg) {
+    size_t n = msg.role.capacity() + msg.content.capacity() + msg.reasoning_content.capacity() +
+               msg.tool_name.capacity() + msg.tool_call_id.capacity() + msg.extra_json.capacity() +
+               msg.content_parts.capacity() * sizeof(common_chat_msg_content_part) +
+               msg.tool_calls.capacity() * sizeof(common_chat_tool_call);
+    for (const auto & p : msg.content_parts) {
+        n += p.type.capacity() + p.text.capacity() + p.name.capacity();
+    }
+    for (const auto & c : msg.tool_calls) {
+        n += c.name.capacity() + c.arguments.capacity() + c.id.capacity();
+    }
+    return n;
+}
+
+static void chat_vm_msg_release(common_chat_msg & msg) {
+    std::string().swap(msg.role);
+    std::string().swap(msg.content);
+    std::string().swap(msg.reasoning_content);
+    std::string().swap(msg.tool_name);
+    std::string().swap(msg.tool_call_id);
+    std::string().swap(msg.extra_json);
+    for (auto & p : msg.content_parts) {
+        std::string().swap(p.type);
+        std::string().swap(p.text);
+        std::string().swap(p.name);
+    }
+    std::vector<common_chat_msg_content_part>().swap(msg.content_parts);
+    for (auto & c : msg.tool_calls) {
+        std::string().swap(c.name);
+        std::string().swap(c.arguments);
+        std::string().swap(c.id);
+    }
+    std::vector<common_chat_tool_call>().swap(msg.tool_calls);
+}
+
 struct common_chat_vm_state {
     common_peg_vm             vm;
     common_chat_peg_vm_mapper mapper;
@@ -2531,7 +2566,30 @@ struct common_chat_vm_state {
     bool                      started = false;
 
     common_chat_vm_state() { mapper.reserve(16); }
+
+    // buffer bytes this state keeps across sessions, and their release when the pool will not hold them
+    size_t bytes() const;
+    void   release();
 };
+
+size_t common_chat_vm_state::bytes() const {
+    return sizeof(*this) + vm.bytes() + mapper.bytes() + chat_vm_msg_bytes(scratch) + chat_vm_msg_bytes(spare);
+}
+
+void common_chat_vm_state::release() {
+    vm.release();
+    mapper.release();
+    chat_vm_msg_release(scratch);
+    chat_vm_msg_release(spare);
+    last    = {};
+    started = false;
+}
+
+// the pool keeps at most this many states and this many bytes of their buffers, and shrinks a returning state whose
+// buffers grew past its share back to the state object itself
+static constexpr size_t k_chat_vm_pool_max_states = 64;
+static constexpr size_t k_chat_vm_pool_max_bytes  = 8 * 1024 * 1024;
+static constexpr size_t k_chat_vm_state_max_bytes = 1 * 1024 * 1024;
 
 static std::mutex                           g_chat_vm_pool_mutex;
 static std::vector<common_chat_vm_state *> g_chat_vm_pool;
@@ -2554,8 +2612,36 @@ static void chat_vm_pool_put(common_chat_vm_state * st) {
     }
     st->started = false;
     st->vm.invalidate();
+    if (st->bytes() > k_chat_vm_state_max_bytes) {
+        st->release();
+    }
     std::lock_guard<std::mutex> lock(g_chat_vm_pool_mutex);
+    if (g_chat_vm_pool.size() >= k_chat_vm_pool_max_states) {
+        delete st;
+        return;
+    }
+    size_t used = st->bytes();
+    for (const auto * p : g_chat_vm_pool) {
+        used += p->bytes();
+    }
+    if (used > k_chat_vm_pool_max_bytes) {
+        delete st;
+        return;
+    }
     g_chat_vm_pool.push_back(st);
+}
+
+common_chat_vm_pool_stats common_chat_vm_pool_stats_get() {
+    std::lock_guard<std::mutex> lock(g_chat_vm_pool_mutex);
+    common_chat_vm_pool_stats s;
+    s.states          = g_chat_vm_pool.size();
+    s.max_states      = k_chat_vm_pool_max_states;
+    s.max_bytes       = k_chat_vm_pool_max_bytes;
+    s.max_state_bytes = k_chat_vm_state_max_bytes;
+    for (const auto * p : g_chat_vm_pool) {
+        s.bytes += p->bytes();
+    }
+    return s;
 }
 
 common_chat_vm_handle::common_chat_vm_handle(const common_chat_vm_handle & other) {
@@ -2652,7 +2738,9 @@ static void chat_vm_dump(const common_peg_arena & arena, const common_chat_vm_st
     st.vm.to_ast(arena, st.last, ast, pr);
     fprintf(stderr, "--- vm result %s %zu..%zu, resumed at %zu\n%s\n", common_peg_parse_result_type_name(st.last.type),
             st.last.start, st.last.end, st.vm.last_resume_pos, ast.dump().c_str());
-    common_peg_parse_context ctx(st.vm.text, st.vm.tokens, flags);
+    std::vector<llama_token> vm_tokens;
+    st.vm.tokens.to_dense(vm_tokens);
+    common_peg_parse_context ctx(st.vm.text, std::move(vm_tokens), flags);
     auto r = arena.parse(ctx);
     fprintf(stderr, "--- recursive result %s %zu..%zu, top nodes:", common_peg_parse_result_type_name(r.type), r.start, r.end);
     for (auto id : r.nodes) {
@@ -2820,7 +2908,7 @@ const common_chat_msg & common_chat_session::feed_vm(const common_chat_input & c
         const size_t gp = parser_params.generation_prompt.size();
         common_chat_input old_in;
         old_in.text.assign(st.vm.text, gp, std::string::npos);
-        old_in.tokens.assign(st.vm.tokens.begin() + gp, st.vm.tokens.end());
+        st.vm.tokens.to_dense(old_in.tokens, gp);
         common_chat_msg old_msg;
         std::string     old_err;
         try {

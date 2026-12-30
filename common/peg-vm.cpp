@@ -2,12 +2,68 @@
 
 #include "unicode.h"
 
+#include <algorithm>
 #include <cctype>
 #include <stdexcept>
 #include <variant>
 
 // must match RULE_RECURSIVE_LIMIT in peg-parser.cpp
 static constexpr int VM_RULE_RECURSIVE_LIMIT = 64;
+
+template <typename T> static size_t vec_bytes(const std::vector<T> & v) {
+    return v.capacity() * sizeof(T);
+}
+
+static size_t str_bytes(const std::string & s) {
+    return s.capacity();
+}
+
+void common_peg_vm_tokens::append(size_t base, const std::string & piece, const std::vector<llama_token> & toks) {
+    GGML_ASSERT(toks.empty() || toks.size() == piece.size());
+    GGML_ASSERT(base + piece.size() <= (size_t) UINT32_MAX);
+    for (size_t i = 0; i < toks.size(); i++) {
+        if (toks[i] != LLAMA_TOKEN_NULL) {
+            v.push_back({ (uint32_t) (base + i), toks[i] });
+        }
+    }
+    nbytes = base + piece.size();
+}
+
+void common_peg_vm_tokens::to_dense(std::vector<llama_token> & out, size_t from) const {
+    out.assign(nbytes > from ? nbytes - from : 0, LLAMA_TOKEN_NULL);
+    for (const auto & t : v) {
+        if (t.start >= from && t.start - from < out.size()) {
+            out[t.start - from] = t.id;
+        }
+    }
+}
+
+llama_token common_peg_vm_tokens::at(size_t pos) const {
+    if (pos > (size_t) UINT32_MAX) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto it = std::lower_bound(v.begin(), v.end(), (uint32_t) pos,
+                                     [](const token & t, uint32_t p) { return t.start < p; });
+    return it != v.end() && it->start == pos ? it->id : LLAMA_TOKEN_NULL;
+}
+
+size_t common_peg_vm_tokens::next_start_after(size_t pos) const {
+    if (pos > (size_t) UINT32_MAX) {
+        return nbytes;
+    }
+    const auto it = std::upper_bound(v.begin(), v.end(), (uint32_t) pos,
+                                     [](uint32_t p, const token & t) { return p < t.start; });
+    return it != v.end() ? (size_t) it->start : nbytes;
+}
+
+size_t common_peg_vm_tokens::bytes() const {
+    return vec_bytes(v);
+}
+
+void common_peg_vm_tokens::release() {
+    std::vector<token>().swap(v);
+    nbytes = 0;
+}
 
 template <typename T, typename V> struct vm_index_of;
 template <typename T, typename... Ts> struct vm_index_of<T, std::variant<Ts...>> {
@@ -50,8 +106,36 @@ void common_peg_vm::reset_input() {
 }
 
 void common_peg_vm::append(const std::string & piece, const std::vector<llama_token> & toks) {
+    const size_t base = text.size();
     text.append(piece);
-    tokens.insert(tokens.end(), toks.begin(), toks.end());
+    tokens.append(base, piece, toks);
+}
+
+size_t common_peg_vm::bytes() const {
+    return str_bytes(text) + tokens.bytes() + vec_bytes(nodes) + vec_bytes(iu) + vec_bytes(ops) + vec_bytes(target) +
+           vec_bytes(rule_depth) + vec_bytes(frames) + vec_bytes(snap_frames);
+}
+
+void common_peg_vm::release() {
+    std::string().swap(text);
+    tokens.release();
+    std::vector<common_peg_vm_node>().swap(nodes);
+    std::vector<common_peg_vm_invalid_utf8>().swap(iu);
+    std::vector<uint8_t>().swap(ops);
+    std::vector<uint32_t>().swap(target);
+    std::vector<int>().swap(rule_depth);
+    std::vector<frame>().swap(frames);
+    std::vector<frame>().swap(snap_frames);
+    bound           = nullptr;
+    snap_nodes      = 0;
+    snap_iu         = 0;
+    snap_valid      = false;
+    snap_taken      = false;
+    flags_          = COMMON_PEG_PARSE_FLAG_NONE;
+    R               = {};
+    have_R          = false;
+    last_resume_pos = 0;
+    last_steps      = 0;
 }
 
 void common_peg_vm::call(uint32_t pid, size_t pos) {
@@ -270,24 +354,25 @@ void common_peg_vm::step(const common_peg_arena & arena) {
                 ret(lenient() ? MORE : FAIL, start, start);
                 return;
             }
-            bool fail;
+            const llama_token tok = tokens.at(start);
+            bool              fail;
             if (f.op == OP<common_peg_token_parser>) {
                 const auto & p = std::get<common_peg_token_parser>(pv);
-                fail = start >= tokens.size() || tokens[start] != p.token;
+                fail = tok != p.token;
             } else {
                 const auto & p = std::get<common_peg_token_not_parser>(pv);
-                fail = start >= tokens.size() || tokens[start] == LLAMA_TOKEN_NULL;
+                fail = tok == LLAMA_TOKEN_NULL;
                 for (size_t k = 0; !fail && k < p.tokens.size(); k++) {
-                    fail = p.tokens[k] == tokens[start];
+                    fail = p.tokens[k] == tok;
                 }
             }
             if (fail) {
                 ret(FAIL, start, start);
                 return;
             }
-            size_t pos = start + 1;
-            while (pos < n && tokens[pos] == LLAMA_TOKEN_NULL) {
-                ++pos;
+            size_t pos = tokens.next_start_after(start);
+            if (pos > n) {
+                pos = n;
             }
             if (pos >= n) {
                 // the piece may go on in the next chunk

@@ -937,6 +937,17 @@ struct pool_wait_mark {
 
 struct server_slot;
 
+// a seat keeps the per-token prob records for the next turn up to this many bytes; a longer generation's vector
+// goes back to the allocator at reset instead of staying with the seat for the process life
+static constexpr size_t k_slot_token_probs_keep_bytes = 64 * 1024;
+
+static void token_probs_clear(std::vector<completion_token_output> & v) {
+    v.clear();
+    if (v.capacity() * sizeof(completion_token_output) > k_slot_token_probs_keep_bytes) {
+        std::vector<completion_token_output>().swap(v);
+    }
+}
+
 // [seq] One record per live sequence (T2.3). A sequence is a llama_seq_id and the KV cells it holds; a
 // seat (server_slot) is a batch position that drives one sequence at a time. The record is what outlives
 // the seat:
@@ -1156,7 +1167,7 @@ struct server_sequence {
         smpl.reset();
         generated = {};
         generated_tokens.clear();
-        generated_token_probs.clear();
+        token_probs_clear(generated_token_probs);
         spec_draft.clear();
         spec_prompt.clear();
         spec_i_batch.clear();
@@ -1791,7 +1802,7 @@ struct server_slot {
             spec_ckpt.clear();
         }
         generated_tokens.clear();
-        generated_token_probs.clear();
+        token_probs_clear(generated_token_probs);
         json_schema = json();
 
         preempt_tokens.clear();
@@ -2029,6 +2040,9 @@ struct server_slot {
         if (!is_processing()) {
             SLT_WRN(*this, "%s", "slot is not processing\n");
             return;
+        }
+        if (task->params.sampling.n_probs <= 0) {
+            return; // nothing reads the records without n_probs, the final response reads its own copy
         }
 
         generated_token_probs.push_back(token);
@@ -7343,7 +7357,7 @@ private:
         // state that is not there, so its text, its sampler and its counts start from the prompt as a new launch's
         s.generated = {};
         s.generated_tokens.clear();
-        s.generated_token_probs.clear();
+        token_probs_clear(s.generated_token_probs);
         s.has_new_line           = false;
         s.truncated              = false;
         s.stop                   = STOP_TYPE_NONE;

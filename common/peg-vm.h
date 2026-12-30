@@ -45,6 +45,33 @@ struct common_peg_vm_result {
     bool success() const { return type == COMMON_PEG_PARSE_RESULT_SUCCESS; }
 };
 
+// Token ids at the byte positions where tokens start, LLAMA_TOKEN_NULL at every other byte, as
+// common_chat_input spells it: one (start, id) per token, not one int32 per byte of text.
+struct common_peg_vm_tokens {
+    struct token {
+        uint32_t    start;
+        llama_token id;
+    };
+
+    std::vector<token> v;
+    size_t             nbytes = 0;
+
+    void clear() { v.clear(); nbytes = 0; }
+
+    // toks is one id per byte of piece: the token that starts at the byte, LLAMA_TOKEN_NULL in the rest
+    void append(size_t base, const std::string & piece, const std::vector<llama_token> & toks);
+    // the dense form common_peg_parse_context takes, from byte offset `from`
+    void to_dense(std::vector<llama_token> & out, size_t from = 0) const;
+
+    // the token map common_trie reads
+    llama_token at(size_t pos) const;
+    size_t      size() const { return nbytes; }
+    size_t      next_start_after(size_t pos) const;
+
+    size_t bytes() const;
+    void   release();
+};
+
 class common_peg_vm {
   public:
     struct frame {
@@ -70,8 +97,8 @@ class common_peg_vm {
     };
 
     // the effective input, generation prompt included
-    std::string              text;
-    std::vector<llama_token> tokens;
+    std::string           text;
+    common_peg_vm_tokens tokens;
 
     std::vector<common_peg_vm_node>         nodes;
     std::vector<common_peg_vm_invalid_utf8> iu;
@@ -96,6 +123,10 @@ class common_peg_vm {
     // stats of the last run
     size_t last_resume_pos = 0; // input position of the frame the run resumed at, 0 for a full run
     size_t last_steps      = 0;
+
+    // buffer bytes kept by this machine, and their release for a state going back to the pool
+    size_t bytes() const;
+    void   release();
 
   private:
     const common_peg_arena * bound = nullptr;
