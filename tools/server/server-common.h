@@ -281,8 +281,8 @@ public:
     server_tokens(server_tokens&&) = default;
     server_tokens& operator=(server_tokens&&) = default;
 
-    // Allow accessing elements using [] operator
-    llama_token operator[](size_t index) { return mut()[index]; }
+    // Allow accessing elements using [] operator: a read, so it does not copy out of a shared list
+    llama_token operator[](size_t index) { return view()[index]; }
     const llama_token& operator[](size_t index) const { return view()[index]; }
 
     server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd);
