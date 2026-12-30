@@ -279,11 +279,12 @@ struct server_prompt_cache_state {
     bool                        from_peer = false;
 
     // [peer-index] a view of a peer's record keeps what a prefix match needs and not the record's token list: a
-    // hash per block of tokens, the hash of the last partial block, and the length. prompt.tokens is empty for
-    // such a view (our own entries keep theirs), and the tokens are read back from the record's header when the
-    // entry is picked for a restore, which is what makes the match exact then
+    // hash per block of tokens, the hash of the last partial block, the block's length and the record's length.
+    // prompt.tokens is empty for such a view (our own entries keep theirs), and the tokens are read back from the
+    // record's header when the entry is picked for a restore, which is what makes the match exact then
     int                   peer_tokens = 0;
     uint64_t              peer_tail   = 0;
+    size_t                peer_block  = 0;
     std::vector<uint64_t> peer_blocks;
 
     bool peer_indexed() const { return peer_tokens > 0; }

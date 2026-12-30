@@ -12356,7 +12356,14 @@ std::vector<l2_near_superseded_dir> l2_report_near_superseded(const std::vector<
 // not the record's token list: at 140k tokens the list is 0.68 MiB with its group ids, and the index of a thousand
 // such records is RAM no budget of this tier ever saw. The hash covers the token ids, and a media chunk's id where
 // one starts - get_common_prefix() compares media by id, and two different images are both LLAMA_TOKEN_NULL
-static constexpr size_t L2_PEER_BLOCK = 64;
+//
+// The block is the smallest granularity at or above 8 tokens that keeps the index at 512 hashes (4 KiB) whatever the
+// record's length: a 40-token record hashes every 8 tokens, a 140k one every 274. A view's match is exact for a
+// record the request covers whole and rounded down to a block otherwise, which is a lower bound
+static size_t l2_peer_block_for(size_t n) {
+    const size_t b = (n + 511) / 512;
+    return b < 8 ? 8 : b;
+}
 
 static uint64_t l2_peer_block_hash(const server_tokens & t, size_t from, size_t n) {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -12392,17 +12399,18 @@ static uint64_t l2_peer_block_hash(const server_tokens & t, size_t from, size_t 
     return h;
 }
 
-// [peer-index] the blocks of a whole prompt: one hash per L2_PEER_BLOCK tokens, and the tail's over what is left
-static void l2_peer_hash(const server_tokens & t, std::vector<uint64_t> & blocks, uint64_t & tail) {
+// [peer-index] the blocks of a whole prompt: one hash per block of tokens, and the tail's over what is left
+static void l2_peer_hash(const server_tokens & t, std::vector<uint64_t> & blocks, uint64_t & tail, size_t & block) {
     const size_t n  = t.size();
-    const size_t nb = n / L2_PEER_BLOCK;
+    block = l2_peer_block_for(n);
+    const size_t nb = n / block;
 
     blocks.resize(nb);
     for (size_t b = 0; b < nb; ++b) {
-        blocks[b] = l2_peer_block_hash(t, b * L2_PEER_BLOCK, L2_PEER_BLOCK);
+        blocks[b] = l2_peer_block_hash(t, b * block, block);
     }
 
-    tail = n % L2_PEER_BLOCK != 0 ? l2_peer_block_hash(t, nb * L2_PEER_BLOCK, n % L2_PEER_BLOCK) : 0;
+    tail = n % block != 0 ? l2_peer_block_hash(t, nb * block, n % block) : 0;
 }
 
 void server_prompt_cache::index_disk() {
@@ -12787,7 +12795,7 @@ void server_prompt_cache::index_disk() {
             // tokens, held for every record the other boxes have. materialize_peer() reads the tokens back when the
             // entry is picked for a restore
             state.peer_tokens = (int) c.idx->tokens.size();
-            l2_peer_hash(c.idx->tokens, state.peer_blocks, state.peer_tail);
+            l2_peer_hash(c.idx->tokens, state.peer_blocks, state.peer_tail, state.peer_block);
         } else {
             state.prompt.tokens = std::move(c.idx->tokens);
         }
@@ -12872,20 +12880,32 @@ void server_prompt_cache::index_disk() {
 }
 
 // [peer-index] the request's own blocks, built once per lookup and only if a peer view is compared: a lookup over
-// our own entries reads no hashes at all
+// our own entries reads no hashes at all. One vector per block size, since a view's block is its record's
 struct l2_peer_probe {
-    const server_tokens * t        = nullptr;
-    size_t                n_tokens = 0;
-    std::vector<uint64_t> blocks;
+    const server_tokens *                    t        = nullptr;
+    size_t                                   n_tokens = 0;
+    std::map<size_t, std::vector<uint64_t>>  cache;
 
     void build(const server_tokens & toks) {
         t        = &toks;
         n_tokens = toks.size();
-        const size_t nb = n_tokens / L2_PEER_BLOCK;
-        blocks.resize(nb);
-        for (size_t b = 0; b < nb; ++b) {
-            blocks[b] = l2_peer_block_hash(toks, b * L2_PEER_BLOCK, L2_PEER_BLOCK);
+    }
+
+    const std::vector<uint64_t> & blocks(size_t block) {
+        const auto it = cache.find(block);
+
+        if (it != cache.end()) {
+            return it->second;
         }
+
+        const size_t          nb = n_tokens / block;
+        std::vector<uint64_t> out(nb);
+
+        for (size_t b = 0; b < nb; ++b) {
+            out[b] = l2_peer_block_hash(*t, b * block, block);
+        }
+
+        return cache.emplace(block, std::move(out)).first->second;
     }
 };
 
@@ -12902,29 +12922,31 @@ static int l2_entry_lcp(const server_prompt_cache_state & st, const server_token
         probe.build(tokens);
     }
 
-    const size_t nb = st.peer_blocks.size();
-    size_t       k  = 0;
+    const size_t        block = st.peer_block != 0 ? st.peer_block : l2_peer_block_for(st.peer_tokens);
+    const auto &        pb    = probe.blocks(block);
+    const size_t        nb    = st.peer_blocks.size();
+    size_t              k     = 0;
 
-    while (k < nb && k < probe.blocks.size() && st.peer_blocks[k] == probe.blocks[k]) {
+    while (k < nb && k < pb.size() && st.peer_blocks[k] == pb[k]) {
         k++;
     }
 
     if (k == nb) {
-        const size_t r = (size_t) st.peer_tokens % L2_PEER_BLOCK;
+        const size_t r = (size_t) st.peer_tokens % block;
 
         if (r == 0) {
             return std::min(st.peer_tokens, (int) probe.n_tokens);   // exact: the record is whole blocks and all of them matched
         }
 
         if (probe.n_tokens >= (size_t) st.peer_tokens &&
-                l2_peer_block_hash(tokens, nb * L2_PEER_BLOCK, r) == st.peer_tail) {
+                l2_peer_block_hash(tokens, nb * block, r) == st.peer_tail) {
             return st.peer_tokens;   // exact: the record is a prefix of the request
         }
 
-        return (int) (nb * L2_PEER_BLOCK);
+        return (int) (nb * block);
     }
 
-    return (int) (k * L2_PEER_BLOCK);
+    return (int) (k * block);
 }
 
 // [peer-index] the prefix an entry shares with a request: block-exact for a peer view, whose tokens are not in RAM
@@ -12998,7 +13020,7 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
     // materialize_peer() reads the list back out of the header when the entry is picked. The bytes of a token list
     // were the whole of this index's memory (0.68 MiB at 140k tokens) and nothing of this tier budgeted them
     state.peer_tokens       = (int) idx.tokens.size();
-    l2_peer_hash(idx.tokens, state.peer_blocks, state.peer_tail);
+    l2_peer_hash(idx.tokens, state.peer_blocks, state.peer_tail, state.peer_block);
 
     state.prompt.deep_reuse = idx.deep_reuse;
     state.prompt.delta      = idx.delta;
@@ -13051,11 +13073,12 @@ bool server_prompt_cache::materialize_peer(server_prompt_cache_state & st) {
 
     {
         std::vector<uint64_t> blocks;
-        uint64_t              tail = 0;
+        uint64_t              tail  = 0;
+        size_t                block = 0;
 
-        l2_peer_hash(idx.tokens, blocks, tail);
+        l2_peer_hash(idx.tokens, blocks, tail, block);
 
-        if (tail != st.peer_tail || blocks != st.peer_blocks) {
+        if (block != st.peer_block || tail != st.peer_tail || blocks != st.peer_blocks) {
             return false;
         }
     }
