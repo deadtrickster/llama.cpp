@@ -553,15 +553,19 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
     uint32_t pad         = 64; // the pool count is padded to a multiple of this, see kpool_pad
-    uint32_t n_pool_cap  = 0;  // the reserved pool count, which a size of LLAMA_DECODE_PAD_GEOM never exceeds; 0 = none
+    uint32_t n_pool_cap  = 0;  // graph pool count: the most pools an ubatch of this layout can hold, padded
+    // the live pool count of the ubatch, padded as the shape used to be; bounds what the input fills and the
+    // ops read, the graph tensors are sized by n_pool_cap so no depth step changes their shape
+    uint32_t n_pool_live = 0;
 
     // [qsa-bd] the widest sequence's pools, padded and capped like the pool count
-    uint32_t n_pool_seq     = 0;
-    uint32_t pad_seq        = 64;
-    uint32_t n_pool_seq_cap = 0;
+    uint32_t n_pool_seq      = 0;
+    uint32_t pad_seq         = 64;
+    uint32_t n_pool_seq_cap  = 0;
+    uint32_t n_pool_seq_live = 0;
     std::vector<llama_memory_hybrid_idx_context::kpool_run> runs;
 
-    // the pool count of the graph: padded, and never past the count the reserve sized
+    // the pool count of the graph: fixed by the ubatch layout, independent of its pools
     uint32_t n_pool_graph() const;
     uint32_t n_pool_seq_graph() const;
 };
@@ -584,13 +588,11 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 }
 
 uint32_t llama_memory_hybrid_idx_context::kpool_state::n_pool_graph() const {
-    const uint32_t n = kpool_pad(n_pool_ub, pad);
-    return n_pool_cap > 0 ? std::min(n, n_pool_cap) : n;
+    return n_pool_cap > 0 ? n_pool_cap : kpool_pad(n_pool_ub, pad);
 }
 
 uint32_t llama_memory_hybrid_idx_context::kpool_state::n_pool_seq_graph() const {
-    const uint32_t n = kpool_pad(n_pool_seq, pad_seq);
-    return n_pool_seq_cap > 0 ? std::min(n, n_pool_seq_cap) : n;
+    return n_pool_seq_cap > 0 ? n_pool_seq_cap : kpool_pad(n_pool_seq, pad_seq);
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
@@ -807,6 +809,10 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         st.pad = std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, mem->get_kpool()));
         st.n_pool_seq = mem->get_n_seq_pools_max();
         st.pad_seq    = st.pad;
+        st.n_pool_cap      = kpool_pad(st.n_pool_ub, st.pad);
+        st.n_pool_seq_cap  = kpool_pad(st.n_pool_seq, st.pad);
+        st.n_pool_live     = st.n_pool_cap;
+        st.n_pool_seq_live = st.n_pool_seq_cap;
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
@@ -837,12 +843,47 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
         new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), ubatches)) {
 }
 
+// LLAMA_KPOOL_SPARE_MAX_MIB: bytes one thread keeps in the spare k-pool state and the cell scratch (default 4)
+static size_t kpool_spare_cap_bytes() {
+    static const size_t cap = [] {
+        const char * e = getenv("LLAMA_KPOOL_SPARE_MAX_MIB");
+        const long mib = e != nullptr ? atol(e) : 4;
+        return (size_t) std::max(0L, mib) << 20;
+    }();
+    return cap;
+}
+
+static size_t kpool_state_bytes(const llama_memory_hybrid_idx_context::kpool_state & st) {
+    return st.is_new.capacity()  * sizeof(uint32_t) + st.rep_gen.capacity() * sizeof(uint32_t);
+}
+
+// the cell scratch set_input_kpool keeps between ubatches; the guard releases it past the cap at the end of
+// every call, and at thread exit
+static thread_local std::vector<uint8_t> g_kpool_cell_state;
+struct kpool_cell_state_guard {
+    ~kpool_cell_state_guard() {
+        if (g_kpool_cell_state.capacity() > kpool_spare_cap_bytes()) {
+            std::vector<uint8_t>().swap(g_kpool_cell_state);
+        }
+    }
+};
+
+// observation for the cap test: bytes one thread still holds in the spare state and the cell scratch
+size_t llama_kpool_cell_state_bytes() {
+    return g_kpool_cell_state.capacity();
+}
+
 // a context lives for one decode: its k-pool state goes back here for the next one instead of being freed, so its
 // per-cell vectors keep their capacity (every field is rebuilt by kpool_build_state; generations only compare equal)
+// a state larger than the cap is dropped, so an elastic pool growth does not leave its high-water mark on every thread
 static thread_local std::unique_ptr<llama_memory_hybrid_idx_context::kpool_state> g_kpool_spare;
 
+size_t llama_kpool_spare_bytes() {
+    return g_kpool_spare ? kpool_state_bytes(*g_kpool_spare) : 0;
+}
+
 llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() {
-    if (kpool_st && !g_kpool_spare) {
+    if (kpool_st && !g_kpool_spare && kpool_state_bytes(*kpool_st) <= kpool_spare_cap_bytes()) {
         g_kpool_spare = std::move(kpool_st);
     }
 }
@@ -881,6 +922,9 @@ bool llama_memory_hybrid_idx_context::apply() {
         mem_idx_stale_gen_batch = mem->mem_idx_stale_gen_get();
         stale_read              = true;
         if (!kpool_st) {
+            if (g_kpool_spare && kpool_state_bytes(*g_kpool_spare) > kpool_spare_cap_bytes()) {
+                g_kpool_spare.reset();
+            }
             kpool_st = g_kpool_spare ? std::move(g_kpool_spare) : std::make_unique<kpool_state>();
         }
         kpool_build_state(get_ubatch());
@@ -1031,10 +1075,12 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // a series of sizes pads to the size holding n_pool + 1 pools, as kpool_pad keeps the last one unused
     const uint32_t n_pool_cells = (st.n_pool_ub + (llama_kv_pad_geom().empty() ? 0 : 1))*kpool;
     st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells(ubatch.n_tokens, n_pool_cells) / std::max<uint32_t>(1u, kpool));
-    if (!llama_kv_pad_geom().empty()) {
-        const uint32_t n_res = mem->get_n_pool_reserve(mem->get_mem_idx()->get_n_seq_max());
-        st.n_pool_cap = kpool_pad(n_res, std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, kpool)));
-    }
+    // the graph tensors are sized to the most pools a ubatch of this sequence layout can hold, known from the
+    // layout and the memory alone, so a deeper conversation keeps the same shape and reuses the graph; the live
+    // pool count below masks the entries past it.
+    const uint32_t pad_cap = std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, kpool));
+    st.n_pool_cap = kpool_pad(mem->get_n_pool_reserve(std::max<uint32_t>(1u, ubatch.n_seqs_unq)), pad_cap);
+    st.n_pool_live = std::min(kpool_pad(st.n_pool_ub, st.pad), st.n_pool_cap);
 
     // [qsa-bd] runs of one sequence's tokens, and where each sequence's pools start in the pool list: the list holds
     // the pools of the ubatch's sequences in sequence order, see set_input_kpool
@@ -1064,11 +1110,8 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         }
         const uint32_t n_seq_cells = (st.n_pool_seq + (llama_kv_pad_geom().empty() ? 0 : 1))*kpool;
         st.pad_seq = std::max<uint32_t>(64u, llama_kv_pad_cells(ubatch.n_tokens, n_seq_cells) / std::max<uint32_t>(1u, kpool));
-        st.n_pool_seq_cap = 0;
-        if (!llama_kv_pad_geom().empty()) {
-            st.n_pool_seq_cap = kpool_pad(mem->get_n_seq_pools_max(),
-                    std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, kpool)));
-        }
+        st.n_pool_seq_cap  = kpool_pad(mem->get_n_seq_pools_max(), pad_cap);
+        st.n_pool_seq_live = std::min(kpool_pad(st.n_pool_seq, st.pad_seq), st.n_pool_seq_cap);
     }
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
@@ -1102,10 +1145,10 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     }
 
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
-    // as the count moves; never pad past the list the reserve sized
+    // as the count moves; the bound depends on the ubatch layout only, never on the depth
     const uint32_t n_pool_max = mem->get_n_new_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
-    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real, st.pad) - 1, n_pool_max})});
+    st.n_new_g = std::max({st.n_new, 1u, std::min(bound, n_pool_max)});
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -1162,6 +1205,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const uint32_t n_mask   = bd ? (uint32_t) pool_cells_seq->ne[0] : n_pool;
 
     GGML_ASSERT(n_pool == st.n_pool_graph());
+    GGML_ASSERT(st.n_pool_ub <= st.n_pool_live && st.n_pool_live <= n_pool);
+    GGML_ASSERT(!bd || st.n_pool_seq_live <= n_mask);
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_mask && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(!bd || (pool_lead != nullptr && pool_lead->ne[0] == (int64_t) n_tokens &&
@@ -1236,7 +1281,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // pools are laid out per sequence
     std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
     std::vector<llama_pos> pool_end;
-    pool_end.reserve(n_pool);
+    pool_end.reserve(st.n_pool_ub);
 
     std::vector<int32_t> pcell_tmp, pidx_tmp;
     if (!sel_inputs) {
@@ -1262,7 +1307,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // qwen4exp: 256 bytes at offset 34652 of a 32-token window's blob - the indexer's row 0, the pooled half
     // of a 512-byte row - and one duplicate group per run of the same conversation)
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    static thread_local std::vector<uint8_t> cell_state;   // kept across steps: assign() reuses its capacity
+    // kept across steps: assign() reuses its capacity, released at the end of the call when past the cap
+    kpool_cell_state_guard cell_state_guard;
+    std::vector<uint8_t> & cell_state = g_kpool_cell_state;
     cell_state.assign(n_new_g > n_new ? n_cells : 0, 0);
 
     if (!cell_state.empty()) {

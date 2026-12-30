@@ -2506,6 +2506,48 @@ static qwen4exp_ple_scratch & qwen4exp_ple_scratch_get() {
     return s;
 }
 
+// LLAMA_PLE_SCRATCH_MAX_MIB: bytes of scratch one thread keeps between set_input calls (default 4)
+static size_t qwen4exp_ple_scratch_cap_bytes() {
+    static const size_t cap = [] {
+        const char * e = getenv("LLAMA_PLE_SCRATCH_MAX_MIB");
+        const long mib = e != nullptr ? atol(e) : 4;
+        return (size_t) std::max(0L, mib) << 20;
+    }();
+    return cap;
+}
+
+// The vectors are only needed during set_input: a thread that handled one large ubatch does not keep its
+// high-water mark forever, it keeps at most the cap and releases the rest.
+static void qwen4exp_ple_scratch_trim(qwen4exp_ple_scratch & s) {
+    const size_t total =
+        s.prev.capacity()  * sizeof(llama_token) +
+        s.idx.capacity()   * sizeof(int32_t) +
+        s.host.capacity()  * sizeof(float) +
+        s.miss.capacity()  * sizeof(int32_t) +
+        s.mids.capacity()  * sizeof(int32_t) +
+        s.mrows.capacity() * sizeof(float);
+    if (total <= qwen4exp_ple_scratch_cap_bytes()) {
+        return;
+    }
+    std::vector<llama_token>().swap(s.prev);
+    std::vector<int32_t>().swap(s.idx);
+    std::vector<float>().swap(s.host);
+    std::vector<int32_t>().swap(s.miss);
+    std::vector<int32_t>().swap(s.mids);
+    std::vector<float>().swap(s.mrows);
+}
+
+// observation for the cap test: bytes the thread's set_input scratch still holds
+size_t llama_qwen4exp_ple_scratch_bytes() {
+    const qwen4exp_ple_scratch & s = qwen4exp_ple_scratch_get();
+    return s.prev.capacity()  * sizeof(llama_token) +
+           s.idx.capacity()   * sizeof(int32_t) +
+           s.host.capacity()  * sizeof(float) +
+           s.miss.capacity()  * sizeof(int32_t) +
+           s.mids.capacity()  * sizeof(int32_t) +
+           s.mrows.capacity() * sizeof(float);
+}
+
 // the table rows of one position: tok and its n_gram - 1 predecessors (oldest first, LLAMA_TOKEN_NULL when missing)
 static void qwen4exp_ple_ids(const llama_hparams & hparams, llama_token tok, const llama_token * prev, int32_t * out) {
     const int64_t n_gram   = hparams.ple_ngram_size;
@@ -2553,8 +2595,17 @@ void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_
     if (first >= n) {
         return;
     }
+    // one hint's ids, not a high-water mark kept for the thread: cleared and released past the cap
     static thread_local std::vector<int32_t>     ids;
     static thread_local std::vector<llama_token> prev;
+    static const size_t hint_cap = [] {
+        const char * e = getenv("LLAMA_PLE_HINT_MAX_MIB");
+        const long mib = e != nullptr ? atol(e) : 1;
+        return (size_t) std::max(0L, mib) << 20;
+    }();
+    if (ids.capacity() * sizeof(int32_t) > hint_cap) {
+        std::vector<int32_t>().swap(ids);
+    }
     ids.resize((size_t) (n - first) * n_heads);
     prev.resize(n_prev);
     for (int64_t i = first; i < n; ++i) {
@@ -2567,6 +2618,11 @@ void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_
         pf->announce(seq, pos0 + (int32_t) first, ids, n - first);
     } else {
         model.ple_warm(ids.data(), ids.size()); // [engram-direct] read while the current batch computes
+    }
+    // announce copies what it keeps; the ids of this hint need not outlive the call
+    ids.clear();
+    if (ids.capacity() * sizeof(int32_t) > hint_cap) {
+        std::vector<int32_t>().swap(ids);
     }
 }
 
@@ -2693,6 +2749,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
     }
+
+    qwen4exp_ple_scratch_trim(scr);
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.

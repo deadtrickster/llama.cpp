@@ -40,6 +40,18 @@ constexpr size_t LAZY_PREAD_DIRECT_MIN = 64ull * 1024;
 // the aligned bounce grows to this; a span larger than it is served buffered instead
 constexpr size_t LAZY_PREAD_BOUNCE_MAX = 32ull * 1024 * 1024;
 
+// per-thread scratch kept between gathers: a run staging vector and the aligned bounce are released
+// (and made local to the gather instead) once they pass this, so one large gather does not keep its
+// high-water mark on every thread that served it
+size_t pread_scratch_cap_bytes() {
+    static const size_t cap = [] {
+        const char * e = std::getenv("LLAMA_PREAD_SCRATCH_MAX_MIB");
+        const long mib = e != nullptr ? std::atol(e) : 4;
+        return (size_t) std::max(0L, mib) << 20;
+    }();
+    return cap;
+}
+
 // LLAMA_PREAD_WILLNEED=1: before a gather reads its rows one by one, every buffered run is announced with
 // POSIX_FADV_WILLNEED, so a cold page cache is filled by many reads in flight instead of one at a time
 bool lazy_pread_willneed() {
@@ -151,8 +163,10 @@ void llama_pread_rows::gather_sorted(const int32_t * ids, const int32_t * ord, s
         }
     };
 
-    // per-thread scratch: staging for merged runs and the aligned O_DIRECT bounce
-    thread_local std::vector<uint8_t> runbuf;
+    // per-thread scratch: staging for merged runs and the aligned O_DIRECT bounce, both bounded in bytes:
+    // a span past the cap gets a buffer of its own for this gather, freed when it ends
+    const size_t scratch_cap = pread_scratch_cap_bytes();
+    thread_local std::vector<uint8_t> runbuf_tl;
     // freed at thread exit: the prefetch and split gathers run on short-lived threads
     struct bounce_buf {
         uint8_t * p   = nullptr;
@@ -162,6 +176,16 @@ void llama_pread_rows::gather_sorted(const int32_t * ids, const int32_t * ord, s
     thread_local bounce_buf bb;
     uint8_t * & bounce     = bb.p;
     size_t    & bounce_cap = bb.cap;
+    if (runbuf_tl.capacity() > scratch_cap) {
+        std::vector<uint8_t>().swap(runbuf_tl);
+    }
+    if (bounce_cap > scratch_cap) {
+        free(bounce);
+        bounce     = nullptr;
+        bounce_cap = 0;
+    }
+    std::vector<uint8_t> runbuf_local;
+    bounce_buf bounce_local;
 
     const lazy_pread_io io_mode = lazy_pread_io_mode();
 
@@ -220,22 +244,41 @@ void llama_pread_rows::gather_sorted(const int32_t * ids, const int32_t * ord, s
                 direct = false;
             }
         }
-        if (direct && bounce_cap < a_len) {
+        uint8_t * bounce_use = bounce;
+        size_t    bounce_cap_use = bounce_cap;
+        if (direct && a_len > scratch_cap) {
+            bounce_use     = bounce_local.p;
+            bounce_cap_use = bounce_local.cap;
+        }
+        if (direct && bounce_cap_use < a_len) {
             void * p = nullptr;
             if (posix_memalign(&p, align, a_len) != 0 || p == nullptr) {
                 direct = false; // stay on the buffered path rather than fail the read
             } else {
-                free(bounce);
-                bounce     = (uint8_t *) p;
-                bounce_cap = a_len;
+                if (a_len > scratch_cap) {
+                    free(bounce_local.p);
+                    bounce_local.p   = (uint8_t *) p;
+                    bounce_local.cap = a_len;
+                } else {
+                    free(bounce);
+                    bounce     = (uint8_t *) p;
+                    bounce_cap = a_len;
+                }
+                bounce_use     = (uint8_t *) p;
+                bounce_cap_use = a_len;
             }
         }
+
+        std::vector<uint8_t> & runbuf = len > scratch_cap ? runbuf_local : runbuf_tl;
 
         // a single row read once is dequantized straight into its place in dst, no second staging
         if (!direct && j - i == 1) {
             runbuf.resize(len);
             pread_full(fd, offs, runbuf.data(), len, "llama_pread_rows");
             emit_row(runbuf.data(), dst + (size_t) ord[i] * ne0);
+            if (&runbuf == &runbuf_local) {
+                std::vector<uint8_t>().swap(runbuf_local);
+            }
             i = j;
             continue;
         }
@@ -245,8 +288,8 @@ void llama_pread_rows::gather_sorted(const int32_t * ids, const int32_t * ord, s
 
         if (direct) {
             span_pad = offs - a_offs;
-            pread_full(fd_direct, a_offs, bounce, a_len, "llama_pread_rows");
-            span = bounce;
+            pread_full(fd_direct, a_offs, bounce_use, a_len, "llama_pread_rows");
+            span = bounce_use;
         } else {
             runbuf.resize(len);
             pread_full(fd, offs, runbuf.data(), len, "llama_pread_rows");
@@ -257,8 +300,19 @@ void llama_pread_rows::gather_sorted(const int32_t * ids, const int32_t * ord, s
             const size_t in_span = span_pad + ((size_t) ids[ord[k]] - (size_t) r0) * row_bytes;
             emit_row(span + in_span, dst + (size_t) ord[k] * ne0);
         }
+        if (&runbuf == &runbuf_local) {
+            std::vector<uint8_t>().swap(runbuf_local);
+        }
 
         i = j;
+    }
+    if (runbuf_tl.capacity() > scratch_cap) {
+        std::vector<uint8_t>().swap(runbuf_tl);
+    }
+    if (bb.cap > scratch_cap) {
+        free(bb.p);
+        bb.p   = nullptr;
+        bb.cap = 0;
     }
 }
 
@@ -340,6 +394,24 @@ void llama_pread_rows::gather_f32_par(const int32_t * ids, size_t n, float * dst
     }
 }
 
+size_t llama_pread_prefetch_spare_cap_bytes() {
+    static const size_t cap = [] {
+        const char * e = std::getenv("LLAMA_PLE_PREFETCH_SPARE_MIB");
+        const long mib = e != nullptr ? std::atol(e) : 16;
+        return (size_t) std::max(0L, mib) << 20;
+    }();
+    return cap;
+}
+
+size_t llama_pread_prefetch_jobs_cap_bytes() {
+    static const size_t cap = [] {
+        const char * e = std::getenv("LLAMA_PLE_PREFETCH_JOBS_MIB");
+        const long mib = e != nullptr ? std::atol(e) : 64;
+        return (size_t) std::max(0L, mib) << 20;
+    }();
+    return cap;
+}
+
 int llama_pread_prefetch::mode() {
     static const int m = [] {
         const char * e = std::getenv("LLAMA_PLE_PREFETCH_NEXT");
@@ -392,11 +464,18 @@ void llama_pread_prefetch::retire(size_t i) {
     j->started = false;
     j->ids.clear();
     j->rows.clear();
+    jobs_bytes -= j->bytes;
+    j->bytes = 0;
 
     const size_t b = llama_pread_job_bytes(j->ids, j->rows);
-    max_job_bytes = std::max(max_job_bytes, b);
+    // retained spares are bounded in bytes, not by a high-water mark of the largest job ever seen: a
+    // job too large to keep is freed here and the next such ubatch allocates fresh
+    const size_t spare_cap = llama_pread_prefetch_spare_cap_bytes();
+    if (b > spare_cap) {
+        return;
+    }
     // the smallest go first, the retired job too if it is the smallest
-    while (!spare.empty() && (spare.size() >= 8 || spare_bytes + b > 2 * max_job_bytes)) {
+    while (!spare.empty() && (spare.size() >= 8 || spare_bytes + b > spare_cap)) {
         size_t smallest = 0;
         for (size_t k = 1; k < spare.size(); ++k) {
             if (spare[k]->rows.capacity() < spare[smallest]->rows.capacity()) {
@@ -459,17 +538,28 @@ void llama_pread_prefetch::announce(int32_t seq, int32_t p0, const std::vector<i
         return;
     }
 
-    // a bounded queue: the oldest job is finished and dropped
-    // a verify hinted token by token holds up to n_max + 1 one-position jobs
-    while (jobs.size() >= 8) {
+    // a bounded queue: at most 8 jobs and a cap in bytes. A job that does not fit even in an empty
+    // queue is not announced and its ubatch falls back to a synchronous gather.
+    const size_t need_ids  = (size_t) (end - start) * n_per_pos;
+    const size_t need_rows = need_ids * (size_t) ne0;
+    const size_t need      = need_ids * sizeof(int32_t) + need_rows * sizeof(float);
+    const size_t jobs_cap  = llama_pread_prefetch_jobs_cap_bytes();
+    while (!jobs.empty() && (jobs.size() >= 8 || jobs_bytes + need > jobs_cap)) {
         retire(0);
     }
+    if (jobs_bytes + need > jobs_cap) {
+        return;
+    }
 
-    auto j = new_job((size_t) (end - start) * n_per_pos);
+    auto j = new_job(need_ids);
     j->seq = seq;
     j->p0  = start;
     j->p1  = end;
     j->ids.assign(ids.begin() + (size_t) (start - p0) * n_per_pos, ids.begin() + (size_t) (end - p0) * n_per_pos);
+    // counted from the capacity the job actually holds, so a larger spare reused for a smaller announce
+    // does not escape the byte cap
+    j->bytes = j->ids.capacity() * sizeof(int32_t) + std::max(j->rows.capacity(), need_rows) * sizeof(float);
+    jobs_bytes += j->bytes;
     jobs.push_back(std::move(j));
 }
 
@@ -480,7 +570,14 @@ void llama_pread_prefetch::launch() {
             continue;
         }
         j.started = true;
+        const size_t had = j.bytes;
         j.rows.resize(j.ids.size() * ne0);
+        j.bytes = llama_pread_job_bytes(j.ids, j.rows);
+        if (j.bytes > had) {
+            jobs_bytes += j.bytes - had;
+        } else if (j.bytes < had) {
+            jobs_bytes -= had - j.bytes;
+        }
         j.th = std::thread([this, &j] { src.gather_f32(j.ids.data(), j.ids.size(), j.rows.data()); });
     }
 }
