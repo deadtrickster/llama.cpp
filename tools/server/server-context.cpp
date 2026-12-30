@@ -1019,7 +1019,7 @@ struct server_sequence {
     } walk_refused[4];
 
     // mid-flight generation: non-null while a yielded task waits for a seat
-    std::unique_ptr<const server_task> task;
+    std::unique_ptr<server_task> task;
 
     // [park] the task was still prefilling when it left its seat: `prompt` is the prefix of its prompt that
     // is in the state, and the resume goes back through the prompt loop, not the generation loop
@@ -1147,6 +1147,40 @@ struct server_sequence {
     bool mid_flight() const { return task != nullptr; }
     bool offloaded()  const { return seq_id < 0; }
 
+    // the seat owns the mid-flight state: drop the record's copies and give back their storage. A resumed
+    // conversation used to leave them here until the record was erased, and a record lives past its turn
+    void drop_seat_state() {
+        stopping_word.clear();
+        stopping_word.shrink_to_fit();
+        generated = {};
+        generated.text.clear();
+        generated.text.shrink_to_fit();
+        generated.tokens.clear();
+        generated.tokens.shrink_to_fit();
+        generated_tokens.clear();
+        generated_tokens.shrink_to_fit();
+        generated_token_probs.clear();
+        generated_token_probs.shrink_to_fit();
+        json_schema = json();
+        spec_draft.clear();
+        spec_draft.shrink_to_fit();
+        spec_prompt.clear();
+        spec_prompt.shrink_to_fit();
+        spec_i_batch.clear();
+        spec_i_batch.shrink_to_fit();
+        spec_ckpt.clear();
+        spec_ckpt.data_tgt.shrink_to_fit();
+        spec_ckpt.data_dft.shrink_to_fit();
+        spec_ckpt.data_spec.shrink_to_fit();
+        stats = {};
+        n_accepted_per_pos.clear();
+        n_accepted_per_pos.shrink_to_fit();
+        n_draft_pos_attempt.clear();
+        n_draft_pos_attempt.shrink_to_fit();
+        lora.clear();
+        lora.shrink_to_fit();
+    }
+
     // forget the task (cancelled or aborted): what is left is a finished conversation
     void drop_mid_flight() {
         if (task) {
@@ -1154,18 +1188,10 @@ struct server_sequence {
         }
         task.reset();
         smpl.reset();
-        generated = {};
-        generated_tokens.clear();
-        generated_token_probs.clear();
-        spec_draft.clear();
-        spec_prompt.clear();
-        spec_i_batch.clear();
-        spec_ckpt.clear();
-        stats = {};
-        n_accepted_per_pos.clear();
-        n_draft_pos_attempt.clear();
+        drop_seat_state();
         dropped = false;
         recompute.clear();
+        recompute.shrink_to_fit();
         n_cells_owed = 0;
     }
 };
@@ -1240,6 +1266,32 @@ struct server_round_cost {
         return ms[row_of(n_rows)][bucket_of(n_tokens)];
     }
 };
+
+// A seat lives for the process and is reused, so the buffers its longest turn grew stay a high-water mark
+// unless the clear gives them back. Storage up to this many bytes stays for reuse; past it, released
+static constexpr size_t SEAT_KEEP_BYTES = 64 * 1024;
+
+template <typename V>
+static void seat_release_if_empty(V & v, size_t keep = SEAT_KEEP_BYTES) {
+    if (v.empty() && v.capacity() * sizeof(typename V::value_type) > keep) {
+        V().swap(v);
+    }
+}
+
+static void seat_release_string_if_empty(std::string & s, size_t keep = SEAT_KEEP_BYTES) {
+    if (s.empty() && s.capacity() > keep) {
+        std::string().swap(s);
+    }
+}
+
+// LLAMA_SERVER_SLOTS_DEBUG: /slots prints the last task's prompt text, so that is the one reader its token list has
+static bool server_slots_debug() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_SERVER_SLOTS_DEBUG");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return on;
+}
 
 struct server_slot {
     int id;
@@ -1354,8 +1406,9 @@ struct server_slot {
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
-    std::unique_ptr<const server_task> task;
-    std::unique_ptr<const server_task> task_prev; // used for debugging
+    std::unique_ptr<server_task> task;
+    std::unique_ptr<server_task> task_prev; // used for debugging
+    int32_t task_prev_n_tokens = -1;         // its prompt length, kept after the token list is dropped
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
@@ -1552,6 +1605,23 @@ struct server_slot {
         return res;
     }
 
+    // the seat's own buffers, given back when they were cleared: see SEAT_KEEP_BYTES
+    void trim_buffers() {
+        seat_release_string_if_empty(stopping_word);
+        seat_release_string_if_empty(generated.text);
+        seat_release_if_empty(generated.tokens);
+        seat_release_if_empty(generated_tokens);
+        seat_release_if_empty(generated_token_probs);
+        seat_release_if_empty(spec_draft);
+        seat_release_if_empty(spec_prompt);
+        seat_release_if_empty(spec_i_batch);
+        seat_release_if_empty(preempt_tokens);
+        seat_release_if_empty(inp_embd);
+        if (prompt.tokens.empty() && prompt.tokens.capacity() * sizeof(llama_token) > SEAT_KEEP_BYTES) {
+            prompt.tokens.shrink_to_fit();
+        }
+    }
+
     // the seat keeps only its rows below p0: every cursor and list naming a window past it names another
     // conversation's rows, and the next record built on them would restore that session's K/V into this one
     void wt_cut(int p0, int group_tokens) {
@@ -1615,6 +1685,9 @@ struct server_slot {
         spec_adapt_cap   = 0;
 
         shares_cells = false;
+        spec_prompt.clear();
+
+        trim_buffers();
     }
 
     // [divergence] why a returning turn kept less of its cached prompt than it had cached: the client
@@ -1629,7 +1702,7 @@ struct server_slot {
 
         // the reply starts where the previous task's prompt ended; a state that came off the disk carries no
         // such boundary, and then the line says how the conversation reached the seat instead of guessing it
-        const int n_reply = task_prev != nullptr ? (int) task_prev->n_tokens() : -1;
+        const int n_reply = task_prev != nullptr ? task_prev_n_tokens : -1;
 
         std::string where;
         if (n_reply > 0 && n_reply < n_cached) {
@@ -1790,6 +1863,7 @@ struct server_slot {
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
+        spec_prompt.clear();
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
@@ -1802,6 +1876,22 @@ struct server_slot {
         // [media-store] kept for debugging only: it holds no media in the store
         if (task_prev) {
             task_prev->tokens.release_media();
+            task_prev_n_tokens = (int32_t) task_prev->n_tokens();
+            // the prompt token list is /slots' prompt text, which only LLAMA_SERVER_SLOTS_DEBUG prints; the child
+            // tasks were consumed at launch. Both are dead weight in a task nothing but /slots reads
+            task_prev->child_tasks.clear();
+            task_prev->child_tasks.shrink_to_fit();
+            task_prev->delta_link.reset();
+            task_prev->cli_prompt.clear();
+            task_prev->cli_prompt.shrink_to_fit();
+            task_prev->cli_files.clear();
+            task_prev->cli_files.shrink_to_fit();
+            if (!server_slots_debug()) {
+                task_prev->tokens.clear();
+                task_prev->tokens.shrink_to_fit();
+            }
+        } else {
+            task_prev_n_tokens = -1;
         }
 
         // note: callback_on_reset() must have run before this, see release()
@@ -1836,6 +1926,8 @@ struct server_slot {
         audio_commit_rows.clear();
         inp_embd.clear();
         rt.reset();
+
+        trim_buffers();
     }
 
     // The same decision sampler_bind() makes at launch, for a decode inside the task: the round's own verdict,
@@ -2316,6 +2408,7 @@ struct server_slot {
             // belongs to the conversation that just left, and its acceptance says nothing about this one
             spec_adapt_level = 0;
             spec_adapt_cap   = 0;
+            s.drop_seat_state();
             return;
         }
 
@@ -2349,6 +2442,7 @@ struct server_slot {
 
         smpl = std::move(s.smpl);
         task = std::move(s.task);
+        s.drop_seat_state();
 
         // the seat's reset() unbound the backend sampler; bind the restored one
         sampler_bind(*task);
@@ -2368,6 +2462,7 @@ struct server_slot {
                 preempt_checkpoints = std::move(prompt.checkpoints);
                 prompt.checkpoints.clear();
                 s.recompute.clear();
+                s.recompute.shrink_to_fit();
                 state = SLOT_STATE_PREEMPTED;
                 server_req_task_processing(*task);
 
@@ -3377,6 +3472,7 @@ private:
     uint64_t n_move_staged_waits = 0, n_move_staged = 0, n_write_down_staged = 0, n_write_down_landed = 0;
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
+    int64_t t_last_seq_registry_ms = 0; // [registry-budget] the pass that prices the stopped sequence records
     int64_t t_last_abandon_ms     = 0; // [pool-suspend] the pass that frees copies nobody resumed
     int     n_host_ram_over       = 0; // [host-ram] consecutive passes over the budget: one spike must not shed
     bool    n_host_ram_stalled    = false; // [host-ram] the last over-budget pass could give nothing back
@@ -6381,6 +6477,55 @@ private:
         return true;
     }
 
+    // [registry-budget] what one sequence record keeps in RAM: its prompt tokens and lists. Checkpoint state slabs
+    // belong to the checkpoint object, which records share, and are priced once across the registry
+    size_t seq_record_bytes(const server_sequence & s) const {
+        return seq_prompt(s).tokens.capacity() * sizeof(llama_token)
+             + s.wt_groups.capacity() * sizeof(cache_group_id)
+             + s.wt_draft_groups.capacity() * sizeof(cache_group_id)
+             + s.recompute.capacity() * sizeof(llama_token)
+             + s.generated_tokens.capacity() * sizeof(llama_token)
+             + s.generated_token_probs.capacity() * sizeof(completion_token_output)
+             + s.spec_prompt.capacity() * sizeof(llama_token)
+             + s.spec_draft.capacity() * sizeof(llama_token);
+    }
+
+    size_t seq_registry_bytes() const {
+        size_t n = 0;
+        std::unordered_set<const common_prompt_checkpoint *> seen;
+        for (const auto & s : seqs) {
+            n += seq_record_bytes(s);
+            for (const auto & c : seq_prompt(s).checkpoints) {
+                if (seen.insert(c.get()).second) {
+                    n += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
+                }
+            }
+        }
+        return n;
+    }
+
+    // [registry-budget] a ceiling on what the stopped records keep in RAM: a finished conversation is evicted
+    // through the prompt cache, so its state is written or already on disk before its bytes and cells go
+    void seq_registry_trim() {
+        const size_t cap = (size_t) params_base.seq_registry_mib << 20;
+        if (cap == 0) {
+            return;
+        }
+        size_t total = seq_registry_bytes();
+        if (total <= cap) {
+            return;
+        }
+        for (server_sequence * s : seq_evictable(SEQ_NEED_CELLS)) {
+            if (total <= cap) {
+                break;
+            }
+            if (!seq_evict(*s, /*force*/ true, "the sequence registry is over its byte budget", SEQ_NEED_CELLS)) {
+                continue;   // its write is in flight or in pieces: the landing asks again
+            }
+            total = seq_registry_bytes();
+        }
+    }
+
     // [probe] what a request with these tokens would find, without touching anything: no load, no spill, no
     // cell, no LRU move. Four tiers - the cells of a resident sequence, a prompt-cache entry in RAM, a record
     // spilled to this replica's disk, a record in a peer's directory - with the depth each would actually
@@ -7341,26 +7486,15 @@ private:
 
         // a turn that was generating starts again from its prompt: what it had generated is not continued across a
         // state that is not there, so its text, its sampler and its counts start from the prompt as a new launch's
-        s.generated = {};
-        s.generated_tokens.clear();
-        s.generated_token_probs.clear();
+        s.drop_seat_state();
         s.has_new_line           = false;
         s.truncated              = false;
         s.stop                   = STOP_TYPE_NONE;
-        s.stopping_word.clear();
         s.n_sent_text            = 0;
         s.last_nl_pos            = 0;
         s.sampled                = LLAMA_TOKEN_NULL;
-        s.spec_draft.clear();
-        s.spec_prompt.clear();
-        s.spec_i_batch.clear();
-        s.spec_ckpt.clear();
         s.spec_off               = false;
         s.spec_is_replay         = false;
-        s.json_schema            = json();
-        s.stats                  = {};
-        s.n_accepted_per_pos.clear();
-        s.n_draft_pos_attempt.clear();
         s.n_decoded_at_suspend   = 0;
         s.n_cells_dft            = 0;
         s.next_yield_at          = 0;
@@ -12634,7 +12768,7 @@ private:
             slot.n_predict_max = n_asked;
         }
 
-        slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.task = std::make_unique<server_task>(std::move(task));
 
         // [delta] a delta turn names the response it continues, and that is the id the client resends against if
         // this turn is cut: a seat that restored an older record (or none) still carries it, so the state written
@@ -13092,6 +13226,34 @@ private:
     };
     std::vector<delta_held_final> delta_held_finals;
 
+    // what a final result holds in RAM: the buffers its fields own, not the result object
+    static size_t delta_final_bytes(const server_task_result_cmpl_final & r) {
+        size_t n = r.content.text.capacity() + r.content.tokens.capacity() * sizeof(llama_token)
+                 + r.tokens.capacity() * sizeof(llama_token) + r.prompt.capacity()
+                 + r.probs_output.capacity() * sizeof(completion_token_output)
+                 + r.generation_params.sampling.json_schema.capacity()
+                 + r.generation_params.sampling.generation_prompt.capacity()
+                 + r.generation_params.prediction.capacity() * sizeof(llama_token);
+        for (const auto & p : r.probs_output) {
+            n += p.text_to_send.capacity() + p.probs.capacity() * sizeof(completion_token_output::prob_info);
+            for (const auto & q : p.probs) {
+                n += q.txt.capacity();
+            }
+        }
+        for (const auto & f : r.response_fields) {
+            n += f.capacity();
+        }
+        return n;
+    }
+
+    size_t delta_held_bytes() const {
+        size_t n = 0;
+        for (const auto & h : delta_held_finals) {
+            n += delta_final_bytes(*h.res);
+        }
+        return n;
+    }
+
     // a record carrying the id landed (on our disk, or forwarded to its owner and taken) and it holds the whole prompt
     // the id names: a window-aligned record below the tip carries the id without the state a delta resumes from
     bool delta_durable(const std::string & id) const {
@@ -13312,6 +13474,17 @@ private:
             res->delta_not_durable = true;
             return false;
         }
+        // [delta-durable] the held finals are bounded in bytes: past the cap a final goes at once without its id,
+        // as it does when the time bound expires
+        const size_t held  = delta_held_bytes();
+        const size_t bytes = delta_final_bytes(*res);
+        if (params_base.delta_hold_mib <= 0 || held + bytes > ((size_t) params_base.delta_hold_mib << 20)) {
+            res->delta_not_durable = true;
+            SRV_WRN("[delta-durable] %s is over the %d MiB held-final budget (%.1f held, %.1f for this turn): its "
+                    "final goes without the id, the next turn is a full request\n", rec->id.c_str(),
+                    params_base.delta_hold_mib, held / 1048576.0, bytes / 1048576.0);
+            return false;
+        }
         delta_flush_add(slot.seq->seq_id, rec->id);
         delta_held_finals.push_back({ std::move(res), rec->id, ggml_time_ms() });
         return true;
@@ -13366,7 +13539,12 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
-        res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
+        // the non-oaicompat JSON (and the __verbose copy of it) is the only reader of the prompt text and the
+        // params; probs_output is only serialized for a non-stream final
+        const bool keep_meta = slot.task->params.verbose || slot.task->params.res_type == TASK_RESPONSE_TYPE_NONE;
+        if (keep_meta) {
+            res->prompt = slot.task->tokens.detokenize(ctx_tgt, true);
+        }
         res->response_fields = std::move(slot.task->params.response_fields);
 
         res->truncated             = slot.truncated;
@@ -13388,7 +13566,7 @@ private:
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
 
         // populate res.probs_output
-        if (slot.task->params.sampling.n_probs > 0) {
+        if (!slot.task->params.stream && slot.task->params.sampling.n_probs > 0) {
             if (!slot.task->params.stream && slot.stop == STOP_TYPE_WORD) {
                 const llama_tokens stop_word_toks = common_tokenize(ctx_tgt, slot.stopping_word, false);
 
@@ -13403,7 +13581,9 @@ private:
             }
         }
 
-        res->generation_params = slot.task->params; // copy the parameters
+        if (keep_meta) {
+            res->generation_params = slot.task->params; // copy the parameters
+        }
 
         if (delta_hold_final(slot, res)) {
             return;
@@ -17959,6 +18139,27 @@ private:
         }
         spec_round_lap(__LINE__);
 
+        // [registry-budget] over the ceiling the least valuable stopped conversation is evicted, so what the
+        // registry keeps in RAM is bounded by construction and not only by the id and cell counts
+        if (params_base.seq_registry_mib > 0) {
+            static const int64_t registry_ms = [] {
+                if (const char * v = std::getenv("LLAMA_SERVER_SEQ_REGISTRY_MS")) {
+                    const int64_t n = std::strtoll(v, nullptr, 10);
+                    if (n > 0) {
+                        return n;
+                    }
+                }
+                return (int64_t) 1000;
+            }();
+
+            const int64_t now = ggml_time_ms();
+            if (t_last_seq_registry_ms == 0 || now - t_last_seq_registry_ms >= registry_ms) {
+                t_last_seq_registry_ms = now;
+                seq_registry_trim();
+            }
+        }
+        spec_round_lap(__LINE__);
+
         // [pool-suspend] copies whose client may be gone, once a second
         {
             const int64_t now = ggml_time_ms();
@@ -18029,25 +18230,81 @@ private:
                 if (prompt_cache) {
                     prompt_cache->held_breakdown(cache_held, n_held);
                 }
+                // [mem] the state slabs each owner holds, each payload counted once: a checkpoint is shared by the
+                // seat, the record and the cache entry, and a written-down copy by the record and its entry
+                std::unordered_set<const void *> slab_seen;
+                size_t owned = 0;
+                auto count_buf = [&](const common_state_buf & b) {
+                    if (b.capacity() > 0 && slab_seen.insert(b.payload_id()).second) {
+                        owned += b.capacity();
+                    }
+                };
                 size_t slot_ckpt = 0, n_slot_ckpt = 0;
+                size_t seat_heap = 0, last_task = 0, n_last_task = 0;
                 for (const auto & slot : slots) {
                     for (const auto & c : slot.prompt.checkpoints) {
                         slot_ckpt += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
                         n_slot_ckpt++;
+                        count_buf(c->data_tgt);
+                        count_buf(c->data_dft);
+                        count_buf(c->data_spec);
+                    }
+                    count_buf(slot.spec_ckpt.data_tgt);
+                    count_buf(slot.spec_ckpt.data_dft);
+                    count_buf(slot.spec_ckpt.data_spec);
+                    // the buffers a seat owns on the heap, which no state-buffer figure covers; a bound seat's
+                    // prompt tokens are its conversation's and are counted in the record's heap below
+                    seat_heap += (slot.seq == nullptr ? slot.prompt.tokens.capacity() * sizeof(llama_token) : 0)
+                               + slot.generated.text.capacity()
+                               + slot.generated.tokens.capacity() * sizeof(llama_token)
+                               + slot.generated_tokens.capacity() * sizeof(llama_token)
+                               + slot.generated_token_probs.capacity() * sizeof(completion_token_output)
+                               + slot.spec_prompt.capacity() * sizeof(llama_token)
+                               + slot.spec_draft.capacity() * sizeof(llama_token)
+                               + slot.spec_i_batch.capacity() * sizeof(int32_t)
+                               + slot.preempt_tokens.capacity() * sizeof(llama_token)
+                               + slot.debug_generated_text.capacity();
+                    if (slot.task_prev) {
+                        last_task += slot.task_prev->tokens.capacity() * sizeof(llama_token);
+                        n_last_task++;
                     }
                 }
                 // the registry: conversations off their seat (yielded, waiting, finished and idle) keep their
-                // prompt - and its checkpoints - here, under no budget. Measured 2026-09-19: 12.9 GiB of
-                // "other" an hour into the day, ~180-330 MB per checkpoint, up to 32 per conversation.
-                size_t seq_copies = 0, seq_ckpt = 0, n_seq_ckpt = 0;
+                // prompt, its checkpoints and their copies here, bounded by --seq-registry-mib. Measured
+                // 2026-09-19: 12.9 GiB of "other" an hour into the day, ~180-330 MB per checkpoint, up to 32 a turn
+                size_t seq_copies = 0, seq_ckpt = 0, n_seq_ckpt = 0, seq_heap = 0;
                 for (const auto & s : seqs) {
                     seq_copies += s.data_tgt.capacity() + s.data_dft.capacity();
-                    for (const auto & c : s.prompt.checkpoints) {
+                    count_buf(s.data_tgt);
+                    count_buf(s.data_dft);
+                    // the record's heap: its prompt tokens (a seated one's prompt is the seat's, still the
+                    // conversation's) and the lists it keeps
+                    seq_heap += seq_record_bytes(s);
+                    for (const auto & c : seq_prompt(s).checkpoints) {
                         seq_ckpt += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
                         n_seq_ckpt++;
+                        count_buf(c->data_tgt);
+                        count_buf(c->data_dft);
+                        count_buf(c->data_spec);
                     }
                 }
-                const size_t owned = cache_mapped + slot_ckpt + seq_ckpt; // may exceed live: a slot and the cache can share a checkpoint payload
+                // the cache's own slabs: its entries' rows and the checkpoint states they keep
+                if (prompt_cache) {
+                    for (const auto & st : prompt_cache->states) {
+                        count_buf(st.data.main);
+                        count_buf(st.data.drft);
+                        count_buf(st.data.tail);
+                        for (const auto & c : st.prompt.checkpoints) {
+                            count_buf(c->data_tgt);
+                            count_buf(c->data_dft);
+                            count_buf(c->data_spec);
+                        }
+                    }
+                }
+                const size_t seq_registry = seq_registry_bytes();
+                const size_t held_finals  = delta_held_bytes();
+                const size_t gpu_runtime  = (size_t) std::max<int64_t>(0, common_mem_device_runtime_bytes());
+                const size_t gpu_pool     = (size_t) std::max<int64_t>(0, common_mem_device_pool_bytes());
                 struct mallinfo2 mi = mallinfo2();
                 const double G = 1024.0 * 1024.0 * 1024.0;
 
@@ -18094,7 +18351,7 @@ private:
                 if (sched_obs.on()) {
                     SRV_INF("[sched] %s\n", sched_obs.summary(ggml_time_ms()).c_str());
                 }
-                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, sequence copies %zu\n",
+                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | gpu runtime %.1f GiB (pool %.1f) | heap bytes: seat %zu, seq %zu, last task %zu in %zu, held finals %zu in %zu, registry %zu, rss anon %zu, gpu runtime %zu, gpu pool %zu | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, seq registry %zu, registry budget %zu, seat heap %zu, seq heap %zu, last task %zu, held finals %zu, rss anon %zu, gpu runtime %zu, gpu pool %zu, sequence copies %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
                         cache_held / G, n_held, prompt_cache ? prompt_cache->limit_size / (1024.0 * 1024.0) : 0.0,
                         slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
@@ -18102,9 +18359,15 @@ private:
                         seq_copies / G, staging / (1024.0 * 1024.0), prompt_cache ? prompt_cache->stage_bytes_peak.load() / (1024.0 * 1024.0) : 0.0,
                         mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G, trimmed,
                         st_anon / G, st_shmem / G, st_lck / G, st_swap / G,
+                        gpu_runtime / G, gpu_pool / G,
+                        seat_heap, seq_heap, last_task, n_last_task, held_finals, delta_held_finals.size(), seq_registry,
+                        st_anon, gpu_runtime, gpu_pool,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
-                        cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
+                        cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0,
+                        seq_registry >> 20, params_base.seq_registry_mib, seat_heap >> 20, seq_heap >> 20,
+                        last_task >> 20, held_finals >> 20, st_anon >> 20, gpu_runtime >> 20, gpu_pool >> 20,
+                        seq_copies >> 20);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
                         "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans, "
                         "%llu installs asked again, %llu installs waited in place for cells\n",

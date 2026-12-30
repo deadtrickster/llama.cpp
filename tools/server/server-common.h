@@ -363,6 +363,11 @@ public:
         tokens.clear();
     }
 
+    // give the token storage back: a cleared prompt keeps no high-water vector
+    void shrink_to_fit() {
+        llama_tokens().swap(tokens);
+    }
+
     void keep_first(size_t n);
 
     std::string detokenize(const llama_context * ctx, bool special) const;

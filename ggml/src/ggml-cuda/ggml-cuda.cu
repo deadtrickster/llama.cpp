@@ -702,6 +702,13 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 // #define DEBUG_CUDA_MALLOC
 
 // buffer pool for cuda (legacy)
+// device bytes the legacy pools hold cached (allocated and not handed out): the server's [mem] line reads it
+static std::atomic<int64_t> g_cuda_pool_bytes { 0 };
+
+extern "C" int64_t ggml_cuda_pool_bytes() {
+    return g_cuda_pool_bytes.load(std::memory_order_relaxed);
+}
+
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
 
@@ -737,6 +744,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
                 CUDA_CHECK(cudaFree(b.ptr));
+                g_cuda_pool_bytes.fetch_sub((int64_t) b.size, std::memory_order_relaxed);
                 pool_size -= b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
@@ -822,6 +830,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        g_cuda_pool_bytes.fetch_add((int64_t) look_ahead_size, std::memory_order_relaxed);
         char site[96];
         snprintf(site, sizeof site, "pool %d, %.1f MiB after it (age %.0f s)", id, pool_size / 1024.0 / 1024.0,
                  (ggml_time_ms() - t_create) / 1000.0);
@@ -846,6 +855,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+        g_cuda_pool_bytes.fetch_sub((int64_t) size, std::memory_order_relaxed);
         char site[96];
         snprintf(site, sizeof site, "pool %d, full: buffer freed", id);
         ggml_cuda_runtime_alloc_log(site, device, 0, size, &ctx);

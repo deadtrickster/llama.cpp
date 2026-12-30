@@ -38,6 +38,11 @@ std::atomic<int64_t> g_runtime_bytes { 0 };
 
 } // namespace
 
+// read by the server's [mem] line: the device bytes the runtime-alloc sites hold right now
+extern "C" int64_t ggml_cuda_runtime_bytes() {
+    return g_runtime_bytes.load(std::memory_order_relaxed);
+}
+
 void ggml_cuda_runtime_alloc_log(const char * site, int device, size_t bytes, size_t freed, const ggml_backend_cuda_context * ctx) {
     const int64_t total = g_runtime_bytes.fetch_add(int64_t(bytes) - int64_t(freed), std::memory_order_relaxed) + int64_t(bytes) - int64_t(freed);
     char what[192] = "";
