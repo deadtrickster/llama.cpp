@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <unordered_map>
 #include <unordered_set>
 
 // struct for managing server tasks
@@ -56,6 +57,10 @@ private:
     // tasks declined while yielding, put back in queue_tasks once the yield is done
     // note: kept as a member so that cleanup_pending_task() can also reach them
     std::deque<server_task> queue_tasks_unhandled;
+
+    // [queue-cap] bytes and refusals of the waiting tasks (queue_tasks + deferred + unhandled), against the cap
+    std::atomic<size_t>   queued_task_bytes{0};
+    std::atomic<uint64_t> n_task_refused{0};
 
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
@@ -121,6 +126,8 @@ public:
 
     // multi-task version of post()
     int post(std::vector<server_task> && tasks, bool front = false);
+
+    // returns -1 (task not taken) when a work task would push the waiting bytes past the cap
 
     // Add a new task, but defer until one slot is available
     void defer(server_task && task);
@@ -404,6 +411,17 @@ public:
     // [queue-pos] time from arrival to seat, one observation per launched request: a fixed histogram
     static const double wait_bucket_le_s[n_wait_buckets];   // upper bounds in seconds; +Inf is the count
     void observe_wait(int64_t us);
+    // [queue-cap] the waiting-task byte cap (--task-queue-mib, 0 = no cap)
+    static size_t task_queue_cap_bytes() {
+        return cap_bytes();
+    }
+    size_t   task_queue_bytes() const { return queued_task_bytes.load(std::memory_order_relaxed); }
+    uint64_t task_queue_refused() const { return n_task_refused.load(std::memory_order_relaxed); }
+    int64_t  task_queue_entries() const {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return (int64_t) (queue_tasks.size() + queue_tasks_deferred.size() + queue_tasks_unhandled.size());
+    }
+
     // the histogram and the depth in Prometheus text, appended to `out`
     void wait_metrics(std::string & out, int n_gate_waiting);
 
@@ -439,6 +457,7 @@ public:
     }
 
 private:
+    static size_t cap_bytes();
     void cleanup_pending_task(int id_target);
 
     // [drain] the loop thread looks at the drain before it waits: the first look runs on_drain_begin, and the drain is
@@ -467,6 +486,10 @@ private:
 
     // the main result queue (using ptr for polymorphism)
     std::vector<server_task_result_ptr> queue_results;
+
+    // [result-cap] queued result bytes per task id and in total, for the per-task result queue budget
+    std::unordered_map<int, size_t> result_bytes_by_task;
+    size_t                          result_bytes_total = 0;
 
     std::mutex mutex_results;
 
@@ -525,6 +548,18 @@ public:
 
     // wake up all readers, used when no more results will be sent
     void terminate();
+
+    // [result-cap] bytes one task's unconsumed results hold, and whether they are at the cap
+    size_t result_bytes_for(int id_task) const;
+    bool   result_queue_over(int id_task) const;
+    size_t result_queue_bytes() const;
+    size_t result_queue_count() const;
+    // --result-queue-mib (0 = no cap): the per-task byte budget of the result queue
+    static size_t result_queue_cap_bytes();
+
+    // [result-cap] called without mutex_results held when a task's queue drops from over its cap to under it,
+    // so the loop can resume a generation it held back. Set once by the server
+    std::function<void()> wake_loop;
 };
 
 // RAII wrapper to make working with server_queue and server_response easier

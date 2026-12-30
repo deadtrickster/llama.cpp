@@ -598,6 +598,8 @@ static size_t server_rss_bytes() {
 // [stall] progress age for /health and /metrics: the last decode or slot launch. Waiting work with no progress
 // for the bound means the server cannot serve, whatever the process looks like
 static std::atomic<int64_t> g_progress_ms{0};
+// [result-cap] how many times a generating slot was held back because its result queue was at the cap
+static std::atomic<uint64_t> g_result_backpressure{0};
 
 static void progress_mark() {
     g_progress_ms.store(ggml_time_ms(), std::memory_order_relaxed);
@@ -643,7 +645,7 @@ static server_stall server_stall_now() {
     return st;
 }
 
-static std::string server_stall_metrics(server_queue & queue_tasks) {
+static std::string server_stall_metrics(server_queue & queue_tasks, server_response & queue_results) {
     const server_stall st = server_stall_now();
     std::string out = string_format(
         "# HELP llamacpp:progress_age_seconds Time since the last decode or slot launch\n"
@@ -678,6 +680,60 @@ static std::string server_stall_metrics(server_queue & queue_tasks) {
         out += o->metrics(ggml_time_ms());
     }
     queue_tasks.wait_metrics(out, n_wait);
+    {
+        size_t pe = 0, pb = 0, pc = 0, me = 0, mb = 0, mc = 0;
+        server_result_pool_stats(pe, pb, pc, me, mb, mc);
+        char buf[4096];
+        snprintf(buf, sizeof(buf),
+                 "# HELP llamacpp:result_queue_bytes Bytes held by queued results across waiting tasks\n"
+                 "# TYPE llamacpp:result_queue_bytes gauge\n"
+                 "llamacpp:result_queue_bytes %zu\n"
+                 "# HELP llamacpp:result_queue_results Queued results waiting to be read\n"
+                 "# TYPE llamacpp:result_queue_results gauge\n"
+                 "llamacpp:result_queue_results %zu\n"
+                 "# HELP llamacpp:result_queue_cap_bytes Per-task byte cap of the result queue (LLAMA_SERVER_RESULT_QUEUE_MIB, 0 = none)\n"
+                 "# TYPE llamacpp:result_queue_cap_bytes gauge\n"
+                 "llamacpp:result_queue_cap_bytes %zu\n"
+                 "# HELP llamacpp:result_queue_backpressure_total Generations held back by their client's result queue\n"
+                 "# TYPE llamacpp:result_queue_backpressure_total counter\n"
+                 "llamacpp:result_queue_backpressure_total %llu\n"
+                 "# HELP llamacpp:task_queue_bytes Bytes held by tasks waiting in the queues\n"
+                 "# TYPE llamacpp:task_queue_bytes gauge\n"
+                 "llamacpp:task_queue_bytes %zu\n"
+                 "# HELP llamacpp:task_queue_entries Tasks waiting in the queues\n"
+                 "# TYPE llamacpp:task_queue_entries gauge\n"
+                 "llamacpp:task_queue_entries %" PRId64 "\n"
+                 "# HELP llamacpp:task_queue_cap_bytes Byte cap of the waiting task queues (LLAMA_SERVER_TASK_QUEUE_MIB, 0 = none)\n"
+                 "# TYPE llamacpp:task_queue_cap_bytes gauge\n"
+                 "llamacpp:task_queue_cap_bytes %zu\n"
+                 "# HELP llamacpp:task_queue_refused_total Requests refused with 503 because the task queue was full\n"
+                 "# TYPE llamacpp:task_queue_refused_total counter\n"
+                 "llamacpp:task_queue_refused_total %llu\n"
+                 "# HELP llamacpp:partial_pool_bytes Bytes retained by the partial-result pool\n"
+                 "# TYPE llamacpp:partial_pool_bytes gauge\n"
+                 "llamacpp:partial_pool_bytes %zu\n"
+                 "# HELP llamacpp:partial_pool_entries Recycled partial results held in the pool\n"
+                 "# TYPE llamacpp:partial_pool_entries gauge\n"
+                 "llamacpp:partial_pool_entries %zu\n"
+                 "# HELP llamacpp:partial_pool_cap_bytes Byte cap of the partial-result pool\n"
+                 "# TYPE llamacpp:partial_pool_cap_bytes gauge\n"
+                 "llamacpp:partial_pool_cap_bytes %zu\n"
+                 "# HELP llamacpp:msg_pool_bytes Bytes retained by the chat-message pool\n"
+                 "# TYPE llamacpp:msg_pool_bytes gauge\n"
+                 "llamacpp:msg_pool_bytes %zu\n"
+                 "# HELP llamacpp:msg_pool_entries Chat messages held in the pool\n"
+                 "# TYPE llamacpp:msg_pool_entries gauge\n"
+                 "llamacpp:msg_pool_entries %zu\n"
+                 "# HELP llamacpp:msg_pool_cap_bytes Byte cap of the chat-message pool\n"
+                 "# TYPE llamacpp:msg_pool_cap_bytes gauge\n"
+                 "llamacpp:msg_pool_cap_bytes %zu\n",
+                 queue_results.result_queue_bytes(), queue_results.result_queue_count(), server_response::result_queue_cap_bytes(),
+                 (unsigned long long) g_result_backpressure.load(std::memory_order_relaxed),
+                 queue_tasks.task_queue_bytes(), queue_tasks.task_queue_entries(), server_queue::task_queue_cap_bytes(),
+                 (unsigned long long) queue_tasks.task_queue_refused(),
+                 pb, pe, pc, mb, me, mc);
+        out += buf;
+    }
     uint64_t n_copies = 0, b_copies = 0;
     server_media_copy_stats(n_copies, b_copies);
     if (server_media_enabled()) {
@@ -1384,6 +1440,8 @@ struct server_slot {
     bool has_next_token = true;
     bool has_new_line   = false;
     bool truncated      = false;
+    // [result-cap] the loop held this generation back for its client's result queue
+    bool result_paused  = false;
 
     stop_type stop;
 
@@ -2928,6 +2986,8 @@ public:
 
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
+        // [result-cap] a reader draining its result queue wakes a generation held back by the cap
+        queue_results.wake_loop = [this]() { queue_tasks.wake(); };
     }
 
     ~server_context_impl() {
@@ -18566,16 +18626,26 @@ private:
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
-            bool all_idle = true;
+            bool all_idle  = true;
+            bool any_paused = false;
 
             for (auto & slot : slots) {
                 if (slot.is_processing() && !slot.audio_wait) {
+                    // [result-cap] a generation whose client is not reading waits for room in its result queue
+                    if (slot.task && queue_results.result_queue_over(slot.task->id)) {
+                        any_paused = true;
+                        continue;
+                    }
                     all_idle = false;
                     break;
                 }
             }
 
             if (all_idle) {
+                if (any_paused) {
+                    // the reader wakes the loop when the queue drops below its cap
+                    return;
+                }
                 SRV_TRC("%s", "all slots are idle\n");
 
                 // [seq-max] [seats] the quiet moment: no batch in flight, nothing waiting
@@ -19405,6 +19475,15 @@ private:
             if (!slot.is_processing() || !slot.task || slot.state != SLOT_STATE_GENERATING) {
                 return;
             }
+            // [result-cap] the client is not draining this task's results: its next token waits for room
+            if (queue_results.result_queue_over(slot.task->id)) {
+                if (!slot.result_paused) {
+                    slot.result_paused = true;
+                    g_result_backpressure.fetch_add(1, std::memory_order_relaxed);
+                }
+                return;
+            }
+            slot.result_paused = false;
             const int32_t n_need = 1 + (int32_t) slot.spec_draft.size();
             if (!pool_admit(slot, n_need, "a generation's next step")) {
                 return;
@@ -23589,6 +23668,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         // [admit] the record above was the last read of the raw body
         req.posted();
+    } catch (const server_queue_full & e) {
+        res->error(format_error_response(e.what(), ERROR_TYPE_UNAVAILABLE));
+        return res;
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
@@ -24127,7 +24209,7 @@ void server_routes::init_routes() {
             tmp.metrics = cached_metrics;
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks);
+            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks, queue_results);
             // the gauges are averaged over the window between two scrapes
             cached_metrics.reset_bucket();
             should_reset_buckets = true;
@@ -24150,7 +24232,7 @@ void server_routes::init_routes() {
             res->headers["Process-Start-Time-Unix"] = std::to_string(tmp.metrics.t_start);
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks);
+            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks, queue_results);
         };
 
         if (queue_tasks.is_sleeping()) {
@@ -24198,7 +24280,7 @@ void server_routes::init_routes() {
             res->headers["Process-Start-Time-Unix"] = std::to_string(res_task->metrics.t_start);
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = res_task->to_metrics() + server_stall_metrics(queue_tasks);
+            res->data = res_task->to_metrics() + server_stall_metrics(queue_tasks, queue_results);
         }
 
         return res;

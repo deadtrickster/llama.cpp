@@ -1,12 +1,14 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-req-metrics.h"
+#include "server-common.h"
 
 #include "log.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <thread>
 
@@ -28,15 +30,78 @@ static bool task_resets_idle_timer(server_task_type type) {
     return type != SERVER_TASK_TYPE_METRICS;
 }
 
+// [queue-cap] bytes from an env var that holds either a byte count or MiB
+static size_t queue_env_bytes(const char * bytes_env, const char * mib_env, size_t def_bytes) {
+    if (const char * e = getenv(bytes_env); e != nullptr && *e != '\0') {
+        return (size_t) std::max<double>(0.0, atof(e));
+    }
+    if (const char * e = getenv(mib_env); e != nullptr && *e != '\0') {
+        return (size_t) std::max<double>(0.0, atof(e) * (1024.0 * 1024.0));
+    }
+    return def_bytes;
+}
+
+// what a waiting task holds: the base object, its prompt tokens, the params' buffers and its children
+static size_t estimate_task_bytes(const server_task & t) {
+    size_t b = sizeof(server_task);
+    b += t.tokens.capacity() * sizeof(llama_token);
+    b += t.tokens.n_media() * 128;
+    b += t.params.prediction.capacity() * sizeof(llama_token);
+    b += t.params.control_audio.capacity() * sizeof(float);
+    b += t.params.control_text.capacity() + t.params.oaicompat_model.capacity() +
+         t.params.oaicompat_cmpl_id.capacity() + t.params.control_cmpl_id.capacity();
+    b += t.params.antiprompt.capacity() * sizeof(std::string);
+    for (const auto & s : t.params.antiprompt) {
+        b += s.capacity();
+    }
+    b += t.params.response_fields.capacity() * sizeof(std::string);
+    for (const auto & s : t.params.response_fields) {
+        b += s.capacity();
+    }
+    b += t.params.lora.size() * 64;
+    b += t.decision.labels.capacity() * sizeof(llama_token);
+    b += t.decision.label_groups.capacity() * sizeof(int32_t);
+    b += t.decision.label_pos.capacity() * sizeof(int32_t);
+    b += t.decision.markers.capacity() * sizeof(int32_t);
+    b += t.decision.span.capacity() * sizeof(int32_t);
+    b += t.decision.span_types.capacity() * sizeof(int32_t);
+    b += t.decision.attn_scope.capacity() * sizeof(int32_t);
+    b += t.pool.span.capacity() * sizeof(int32_t);
+    b += t.pool.groups.capacity() * sizeof(std::vector<int32_t>);
+    for (const auto & g : t.pool.groups) {
+        b += g.capacity() * sizeof(int32_t);
+    }
+    b += t.cli_prompt.capacity() + t.delta_lookup_id.capacity() + t.delta_flush_id.capacity();
+    b += t.session_id.capacity() + t.trace_key.capacity() + t.router_req.capacity() + t.cache_owner.capacity();
+    b += sizeof(t.tts_inp);
+    for (const auto & child : t.child_tasks) {
+        b += estimate_task_bytes(child);
+    }
+    return b;
+}
+
+size_t server_queue::cap_bytes() {
+    static const size_t cap = queue_env_bytes("LLAMA_SERVER_TASK_QUEUE_BYTES", "LLAMA_SERVER_TASK_QUEUE_MIB", 256u << 20);
+    return cap;
+}
+
 int server_queue::post(server_task && task, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     GGML_ASSERT(task.id != -1);
+    const size_t bytes = estimate_task_bytes(task);
+    const size_t cap   = cap_bytes();
+    if (task.is_work() && cap > 0 && queued_task_bytes.load(std::memory_order_relaxed) + bytes > cap) {
+        n_task_refused.fetch_add(1, std::memory_order_relaxed);
+        return -1;
+    }
     // if this is cancel task make sure to clean up pending tasks
     if (task.type == SERVER_TASK_TYPE_CANCEL) {
         cleanup_pending_task(task.id_target);
     }
     const int  task_id     = task.id;
     const bool reset_timer = task_resets_idle_timer(task.type);
+    task.queue_bytes = bytes;
+    queued_task_bytes.fetch_add(bytes, std::memory_order_relaxed);
     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
     if (front) {
         queue_tasks.push_front(std::move(task));
@@ -60,6 +125,17 @@ void server_queue::post_next_response() {
 
 int server_queue::post(std::vector<server_task> && tasks, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    size_t add_bytes = 0;
+    bool   has_work  = false;
+    for (const auto & task : tasks) {
+        add_bytes += estimate_task_bytes(task);
+        has_work  |= task.is_work();
+    }
+    const size_t cap = cap_bytes();
+    if (has_work && cap > 0 && queued_task_bytes.load(std::memory_order_relaxed) + add_bytes > cap) {
+        n_task_refused.fetch_add(1, std::memory_order_relaxed);
+        return -1;
+    }
     bool reset_timer = false;
     for (auto & task : tasks) {
         if (task.id == -1) {
@@ -70,6 +146,8 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             cleanup_pending_task(task.id_target);
         }
         reset_timer |= task_resets_idle_timer(task.type);
+        task.queue_bytes = estimate_task_bytes(task);
+        queued_task_bytes.fetch_add(task.queue_bytes, std::memory_order_relaxed);
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
         if (front) {
             queue_tasks.push_front(std::move(task));
@@ -112,6 +190,7 @@ void server_queue::defer(server_task && task) {
     }
     invalidate_cell_head_locked();
     server_req_task_deferred(task);
+    queued_task_bytes.fetch_add(task.queue_bytes, std::memory_order_relaxed);
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -485,6 +564,7 @@ bool server_queue::process_new_tasks(bool is_yielding) {
         }
         server_task task = std::move(queue_tasks.front());
         queue_tasks.pop_front();
+        queued_task_bytes.fetch_sub(task.queue_bytes, std::memory_order_relaxed);
         invalidate_cell_head_locked();
         lock.unlock();
 
@@ -494,6 +574,7 @@ bool server_queue::process_new_tasks(bool is_yielding) {
             GGML_ASSERT(is_yielding && "a task can only be declined while yielding");
             QUE_DBG("task declined, id = %d\n", task.id);
             lock.lock();
+            queued_task_bytes.fetch_add(task.queue_bytes, std::memory_order_relaxed);
             queue_tasks_unhandled.push_back(std::move(task));
         }
     }
@@ -769,9 +850,6 @@ void server_queue::wake() {
 
 void server_queue::cleanup_pending_task(int id_target) {
     // no need lock because this is called exclusively by post()
-    auto rm_func = [id_target](const server_task & task) {
-        return task.id == id_target;
-    };
     // [queue-pos] a deferred task waiting for a read or an install: the restore it leaves behind was cancelled
     for (const auto & t : queue_tasks_deferred) {
         if (t.id == id_target && t.fetch_key != 0) {
@@ -797,16 +875,20 @@ void server_queue::cleanup_pending_task(int id_target) {
             }
         }
     }
-    queue_tasks.erase(
-        std::remove_if(queue_tasks.begin(),           queue_tasks.end(),           rm_func),
-        queue_tasks.end());
+    auto erase_id = [&](std::deque<server_task> & q) {
+        for (auto it = q.begin(); it != q.end();) {
+            if (it->id == id_target) {
+                queued_task_bytes.fetch_sub(it->queue_bytes, std::memory_order_relaxed);
+                it = q.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    erase_id(queue_tasks);
     // a task declined while yielding is not in queue_tasks yet, but it can still be cancelled
-    queue_tasks_unhandled.erase(
-        std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
-        queue_tasks_unhandled.end());
-    queue_tasks_deferred.erase(
-        std::remove_if(queue_tasks_deferred.begin(),  queue_tasks_deferred.end(),  rm_func),
-        queue_tasks_deferred.end());
+    erase_id(queue_tasks_unhandled);
+    erase_id(queue_tasks_deferred);
     if (head_gone) {
         for (auto & t : queue_tasks_deferred) {
             server_req_task_queued(t);
@@ -997,12 +1079,23 @@ void server_response::remove_waiting_task_id(int id_task) {
 
     std::unique_lock<std::mutex> lock(mutex_results);
     waiting_task_ids.erase(id_task);
-    // make sure to clean up all pending results
-    queue_results.erase(
-        std::remove_if(queue_results.begin(), queue_results.end(), [id_task](const server_task_result_ptr & res) {
-            return res->id == id_task;
-        }),
-        queue_results.end());
+    // make sure to clean up all pending results, and give their bytes back to the budget
+    size_t w = 0;
+    for (size_t i = 0; i < queue_results.size(); ++i) {
+        if (queue_results[i]->id == id_task) {
+            continue;
+        }
+        if (w != i) {
+            queue_results[w] = std::move(queue_results[i]);
+        }
+        ++w;
+    }
+    queue_results.resize(w);
+    auto it = result_bytes_by_task.find(id_task);
+    if (it != result_bytes_by_task.end()) {
+        result_bytes_total = result_bytes_total > it->second ? result_bytes_total - it->second : 0;
+        result_bytes_by_task.erase(it);
+    }
 }
 
 void server_response::remove_waiting_task_ids(const std::unordered_set<int> & id_tasks) {
@@ -1011,7 +1104,55 @@ void server_response::remove_waiting_task_ids(const std::unordered_set<int> & id
     for (const auto & id_task : id_tasks) {
         RES_DBG("remove task %d from waiting list. current waiting = %d (before remove)\n", id_task, (int) waiting_task_ids.size());
         waiting_task_ids.erase(id_task);
+        auto it = result_bytes_by_task.find(id_task);
+        if (it != result_bytes_by_task.end()) {
+            result_bytes_total = result_bytes_total > it->second ? result_bytes_total - it->second : 0;
+            result_bytes_by_task.erase(it);
+        }
     }
+    // [result-cap] the plural purges the queued results too, as the singular does
+    size_t w = 0;
+    for (size_t i = 0; i < queue_results.size(); ++i) {
+        if (id_tasks.count(queue_results[i]->id) != 0) {
+            continue;
+        }
+        if (w != i) {
+            queue_results[w] = std::move(queue_results[i]);
+        }
+        ++w;
+    }
+    queue_results.resize(w);
+}
+
+size_t server_response::result_queue_cap_bytes() {
+    static const size_t cap = queue_env_bytes("LLAMA_SERVER_RESULT_QUEUE_BYTES", "LLAMA_SERVER_RESULT_QUEUE_MIB", 16u << 20);
+    return cap;
+}
+
+size_t server_response::result_bytes_for(int id_task) const {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    auto it = result_bytes_by_task.find(id_task);
+    return it != result_bytes_by_task.end() ? it->second : 0;
+}
+
+bool server_response::result_queue_over(int id_task) const {
+    const size_t cap = result_queue_cap_bytes();
+    if (cap == 0) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(mutex_results);
+    auto it = result_bytes_by_task.find(id_task);
+    return it != result_bytes_by_task.end() && it->second >= cap;
+}
+
+size_t server_response::result_queue_bytes() const {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    return result_bytes_total;
+}
+
+size_t server_response::result_queue_count() const {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    return queue_results.size();
 }
 
 static server_task_result_ptr make_result_terminated(const std::unordered_set<int> & id_tasks) {
@@ -1046,6 +1187,23 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
                 queue_results.erase(queue_results.begin() + i);
+                const int    id   = res->id;
+                const size_t n    = res->queued_bytes;
+                const size_t cap  = result_queue_cap_bytes();
+                size_t       before = 0, after = 0;
+                auto it = result_bytes_by_task.find(id);
+                if (it != result_bytes_by_task.end()) {
+                    before = it->second;
+                    it->second = before > n ? before - n : 0;
+                    result_bytes_total = result_bytes_total > n ? result_bytes_total - n : 0;
+                    after = it->second;
+                    if (after == 0) {
+                        result_bytes_by_task.erase(it);
+                    }
+                }
+                if (cap > 0 && before >= cap && after < cap && wake_loop) {
+                    wake_loop();
+                }
                 return res;
             }
         }
@@ -1075,6 +1233,23 @@ server_task_result_ptr server_response::recv_with_timeout_ms(const std::unordere
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
                 server_task_result_ptr res = std::move(queue_results[i]);
                 queue_results.erase(queue_results.begin() + i);
+                const int    id   = res->id;
+                const size_t n    = res->queued_bytes;
+                const size_t cap  = result_queue_cap_bytes();
+                size_t       before = 0, after = 0;
+                auto it = result_bytes_by_task.find(id);
+                if (it != result_bytes_by_task.end()) {
+                    before = it->second;
+                    it->second = before > n ? before - n : 0;
+                    result_bytes_total = result_bytes_total > n ? result_bytes_total - n : 0;
+                    after = it->second;
+                    if (after == 0) {
+                        result_bytes_by_task.erase(it);
+                    }
+                }
+                if (cap > 0 && before >= cap && after < cap && wake_loop) {
+                    wake_loop();
+                }
                 return res;
             }
         }
@@ -1105,7 +1280,11 @@ void server_response::send(server_task_result_ptr && result) {
         if (result->id == id_task) {
             RES_DBG("task id = %d pushed to result queue\n", result->id);
 
-            const int id = result->id;
+            const int    id = result->id;
+            const size_t n  = result->bytes_held();
+            result->queued_bytes = n;
+            result_bytes_by_task[id] += n;
+            result_bytes_total += n;
             queue_results.emplace_back(std::move(result));
             notify_readers_locked(id);
             return;
@@ -1119,6 +1298,10 @@ void server_response::broadcast(server_task_result_ptr && result) {
         RES_DBG("task id = %d pushed to result queue\n", id_task);
         server_task_result_ptr res_copy(result->clone());
         res_copy->id = id_task; // override id with target task id
+        const size_t n = res_copy->bytes_held();
+        res_copy->queued_bytes = n;
+        result_bytes_by_task[id_task] += n;
+        result_bytes_total += n;
         queue_results.emplace_back(std::move(res_copy));
     }
     notify_all_readers_locked();
@@ -1142,7 +1325,13 @@ void server_response_reader::post_task(server_task && task, bool front) {
     id_tasks.insert(task.id);
     states.push_back(task_result_state());
     queue_results.add_waiting_task_id(task.id);
-    queue_tasks.post(std::move(task), front);
+    if (queue_tasks.post(std::move(task), front) < 0) {
+        server_req_task_released(task);
+        queue_results.remove_waiting_task_ids(id_tasks);
+        id_tasks.clear();
+        states.clear();
+        throw server_queue_full("task queue is full");
+    }
 }
 
 void server_response_reader::post_tasks(std::vector<server_task> && tasks, const common_chat_session & session, bool front) {
@@ -1162,7 +1351,18 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
     GGML_ASSERT(states.size() == id_tasks.size());
     server_req_metrics_attach_tasks(tasks);
     queue_results.add_waiting_task_ids(id_tasks);
-    queue_tasks.post(std::move(tasks), front);
+    if (queue_tasks.post(std::move(tasks), front) < 0) {
+        for (auto & task : tasks) {
+            server_req_task_released(task);
+            for (auto & child : task.child_tasks) {
+                server_req_task_released(child);
+            }
+        }
+        queue_results.remove_waiting_task_ids(id_tasks);
+        id_tasks.clear();
+        states.clear();
+        throw server_queue_full("task queue is full");
+    }
 }
 
 bool server_response_reader::has_next() const {

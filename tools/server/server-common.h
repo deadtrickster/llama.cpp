@@ -23,6 +23,7 @@
 #include <mutex>
 #include <thread>
 #include <queue>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,11 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+};
+
+// [queue-cap] the task queue is full: the request is refused with 503 instead of being queued
+struct server_queue_full : std::runtime_error {
+    explicit server_queue_full(const std::string & msg) : std::runtime_error(msg) {}
 };
 
 // thin wrapper around common_grammar_trigger with (de)serialization functions

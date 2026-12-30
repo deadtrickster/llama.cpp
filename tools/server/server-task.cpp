@@ -169,7 +169,69 @@ static int chat_delta_mode() {
 
 static std::mutex                   g_msg_pool_mtx;
 static std::vector<common_chat_msg> g_msg_pool;
-static constexpr size_t             k_msg_pool_max = 64;
+static size_t                       g_msg_pool_bytes = 0;
+static constexpr size_t             k_msg_pool_max   = 64;
+
+static size_t env_bytes(const char * bytes_env, const char * mib_env, size_t def_bytes) {
+    if (const char * e = getenv(bytes_env); e != nullptr && *e != '\0') {
+        return (size_t) std::max<double>(0.0, atof(e));
+    }
+    if (const char * e = getenv(mib_env); e != nullptr && *e != '\0') {
+        return (size_t) std::max<double>(0.0, atof(e) * (1024.0 * 1024.0));
+    }
+    return def_bytes;
+}
+
+static size_t msg_pool_cap_bytes() {
+    static const size_t cap = env_bytes("LLAMA_SERVER_MSG_POOL_BYTES", "LLAMA_SERVER_MSG_POOL_MIB", 4u << 20);
+    return cap;
+}
+
+static size_t msg_held_bytes(const common_chat_msg & m) {
+    size_t b = sizeof(m);
+    b += m.role.capacity() + m.content.capacity() + m.reasoning_content.capacity();
+    b += m.tool_name.capacity() + m.tool_call_id.capacity() + m.extra_json.capacity();
+    b += m.content_parts.capacity() * sizeof(common_chat_msg_content_part);
+    for (const auto & p : m.content_parts) {
+        b += p.type.capacity() + p.text.capacity() + p.name.capacity();
+    }
+    b += m.tool_calls.capacity() * sizeof(common_chat_tool_call);
+    for (const auto & c : m.tool_calls) {
+        b += c.name.capacity() + c.arguments.capacity() + c.id.capacity();
+    }
+    return b;
+}
+
+// [msg-pool] an entry that grew far past its content gives the excess back; the pool as a whole is capped in bytes
+static void msg_trim(common_chat_msg & m) {
+    const auto trim_str = [](std::string & s) {
+        if (s.capacity() > s.size() + 4096) {
+            s.shrink_to_fit();
+        }
+    };
+    trim_str(m.role);
+    trim_str(m.content);
+    trim_str(m.reasoning_content);
+    trim_str(m.tool_name);
+    trim_str(m.tool_call_id);
+    trim_str(m.extra_json);
+    if (m.content_parts.capacity() > m.content_parts.size()) {
+        m.content_parts.shrink_to_fit();
+    }
+    for (auto & p : m.content_parts) {
+        trim_str(p.type);
+        trim_str(p.text);
+        trim_str(p.name);
+    }
+    if (m.tool_calls.capacity() > m.tool_calls.size()) {
+        m.tool_calls.shrink_to_fit();
+    }
+    for (auto & c : m.tool_calls) {
+        trim_str(c.name);
+        trim_str(c.arguments);
+        trim_str(c.id);
+    }
+}
 
 static void msg_assign(common_chat_msg & dst, const common_chat_msg & src) {
     dst.role.assign(src.role);
@@ -194,6 +256,7 @@ task_result_state::task_result_state(common_chat_session session)
     if (chat_delta_mode() > 0) {
         std::lock_guard<std::mutex> lk(g_msg_pool_mtx);
         if (!g_msg_pool.empty()) {
+            g_msg_pool_bytes -= msg_held_bytes(g_msg_pool.back());
             chat_msg = std::move(g_msg_pool.back());
             g_msg_pool.pop_back();
         }
@@ -203,8 +266,16 @@ task_result_state::task_result_state(common_chat_session session)
 
 task_result_state::~task_result_state() {
     if (chat_delta_mode() > 0 && chat_msg.content.capacity() + chat_msg.reasoning_content.capacity() > 256) {
+        msg_trim(chat_msg);
+        const size_t n = msg_held_bytes(chat_msg);
         std::lock_guard<std::mutex> lk(g_msg_pool_mtx);
-        if (g_msg_pool.size() < k_msg_pool_max) {
+        const size_t cap = msg_pool_cap_bytes();
+        while (!g_msg_pool.empty() && (g_msg_pool.size() >= k_msg_pool_max || g_msg_pool_bytes + n > cap)) {
+            g_msg_pool_bytes -= msg_held_bytes(g_msg_pool.front());
+            g_msg_pool.erase(g_msg_pool.begin());
+        }
+        if (g_msg_pool.size() < k_msg_pool_max && g_msg_pool_bytes + n <= cap) {
+            g_msg_pool_bytes += n;
             g_msg_pool.push_back(std::move(chat_msg));
         }
     }
@@ -1280,10 +1351,58 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 //
 // server_task_result_cmpl_partial
 //
-// the free list of partial results: bounded, the rest are deleted
+// [result-cap] bytes a result holds; what the per-task result queue budget counts, and what the pools retain
+static size_t prob_output_held_bytes(const completion_token_output & p) {
+    size_t b = p.text_to_send.capacity();
+    b += p.probs.capacity() * sizeof(completion_token_output::prob_info);
+    for (const auto & q : p.probs) {
+        b += q.txt.capacity();
+    }
+    return b;
+}
+
+static size_t partial_retained_bytes(const server_task_result_cmpl_partial & r) {
+    size_t b = sizeof(r);
+    b += r.content.text.capacity() + r.content.tokens.capacity() * sizeof(llama_token);
+    b += r.tokens.capacity() * sizeof(llama_token);
+    b += prob_output_held_bytes(r.prob_output);
+    b += r.oaicompat_model.capacity() + r.oaicompat_cmpl_id.capacity();
+    b += r.oaicompat_msg_diffs.capacity() * sizeof(common_chat_msg_diff);
+    b += r.oai_resp_id.capacity() + r.oai_resp_reasoning_id.capacity() + r.oai_resp_message_id.capacity() +
+         r.oai_resp_fc_id.capacity();
+    return b;
+}
+
+size_t server_task_result_cmpl_partial::bytes_held() const {
+    return partial_retained_bytes(*this);
+}
+
+static void partial_release_buffers(server_task_result_cmpl_partial & r) {
+    std::string().swap(r.content.text);
+    std::vector<llama_token>().swap(r.content.tokens);
+    std::vector<llama_token>().swap(r.tokens);
+    std::string().swap(r.prob_output.text_to_send);
+    std::vector<completion_token_output::prob_info>().swap(r.prob_output.probs);
+    std::string().swap(r.oaicompat_model);
+    std::string().swap(r.oaicompat_cmpl_id);
+    std::vector<common_chat_msg_diff>().swap(r.oaicompat_msg_diffs);
+    std::string().swap(r.oai_resp_id);
+    std::string().swap(r.oai_resp_reasoning_id);
+    std::string().swap(r.oai_resp_message_id);
+    std::string().swap(r.oai_resp_fc_id);
+}
+
+// the free list of partial results: bounded in entries and bytes, the rest are deleted
 static std::mutex                                     g_partial_pool_mtx;
 static std::vector<server_task_result_cmpl_partial *> g_partial_pool;
-static constexpr size_t                               k_partial_pool_max = 256;
+static size_t                                         g_partial_pool_bytes = 0;
+static constexpr size_t                               k_partial_pool_max    = 256;
+// one recycled result keeps its buffers only while they fit this budget; a bigger one hands them back
+static constexpr size_t                               k_partial_keep_bytes  = 16u << 10;
+
+static size_t partial_pool_cap_bytes() {
+    return env_bytes("LLAMA_SERVER_PARTIAL_POOL_BYTES", "LLAMA_SERVER_PARTIAL_POOL_MIB", 2u << 20);
+}
 
 std::unique_ptr<server_task_result_cmpl_partial, server_task_result_deleter> server_task_result_cmpl_partial::acquire() {
     {
@@ -1291,6 +1410,7 @@ std::unique_ptr<server_task_result_cmpl_partial, server_task_result_deleter> ser
         if (!g_partial_pool.empty()) {
             server_task_result_cmpl_partial * res = g_partial_pool.back();
             g_partial_pool.pop_back();
+            g_partial_pool_bytes -= partial_retained_bytes(*res);
             return std::unique_ptr<server_task_result_cmpl_partial, server_task_result_deleter>(res);
         }
     }
@@ -1302,11 +1422,18 @@ void server_task_result_cmpl_partial::recycle() {
     static const server_task_result_cmpl_partial k_clean{};
     *this = k_clean;
 
+    // an oversized buffer is not kept for the process life: release them all when over the budget
+    if (partial_retained_bytes(*this) > k_partial_keep_bytes) {
+        partial_release_buffers(*this);
+    }
+    const size_t kept = partial_retained_bytes(*this);
+
     std::lock_guard<std::mutex> lock(g_partial_pool_mtx);
     if (g_partial_pool.capacity() == 0) {
         g_partial_pool.reserve(k_partial_pool_max);
     }
-    if (g_partial_pool.size() < k_partial_pool_max) {
+    if (g_partial_pool.size() < k_partial_pool_max && g_partial_pool_bytes + kept <= partial_pool_cap_bytes()) {
+        g_partial_pool_bytes += kept;
         g_partial_pool.push_back(this);
         return;
     }
@@ -2508,4 +2635,81 @@ bool server_task_result_cmpl_final::write_sse_oaicompat_chat(std::string & out) 
     w.raw("}\n\n");
 
     return true;
+}
+
+size_t server_task_result_cmpl_final::bytes_held() const {
+    size_t b = sizeof(*this);
+    b += content.text.capacity() + content.tokens.capacity() * sizeof(llama_token);
+    b += tokens.capacity() * sizeof(llama_token);
+    b += prompt.capacity() + stopping_word.capacity();
+    b += oaicompat_model.capacity() + oaicompat_cmpl_id.capacity();
+    b += response_fields.capacity() * sizeof(std::string);
+    for (const auto & s : response_fields) {
+        b += s.capacity();
+    }
+    b += probs_output.capacity() * sizeof(completion_token_output);
+    for (const auto & p : probs_output) {
+        b += prob_output_held_bytes(p);
+    }
+    b += msg_held_bytes(oaicompat_msg);
+    b += oaicompat_msg_diffs.capacity() * sizeof(common_chat_msg_diff);
+    b += generation_params.prediction.capacity() * sizeof(llama_token);
+    b += generation_params.control_audio.capacity() * sizeof(float);
+    b += generation_params.control_text.capacity();
+    b += oai_resp_id.capacity() + oai_resp_reasoning_id.capacity() + oai_resp_message_id.capacity();
+    return b;
+}
+
+size_t server_task_result_embd::bytes_held() const {
+    size_t b = sizeof(*this);
+    b += embedding.capacity() * sizeof(std::vector<float>);
+    for (const auto & v : embedding) {
+        b += v.capacity() * sizeof(float);
+    }
+    return b;
+}
+
+size_t server_task_result_realtime::bytes_held() const {
+    return sizeof(*this) + content.text.capacity() + content.tokens.capacity() * sizeof(llama_token) +
+           audio.capacity() * sizeof(float);
+}
+
+size_t server_task_result_tts::bytes_held() const {
+    return sizeof(*this) + audio.capacity();
+}
+
+size_t server_task_result_decision::bytes_held() const {
+    return sizeof(*this) + scores.capacity() * sizeof(float);
+}
+
+size_t server_task_result_error::bytes_held() const {
+    return sizeof(*this) + err_msg.capacity();
+}
+
+size_t server_task_result_slots::bytes_held() const {
+    return sizeof(*this) + slots_data.dump().size();
+}
+
+size_t server_task_result_cache_probe::bytes_held() const {
+    return sizeof(*this) + data.dump().size();
+}
+
+size_t server_task_result_router::bytes_held() const {
+    return sizeof(*this) + data.dump().size();
+}
+
+void server_result_pool_stats(size_t & partial_entries, size_t & partial_bytes, size_t & partial_cap_bytes,
+                              size_t & msg_entries, size_t & msg_bytes, size_t & msg_cap_bytes) {
+    {
+        std::lock_guard<std::mutex> lock(g_partial_pool_mtx);
+        partial_entries   = g_partial_pool.size();
+        partial_bytes     = g_partial_pool_bytes;
+        partial_cap_bytes = partial_pool_cap_bytes();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_msg_pool_mtx);
+        msg_entries   = g_msg_pool.size();
+        msg_bytes     = g_msg_pool_bytes;
+        msg_cap_bytes = msg_pool_cap_bytes();
+    }
 }
