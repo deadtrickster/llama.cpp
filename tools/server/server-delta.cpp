@@ -10,6 +10,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -564,7 +565,55 @@ std::string server_delta_body_hash(std::string_view body) {
     return hash_sha256_hex(body.data(), end);
 }
 
-std::string server_delta_params_key(const common_chat_templates_inputs & in) {
+// JSON text with its object keys sorted and integral floats written as integers: the same value however a client
+// or a proxy serialized it. Text that is not JSON stays as it is
+static void delta_canon_json(const json & j, std::string & out) {
+    if (j.is_object()) {
+        std::vector<std::string> keys;
+        for (const auto & [k, v] : j.items()) {
+            keys.push_back(k);
+        }
+        std::sort(keys.begin(), keys.end());
+        out += '{';
+        for (size_t i = 0; i < keys.size(); ++i) {
+            out += (i ? "," : "") + json::make(keys[i]).dump() + ':';
+            delta_canon_json(j.at(keys[i]), out);
+        }
+        out += '}';
+    } else if (j.is_array()) {
+        out += '[';
+        for (size_t i = 0; i < j.size(); ++i) {
+            out += i ? "," : "";
+            delta_canon_json(j.at(i), out);
+        }
+        out += ']';
+    } else if (j.is_number_float()) {
+        const double d = j.get<double>();
+        if (std::isfinite(d) && d == std::floor(d) && std::fabs(d) < 9.0e15) {
+            out += std::to_string((long long) d);
+        } else {
+            out += j.dump();
+        }
+    } else {
+        out += j.dump();
+    }
+}
+
+static std::string delta_canon(const std::string & text) {
+    if (text.empty()) {
+        return text;
+    }
+    const json j = json::parse_no_throw(text);
+    if (j.is_discarded()) {
+        return text;
+    }
+    std::string out;
+    delta_canon_json(j, out);
+    return out;
+}
+
+std::string server_delta_params_key(const common_chat_templates_inputs & in, bool legacy) {
+    const auto canon = [&](const std::string & v) { return legacy ? v : delta_canon(v); };
     std::string s;
     auto add = [&](const std::string & v) {
         s += std::to_string(v.size());
@@ -574,7 +623,7 @@ std::string server_delta_params_key(const common_chat_templates_inputs & in) {
     for (const auto & t : in.tools) {
         add(t.name);
         add(t.description);
-        add(t.parameters);
+        add(canon(t.parameters));
         add(t.defer_loading ? "1" : "0");
     }
     add("|");
@@ -583,7 +632,7 @@ std::string server_delta_params_key(const common_chat_templates_inputs & in) {
         add(a);
     }
     add(in.grammar);
-    add(in.json_schema);
+    add(canon(in.json_schema));
     add(in.use_jinja ? "1" : "0");
     add(in.prompt_hints ? "1" : "0");
     add(in.parallel_tool_calls ? "1" : "0");
@@ -596,7 +645,7 @@ std::string server_delta_params_key(const common_chat_templates_inputs & in) {
     add(in.add_eos ? "1" : "0");
     for (const auto & [k, v] : in.chat_template_kwargs) {
         add(k);
-        add(v);
+        add(canon(v));
     }
     return hash_sha256_hex(s.data(), s.size());
 }

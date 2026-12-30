@@ -139,7 +139,9 @@ size_t server_delta_array_end(std::string_view body, const char * key = "message
 std::string server_delta_body_hash(std::string_view body);
 
 // the render inputs other than the messages, as one comparable string
-std::string server_delta_params_key(const common_chat_templates_inputs & in);
+// JSON inside it (tool parameters, json_schema, template kwargs) is canonical: key order and 1.0 vs 1 do not count.
+// legacy: the key as builds before that computed it, which records already on disk carry
+std::string server_delta_params_key(const common_chat_templates_inputs & in, bool legacy = false);
 
 // whether any message carries content other than text (media goes through mtmd, which the delta path does not)
 bool server_delta_has_media(const json & messages);

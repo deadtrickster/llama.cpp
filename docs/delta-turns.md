@@ -101,6 +101,7 @@ what it sent.
   turn. Unset, such a delta runs as `partial`.
 - `hash_mismatch` - `conversation_hash` is missing or does not match.
 - `params_changed` - tools, template kwargs or reasoning settings differ from the previous request.
+  They are compared by value: JSON key order and `1.0` against `1` do not count.
 - `prefix_changed` - the template renders the earlier messages differently once the new ones are
   appended (reasoning dropped before the newest user turn, for example). The full request still
   reuses the cache up to the point where the render changed.

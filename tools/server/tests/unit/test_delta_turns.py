@@ -409,6 +409,23 @@ def test_hash_and_params_mismatch_are_409(tmp_path):
     server.stop()
 
 
+# the same tools serialized with their keys in another order (a proxy that sorts keys) and 1.0 for 1: one params key
+PERMUTED_TOOLS = [{"function": {
+    "parameters": {"required": ["path"], "properties": {"path": {"type": "string"}}, "type": "object"},
+    "description": "read a file", "name": "read_file"}, "type": "function"}]
+
+
+def test_tools_with_their_keys_reordered_continue_the_delta(tmp_path):
+    server = make_server(tmp_path)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    a.add_user("Continue.")
+    st = state_of(a.turn(extra={"tools": PERMUTED_TOOLS}))
+    assert st["hit"] in ("seat", "ram"), st
+    server.stop()
+
+
 def test_unknown_id_and_probe(tmp_path):
     server = make_server(tmp_path)
     server.start()

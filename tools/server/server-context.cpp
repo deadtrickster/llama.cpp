@@ -21489,7 +21489,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         // a record with media keeps its window with marker parts the server made, never ones from the request
         llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session,
                                                    /* allow_media_marker_parts */ prev->media != nullptr, /* message_spans */ false);
-        if (server_delta_params_key(session.templates_inputs()) != prev->params_key) {
+        const auto & tin = session.templates_inputs();
+        if (server_delta_params_key(tin) != prev->params_key && server_delta_params_key(tin, true) != prev->params_key) {
             return miss("params_changed", "tools, template kwargs or reasoning settings differ from the previous request");
         }
         auto comp = server_delta_compose_prompt(vocab, *prev, session, tail);
