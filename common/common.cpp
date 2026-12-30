@@ -1838,6 +1838,39 @@ int64_t common_mem_device_used() {
     return used;
 }
 
+// [mem] the CUDA/HIP backend's own counters: the bytes its runtime-alloc sites hold and the bytes its device
+// pools keep cached. Weak symbols: a CPU-only build links neither and reads 0, and a build that loads its
+// backends as plugins falls back to dlsym(RTLD_DEFAULT)
+#if defined(__GNUC__) || defined(__clang__)
+#include <dlfcn.h>
+extern "C" int64_t ggml_cuda_runtime_bytes(void) __attribute__((weak));
+extern "C" int64_t ggml_cuda_pool_bytes(void) __attribute__((weak));
+#endif
+
+int64_t common_mem_device_runtime_bytes() {
+#if defined(__GNUC__) || defined(__clang__)
+    if (ggml_cuda_runtime_bytes != nullptr) {
+        return ggml_cuda_runtime_bytes();
+    }
+    if (auto fn = (int64_t (*)(void)) dlsym(RTLD_DEFAULT, "ggml_cuda_runtime_bytes")) {
+        return fn();
+    }
+#endif
+    return 0;
+}
+
+int64_t common_mem_device_pool_bytes() {
+#if defined(__GNUC__) || defined(__clang__)
+    if (ggml_cuda_pool_bytes != nullptr) {
+        return ggml_cuda_pool_bytes();
+    }
+    if (auto fn = (int64_t (*)(void)) dlsym(RTLD_DEFAULT, "ggml_cuda_pool_bytes")) {
+        return fn();
+    }
+#endif
+    return 0;
+}
+
 // [mem-plan] MemAvailable less CmaFree in bytes now, 0 when it cannot be read: MemAvailable counts free CMA pages,
 // which only movable allocations can take
 size_t common_mem_available() {

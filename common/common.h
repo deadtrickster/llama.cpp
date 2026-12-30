@@ -909,6 +909,10 @@ struct common_params {
     // checkpoints, the suspended generations' copies and the freed slabs still mapped - measured so that the number
     // is live + pooled + staging, the same figure [mem] prints. 0 = off, which is exactly today's behaviour
     int32_t host_ram_budget_mib = 0;
+    // [registry-budget] a ceiling in MiB on what the stopped sequence records keep in RAM: prompt tokens and the
+    // state slabs of their checkpoints. Over it the least valuable finished conversation is evicted through the
+    // prompt cache, as id or cell pressure would. 0 = off
+    int32_t seq_registry_mib = 256;
     // [pool-suspend] a ceiling on the host bytes the suspended generations hold: the copies the sequence registry
     // keeps for conversations off their seat, which neither --cache-ram nor --host-ram-budget-mib counts (a copy is a
     // vector, not a state buffer) and which production grows to 30-44 GiB across seven sequences. Over it the oldest
@@ -1142,6 +1146,9 @@ struct common_params {
     // it goes without the id and the next turn is a full request. Off by default: RAM first, disk is power-loss
     // insurance and a graceful stop flushes every seat (0 = the id goes at once)
     int32_t delta_durable_ms = 0;
+    // [delta-durable] a ceiling in MiB on the finals held until their record lands: past it a final goes at once
+    // without its id, as it does when the time bound expires. 0 = hold nothing
+    int32_t delta_hold_mib = 64;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
 
@@ -1835,6 +1842,8 @@ public:
     size_t size()  const { return size_; }
     size_t capacity() const { return buf_ ? buf_->cap : 0; } // the mapping's bytes (resident: MAP_POPULATE)
     bool   empty() const { return size_ == 0; }
+    // identity of the shared payload: two buffers sharing one slab answer the same, for accounting
+    const void * payload_id() const { return buf_.get(); }
 
     void clear() { size_ = 0; }     // keeps the mapping for reuse (a slot re-saved next turn fits its slab)
     void shrink_to_fit() {          // on an emptied buffer: give the slab back (to the pool, or unmapped past its cap)
@@ -1881,6 +1890,10 @@ size_t common_mem_available();
 size_t common_mem_cma_free();
 // [mem-plan] the memory in use on every device but the CPU, in bytes
 int64_t common_mem_device_used();
+// [mem] the device bytes the GPU backend's runtime allocations hold, and the bytes its device pools keep cached;
+// 0 when the build has no GPU backend
+int64_t common_mem_device_runtime_bytes();
+int64_t common_mem_device_pool_bytes();
 
 // [mem-plan] what the last warm-up of the same shape measured, under --slot-save-path or --mem-plan-measured; -1 = not measured
 struct common_mem_plan_measured {

@@ -702,9 +702,16 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 // #define DEBUG_CUDA_MALLOC
 
+// device bytes the legacy pools hold, cached and live: the server's [mem] line reads it
+static std::atomic<int64_t> g_cuda_pool_bytes { 0 };
+
 // captured CUDA graphs embed the device pointers their kernels ran with, so anything that frees such a buffer must
 // drop them first: the pool frees far more often and drops only the graphs whose capture named the buffer
 // (pool_refs, below); a freed device buffer and a grown ctx scratch drop the device's maps (ggml_cuda_invalidate_graphs)
+
+extern "C" int64_t ggml_cuda_pool_bytes() {
+    return g_cuda_pool_bytes.load(std::memory_order_relaxed);
+}
 
 // buffer pool for cuda (legacy): the policy is plain C++ (pool-leg.h) so the CPU tests can hold it to
 // the bound; the runtime hookups are here
@@ -797,6 +804,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool, public ggml_cuda_leg_pool_run
         }
         CUDA_CHECK(err);
         pool_size += size;
+        g_cuda_pool_bytes.fetch_add((int64_t) size, std::memory_order_relaxed);
         char site[96];
         snprintf(site, sizeof site, "pool %d, %.1f MiB after it (age %.0f s)", id, pool_size / 1024.0 / 1024.0,
                  (ggml_time_ms() - t_create) / 1000.0);
@@ -808,6 +816,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool, public ggml_cuda_leg_pool_run
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+        g_cuda_pool_bytes.fetch_sub((int64_t) size, std::memory_order_relaxed);
     }
 
     void on_released(void * ptr, size_t size) override {

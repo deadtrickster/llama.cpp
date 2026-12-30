@@ -3430,6 +3430,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_HOST_RAM_BUDGET_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--seq-registry-mib"}, "N",
+        string_format("[registry-budget] a ceiling in MiB on what the sequence registry keeps in RAM for conversations "
+            "off their seat: their prompt tokens and the state slabs of their checkpoints. Over it the least "
+            "valuable finished conversation is evicted through the prompt cache, as id or cell pressure would. "
+            "0 = off (default: %d)", params.seq_registry_mib),
+        [](common_params & params, int value) {
+            params.seq_registry_mib = value;
+        }
+    ).set_env("LLAMA_ARG_SEQ_REGISTRY_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-pin-preamble"},
         {"--no-cache-tier-pin-preamble"},
         string_format("[preamble] take a context checkpoint at the first user turn's start and pin it, so it survives "
@@ -5875,6 +5885,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.delta_durable_ms = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DELTA_DURABLE_MS"));
+    add_opt(common_arg(
+        {"--delta-hold-mib"}, "N",
+        string_format("[delta-durable] a ceiling in MiB on the finals held in RAM until their turn's record lands: "
+            "past it a final goes at once without its id, as it does when the time bound expires. 0 = hold nothing "
+            "(default: %d)", params.delta_hold_mib),
+        [](common_params & params, int value) {
+            params.delta_hold_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DELTA_HOLD_MIB"));
     add_opt(common_arg(
         {"--slot-save-path"}, "PATH",
         "path to save slot kv cache (default: disabled)",
