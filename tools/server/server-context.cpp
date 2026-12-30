@@ -13096,10 +13096,16 @@ private:
                     }
                     // [peer-index] a delta record is resolved against the entry's tokens, and a view of a peer's
                     // record holds none: its header is read back here
+                    bool materialized = false;
                     if (st.view_indexed() && st.prompt.delta && st.prompt.tokens.empty()) {
-                        prompt_cache->materialize_view(st);
+                        materialized = prompt_cache->materialize_view(st);
                     }
                     consider(st.prompt, &st.spill_path);
+                    if (st.view_indexed() && st.prompt.delta && (materialized || !st.prompt.tokens.empty())) {
+                        // [index-view] [delta-lazy] the resolved record is the lookup's own copy: the index entry
+                        // goes back to a view and its records to lookups without windows
+                        prompt_cache->settle_view(st);
+                    }
                 }
             }
         }

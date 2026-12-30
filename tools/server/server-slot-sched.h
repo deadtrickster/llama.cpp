@@ -1332,6 +1332,8 @@ struct server_prompt_cache {
     // [index-view] read a view's record header back into it: the token list the index does not hold. False when
     // the record cannot be read or is no longer the one that was indexed
     bool materialize_view(server_prompt_cache_state & st);
+    // [index-view] a lookup that materialized a view leaves it as the index keeps it: a view and lazy records
+    void settle_view(server_prompt_cache_state & st);
     // [delta-lazy] read a lazy record's window back from the record file the index read it from. `rec` is one of
     // the header's delta records; false when the file cannot be read or no longer carries that record
     bool hydrate_delta(const std::string & path, const server_delta_record_ptr & rec);

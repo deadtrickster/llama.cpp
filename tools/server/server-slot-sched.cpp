@@ -1211,20 +1211,77 @@ static void l2_view_hash(const server_tokens & t, std::vector<uint64_t> & blocks
     tail = n % block != 0 ? l2_view_block_hash(t, nb * block, n % block) : 0;
 }
 
+// [index-view] the hashes of the given list: what a prefix match needs and the length, and the entry's own token
+// list is emptied
+static void l2_state_view_of(server_prompt_cache_state & st, const server_tokens & tokens) {
+    if (tokens.empty()) {
+        return;
+    }
+    st.view_tokens   = (int) tokens.size();
+    st.view_media    = tokens.has_media();
+    st.view_has_mtmd = tokens.has_mtmd;
+    l2_view_hash(tokens, st.view_blocks, st.view_tail, st.view_block);
+    st.prompt.tokens = server_tokens();
+}
+
 // [index-view] turn a disk-only entry into a view: the hashes a prefix match needs and the length, and the token list
 // goes. A view materialized for a restore has both, and this drops the list again while keeping the hashes it was
 // verified against
 static void l2_state_view(server_prompt_cache_state & st) {
-    if (!st.view_indexed()) {
-        if (st.prompt.tokens.empty()) {
-            return;
-        }
-        st.view_tokens   = (int) st.prompt.tokens.size();
-        st.view_media    = st.prompt.tokens.has_media();
-        st.view_has_mtmd = st.prompt.tokens.has_mtmd;
-        l2_view_hash(st.prompt.tokens, st.view_blocks, st.view_tail, st.view_block);
+    if (st.view_indexed()) {
+        st.prompt.tokens = server_tokens();
+        return;
     }
-    st.prompt.tokens = server_tokens();
+    if (st.prompt.tokens.empty()) {
+        return;
+    }
+    l2_state_view_of(st, st.prompt.tokens);
+}
+
+// [delta-lazy] a link whose records keep what a lookup compares and no seam or window, the way the index holds a
+// record read from a file. A live link's records (with tokens) are kept: they are the state's own
+static std::shared_ptr<server_delta_link> l2_lazy_link(const std::shared_ptr<server_delta_link> & link) {
+    if (!link) {
+        return nullptr;
+    }
+    const auto lazy = [](const server_delta_record_ptr & r) -> server_delta_record_ptr {
+        if (!r || r->tokens || r->window_lazy) {
+            return r;
+        }
+        auto c = std::make_shared<server_delta_record>(*r);
+        c->window      = json::array();
+        c->seam        = std::string();
+        c->window_lazy = true;
+        return c;
+    };
+    const auto r = link->get();
+    if (!r) {
+        return link;   // a live link whose record is not final yet: it belongs to the state, not to the index
+    }
+    const auto p  = link->parent();
+    const auto lr = lazy(r);
+    const auto lp = lazy(p);
+    if (lr == r && lp == p) {
+        return link;
+    }
+    auto out = std::make_shared<server_delta_link>();
+    if (lr) {
+        out->set_record(lr);
+        out->set_final();
+    }
+    if (lp) {
+        out->set_parent(lp);
+    }
+    return out;
+}
+
+// [index-view] a disk-only entry a restore or a lookup materialized goes back to what the index holds: the token
+// list goes, and a record's seam and window with it
+static void l2_settle_view(server_prompt_cache_state & st) {
+    l2_state_view(st);
+    if (st.prompt.delta) {
+        st.prompt.delta = l2_lazy_link(st.prompt.delta);
+    }
 }
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
 static uint64_t l2_hash(const void * data, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
@@ -8160,7 +8217,7 @@ void server_prompt_cache::poll_writes() {
     for (auto & st : states) {
         if (!st.from_peer && !st.resident && st.spilled() && !st.writing && !st.dropped && !st.loading &&
                 !st.prompt.tokens.empty()) {
-            l2_state_view(st);
+            l2_settle_view(st);
             to_view = true;
         }
     }
@@ -10459,7 +10516,12 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         // the index lives as long as the file: what it keeps of the record is the hashes a match needs, and the
         // seat holds the tokens now
         server_prompt & stub = it->prompt;
-        l2_state_view(*it);
+        if (it->view_indexed()) {
+            l2_state_view(*it);
+        } else {
+            // [index-view] a resident entry's list is not the index's: the record's hashes are the prompt's
+            l2_state_view_of(*it, prompt.tokens);
+        }
         stub.checkpoints.clear();
         // [lora-id] the index stands for the record, made under the entry's config: a cleared one read as base
         stub.lora         = prompt.lora;
@@ -10473,8 +10535,9 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         stub.n_system     = -1;
         stub.last_user_pos = -1;
         // [delta-durable] the file carries the record's id: a seat that takes the state for another conversation must
-        // not take the id away from the index of the file that holds it
-        stub.delta        = prompt.delta;
+        // not take the id away from the index of the file that holds it. [delta-lazy] the index's record keeps the
+        // lookup and not the seam or window the seat carries
+        stub.delta        = l2_lazy_link(prompt.delta);
         stub.sessions.clear();
 
         it->data        = {};
@@ -13183,12 +13246,33 @@ bool server_prompt_cache::hydrate_delta(const std::string & path, const server_d
                 full->hash_rec != rec->hash_rec) {
             continue;
         }
-        rec->window      = std::move(full->window);
+        // [delta-lazy] everything a use reads, back from the file the index read only the lookup from
+        rec->body_hash   = full->body_hash;
+        rec->params_key  = full->params_key;
+        rec->n_stable    = full->n_stable;
+        rec->seam        = full->seam;
+        rec->seam_mark   = full->seam_mark;
+        rec->n_seam      = full->n_seam;
+        rec->single      = full->single;
+        rec->cuts        = full->cuts;
+        rec->window      = full->window;
+        rec->n_keep      = full->n_keep;
+        rec->n_drop      = full->n_drop;
+        rec->n_hist      = full->n_hist;
+        rec->spans       = full->spans;
         rec->window_lazy = false;
         return true;
     }
 
     return false;
+}
+
+// [index-view] a lookup that materialized a view leaves it as the index keeps it: a view and lazy records
+void server_prompt_cache::settle_view(server_prompt_cache_state & st) {
+    if (!st.view_indexed() || st.resident || st.loading || st.writing) {
+        return;
+    }
+    l2_settle_view(st);
 }
 
 // [index-view] what the peers' views hold, in bytes. Read by the [mem] line and by the cap that evicts them
@@ -14549,6 +14633,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (!l2_keep_candidate(n_entry, lcp_best, restorable, state_recurrent) || restorable < restore_min_tokens) {
                 SRV_INF(" - L2: %s of %d tokens shares %d with this request: not a match, it stays for one that shares more\n",
                         it_best->spill_path.c_str(), n_entry, lcp_best);
+                l2_settle_view(*it_best);
                 return true;
             }
         }

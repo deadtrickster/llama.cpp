@@ -52,8 +52,8 @@ struct server_delta_record {
     int64_t t_made_ms = 0;
     int64_t t_used_ms = 0;
 
-    // [delta-lazy] the record was read from a cache record's header and its window is not in RAM: it is read back
-    // from the record when the id is used. `window` is empty while this is set
+    // [delta-lazy] the record was read from a cache record's header with only what a lookup compares: its seam and
+    // its window are not in RAM and are read back from the record when the id is used
     bool window_lazy = false;
 
     // read back from a cache record: no tokens of its own. They are that record's first n_tokens_rec (text tokens and

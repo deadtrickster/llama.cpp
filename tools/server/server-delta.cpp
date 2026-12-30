@@ -273,8 +273,9 @@ server_delta_record_ptr server_delta_deserialize(const char * data, size_t n) {
     return rec;
 }
 
-// [delta-lazy] the same record without its window: every field a lookup reads, and the window text skipped. The
-// index of four thousand records then holds ids and seams, not two JSON message arrays per record
+// [delta-lazy] the same record without what only a use needs: what a lookup compares (the id, the record's token
+// count and hash, the extra tokens) and its id fields. The seam and the window stay in the file; the index of four
+// thousand records then holds ids and lookups, not a text and two JSON message arrays per record
 server_delta_record_ptr server_delta_deserialize_lazy(const char * data, size_t n) {
     delta_reader r { data, data + n };
     auto rec = std::make_shared<server_delta_record>();
@@ -284,7 +285,7 @@ server_delta_record_ptr server_delta_deserialize_lazy(const char * data, size_t 
     uint64_t n_cuts = 0, n_keep = 0, n_drop = 0, n_hist = 0, n_spans = 0, n_lead = 0;
     if (!r.get(version) || version != DELTA_REC_VERSION || !r.get_str(rec->id) || !r.get_str(rec->body_hash) ||
         !r.get_str(rec->params_key) || !r.get(rec->n_tokens_rec) || rec->n_tokens_rec < 0 || !r.get(rec->hash_rec) || !r.get(media) || !r.get_tokens(rec->extra) ||
-        !r.get(rec->n_stable) || !r.get_str(rec->seam) || !r.get(rec->seam_mark) || !r.get(rec->n_seam) ||
+        !r.get(rec->n_stable) || !r.skip_str() || !r.get(rec->seam_mark) || !r.get(rec->n_seam) ||
         !r.get(single) || !r.get(n_cuts) || n_cuts > (uint64_t) (r.end - r.p) / 8) {
         return nullptr;
     }
