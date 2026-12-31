@@ -3116,12 +3116,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         mix(ubatch.embd_state != nullptr ? 1u : 0u);
         mix(ubatch.data && !ubatch.data->embd_row.empty() ? 1u : 0u);
         mix((uint64_t) (int64_t) cparams.nextn_layer_offset);
-        // the recurrent state either sits in the ubatch's own cells or is gathered: two different graphs (can_reuse
-        // checks it), so each needs its key or they evict each other every round - the MTP draft graph rebuilt on
-        // hybrid:rs_in_place that way (448 of 1024 graphs)
-        if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_context *>(mctx); hyb != nullptr && hyb->get_recr() != nullptr) {
-            mix(hyb->get_recr()->get_rs_in_place() ? 1u : 0u);
-        }
         if (ubatch.equal_seqs() || key_seqs) {
             for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
                 mix((uint32_t) ubatch.seq_id_unq[s]);
