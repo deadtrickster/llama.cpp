@@ -151,6 +151,50 @@ static server_tokens delta_prompt_of(const server_delta_record & rec, bool has_m
     return rec.media ? rec.media->clone() : server_tokens(rec.tokens, has_mtmd);
 }
 
+// one record's blob: what the state past `lcp` adds to the shared head, which may carry media markers as NULL
+static std::string delta_write_record_blob(const server_delta_record & rec, int32_t lcp,
+                                           const server_tokens::prompt_hash & hash, bool media_flag,
+                                           const llama_token * extra, uint64_t n_extra) {
+    delta_writer w;
+    w.put(DELTA_REC_VERSION);
+    w.put_str(rec.id);
+    w.put_str(rec.body_hash);
+    w.put_str(rec.params_key);
+    w.put(lcp);
+    w.put(hash);
+    w.put((uint8_t) (media_flag ? 1 : 0));
+    w.put(n_extra);
+    for (uint64_t i = 0; i < n_extra; i++) {
+        w.put((llama_token) extra[i]);
+    }
+    w.put(rec.n_stable);
+    w.put_str(rec.seam);
+    w.put(rec.seam_mark);
+    w.put(rec.n_seam);
+    w.put((uint8_t) (rec.single ? 1 : 0));
+    w.put((uint64_t) rec.cuts.size());
+    for (const auto & c : rec.cuts) {
+        w.put(c.first);
+        w.put(c.second);
+    }
+    w.put_str(rec.window.dump());
+    w.put((uint64_t) rec.n_keep);
+    w.put((uint64_t) rec.n_drop);
+    w.put((uint64_t) rec.n_hist);
+    w.put((uint64_t) rec.spans.spans.size());
+    for (const auto & sp : rec.spans.spans) {
+        w.put((int32_t) sp.role);
+        w.put((uint64_t) sp.pos);
+        w.put((uint64_t) sp.len);
+    }
+    w.put(rec.spans.preamble_end);
+    w.put((uint64_t) rec.spans.lead_ends.size());
+    for (const int32_t e : rec.spans.lead_ends) {
+        w.put(e);
+    }
+    return w.out;
+}
+
 std::string server_delta_serialize(const server_delta_record & rec, const server_tokens & record_tokens) {
     if (!rec.tokens || rec.id.empty() || rec.window_lazy) {
         // [delta-lazy] a window that was never read back would be written empty: no record is better than a wrong one
@@ -182,47 +226,16 @@ std::string server_delta_serialize(const server_delta_record & rec, const server
     } catch (const std::exception &) {
         return std::string();
     }
-    delta_writer w;
-    w.put(DELTA_REC_VERSION);
-    w.put_str(rec.id);
-    w.put_str(rec.body_hash);
-    w.put_str(rec.params_key);
-    w.put((int32_t) lcp);
-    w.put(hash);
-    w.put((uint8_t) (rec.media ? 1 : 0));
-    w.put((uint64_t) (prompt.size() - lcp));
-    for (size_t i = lcp; i < prompt.size(); i++) {
-        w.put((llama_token) prompt[i]);
+    std::vector<llama_token> extra(prompt.size() - lcp);
+    for (size_t i = 0; i < extra.size(); i++) {
+        extra[i] = prompt[lcp + i];
     }
-    w.put(rec.n_stable);
-    w.put_str(rec.seam);
-    w.put(rec.seam_mark);
-    w.put(rec.n_seam);
-    w.put((uint8_t) (rec.single ? 1 : 0));
-    w.put((uint64_t) rec.cuts.size());
-    for (const auto & c : rec.cuts) {
-        w.put(c.first);
-        w.put(c.second);
-    }
-    w.put_str(rec.window.dump());
-    w.put((uint64_t) rec.n_keep);
-    w.put((uint64_t) rec.n_drop);
-    w.put((uint64_t) rec.n_hist);
-    w.put((uint64_t) rec.spans.spans.size());
-    for (const auto & sp : rec.spans.spans) {
-        w.put((int32_t) sp.role);
-        w.put((uint64_t) sp.pos);
-        w.put((uint64_t) sp.len);
-    }
-    w.put(rec.spans.preamble_end);
-    w.put((uint64_t) rec.spans.lead_ends.size());
-    for (const int32_t e : rec.spans.lead_ends) {
-        w.put(e);
-    }
-    return w.out;
+    return delta_write_record_blob(rec, (int32_t) lcp, hash, rec.media != nullptr,
+                                   extra.empty() ? nullptr : extra.data(), (uint64_t) extra.size());
 }
 
-server_delta_record_ptr server_delta_deserialize(const char * data, size_t n) {
+static server_delta_record_ptr delta_deserialize_impl(const char * data, size_t n, size_t * used) {
+    const char * const begin = data;
     delta_reader r { data, data + n };
     auto rec = std::make_shared<server_delta_record>();
     uint32_t version = 0;
@@ -275,7 +288,14 @@ server_delta_record_ptr server_delta_deserialize(const char * data, size_t n) {
         rec->spans.lead_ends.push_back(e);
     }
     rec->t_made_ms = rec->t_used_ms = delta_now_ms();
+    if (used != nullptr) {
+        *used = (size_t) (r.p - begin);
+    }
     return rec;
+}
+
+server_delta_record_ptr server_delta_deserialize(const char * data, size_t n) {
+    return delta_deserialize_impl(data, n, nullptr);
 }
 
 // [delta-lazy] the same record without what only a use needs: what a lookup compares (the id, the record's token
@@ -334,10 +354,11 @@ server_delta_record_ptr server_delta_deserialize_lazy(const char * data, size_t 
 }
 
 static const char DELTA_STUB_MAGIC[4] = { 'D', 'L', 'S', '1' };
+static const uint32_t DELTA_STUB_MEDIA_MAGIC = 0x314D4C44u; // "DLM1"
 
 server_delta_stub server_delta_stub_encode(const server_delta_record & rec, const std::string & session) {
     server_delta_stub out;
-    if (!rec.tokens || rec.media || session.size() > 255) {
+    if (!rec.tokens || session.size() > 255) {
         return out;
     }
     // the window and the render params repeat across a conversation's turns: they go to a side file named by hash
@@ -345,8 +366,57 @@ server_delta_stub server_delta_stub_encode(const server_delta_record & rec, cons
     bare.window     = json::array();
     bare.params_key = "";
     bare.history    = json();
+    std::string tail;
+    if (rec.media) {
+        // a record with media past its first chunk has no shared head: the stub carries the whole prompt, markers
+        // included, and the chunk metadata beside it. The chunks' data does not travel; a delta use restores it
+        // from the media store or from a state tier that still holds the prefix
+        std::vector<std::pair<uint64_t, std::string>> chunks;
+        const server_tokens & prompt = *rec.media;
+        for (size_t i = 0; i < prompt.size();) {
+            if (prompt[i] != LLAMA_TOKEN_NULL) {
+                i++;
+                continue;
+            }
+            const auto * ref = prompt.find_chunk_at(i);
+            const mtmd_input_chunk * ch = ref != nullptr ? ref->get() : nullptr;
+            if (ch == nullptr) {
+                return out;
+            }
+            const size_t n_tok = mtmd_input_chunk_get_n_tokens(ch);
+            if (n_tok == 0 || i + n_tok > prompt.size()) {
+                return out;
+            }
+            size_t len = 0;
+            if (mtmd_input_chunk_save(ch, nullptr, 0, &len) != 0 || len == 0) {
+                return out;
+            }
+            std::string chunk_blob(len, '\0');
+            if (mtmd_input_chunk_save(ch, chunk_blob.data(), len, &len) != 0) {
+                return out;
+            }
+            chunks.emplace_back(i, std::move(chunk_blob));
+            i += n_tok;
+        }
+        delta_writer w;
+        w.put(DELTA_STUB_MEDIA_MAGIC);
+        w.put((uint32_t) chunks.size());
+        for (const auto & c : chunks) {
+            w.put((uint64_t) c.first);
+            w.put((uint64_t) c.second.size());
+            w.out.append(c.second);
+        }
+        tail = std::move(w.out);
+    }
     // against no record: every token is in the stub's own extra
-    const std::string blob = server_delta_serialize(bare, server_tokens());
+    std::vector<llama_token> prompt_tokens(rec.tokens->size());
+    for (size_t i = 0; i < prompt_tokens.size(); i++) {
+        prompt_tokens[i] = (*rec.tokens)[i];
+    }
+    const server_tokens empty_head;
+    const std::string blob = delta_write_record_blob(bare, 0, empty_head.get_hash(), false,
+                                                     prompt_tokens.empty() ? nullptr : prompt_tokens.data(),
+                                                     (uint64_t) prompt_tokens.size());
     if (blob.empty()) {
         return out;
     }
@@ -357,6 +427,7 @@ server_delta_stub server_delta_stub_encode(const server_delta_record & rec, cons
     out.bytes.push_back((char) (uint8_t) session.size());
     out.bytes.append(session);
     out.bytes.append(blob);
+    out.bytes.append(tail);
     return out;
 }
 
@@ -483,9 +554,76 @@ server_delta_record_ptr server_delta_stub_decode(const std::string & bytes, cons
         return nullptr;
     }
     const size_t at = 37 + (uint8_t) bytes[36];
-    auto rec = server_delta_deserialize(bytes.data() + at, bytes.size() - at);
+    size_t used = 0;
+    auto rec = delta_deserialize_impl(bytes.data() + at, bytes.size() - at, &used);
     if (!rec || rec->n_tokens_rec != 0) {
         return nullptr;
+    }
+    const size_t rest = at + used;
+    if (rest < bytes.size()) {
+        // the media section: the chunk metadata the whole prompt's markers stand for
+        if (bytes.size() - rest < 8 || memcmp(bytes.data() + rest, &DELTA_STUB_MEDIA_MAGIC, 4) != 0) {
+            return nullptr;
+        }
+        delta_reader r { bytes.data() + rest + 4, bytes.data() + bytes.size() };
+        uint32_t n_chunks = 0;
+        if (!r.get(n_chunks) || n_chunks > (uint64_t) (r.end - r.p) / 8) {
+            return nullptr;
+        }
+        struct chunk_ref {
+            uint64_t start;
+            std::string blob;
+        };
+        std::vector<chunk_ref> chunks;
+        for (uint32_t i = 0; i < n_chunks; i++) {
+            uint64_t start = 0, len = 0;
+            if (!r.get(start) || !r.get(len) || (uint64_t) (r.end - r.p) < len) {
+                return nullptr;
+            }
+            chunks.push_back({ start, std::string(r.p, (size_t) len) });
+            r.p += len;
+        }
+        if (r.p != r.end) {
+            return nullptr;
+        }
+        try {
+            auto prompt = std::make_shared<server_tokens>();
+            prompt->has_mtmd = true;
+            size_t at_tok = 0;
+            for (const auto & c : chunks) {
+                if (c.start < at_tok || c.start > rec->extra.size()) {
+                    return nullptr;
+                }
+                for (; at_tok < c.start; at_tok++) {
+                    if (rec->extra[at_tok] == LLAMA_TOKEN_NULL) {
+                        return nullptr;
+                    }
+                    prompt->push_back(rec->extra[at_tok]);
+                }
+                mtmd_input_chunk * ch = mtmd_input_chunk_load((const char *) c.blob.data(), c.blob.size());
+                if (ch == nullptr) {
+                    return nullptr;
+                }
+                const size_t n_tok = mtmd_input_chunk_get_n_tokens(ch);
+                server_media_ref ref;
+                ref.meta = server_media_chunk(ch, mtmd_input_chunk_free);
+                prompt->push_back(ref);
+                at_tok += n_tok;
+            }
+            for (; at_tok < rec->extra.size(); at_tok++) {
+                if (rec->extra[at_tok] == LLAMA_TOKEN_NULL) {
+                    return nullptr;
+                }
+                prompt->push_back(rec->extra[at_tok]);
+            }
+            rec->tokens = prompt->freeze();
+            rec->media  = std::move(prompt);
+        } catch (const std::exception &) {
+            return nullptr;
+        }
+        rec->extra.clear();
+        rec->n_tokens_rec = -1;
+        rec->media_rec    = false;
     }
     const json side = json::parse_no_throw(window);
     if (side.is_discarded() || !side.is_object() || !side.contains("w") || !side.at("w").is_array() ||
@@ -494,6 +632,10 @@ server_delta_record_ptr server_delta_stub_decode(const std::string & bytes, cons
     }
     rec->window     = side.at("w");
     rec->params_key = side.at("p").get<std::string>();
+    if (rec->tokens) {
+        rec->t_made_ms = rec->t_used_ms = delta_now_ms();
+        return rec;
+    }
     return server_delta_resolve(rec, server_tokens());
 }
 
