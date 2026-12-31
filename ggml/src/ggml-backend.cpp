@@ -2677,8 +2677,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 const int64_t in_t0 = split_prof_ms >= 0 ? ggml_time_us() : 0;
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
                 if (split_prof_ms >= 0 && ggml_time_us() - in_t0 >= 200) {
-                    char b[128];
-                    snprintf(b, sizeof(b), " | in %s %.0fKB %.1fms", input->name, ggml_nbytes(input)/1024.0, (ggml_time_us() - in_t0)/1e3);
+                    const bool is_in = (input->flags & GGML_TENSOR_FLAG_INPUT) != 0;
+                    ggml_backend_t ib = ggml_backend_sched_get_tensor_backend(sched, input);
+                    ggml_backend_buffer_t ibuf = input->view_src ? input->view_src->buffer : input->buffer;
+                    char b[256];
+                    snprintf(b, sizeof(b), " | in %s %.0fKB %.1fms [in_flag %d fast_async %d ev %d host_buf %d ib %s]",
+                            input->name, ggml_nbytes(input)/1024.0, (ggml_time_us() - in_t0)/1e3, (int) is_in,
+                            (int) sched->fast_async_host_input[split_backend_id],
+                            (int) (sched->events[split_backend_id][sched->cur_copy] != NULL),
+                            (int) ggml_backend_buffer_is_host(ibuf), ib != NULL ? ggml_backend_name(ib) : "-");
                     sp_in += b;
                 }
             }
