@@ -192,7 +192,9 @@ def test_queued_streams_carry_an_eta_that_grows_down_the_line():
     hb = int(b.headers.get("x-llama-queue-eta-ms", "-2"))
     hc = int(c.headers.get("x-llama-queue-eta-ms", "-2"))
     assert hb != -2 and hc != -2, (b.headers, c.headers)
-    wait_for(lambda: b.etas() and c.etas(), 10, "eta comments")
+    # the first queued comment can land before the pass that lists the task in the snapshot: it says -1 then,
+    # and the next one carries the estimate
+    wait_for(lambda: [e for e in b.etas() if e >= 0] and [e for e in c.etas() if e >= 0], 10, "eta comments")
     (tb, eb), (tc, ec) = b.etas_at()[-1], c.etas_at()[-1]
     assert eb >= 0 and ec >= 0, (b.lines[:4], c.lines[:4])
     # the lines came at different times: C's first token, as a wall-clock time, is not before B's
