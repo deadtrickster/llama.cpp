@@ -464,7 +464,8 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     }();
     block_q8_1 * y = nullptr;
     if constexpr (std::is_same_v<T, float>) {
-        if (fuse_q8_1 && nbd0 == 1 && nbd1 == n_embd && n_embd % QK8_1 == 0 && n_tokens > 0) {
+        // nbd0/nbd1 are dst->nb[0]/nb[1] in bytes: contiguous rows are sizeof(T) and n_embd*sizeof(T)
+        if (fuse_q8_1 && nbd0 == sizeof(T) && nbd1 == (size_t) n_embd*sizeof(T) && n_embd % QK8_1 == 0 && n_tokens > 0) {
             const size_t nbytes = (size_t) n_tokens * (size_t) (GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1) * sizeof(block_q8_1);
             ctx.q8_1_cache.push_back({dst, dst->data, n_embd, n_tokens, ctx.curr_stream_no,
                     std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.q8_1_pool(), nbytes)});
