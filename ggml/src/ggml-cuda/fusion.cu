@@ -5138,6 +5138,15 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
+        if (stats && it != producers.end()) {
+            static int n_show = 0;
+            if (n_show++ < 8) {
+                fprintf(stderr, "convert-scratch-reject: %s <- %s src0 %s quant %d contig %d j %d norm %d shape_ok %d nelem %d\n",
+                        node->name, src1->name, ggml_type_name(src0->type), (int) ggml_is_quantized(src0->type),
+                        (int) ggml_is_contiguous(src1), j, it->second.norm, (int) ggml_cuda_convert_shape_ok(it->first, src1),
+                        (int) (ggml_nelements(it->first) == ggml_nelements(src1)));
+            }
+        }
         if (it != producers.end() && j > it->second.norm + 1 && ggml_cuda_convert_shape_ok(it->first, src1) &&
                 ggml_nelements(it->first) == ggml_nelements(src1)) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
