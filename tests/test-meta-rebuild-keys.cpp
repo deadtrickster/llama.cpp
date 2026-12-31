@@ -1,10 +1,12 @@
-// A meta graph rebuilt with the same shapes must hand the per-device subgraphs the same nodes and the same data
-// pointers: that pair is what a per-device CUDA graph key and its captured arguments follow, and a tensor-parallel
-// decode rebuilds its llama graph often (the draft context, a width change), losing every capture when they move.
-// Red on base: the meta buffer maps a rebuilt tensor into a fresh arena and the addresses move.
+// The tensor-parallel sequence: a kept llama graph (its tensors stay), the meta entry rebuilt on every compute,
+// two graphs of different widths alternating in one shared buffer -- the target and its draft context.
 //
-// Two split outputs (a sharded matmul that needs the all-reduce) over the two CPU devices, the graph rebuilt in a
-// new ggml context N times.
+// The per-device subgraph node addresses and their data pointers are what a per-device CUDA graph key and its
+// captured arguments follow. They must not move while the graphs are reused: red on base, where a meta rebuild
+// rotates the arenas and resets one that a kept graph still maps.
+//
+// The graphs are built once (as llama's kept graphs are); forcing the meta backend to rebuild its entry every
+// compute is what a llama graph rebuild does to it (cgraph uid 0 takes the uncached path).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -22,7 +24,7 @@ namespace {
 constexpr int64_t N_EMBD   = 64;
 constexpr int64_t N_HIDDEN = 128;
 constexpr int     N_LAYERS = 3;
-constexpr int     N_REBUILD = 8;
+constexpr int     N_STEPS  = 32;
 
 ggml_backend_dev_t split_devs[2];
 
@@ -45,54 +47,35 @@ ggml_backend_meta_split_state get_split(const ggml_tensor * t, void * ud) {
     return st;
 }
 
-struct one_build {
-    ggml_context *  ctx   = nullptr;
-    ggml_cgraph *   gf    = nullptr;
-    ggml_tensor *   x     = nullptr;
-    ggml_tensor *   out   = nullptr;
-    uint64_t        key   = 0;
+struct graph_slot {
+    ggml_context *     ctx  = nullptr;
+    ggml_cgraph *      gf   = nullptr;
+    ggml_tensor *      x    = nullptr;
+    ggml_tensor *      out  = nullptr;
+    int64_t            width = 0;
     std::vector<float> y;
+    uint64_t           key  = 0;
 };
 
-// build in a fresh context, allocate, compute, read back
-one_build build_and_run(ggml_backend_sched_t sched, ggml_backend_t mb, ggml_tensor ** w_up, ggml_tensor ** w_down,
-                        int64_t n_tokens, int step) {
-    one_build b;
+void build(graph_slot & g, int64_t n_tokens, ggml_tensor ** w_up, ggml_tensor ** w_down) {
     ggml_init_params ip = { 256 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
-    b.ctx = ggml_init(ip);
-    b.x   = ggml_new_tensor_2d(b.ctx, GGML_TYPE_F32, N_EMBD, n_tokens);
-    ggml_set_name(b.x, "x");
-    ggml_set_input(b.x);
-    ggml_tensor * cur = b.x;
+    g.ctx   = ggml_init(ip);
+    g.width = n_tokens;
+    g.x     = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, N_EMBD, n_tokens);
+    ggml_set_name(g.x, "x");
+    ggml_set_input(g.x);
+    ggml_tensor * cur = g.x;
     for (int il = 0; il < N_LAYERS; il++) {
-        ggml_tensor * h = ggml_mul_mat(b.ctx, w_up[il], cur);
-        h               = ggml_relu(b.ctx, h);
-        h               = ggml_mul_mat(b.ctx, w_down[il], h);
-        cur             = ggml_add(b.ctx, cur, h);
+        ggml_tensor * h = ggml_mul_mat(g.ctx, w_up[il], cur);
+        h               = ggml_relu(g.ctx, h);
+        h               = ggml_mul_mat(g.ctx, w_down[il], h);
+        cur             = ggml_add(g.ctx, cur, h);
     }
-    b.out = ggml_scale(b.ctx, cur, 0.5f);
-    ggml_set_name(b.out, "out");
-    ggml_set_output(b.out);
-    b.gf = ggml_new_graph(b.ctx);
-    ggml_build_forward_expand(b.gf, b.out);
-
-    ggml_backend_sched_reset(sched);
-    ggml_backend_sched_set_tensor_backend(sched, b.x, mb);
-    for (int i = 0; i < ggml_graph_n_nodes(b.gf); i++) {
-        ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(b.gf, i), mb);
-    }
-    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, b.gf));
-
-    std::vector<float> x(ggml_nelements(b.x));
-    for (size_t i = 0; i < x.size(); i++) {
-        x[i] = sinf(0.37f * (float) (i + 1));
-    }
-    ggml_backend_tensor_set(b.x, x.data(), 0, ggml_nbytes(b.x));
-    GGML_ASSERT(ggml_backend_sched_graph_compute(sched, b.gf) == GGML_STATUS_SUCCESS);
-    b.y.resize(ggml_nelements(b.out));
-    ggml_backend_tensor_get(b.out, b.y.data(), 0, ggml_nbytes(b.out));
-    b.key = ggml_backend_meta_graph_node_key(mb);
-    return b;
+    g.out = ggml_scale(g.ctx, cur, 0.5f);
+    ggml_set_name(g.out, "out");
+    ggml_set_output(g.out);
+    g.gf = ggml_new_graph(g.ctx);
+    ggml_build_forward_expand(g.gf, g.out);
 }
 
 }  // namespace
@@ -132,33 +115,57 @@ int main() {
         }
     }
 
+    // the target (width 3) and its draft (width 1) share one meta backend and one buffer, as in a real context
+    graph_slot slots[2];
+    build(slots[0], 3, w_up, w_down);
+    build(slots[1], 1, w_up, w_down);
     ggml_backend_t backends[2] = { mb, cpu_be };
-    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 2048, false, false);
-
-    std::vector<one_build> runs;
-    for (int step = 0; step < N_REBUILD; step++) {
-        runs.push_back(build_and_run(sched, mb, w_up, w_down, 3, step));
-        printf("rebuild %d: key %016llx out[0] %.6f\n", step, (unsigned long long) runs.back().key, runs.back().y[0]);
-        if (step > 0) {
-            ggml_free(runs[step - 1].ctx);
-            runs[step - 1].ctx = nullptr;
+    ggml_backend_sched_t sched[2] = {
+        ggml_backend_sched_new(backends, nullptr, 2, 2048, false, false),
+        ggml_backend_sched_new_child(sched[0], backends, nullptr, 2, 2048, false, false),
+    };
+    for (int k = 0; k < 2; k++) {
+        ggml_backend_sched_reset(sched[k]);
+        ggml_backend_sched_set_tensor_backend(sched[k], slots[k].x, mb);
+        for (int i = 0; i < ggml_graph_n_nodes(slots[k].gf); i++) {
+            ggml_backend_sched_set_tensor_backend(sched[k], ggml_graph_node(slots[k].gf, i), mb);
         }
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched[k], slots[k].gf));
     }
 
     int fails = 0;
-    for (int step = 1; step < N_REBUILD; step++) {
-        if (runs[step].key != runs[1].key) {
-            printf("FAIL: rebuild %d key %016llx differs from rebuild 1 %016llx -- the per-device graph key moved\n",
-                   step, (unsigned long long) runs[step].key, (unsigned long long) runs[1].key);
+    for (int step = 0; step < N_STEPS; step++) {
+        const int k = step % 2;
+        graph_slot & g = slots[k];
+        // the meta entry is rebuilt every compute: what a llama graph rebuild does to it
+        g.gf->uid = 0;
+        std::vector<float> x(ggml_nelements(g.x));
+        for (size_t i = 0; i < x.size(); i++) {
+            x[i] = sinf(0.37f * (float) (i + 1));
+        }
+        ggml_backend_tensor_set(g.x, x.data(), 0, ggml_nbytes(g.x));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched[k], g.gf) == GGML_STATUS_SUCCESS);
+        std::vector<float> y(ggml_nelements(g.out));
+        ggml_backend_tensor_get(g.out, y.data(), 0, ggml_nbytes(g.out));
+        g.key = ggml_backend_meta_graph_node_key(mb);
+        if (step < 2) {
+            g.y = y;
+        } else if (y != g.y) {
+            printf("FAIL: slot %d output changed at step %d\n", k, step);
             fails++;
         }
-    }
-    for (int step = 1; step < N_REBUILD; step++) {
-        if (runs[step].y.size() != runs[0].y.size() ||
-            memcmp(runs[step].y.data(), runs[0].y.data(), runs[step].y.size() * sizeof(float)) != 0) {
-            printf("FAIL: rebuild %d output differs from rebuild 0\n", step);
-            fails++;
+        if (step >= 2) {
+            static uint64_t first_key[2] = {};
+            if (first_key[k] == 0) {
+                first_key[k] = g.key;
+            } else if (first_key[k] != g.key) {
+                printf("FAIL: slot %d key moved at step %d: %016llx -> %016llx\n", k, step,
+                       (unsigned long long) first_key[k], (unsigned long long) g.key);
+                first_key[k] = g.key;
+                fails++;
+            }
         }
+        printf("step %2d slot %d key %016llx\n", step, k, (unsigned long long) g.key);
     }
     int64_t hits = 0, misses = 0, evicted = 0;
     ggml_backend_meta_graph_cache_stats(mb, &hits, &misses, &evicted);
