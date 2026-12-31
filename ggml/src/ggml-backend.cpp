@@ -2437,8 +2437,16 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
+    // GGML_SCHED_ASYNC_HOST_INPUT=1: take this path even when the copy slot has an event. The copy is issued on the
+    // split backend's own stream, so it follows that stream's earlier work (the input's earlier reader included), and
+    // the caller synchronizes the backend once after the copy loop for the host side (host_read_pending). Without it
+    // every GGML_TENSOR_FLAG_INPUT tensor of a split pays a host round trip: qwen4's second split has 18 of them,
+    // 9.7 ms of a 24.8 ms step (sched-split-prof, 12-31).
+    static const bool async_host_input = getenv("GGML_SCHED_ASYNC_HOST_INPUT") != nullptr &&
+        atoi(getenv("GGML_SCHED_ASYNC_HOST_INPUT")) != 0;
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
-    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+    if (sched->fast_async_host_input[split_backend_id] &&
+            (sched->events[split_backend_id][sched->cur_copy] == NULL || async_host_input) &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0 &&
             (!ggml_backend_is_meta(split_backend) || ggml_is_contiguous(input_cpy))) {
