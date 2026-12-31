@@ -400,12 +400,16 @@ struct ggml_cuda_ar_slot_info {
     int token;
 };
 
-static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * p) {
+// wait=false: the host does not wait for the previous use of this slot. Safe for the chunked-kernel path: a
+// kernel's phase 1 writes the peer's slot, and it runs after this rank's own previous kernel, which only passed its
+// spin once the peer's matching kernel had reached phase 2 -- so the peer's read of that slot is already done.
+// The wait is what costs the host a round trip per reduction (2 syncs, tens of us, 80 reductions a pass).
+static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * p, bool wait = true) {
     const int  slot        = static_cast<int>(p->call_count % GGML_CUDA_AR_POOL_SIZE);
     const bool pool_lapped = p->call_count >= GGML_CUDA_AR_POOL_SIZE;
     p->call_count++;
 
-    if (pool_lapped) {
+    if (wait && pool_lapped) {
         for (int i = 0; i < p->n_devices; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaEventSynchronize(p->ev_pool[i][slot].ker));
@@ -413,6 +417,12 @@ static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * 
     }
 
     return { slot, (int) p->call_count };
+}
+
+// GGML_CUDA_AR_NO_SLOT_SYNC=1: skip that host wait on the chunked-kernel path
+static bool ggml_cuda_ar_no_slot_sync() {
+    static const bool on = ggml_cuda_ar_env_u64("GGML_CUDA_AR_NO_SLOT_SYNC", 0) != 0;
+    return on;
 }
 
 // Per-AR copy-engine chunk size: env-var override if set, else heuristic
@@ -1030,7 +1040,7 @@ bool ggml_cuda_ar_allreduce(
             const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
-            const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
+            const auto [slot, token] = ggml_cuda_ar_acquire_slot(p, !ggml_cuda_ar_no_slot_sync());
             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
 
             for (int i = 0; i < n; ++i) {
