@@ -2761,21 +2761,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
             break;
         }
     }
-    // GGML_META_REUSE_POINTERS=1: a graph rebuilt (a new uid) whose nodes are the same ones takes the old entry
-    // instead of building its subgraphs again: the layout follows the shapes, and the rebuild reused them. The
-    // subgraph tensors keep their addresses, so the per-device backends keep their captured graphs -- under
-    // tensor split llama rebuilds often and every rebuild was a capture lost.
-    static const bool reuse_pointers = getenv("GGML_META_REUSE_POINTERS") != nullptr &&
-        atoi(getenv("GGML_META_REUSE_POINTERS")) != 0;
-    if (entry == nullptr && reuse_pointers && cgraph->n_nodes > 0) {
-        for (auto & g : backend_ctx->graphs) {
-            if (g->n_nodes == cgraph->n_nodes && g->node0 == cgraph->nodes[0] && g->node1 == cgraph->nodes[cgraph->n_nodes - 1]) {
-                entry = g.get();
-                entry->uid = cgraph->uid;
-                break;
-            }
-        }
-    }
     const bool needs_rebuild = entry == nullptr;
     backend_ctx->last_hit = !needs_rebuild;
 
