@@ -3152,7 +3152,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     sched_active = sched_use;
     auto * gf  = res->get_gf();
 
-    // LLAMA_GRAPH_TIMING=1: host time of the small-batch graphs (n_tokens <= 8) by phase, every 256 graphs
+    // LLAMA_GRAPH_TIMING=1: host time of the small-batch graphs (n_tokens <= 64, past four streams at two
+    // drafts) by phase, every 256 graphs
     static const bool graph_timing = getenv("LLAMA_GRAPH_TIMING") != nullptr;
     // a value above 1 is the print period in graphs
     static const int64_t graph_timing_every = [] {
@@ -3167,7 +3168,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     static const bool prefill_timing = getenv("LLAMA_PREFILL_HOST_TIMING") != nullptr;
     static graph_timing_acc gt[3];
     const bool timed_pp = prefill_timing && ubatch.n_tokens >= 256;
-    const bool timed = (graph_timing && ubatch.n_tokens <= 8) || timed_pp;
+    const bool timed = (graph_timing && ubatch.n_tokens <= 64) || timed_pp;
     graph_timing_acc & acc = timed_pp ? gt[2] : gt[cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP];
     const graph_timing_acc acc0 = acc;
     int64_t t_ph = timed ? ggml_time_us() : 0;
@@ -3715,8 +3716,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return encode(batch_inp);
     }
 
-    // LLAMA_DECODE_TIMING=<n>: host time of decode() calls of <= 8 tokens by phase (prep: batch and memory slot,
-    // wait: the cross-context event waits, ubatch: process_ubatch and its copies, post), printed every n calls
+    // LLAMA_DECODE_TIMING=<n>: host time of decode() calls of <= 64 tokens (four streams at 2 drafts verify
+    // 12) by phase (prep: batch and memory slot, wait: the cross-context event waits, ubatch:
+    // process_ubatch and its copies, post), printed every n calls
     static const int decode_timing = [] {
         const char * e = getenv("LLAMA_DECODE_TIMING");
         return e != nullptr ? std::max(1, atoi(e)) : 0;
@@ -3753,7 +3755,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
     } dtime { decode_timing, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 1 : 0 };
-    dtime.on = decode_timing > 0 && batch_inp.tokens.size() <= 8;
+    dtime.on = decode_timing > 0 && batch_inp.tokens.size() <= 64;
     dtime.mark(0);
 
     if (batch_inp.tokens.empty()) {
