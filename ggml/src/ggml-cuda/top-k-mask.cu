@@ -147,6 +147,120 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             vec);
 }
 
+// bit-packed mask output: one word per 32 cells of a row, bit set = visible
+template <typename T>
+static __global__ void top_k_mask_bits_kernel(
+        const uint32_t * mask, const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, uint32_t * dst,
+        const uint32_t * pre, const int64_t n_pre, const int64_t sp1, const int64_t sp2, const int64_t sp3,
+        const int64_t n_kv, const int64_t n_words, const int64_t ne1, const int64_t ne2,
+        const int64_t m1, const int64_t m2, const int64_t m3,
+        const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
+        const int64_t sm1, const int64_t sm2, const int64_t sm3,
+        const int64_t sd1, const int64_t sd2, const int64_t sd3,
+        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+    ggml_cuda_pdl_lc();
+
+    const int64_t ir = blockIdx.x;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1*ne2);
+
+    const uint32_t * mask_row = mask + (i1 % m1)*sm1 + (i2 % m2)*sm2 + (i3 % m3)*sm3;
+    uint32_t       * dst_row  = dst  + i1*sd1 + i2*sd2 + i3*sd3;
+    const int32_t  * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
+
+    ggml_cuda_pdl_sync();
+
+    for (int64_t i = threadIdx.x; i < n_words; i += blockDim.x) {
+        dst_row[i] = 0u;
+    }
+    __syncthreads();
+
+    if (pre) {
+        const uint32_t * pre_row = pre + i1*sp1 + i2*sp2 + i3*sp3;
+        for (int64_t c = threadIdx.x; c < n_pre; c += blockDim.x) {
+            if ((pre_row[c >> 5] >> (c & 31)) & 1u) {
+                atomicOr(&dst_row[c >> 5], 1u << (c & 31));
+            }
+        }
+        __syncthreads();
+    }
+
+    auto keep = [&](int32_t c) {
+        if (c < 0 || c >= n_kv) {
+            return;
+        }
+        if ((mask_row[c >> 5] >> (c & 31)) & 1u) {
+            const int64_t pos = n_pre + c;
+            atomicOr(&dst_row[pos >> 5], 1u << (pos & 31));
+        }
+    };
+
+    for (int64_t i = threadIdx.x; i < n_top + n_extra; i += blockDim.x) {
+        if (i >= n_top) {
+            keep(extra[(i - n_top)*se0 + i1*se1 + i2*se2 + i3*se3]);
+            continue;
+        }
+        const int32_t p = top_k_row[i*sk0];
+        if (p < 0 || p >= n_pick) {
+            continue;
+        }
+        if (score && !(score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY)) {
+            continue;
+        }
+        if (!blocks) {
+            keep(p);
+            continue;
+        }
+        for (int64_t k = 0; k < n_blk; ++k) {
+            keep(blocks[k*sb0 + p*sb1]);
+        }
+    }
+}
+
+static void top_k_mask_bits_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * mask   = dst->src[0];
+    const ggml_tensor * top_k  = dst->src[1];
+    const ggml_tensor * score  = dst->src[2];
+    const ggml_tensor * blocks = dst->src[3];
+    const ggml_tensor * extra  = dst->src[4];
+    const ggml_tensor * pre    = dst->src[5];
+
+    const int64_t n_kv  = ggml_mask_n_kv(mask);
+    const int64_t n_pre = pre ? ggml_mask_n_kv(pre) : 0;
+    const int64_t n_words = dst->ne[0]/32;
+    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+
+    GGML_ASSERT(dst->type == GGML_TYPE_MASK_BIT && mask->type == GGML_TYPE_MASK_BIT);
+    const size_t si = sizeof(int32_t);
+    const size_t sf = sizeof(float);
+
+    const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
+    const dim3 grid_dims(ggml_nrows(dst), 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(top_k_mask_bits_kernel<uint32_t>, launch_params,
+            (const uint32_t *) mask->data, (const int32_t *) top_k->data,
+            score  ? (const float   *) score->data  : nullptr,
+            blocks ? (const int32_t *) blocks->data : nullptr,
+            extra  ? (const int32_t *) extra->data  : nullptr,
+            (uint32_t *) dst->data,
+            pre ? (const uint32_t *) pre->data : nullptr, n_pre,
+            pre ? pre->nb[1]/sizeof(uint32_t) : 0, pre ? pre->nb[2]/sizeof(uint32_t) : 0, pre ? pre->nb[3]/sizeof(uint32_t) : 0,
+            n_kv, n_words, dst->ne[1], dst->ne[2],
+            mask->ne[1], mask->ne[2], mask->ne[3],
+            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+            mask->nb[1]/sizeof(uint32_t), mask->nb[2]/sizeof(uint32_t), mask->nb[3]/sizeof(uint32_t),
+            dst->nb[1]/sizeof(uint32_t),  dst->nb[2]/sizeof(uint32_t),  dst->nb[3]/sizeof(uint32_t),
+            top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+            score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+            blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+}
+
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_F16:
@@ -154,6 +268,9 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             break;
         case GGML_TYPE_F32:
             top_k_mask_cuda<float>(ctx, dst);
+            break;
+        case GGML_TYPE_MASK_BIT:
+            top_k_mask_bits_cuda(ctx, dst);
             break;
         default:
             GGML_ABORT("unsupported type");
@@ -166,7 +283,7 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 template <typename T>
 static __global__ void top_k_rows_kernel(
         const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
-        const int64_t n_res, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
+        const int64_t n_res, const int64_t n_words, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
         const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
         const int64_t sd1, const int64_t sd2, const int64_t sd3,
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
@@ -184,6 +301,13 @@ static __global__ void top_k_rows_kernel(
     const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
 
     ggml_cuda_pdl_sync();
+
+    if constexpr (std::is_same_v<T, uint32_t>) {
+        for (int64_t i = threadIdx.x; i < n_words; i += blockDim.x) {
+            dst_row[i] = 0u;
+        }
+        __syncthreads();
+    }
 
     // the picks of the row, to rank each pick among them
     extern __shared__ int32_t picks[];
@@ -255,6 +379,10 @@ static __global__ void top_k_rows_kernel(
 
         if constexpr (std::is_same_v<T, int32_t>) {
             dst_row[d] = c;
+        } else if constexpr (std::is_same_v<T, uint32_t>) {
+            if (c >= 0) {
+                atomicOr(&dst_row[d >> 5], 1u << (d & 31));
+            }
         } else {
             dst_row[d] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
         }
@@ -268,7 +396,7 @@ static __global__ void top_k_rows_kernel(
 template <typename T, int block_size>
 static __global__ void top_k_rows_grouped_kernel(
         const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst, uint32_t * rows_of_all,
-        const int64_t n_res, const int64_t ne1, const int64_t n_grp1, const int64_t ne2, const int32_t n_kv, const int n_group,
+        const int64_t n_res, const int64_t n_words, const int64_t ne1, const int64_t n_grp1, const int64_t ne2, const int32_t n_kv, const int n_group,
         const int64_t n_top, const int64_t n_pick, const int64_t n_chunk, const int64_t n_blk, const int64_t n_extra,
         const int64_t sd1, const int64_t sd2, const int64_t sd3,
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
@@ -289,6 +417,12 @@ static __global__ void top_k_rows_grouped_kernel(
         c = c >= 0 && c < n_kv ? c : -1;
         if constexpr (std::is_same_v<T, int32_t>) {
             dst[g*sd1 + i2*sd2 + i3*sd3 + e] = c;
+        } else if constexpr (std::is_same_v<T, uint32_t>) {
+            for (int j = 0; j < n_group; ++j) {
+                if (c >= 0 && ((rows >> j) & 1u)) {
+                    atomicOr(&dst[(g*n_group + j)*sd1 + i2*sd2 + i3*sd3 + (e >> 5)], 1u << (e & 31));
+                }
+            }
         } else {
             for (int j = 0; j < n_group; ++j) {
                 dst[(g*n_group + j)*sd1 + i2*sd2 + i3*sd3 + e] = ggml_cuda_cast<T>(c >= 0 && ((rows >> j) & 1) ? 0.0f : -INFINITY);
@@ -297,6 +431,16 @@ static __global__ void top_k_rows_grouped_kernel(
     };
 
     ggml_cuda_pdl_sync();
+
+    if constexpr (std::is_same_v<T, uint32_t>) {
+        for (int j = 0; j < n_group; ++j) {
+            uint32_t * row = dst + (g*n_group + j)*sd1 + i2*sd2 + i3*sd3;
+            for (int64_t i = threadIdx.x; i < n_words; i += block_size) {
+                row[i] = 0u;
+            }
+        }
+        __syncthreads();
+    }
 
     // compact the marked picks: block-wide exclusive count per chunk of block_size picks
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -380,7 +524,8 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
 
     const int32_t n_kv    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
     const int     n_group = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
-    const int64_t n_res   = dst->ne[0];
+    const int64_t n_res   = dst->type == GGML_TYPE_MASK_BIT ? ggml_mask_n_kv(dst) : dst->ne[0];
+    const int64_t n_words = dst->ne[0]/32;
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
     const int64_t n_grp1  = (top_k->ne[1] + n_group - 1)/n_group;
     const int64_t n_groups = n_grp1*top_k->ne[2]*top_k->ne[3];
@@ -407,7 +552,7 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data, rows_of.get(),
-            n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
+            n_res, n_words, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
             top_k->ne[0], n_pick, n_chunk, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
             dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
@@ -482,7 +627,8 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
 
     const int32_t n_kv  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
-    const int64_t n_res = dst->ne[0];
+    const int64_t n_res = dst->type == GGML_TYPE_MASK_BIT ? ggml_mask_n_kv(dst) : dst->ne[0];
+    const int64_t n_words = dst->ne[0]/32;
 
     GGML_ASSERT(dst->nb[0] == sizeof(T));
 
@@ -508,7 +654,7 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data,
-            n_res, dst->ne[1], dst->ne[2], n_kv,
+            n_res, n_words, dst->ne[1], dst->ne[2], n_kv,
             top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
             dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
@@ -528,6 +674,9 @@ void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             break;
         case GGML_TYPE_F32:
             top_k_rows_cuda<float>(ctx, dst);
+            break;
+        case GGML_TYPE_MASK_BIT:
+            top_k_rows_cuda<uint32_t>(ctx, dst);
             break;
         default:
             GGML_ABORT("unsupported type");

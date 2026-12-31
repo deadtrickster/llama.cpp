@@ -986,7 +986,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
     // the sparse tile variants are compiled without logit softcap, see ggml_cuda_flash_attn_ext_tile_may_use_sparse
-    if (!mask || mask->ne[0] != n_kv || mask->ne[1] < Q->ne[1] ||
+    if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[0] != n_kv || mask->ne[1] < Q->ne[1] ||
         mask->ne[2] != 1 || dst->src[5] || n_kv_max <= 0 || max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
@@ -1281,6 +1281,10 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     float logit_softcap = 0.0f;
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    if (mask == nullptr || mask->type != GGML_TYPE_F16) {
+        return false;
+    }
 
     // On CDNA only the DKQ=576 kernel variant with ncols2=16 is compiled with sparse support.
     if (amd_mfma_available(cc) && !ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 1, 16)) {
@@ -1821,6 +1825,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
     if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+    if (mask != nullptr && mask->type == GGML_TYPE_MASK_BIT && ggml_flash_attn_ext_has_bias(dst)) {
         return BEST_FATTN_KERNEL_NONE;
     }
 

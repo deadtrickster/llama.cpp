@@ -316,6 +316,11 @@ std::vector<float> tensor_to_float(const ggml_tensor * t) {
                         tv.push_back((float)*(int16_t *) &buf[i]);
                     } else if (t->type == GGML_TYPE_I8) {
                         tv.push_back((float)*(int8_t *) &buf[i]);
+                    } else if (t->type == GGML_TYPE_MASK_BIT) {
+                        const uint32_t w = *(uint32_t *) &buf[i];
+                        for (int64_t k = 0; k < (int64_t) bs; ++k) {
+                            tv.push_back(((w >> k) & 1u) ? 0.0f : -INFINITY);
+                        }
                     } else if (uses_type_conversion) {
                         tt->to_float(&buf[i], vq.data(), bs);
                         tv.insert(tv.end(), vq.begin(), vq.end());

@@ -524,6 +524,41 @@ static void ggml_compute_forward_dup_from_q(
     }
 }
 
+static void ggml_compute_forward_dup_mask_bits_f32(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const int64_t n0 = ggml_mask_n_kv(src0);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == n0);
+    GGML_ASSERT(ggml_are_same_shape(dst, dst) && src0->ne[1] == dst->ne[1] && src0->ne[2] == dst->ne[2] && src0->ne[3] == dst->ne[3]);
+
+    const int64_t n_rows = ggml_nrows(src0);
+    const int ith = params->ith;
+    const int nth = params->nth;
+    for (int64_t ir = ith; ir < n_rows; ir += nth) {
+        const int64_t i1 = ir % src0->ne[1];
+        const int64_t i2 = (ir / src0->ne[1]) % src0->ne[2];
+        const int64_t i3 = ir / (src0->ne[1]*src0->ne[2]);
+        const uint32_t * words = (const uint32_t *) ((const char *) src0->data + i1*src0->nb[1] + i2*src0->nb[2] + i3*src0->nb[3]);
+        float * out = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+        for (int64_t i = 0; i < n0; i += 32) {
+            const uint32_t word = words[i >> 5];
+            const int64_t m = MIN((int64_t) 32, n0 - i);
+            if (word == 0xFFFFFFFFu && m == 32) {
+                for (int64_t k = 0; k < m; ++k) {
+                    out[i + k] = 0.0f;
+                }
+            } else if (word == 0) {
+                for (int64_t k = 0; k < m; ++k) {
+                    out[i + k] = -INFINITY;
+                }
+            } else {
+                for (int64_t k = 0; k < m; ++k) {
+                    out[i + k] = ((word >> k) & 1u) ? 0.0f : -INFINITY;
+                }
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_dup(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -536,6 +571,11 @@ void ggml_compute_forward_dup(
     }
 
     switch (src0->type) {
+        case GGML_TYPE_MASK_BIT:
+            {
+                if (dst->type == GGML_TYPE_F32) ggml_compute_forward_dup_mask_bits_f32(params, dst);
+                else GGML_ABORT("not implemented");
+            } break;
         case GGML_TYPE_F16:
             {
                 /**/ if (dst->type == GGML_TYPE_F16)     ggml_compute_forward_dup_flt<ggml_fp16_t, ggml_fp16_t>(params, dst);
@@ -2242,6 +2282,35 @@ static void ggml_compute_forward_fill_bf16(const ggml_compute_params * params, g
     }
 }
 
+static void ggml_compute_forward_fill_mask_bits(const ggml_compute_params * params, ggml_tensor * dst) {
+    const float c = ggml_get_op_params_f32(dst, 0);
+    const bool visible = c == 0.0f;
+    GGML_ASSERT(visible || (isinf(c) && c < 0.0f));
+
+    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne);
+    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb);
+
+    const auto [ir0, ir1] = get_thread_range(params, dst);
+    const int64_t n_words = ne0/32;
+    const int64_t n_kv    = ggml_mask_n_kv(dst);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne2*ne1);
+        const int64_t i02 = (ir - i03*ne2*ne1)/ne1;
+        const int64_t i01 = (ir - i03*ne2*ne1 - i02*ne1);
+
+        uint32_t * dst_ptr = (uint32_t *) ((char *) dst->data + i03*nb3 + i02*nb2 + i01*nb1);
+        if (visible) {
+            for (int64_t i = 0; i < n_words; ++i) {
+                const int64_t rem = n_kv - i*32;
+                dst_ptr[i] = rem >= 32 ? 0xFFFFFFFFu : rem > 0 ? ((1u << rem) - 1u) : 0u;
+            }
+        } else {
+            memset(dst_ptr, 0, n_words*sizeof(uint32_t));
+        }
+    }
+}
+
 void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
@@ -2257,6 +2326,10 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
         case GGML_TYPE_BF16:
             {
                 ggml_compute_forward_fill_bf16(params, dst);
+            } break;
+        case GGML_TYPE_MASK_BIT:
+            {
+                ggml_compute_forward_fill_mask_bits(params, dst);
             } break;
         default:
             {
@@ -6004,7 +6077,8 @@ static void ggml_compute_forward_soft_max_f32(
     const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
     const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
-    const bool use_f16 = (src1 && src1->type == GGML_TYPE_F16);
+    const bool use_f16  = (src1 && src1->type == GGML_TYPE_F16);
+    const bool use_bits = (src1 && src1->type == GGML_TYPE_MASK_BIT);
 
     // sinks
     const float * sk = src2 ? (float *)((char *) src2->data) : nullptr;
@@ -6029,7 +6103,28 @@ static void ggml_compute_forward_soft_max_f32(
 
                 // scale src0 and add the mask/ALiBi bias straight into dst, saving the per-thread workspace and one to two sweeps per row.
                 if (mp_f32) {
-                    if (use_f16) {
+                    if (use_bits) {
+                        // word at a time: all ones is the plain unmasked pass, all zero masks the word,
+                        // a mixed word tests each bit from the word held in a register
+                        const uint32_t * mp_bits = (const uint32_t *) mp_f16;
+                        for (int64_t i = 0; i < ne00; i += 32) {
+                            const uint32_t word = mp_bits[i >> 5];
+                            const int64_t n = MIN((int64_t) 32, ne00 - i);
+                            if (word == 0xFFFFFFFFu && n == 32) {
+                                for (int64_t k = 0; k < n; ++k) {
+                                    dp[i + k] = sp[i + k]*scale;
+                                }
+                            } else if (word == 0) {
+                                for (int64_t k = 0; k < n; ++k) {
+                                    dp[i + k] = -INFINITY;
+                                }
+                            } else {
+                                for (int64_t k = 0; k < n; ++k) {
+                                    dp[i + k] = ((word >> k) & 1u) ? sp[i + k]*scale : -INFINITY;
+                                }
+                            }
+                        }
+                    } else if (use_f16) {
                         // f16 mask: f16->f32 blocks SIMD, keep scalar
                         // one expression: two statements store dp[i] twice
                         for (int i = 0; i < ne00; ++i) {
@@ -9072,7 +9167,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         memset(VKQ32, 0, DV*sizeof(float));
 
-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const bool mask_bits = mask && mask->type == GGML_TYPE_MASK_BIT;
+        const ggml_fp16_t * mp = mask && !mask_bits ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const uint32_t * mpb = mask_bits ? (const uint32_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -9095,8 +9192,18 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
+        int64_t  mpb_word_idx = -1;
+        uint32_t mpb_word     = 0;
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            if (mpb) {
+                const int64_t w = ic >> 5;
+                if (w != mpb_word_idx) {
+                    mpb_word_idx = w;
+                    mpb_word     = mpb[w];
+                }
+                mv = ((mpb_word >> (ic & 31)) & 1u) ? 0.0f : -INFINITY;
+            }
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
                 mv += bias_row[bins[ic]];
@@ -9360,7 +9467,39 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             bool has_neg_inf = false;
 
             // skip the tile entirely if all the masks are -inf
-            if (mask) {
+            if (mask && mask->type == GGML_TYPE_MASK_BIT) {
+                bool can_skip = true;
+                has_neg_inf = (kv_tile < KV_TILE_SZ);
+                for (int tq = 0; tq < tile_rows; tq++) {
+                    const uint32_t * mb = (const uint32_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                    const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+                    const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
+                    const int64_t w_idx = ic >> 5;
+                    uint64_t bits = (uint64_t) mb[w_idx];
+                    if (kv_tile > 32) {
+                        bits |= (uint64_t) mb[w_idx + 1] << 32;
+                    }
+                    const uint64_t valid = kv_tile >= 64 ? ~(uint64_t) 0 : (((uint64_t) 1 << kv_tile) - 1);
+                    if ((bits & valid) != 0) {
+                        can_skip = false;
+                    }
+                    for (int tk = 0; tk < kv_tile; tk++) {
+                        const bool vis = (bits >> tk) & 1u;
+                        if (!vis) {
+                            mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                            has_neg_inf = true;
+                        } else {
+                            mask32[tq * KV_TILE_SZ + tk] = bias_row ? slope*bias_row[bins[ic + tk]] : 0.0f;
+                        }
+                    }
+                    for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
+                        mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                    }
+                }
+                if (can_skip) {
+                    continue;
+                }
+            } else if (mask) {
                 bool can_skip = true;
                 has_neg_inf = (kv_tile < KV_TILE_SZ);
                 for (int tq = 0; tq < tile_rows; tq++) {
@@ -12151,8 +12290,9 @@ void ggml_compute_forward_top_k_mask(
     GGML_ASSERT(dst->type == mask->type);
     GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
 
-    const int64_t n_kv    = mask->ne[0];
-    const int64_t n_pre   = pre ? pre->ne[0] : 0;
+    const bool    bits    = dst->type == GGML_TYPE_MASK_BIT;
+    const int64_t n_kv    = bits ? ggml_mask_n_kv(mask) : mask->ne[0];
+    const int64_t n_pre   = pre ? (bits ? ggml_mask_n_kv(pre) : pre->ne[0]) : 0;
     const int64_t ne1     = dst->ne[1];
     const int64_t ne2     = dst->ne[2];
     const int64_t n_rows  = ggml_nrows(dst);
@@ -12174,27 +12314,57 @@ void ggml_compute_forward_top_k_mask(
         const char * mask_row = (const char *) mask->data
             + (i1 % mask->ne[1])*mask->nb[1] + (i2 % mask->ne[2])*mask->nb[2] + (i3 % mask->ne[3])*mask->nb[3];
         char * dst_row = (char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
-        if (pre) {
-            memcpy(dst_row, (const char *) pre->data + i1*pre->nb[1] + i2*pre->nb[2] + i3*pre->nb[3], n_pre*ggml_type_size(dst->type));
-            dst_row += n_pre*ggml_type_size(dst->type);
-        }
 
-        if (dst->type == GGML_TYPE_F16) {
-            const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
-            for (int64_t c = 0; c < n_kv; ++c) {
-                ((ggml_fp16_t *) dst_row)[c] = ninf;
+        auto keep_bits = [&](int32_t c) {
+            if (c < 0 || c >= n_kv) {
+                return;
             }
-        } else {
-            for (int64_t c = 0; c < n_kv; ++c) {
-                ((float *) dst_row)[c] = -INFINITY;
+            const uint32_t * src_w = (const uint32_t *) mask_row;
+            if (!((src_w[c >> 5] >> (c & 31)) & 1u)) {
+                return;
             }
-        }
+            uint32_t * dst_w = (uint32_t *) dst_row;
+            const int64_t pos = n_pre + c;
+            dst_w[pos >> 5] |= 1u << (pos & 31);
+        };
 
         auto keep = [&](int32_t c) {
+            if (bits) {
+                keep_bits(c);
+                return;
+            }
             if (c >= 0 && c < n_kv) {
                 memcpy(dst_row + c*ts, mask_row + c*ts, ts);
             }
         };
+
+        if (bits) {
+            memset(dst_row, 0, (dst->ne[0]/32)*sizeof(uint32_t));
+            if (pre) {
+                const uint32_t * pre_row = (const uint32_t *) ((const char *) pre->data + i1*pre->nb[1] + i2*pre->nb[2] + i3*pre->nb[3]);
+                uint32_t * dst_w = (uint32_t *) dst_row;
+                for (int64_t c = 0; c < n_pre; ++c) {
+                    if ((pre_row[c >> 5] >> (c & 31)) & 1u) {
+                        dst_w[c >> 5] |= 1u << (c & 31);
+                    }
+                }
+            }
+        } else {
+            if (pre) {
+                memcpy(dst_row, (const char *) pre->data + i1*pre->nb[1] + i2*pre->nb[2] + i3*pre->nb[3], n_pre*ggml_type_size(dst->type));
+                dst_row += n_pre*ggml_type_size(dst->type);
+            }
+            if (dst->type == GGML_TYPE_F16) {
+                const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    ((ggml_fp16_t *) dst_row)[c] = ninf;
+                }
+            } else {
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    ((float *) dst_row)[c] = -INFINITY;
+                }
+            }
+        }
 
         const char * top_k_row = (const char *) top_k->data + i1*top_k->nb[1] + i2*top_k->nb[2] + i3*top_k->nb[3];
 
@@ -12242,7 +12412,8 @@ static void ggml_compute_forward_top_k_rows_grouped(
 
     const int64_t n_kv    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
     const int64_t n_group = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
-    const int64_t n_res   = dst->ne[0];
+    const int64_t n_res   = dst->type == GGML_TYPE_MASK_BIT ? ggml_mask_n_kv(dst) : dst->ne[0];
+    const int64_t n_words = dst->ne[0]/32;
     const int64_t n_top   = top_k->ne[0];
     const int64_t ne1     = top_k->ne[1];
     const int64_t ne2     = top_k->ne[2];
@@ -12262,6 +12433,11 @@ static void ggml_compute_forward_top_k_rows_grouped(
             case GGML_TYPE_I32: ((int32_t     *) dst_row)[e] = c; break;
             case GGML_TYPE_F16: ((ggml_fp16_t *) dst_row)[e] = GGML_CPU_FP32_TO_FP16(keep ? 0.0f : -INFINITY); break;
             case GGML_TYPE_F32: ((float       *) dst_row)[e] = keep ? 0.0f : -INFINITY; break;
+            case GGML_TYPE_MASK_BIT:
+                if (keep) {
+                    ((uint32_t *) dst_row)[e >> 5] |= 1u << (e & 31);
+                }
+                break;
             default: GGML_ABORT("unsupported type");
         }
     };
@@ -12272,6 +12448,12 @@ static void ggml_compute_forward_top_k_rows_grouped(
         const int64_t i2 = (ig / n_grp1) % ne2;
         const int64_t i3 = ig / (n_grp1*ne2);
 
+        if (dst->type == GGML_TYPE_MASK_BIT) {
+            for (int64_t j = 0; j < n_group; ++j) {
+                char * dst_row = (char *) dst->data + (g*n_group + j)*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
+                memset(dst_row, 0, n_words*sizeof(uint32_t));
+            }
+        }
         std::fill(rows_of.begin(), rows_of.end(), 0);
         for (int64_t j = 0; j < n_group && g*n_group + j < ne1; ++j) {
             const int64_t i1 = g*n_group + j;
@@ -12345,7 +12527,7 @@ static void ggml_compute_forward_top_k_rows(
     }
 
     const int64_t n_kv    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
-    const int64_t n_res   = dst->ne[0];
+    const int64_t n_res   = dst->type == GGML_TYPE_MASK_BIT ? ggml_mask_n_kv(dst) : dst->ne[0];
     const int64_t ne1     = dst->ne[1];
     const int64_t ne2     = dst->ne[2];
     const int64_t n_rows  = ggml_nrows(dst);
@@ -12366,6 +12548,9 @@ static void ggml_compute_forward_top_k_rows(
         const int64_t i3 = ir / (ne1*ne2);
 
         char * dst_row = (char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
+        if (dst->type == GGML_TYPE_MASK_BIT) {
+            memset(dst_row, 0, (dst->ne[0]/32)*sizeof(uint32_t));
+        }
 
         const char * top_k_row = (const char *) top_k->data + i1*top_k->nb[1] + i2*top_k->nb[2] + i3*top_k->nb[3];
         for (int64_t k = 0; k < n_top; ++k) {
@@ -12398,6 +12583,11 @@ static void ggml_compute_forward_top_k_rows(
                 case GGML_TYPE_I32: ((int32_t     *) dst_row)[e] = c; break;
                 case GGML_TYPE_F16: ((ggml_fp16_t *) dst_row)[e] = GGML_CPU_FP32_TO_FP16(c >= 0 ? 0.0f : -INFINITY); break;
                 case GGML_TYPE_F32: ((float       *) dst_row)[e] = c >= 0 ? 0.0f : -INFINITY; break;
+                case GGML_TYPE_MASK_BIT:
+                    if (c >= 0) {
+                        ((uint32_t *) dst_row)[e >> 5] |= 1u << (e & 31);
+                    }
+                    break;
                 default: GGML_ABORT("unsupported type");
             }
         }
@@ -13596,9 +13786,11 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
     // F16: the dense mask [n_kv, n_tokens]. I32: one visible-key count per row, [1, n_tokens], keys 0 .. nv-1
-    // visible and the rest -inf, the block-diagonal prompt mask of qwen4exp without its n_kv-wide bytes
-    GGML_ASSERT(m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
-    const bool    m_nv = m->type == GGML_TYPE_I32;
+    // visible and the rest -inf, the block-diagonal prompt mask of qwen4exp without its n_kv-wide bytes.
+    // MASK_BIT: bit-packed [n_kv, n_tokens], 32 keys per u32
+    GGML_ASSERT(m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32 || m->type == GGML_TYPE_MASK_BIT);
+    const bool    m_nv   = m->type == GGML_TYPE_I32;
+    const bool    m_bits = m->type == GGML_TYPE_MASK_BIT;
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -13646,11 +13838,25 @@ void ggml_compute_forward_lightning_indexer(
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             const int32_t     *   v_row = (int32_t   *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             const int             nv    = m_nv ? v_row[0] : n_kv;
+            const uint32_t * const m_bits_row = m_bits ? (const uint32_t *) m_row : nullptr;
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            int64_t  mb_word_idx = -1;
+            uint32_t mb_word     = 0;
             for (int ik = ir0; ik < ir1; ++ik) {
                 if (m_nv && ik >= nv) {
                     dst_row[ik] = -INFINITY;
                     continue;
+                }
+                if (m_bits) {
+                    const int64_t w = ik >> 5;
+                    if (w != mb_word_idx) {
+                        mb_word_idx = w;
+                        mb_word     = m_bits_row[w];
+                    }
+                    if (!((mb_word >> (ik & 31)) & 1u)) {
+                        dst_row[ik] = -INFINITY;
+                        continue;
+                    }
                 }
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
@@ -13668,7 +13874,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = m_nv ? score : score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = m_nv ? score : m_bits ? score + 0.0f : score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
         }
     }

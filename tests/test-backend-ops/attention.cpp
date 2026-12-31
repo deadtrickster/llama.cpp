@@ -12,6 +12,114 @@
 #include <string_view>
 #include <utility>
 
+static void init_tensor_mask_bits(ggml_tensor * t, uint32_t seed = 0xB175u, bool empty_rows = true) {
+    GGML_ASSERT(t->type == GGML_TYPE_MASK_BIT);
+    const int64_t n_kv = ggml_mask_n_kv(t);
+    const int64_t n_words = t->ne[0] / 32;
+    const int64_t n_rows = ggml_nrows(t);
+    std::vector<uint32_t> data(size_t(n_words*n_rows), 0u);
+    std::mt19937 gen(seed);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        uint32_t * row = data.data() + r*n_words;
+        int mode = r % 6;
+        if (!empty_rows && mode == 1) {
+            mode = 3;
+        }
+        for (int64_t i = 0; i < n_kv; ++i) {
+            bool vis = false;
+            switch (mode) {
+                case 0: vis = true; break;
+                case 1: vis = false; break;
+                case 2: vis = i <= r % (n_kv + 1); break;
+                case 3: vis = ((i*2654435761u + r*40503u) >> 7) & 1u; break;
+                case 4: vis = i < n_kv/8; break;
+                default: vis = i >= n_kv - (r + 1); break;
+            }
+            if (vis) {
+                row[i >> 5] |= 1u << (i & 31);
+            }
+        }
+    }
+    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(uint32_t));
+}
+
+// GGML_OP_SOFT_MAX with a bit-packed mask
+struct test_soft_max_mask_bits : public test_case {
+    const int64_t n_kv;
+    const int64_t nr;
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_kv, nr);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_soft_max_mask_bits(int64_t n_kv = 105, int64_t nr = 37) : n_kv(n_kv), nr(nr) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, nr);
+        ggml_set_name(a, "a");
+        ggml_tensor * m = ggml_new_tensor_mask_2d(ctx, n_kv, nr);
+        ggml_set_name(m, "m");
+        ggml_tensor * out = ggml_soft_max_ext(ctx, a, m, 1.0f, 0.0f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_mask_bits(t, 0xB175u, false);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_CAST from GGML_TYPE_MASK_BIT to F32
+struct test_cast_mask_bits : public test_case {
+    const int64_t n_kv;
+    const int64_t nr;
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_kv, nr);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+            bad += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        }
+        return (double) bad;
+    }
+
+    test_cast_mask_bits(int64_t n_kv = 105, int64_t nr = 7) : n_kv(n_kv), nr(nr) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * m = ggml_new_tensor_mask_2d(ctx, n_kv, nr);
+        ggml_set_name(m, "m");
+        ggml_tensor * out = ggml_cast(ctx, m, GGML_TYPE_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_mask_bits(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
 
 // GGML_OP_SOFT_MAX
 struct test_soft_max : public test_case {
@@ -467,6 +575,114 @@ struct test_flash_attn_ext : public test_case {
 
     bool grad_precise() override {
         return true;
+    }
+};
+
+// GGML_OP_FLASH_ATTN_EXT with a bit-packed mask
+struct test_flash_attn_ext_mask_bits : public test_case {
+    const int64_t hsk;
+    const int64_t hsv;
+    const int64_t nh;
+    const int64_t nb;
+    const int64_t kv;
+
+    std::string vars() override {
+        return VARS_TO_STR5(hsk, hsv, nh, nb, kv);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_mask_bits(int64_t hsk = 64, int64_t hsv = 64, int64_t nh = 4, int64_t nb = 8, int64_t kv = 113)
+        : hsk(hsk), hsv(hsv), nh(nh), nb(nb), kv(kv) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsk, kv, nh, 1);
+        ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsv, kv, nh, 1);
+        ggml_set_name(v, "v");
+        ggml_tensor * m = ggml_new_tensor_mask_4d(ctx, kv, nb, 1, 1);
+        ggml_set_name(m, "m");
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_mask_bits(t, 0xB175u, false);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_FLASH_ATTN_EXT_ROWS with a bit-packed mask
+struct test_flash_attn_ext_rows_mask_bits : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t gqa;
+    const int64_t n_cells;
+    const int64_t kv;
+    const int64_t nb;
+    const int64_t n_slices;
+
+    std::string vars() override {
+        return VARS_TO_STR7(hs, nh, gqa, n_cells, kv, nb, n_slices);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_rows_mask_bits(int64_t hs = 64, int64_t nh = 2, int64_t gqa = 2, int64_t n_cells = 300,
+            int64_t kv = 73, int64_t nb = 4, int64_t n_slices = 2)
+        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
+        ggml_set_name(q, "q");
+        ggml_tensor * k0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, nh, n_cells);
+        ggml_set_name(k0, "k0");
+        ggml_tensor * v0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, nh, n_cells);
+        ggml_set_name(v0, "v0");
+        ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
+        ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+        ggml_tensor * m = ggml_new_tensor_mask_4d(ctx, kv, nb, 1, n_slices);
+        ggml_set_name(m, "m");
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_slices);
+        ggml_set_name(r, "r");
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<int32_t> rows(size_t(kv*n_slices));
+        std::mt19937 gen(0x51A7);
+        std::uniform_int_distribution<int32_t> dis(0, int32_t(n_cells - 1));
+        for (auto & v : rows) {
+            v = dis(gen);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (strcmp(t->name, "r") == 0) {
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_mask_bits(t, 0xB175u, false);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -969,7 +1185,7 @@ struct test_lightning_indexer : public test_case {
     const int pad;
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K) + (pad ? ",pad=" + std::to_string(pad) : "") + (nv ? ",nv=1" : "");
+        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K) + (pad ? ",pad=" + std::to_string(pad) : "") + (nv ? ",nv=1" : "") + (bits ? ",bits=1" : "");
     }
 
     double max_nmse_err() override {
@@ -1001,9 +1217,10 @@ struct test_lightning_indexer : public test_case {
 
     // nv: the mask is I32 [1, nb, 1, nm], a visible-key count per row (keys 0 .. nv-1 visible)
     bool nv = false;
+    bool bits = false;
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int pad = 0, bool nv = false)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pad(pad), nv(nv) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int pad = 0, bool nv = false, bool bits = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pad(pad), nv(nv), bits(bits) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk + pad, nh, nb, ns);
@@ -1027,8 +1244,9 @@ struct test_lightning_indexer : public test_case {
         ggml_set_name(w, "w");
 
         ggml_tensor * m = nv ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1, nb, 1, nm)
-                             : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
-        if (!nv) {
+                    : bits ? ggml_new_tensor_mask_4d(ctx, kv, nb, 1, nm)
+                           : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
+        if (!nv && !bits) {
             ggml_set_param(m);
         }
         ggml_set_name(m, "m");
@@ -1048,6 +1266,8 @@ struct test_lightning_indexer : public test_case {
                 }
                 nvs[0] = (int32_t) kv;
                 ggml_backend_tensor_set(t, nvs.data(), 0, nvs.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0 && t->type == GGML_TYPE_MASK_BIT) {
+                init_tensor_mask_bits(t);
             } else if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
             } else {
@@ -1287,6 +1507,10 @@ struct test_top_k_mask : public test_case {
         };
 
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_MASK_BIT) {
+                init_tensor_mask_bits(t);
+                continue;
+            }
             if (strcmp(t->name, "m") == 0) {
                 if (type == GGML_TYPE_F16) {
                     init_tensor_kq_mask(t);
@@ -1328,6 +1552,82 @@ struct test_top_k_mask : public test_case {
                 init_cells(t);
             } else {
                 // the harness sentinels and the output, the callback checks the sentinels for NaN
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_TOP_K_MASK with a bit-packed mask and result
+struct test_top_k_mask_bits : public test_top_k_mask {
+    test_top_k_mask_bits(int64_t n_kv = 105, int64_t n_blk = 4, int64_t n_pick = 16, int64_t n_top = 8,
+            int64_t n_extra = 2, bool score = true, int64_t nb = 5, int64_t nh = 1, int64_t ns = 1)
+        : test_top_k_mask(GGML_TYPE_MASK_BIT, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, nh, ns) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * m = ggml_new_tensor_mask_4d(ctx, n_kv, nb, 1, ns);
+        ggml_set_name(m, "m");
+        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, nh, ns);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * s = nullptr;
+        if (score) {
+            s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, nh, ns);
+            ggml_set_name(s, "score");
+        }
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+            ggml_set_name(blocks, "blocks");
+        }
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, nh, ns);
+            ggml_set_name(extra, "extra");
+        }
+        ggml_tensor * out = ggml_top_k_mask(ctx, m, top_k, s, blocks, extra);
+        out = ggml_cast(ctx, out, GGML_TYPE_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x4B52);
+        std::uniform_int_distribution<int32_t> cell(0, n_kv - 1);
+        std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_MASK_BIT) {
+                init_tensor_mask_bits(t);
+                continue;
+            }
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_mask_bits(t);
+            } else if (strcmp(t->name, "score") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                for (auto & v : data) {
+                    v = dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "top_k") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::vector<int32_t> order(n_pick);
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    for (int64_t i = 0; i < n_pick; ++i) {
+                        order[i] = i;
+                    }
+                    std::shuffle(order.begin(), order.end(), gen);
+                    for (int64_t j = 0; j < n_top; ++j) {
+                        data[r*n_top + j] = order[j % n_pick];
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "blocks") == 0 || strcmp(t->name, "extra") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (auto & c : data) {
+                    const uint32_t r = gen() % 16;
+                    c = r == 0 ? (int32_t) n_kv : r == 1 ? -1 : cell(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
                 init_tensor_uniform(t);
             }
         }
@@ -1389,6 +1689,45 @@ struct test_top_k_rows : public test_top_k_mask {
         memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
         ggml_set_name(out, "out");
 
+        return out;
+    }
+};
+
+struct test_top_k_rows_mask_bits : public test_top_k_rows {
+    test_top_k_rows_mask_bits(int64_t n_kv = 105, int64_t n_blk = 4, int64_t n_pick = 16, int64_t n_top = 8,
+            int64_t n_extra = 2, bool score = true, int64_t nb = 5, int64_t ns = 1, int64_t n_pad = 3, int64_t n_group = 1)
+        : test_top_k_rows(GGML_TYPE_MASK_BIT, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, ns, n_pad, false, n_group) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, ns);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * s = nullptr;
+        if (score) {
+            s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, 1, ns);
+            ggml_set_name(s, "score");
+        }
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+            ggml_set_name(blocks, "blocks");
+        }
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, 1, ns);
+            ggml_set_name(extra, "extra");
+        }
+        const int64_t n_list = n_group == 1 ? n_top : std::min(n_pick, n_group*n_top);
+        const int64_t n_res  = n_list*std::max<int64_t>(n_blk, 1) + n_group*n_extra + n_pad;
+        const int64_t n_grp1 = (nb + n_group - 1)/n_group;
+        const int64_t ne1    = n_grp1*n_group;
+        ggml_tensor * args[] = { top_k, s, blocks, extra };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_MASK_BIT, GGML_PAD(n_res, 32), ne1, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_rows"));
+        const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_mask_set_n_kv(out, n_res);
+        out = ggml_cast(ctx, out, GGML_TYPE_F32);
+        ggml_set_name(out, "out");
         return out;
     }
 };
@@ -1497,6 +1836,25 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);
+
+    // bit-packed masks (GGML_TYPE_MASK_BIT)
+    test_cases.emplace_back(new test_soft_max_mask_bits());
+    test_cases.emplace_back(new test_soft_max_mask_bits(1, 1));
+    test_cases.emplace_back(new test_soft_max_mask_bits(256, 17));
+    test_cases.emplace_back(new test_cast_mask_bits());
+    test_cases.emplace_back(new test_cast_mask_bits(32, 3));
+    test_cases.emplace_back(new test_cast_mask_bits(1, 5));
+    test_cases.emplace_back(new test_flash_attn_ext_mask_bits());
+    test_cases.emplace_back(new test_flash_attn_ext_mask_bits(64, 64, 4, 8, 256));
+    test_cases.emplace_back(new test_flash_attn_ext_mask_bits(64, 64, 4, 1, 33));
+    test_cases.emplace_back(new test_flash_attn_ext_rows_mask_bits());
+    test_cases.emplace_back(new test_flash_attn_ext_rows_mask_bits(64, 2, 2, 300, 64, 4, 1));
+    test_cases.emplace_back(new test_top_k_mask_bits());
+    test_cases.emplace_back(new test_top_k_mask_bits(256, 4, 64, 16, 3, true, 7));
+    test_cases.emplace_back(new test_top_k_rows_mask_bits());
+    test_cases.emplace_back(new test_top_k_rows_mask_bits(105, 4, 16, 8, 2, true, 4, 1, 3, 2));
+    test_cases.emplace_back(new test_lightning_indexer(64, 4, 113, 8, 1, 1, GGML_TYPE_F16, 0, false, true));
+    test_cases.emplace_back(new test_lightning_indexer(64, 4, 256, 8, 2, 2, GGML_TYPE_F16, 0, false, true));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

@@ -1250,6 +1250,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(!bd || st.n_pool_seq_live <= n_mask);
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     const bool     mask_split = mask_chunks != nullptr && !mask_chunks->empty();
+    const bool     mask_bits  = pool_mask->type == GGML_TYPE_MASK_BIT;
     uint32_t       mask_rows  = (uint32_t) pool_mask->ne[1];
     if (mask_split) {
         mask_rows = 0;
@@ -1260,7 +1261,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
     GGML_ASSERT(mask_rows == n_tokens && bd == mask_split);
-    GGML_ASSERT(mask_split || pool_mask->ne[0] == (int64_t) n_mask);
+    GGML_ASSERT(mask_split || (mask_bits ? (pool_mask->ne[0] == (int64_t) GGML_PAD(n_mask, 32) && ggml_mask_n_kv(pool_mask) == (int64_t) n_mask)
+                                         : pool_mask->ne[0] == (int64_t) n_mask));
     GGML_ASSERT(!bd || (pool_lead != nullptr && pool_lead->ne[0] == (int64_t) n_tokens &&
                         pool_cells_seq->ne[1] == (int64_t) st.runs.size() && n_mask == st.n_pool_seq_graph()));
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
@@ -1506,6 +1508,41 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
+    auto fill_mask_rows_bits = [&](uint32_t * data, uint32_t t0, uint32_t nt) {
+        const int64_t n_words = pool_mask->ne[0]/32;
+        for (uint32_t t = t0; t < t0 + nt; ++t) {
+            const uint32_t     i = t;
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const llama_pos    p = ubatch->pos[i];
+
+            uint32_t * row = data + (size_t) (i - t0)*n_words;
+            memset(row, 0, n_words*sizeof(uint32_t));
+
+            const uint32_t p0 = seq_pool_start[s];
+            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+            const uint32_t m0 = bd ? 0 : p0;
+            uint32_t b = m0;
+            const uint32_t b1 = m0 + nv;
+            while (b < b1) {
+                const uint32_t w = b >> 5;
+                const uint32_t sh = b & 31;
+                const uint32_t take = std::min<uint32_t>(32 - sh, b1 - b);
+                const uint32_t bits = take == 32 ? 0xFFFFFFFFu : ((1u << take) - 1u) << sh;
+                row[w] |= bits;
+                b += take;
+            }
+            GGML_ASSERT(b1 <= (uint32_t) pool_mask->ne[0]);
+
+            if (gm != nullptr) {
+                const uint32_t nvc = std::min(nv, n_top);
+                float * grow = gm + (size_t) i*n_sel;
+                std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
+                std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
+            }
+        }
+    };
     if (!sel_inputs) {
         return;
     }
@@ -1532,6 +1569,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             t0 += nt;
         }
         GGML_ASSERT(t0 == n_tokens);
+    } else if (mask_bits) {
+        fill_mask_rows_bits((uint32_t *) pool_mask->data, 0, n_tokens);
     } else if (pool_mask->type == GGML_TYPE_F16) {
         fill_mask_rows((ggml_fp16_t *) pool_mask->data, 0, n_tokens);
     } else {

@@ -909,6 +909,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) ggml_bf16_to_fp32_row,
         .from_float_ref           = (ggml_from_float_t) ggml_fp32_to_bf16_row_ref,
     },
+    [GGML_TYPE_MASK_BIT] = {
+        .type_name                = "mask32",
+        .blck_size                = 32,
+        .type_size                = sizeof(uint32_t),
+        .is_quantized             = false,
+    },
     [31] = { // GGML_TYPE_Q4_0_4_4
         .type_name                = "TYPE_Q4_0_4_4 REMOVED, use Q4_0 with runtime repacking",
         .blck_size                = 0,
@@ -1903,6 +1909,7 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         /*.extra        =*/ NULL,
         /*.padding      =*/ { 0 },
     };
+    result->mask_n_kv = view_src != NULL && view_src->type == type ? view_src->mask_n_kv : 0;
 
     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
     //GGML_ASSERT_ALIGNED(result->data);
@@ -1985,7 +1992,11 @@ void * ggml_new_buffer(struct ggml_context * ctx, size_t nbytes) {
 }
 
 struct ggml_tensor * ggml_dup_tensor(struct ggml_context * ctx, const struct ggml_tensor * src) {
-    return ggml_new_tensor(ctx, src->type, GGML_MAX_DIMS, src->ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, src->type, GGML_MAX_DIMS, src->ne);
+    if (src->type == GGML_TYPE_MASK_BIT) {
+        result->mask_n_kv = src->mask_n_kv;
+    }
+    return result;
 }
 
 void ggml_unravel_index(const struct ggml_tensor * tensor, int64_t i, int64_t * i0, int64_t * i1, int64_t * i2, int64_t * i3) {
@@ -3778,7 +3789,16 @@ struct ggml_tensor * ggml_cast(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         enum   ggml_type      type) {
-    struct ggml_tensor * result = ggml_new_tensor(ctx, type, GGML_MAX_DIMS, a->ne);
+    int64_t ne[GGML_MAX_DIMS] = { a->ne[0], a->ne[1], a->ne[2], a->ne[3] };
+    if (a->type == GGML_TYPE_MASK_BIT && type != GGML_TYPE_MASK_BIT) {
+        ne[0] = ggml_mask_n_kv(a);
+    } else if (a->type != GGML_TYPE_MASK_BIT && type == GGML_TYPE_MASK_BIT) {
+        ne[0] = GGML_PAD(ne[0], 32);
+    }
+    struct ggml_tensor * result = ggml_new_tensor(ctx, type, GGML_MAX_DIMS, ne);
+    if (type == GGML_TYPE_MASK_BIT) {
+        result->mask_n_kv = a->type == GGML_TYPE_MASK_BIT ? a->mask_n_kv : ne[0];
+    }
     ggml_format_name(result, "%s (copy)", a->name);
 
     result->op     = GGML_OP_CPY;
@@ -4240,6 +4260,58 @@ struct ggml_tensor * ggml_clamp_inplace(
 
 // ggml_soft_max
 
+// bit-packed mask helpers
+
+bool ggml_is_mask_bits(enum ggml_type type) {
+    return type == GGML_TYPE_MASK_BIT;
+}
+
+void ggml_mask_set_n_kv(struct ggml_tensor * t, int64_t n_kv) {
+    GGML_ASSERT(t != NULL && t->type == GGML_TYPE_MASK_BIT);
+    GGML_ASSERT(n_kv >= 0 && n_kv <= GGML_PAD(n_kv, 32));
+    GGML_ASSERT(t->ne[0] == GGML_PAD(n_kv, 32));
+    t->mask_n_kv = n_kv;
+}
+
+int64_t ggml_mask_n_kv(const struct ggml_tensor * t) {
+    GGML_ASSERT(t != NULL && t->type == GGML_TYPE_MASK_BIT);
+    return t->mask_n_kv > 0 ? t->mask_n_kv : t->ne[0];
+}
+
+static struct ggml_tensor * ggml_new_tensor_mask_impl(
+        struct ggml_context * ctx,
+        int                   n_dims,
+        int64_t               n_kv,
+        const int64_t       * ne) {
+    GGML_ASSERT(n_kv > 0);
+    int64_t ne_pad[GGML_MAX_DIMS] = { GGML_PAD(n_kv, 32), 1, 1, 1 };
+    for (int i = 1; i < n_dims; ++i) {
+        ne_pad[i] = ne[i];
+    }
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_MASK_BIT, n_dims, ne_pad);
+    result->mask_n_kv = n_kv;
+    return result;
+}
+
+struct ggml_tensor * ggml_new_tensor_mask_1d(struct ggml_context * ctx, int64_t n_kv) {
+    return ggml_new_tensor_mask_impl(ctx, 1, n_kv, NULL);
+}
+
+struct ggml_tensor * ggml_new_tensor_mask_2d(struct ggml_context * ctx, int64_t n_kv, int64_t ne1) {
+    const int64_t ne[2] = { n_kv, ne1 };
+    return ggml_new_tensor_mask_impl(ctx, 2, n_kv, ne);
+}
+
+struct ggml_tensor * ggml_new_tensor_mask_3d(struct ggml_context * ctx, int64_t n_kv, int64_t ne1, int64_t ne2) {
+    const int64_t ne[3] = { n_kv, ne1, ne2 };
+    return ggml_new_tensor_mask_impl(ctx, 3, n_kv, ne);
+}
+
+struct ggml_tensor * ggml_new_tensor_mask_4d(struct ggml_context * ctx, int64_t n_kv, int64_t ne1, int64_t ne2, int64_t ne3) {
+    const int64_t ne[4] = { n_kv, ne1, ne2, ne3 };
+    return ggml_new_tensor_mask_impl(ctx, 4, n_kv, ne);
+}
+
 static struct ggml_tensor * ggml_soft_max_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
@@ -4250,9 +4322,13 @@ static struct ggml_tensor * ggml_soft_max_impl(
     GGML_ASSERT(ggml_is_contiguous(a));
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_MASK_BIT);
         GGML_ASSERT(ggml_is_contiguous(mask));
-        GGML_ASSERT(mask->ne[0] == a->ne[0]);
+        if (mask->type == GGML_TYPE_MASK_BIT) {
+            GGML_ASSERT(mask->ne[0] >= a->ne[0]);
+        } else {
+            GGML_ASSERT(mask->ne[0] == a->ne[0]);
+        }
         GGML_ASSERT(mask->ne[1] >= a->ne[1]);
         GGML_ASSERT(a->ne[2]%mask->ne[2] == 0);
         GGML_ASSERT(a->ne[3]%mask->ne[3] == 0);
@@ -5458,7 +5534,7 @@ static struct ggml_tensor * ggml_fill_impl(
     struct ggml_tensor  * a,
     float                 c,
     bool                  inplace) {
-    GGML_ASSERT(a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16);
+    GGML_ASSERT(a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_MASK_BIT);
     GGML_ASSERT(ggml_is_contiguous(a));
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
@@ -5578,7 +5654,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
+        GGML_ASSERT(mask && mask->ne[0] >= kv_rows->ne[0]);
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
@@ -5589,9 +5665,17 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_MASK_BIT);
         GGML_ASSERT(ggml_is_contiguous(mask));
-        //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+        if (mask->type == GGML_TYPE_MASK_BIT) {
+            if (kv_rows) {
+                GGML_ASSERT(mask->ne[0] >= kv_rows->ne[0]);
+            } else {
+                GGML_ASSERT(mask->ne[0] >= k->ne[1]);
+            }
+        } else {
+            GGML_ASSERT(!kv_rows || mask->ne[0] == kv_rows->ne[0]);
+        }
 
         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
         GGML_ASSERT(q->ne[3] % mask->ne[3] == 0);
@@ -6753,11 +6837,12 @@ struct ggml_tensor * ggml_lightning_indexer(
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
     // F16: the dense mask [n_kv, n_tokens]. I32: one visible-key count per row, [1, n_tokens], the row's keys
-    // 0 .. nv-1 visible and the rest -inf
-    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
+    // 0 .. nv-1 visible and the rest -inf. MASK_BIT: bit-packed [n_kv, n_tokens], 32 keys per u32
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32 || mask->type == GGML_TYPE_MASK_BIT);
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
-    GGML_ASSERT(mask->type != GGML_TYPE_F16 || mask->ne[0] == k->ne[2]);
-    GGML_ASSERT(mask->type != GGML_TYPE_I32 || mask->ne[0] == 1);
+    GGML_ASSERT(mask->type != GGML_TYPE_F16      || mask->ne[0] == k->ne[2]);
+    GGML_ASSERT(mask->type != GGML_TYPE_MASK_BIT || mask->ne[0] >= k->ne[2]);
+    GGML_ASSERT(mask->type != GGML_TYPE_I32      || mask->ne[0] == 1);
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
     GGML_ASSERT(   mask->ne[1] == q->ne[2]);
@@ -6993,7 +7078,7 @@ struct ggml_tensor * ggml_top_k_mask(
         struct ggml_tensor  * score,
         struct ggml_tensor  * blocks,
         struct ggml_tensor  * extra) {
-    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_MASK_BIT);
     GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type));
     GGML_ASSERT(top_k->type == GGML_TYPE_I32);
     GGML_ASSERT(top_k->ne[1] % mask->ne[1] == 0 && top_k->ne[2] % mask->ne[2] == 0 && top_k->ne[3] % mask->ne[3] == 0);
@@ -7015,6 +7100,9 @@ struct ggml_tensor * ggml_top_k_mask(
     }
 
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, mask->type, mask->ne[0], top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+    if (mask->type == GGML_TYPE_MASK_BIT) {
+        result->mask_n_kv = mask->mask_n_kv;
+    }
 
     result->op     = GGML_OP_TOP_K_MASK;
     result->src[0] = mask;
@@ -7037,12 +7125,18 @@ struct ggml_tensor * ggml_top_k_mask_pre(
     GGML_ASSERT(pre->nb[0] == ggml_type_size(pre->type));
     GGML_ASSERT(pre->ne[1] == top_k->ne[1] && pre->ne[2] == top_k->ne[2] && pre->ne[3] == top_k->ne[3]);
 
-    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_MASK_BIT);
     GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type));
     GGML_ASSERT(top_k->type == GGML_TYPE_I32);
     GGML_ASSERT(top_k->ne[1] % mask->ne[1] == 0 && top_k->ne[2] % mask->ne[2] == 0 && top_k->ne[3] % mask->ne[3] == 0);
 
-    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, mask->type, pre->ne[0] + mask->ne[0], top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+    const int64_t n_pre = mask->type == GGML_TYPE_MASK_BIT ? ggml_mask_n_kv(pre)  : pre->ne[0];
+    const int64_t n_kv  = mask->type == GGML_TYPE_MASK_BIT ? ggml_mask_n_kv(mask) : mask->ne[0];
+    const int64_t ne0   = mask->type == GGML_TYPE_MASK_BIT ? GGML_PAD(n_pre + n_kv, 32) : n_pre + n_kv;
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, mask->type, ne0, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+    if (mask->type == GGML_TYPE_MASK_BIT) {
+        result->mask_n_kv = n_pre + n_kv;
+    }
 
     result->op     = GGML_OP_TOP_K_MASK;
     result->src[0] = mask;

@@ -56,7 +56,7 @@ struct soft_max_params {
 #endif // __clang__
 template <bool use_shared, int ncols_template, int block_size_template, typename T>
 static __global__ void soft_max_f32(
-        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p) {
+        const float * x, const T * mask, const uint32_t * mask_bits, const float * sinks, float * dst, const soft_max_params p) {
     const int ncols = ncols_template == 0 ? p.ncols : ncols_template;
 
     const int tid  = threadIdx.x;
@@ -74,6 +74,7 @@ static __global__ void soft_max_f32(
 
     x    += int64_t(rowx)*ncols;
     mask += (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
+    mask_bits += (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(uint32_t) * (mask_bits != nullptr);
     dst  += int64_t(rowx)*ncols;
 
     const int block_size = block_size_template == 0 ? blockDim.x : block_size_template;
@@ -95,7 +96,19 @@ static __global__ void soft_max_f32(
             break;
         }
 
-        const float val = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
+        float val;
+        if (mask_bits) {
+            const uint32_t word = mask_bits[col >> 5];
+            if (word == 0xFFFFFFFFu) {
+                val = x[col]*p.scale;
+            } else if (word == 0u) {
+                val = -INFINITY;
+            } else {
+                val = ((word >> (col & 31)) & 1u) ? x[col]*p.scale : -INFINITY;
+            }
+        } else {
+            val = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
+        }
 
         vals[col] = val;
         max_val = max(max_val, val);
@@ -149,7 +162,7 @@ static __global__ void soft_max_f32(
 
 template <typename T>
 static __global__ void soft_max_f32_short(
-        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p,
+        const float * x, const T * mask, const uint32_t * mask_bits, const float * sinks, float * dst, const soft_max_params p,
         const uint3 ne01_fdv, const uint3 ne02_fdv, const uint3 ne12_fdv, const uint3 ne13_fdv) {
     const uint32_t rowx = blockIdx.x*blockDim.x + threadIdx.x;
     if (rowx >= p.nrows_x) {
@@ -168,6 +181,8 @@ static __global__ void soft_max_f32_short(
 
     x    += (int64_t) rowx*ncols;
     mask += (i01*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
+    mask_bits += (i01*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(uint32_t) * (mask_bits != nullptr);
+    const uint32_t mask_word = mask_bits ? mask_bits[0] : 0u;
     dst  += (int64_t) rowx*ncols;
 
     const float slope = get_alibi_slope(p.max_bias, i02, p.n_head_log2, p.m0, p.m1);
@@ -178,7 +193,11 @@ static __global__ void soft_max_f32_short(
 #pragma unroll
     for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
         if (col < ncols) {
-            vals[col] = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
+            if (mask_bits) {
+                vals[col] = ((mask_word >> col) & 1u) ? x[col]*p.scale : -INFINITY;
+            } else {
+                vals[col] = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
+            }
             max_val = max(max_val, vals[col]);
         }
     }
@@ -393,7 +412,7 @@ static __global__ void soft_max_back_f32(
 }
 
 template<int... Ns, typename T>
-static void launch_soft_max_kernels(const float * x, const T * mask, const float * sinks, float * dst,
+static void launch_soft_max_kernels(const float * x, const T * mask, const uint32_t * mask_bits, const float * sinks, float * dst,
                              const soft_max_params & p, cudaStream_t stream, dim3 block_dims, dim3 block_nums, size_t nbytes_shared)
 {
     const int id       = ggml_cuda_get_device();
@@ -406,7 +425,7 @@ static void launch_soft_max_kernels(const float * x, const T * mask, const float
         if (p.ncols == ncols) {
             CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, ncols, block, T>), smpbo);
             soft_max_f32<true, ncols, block><<<block_nums, block_dims, nbytes_shared, stream>>>
-                (x, mask, sinks, dst, p);
+                (x, mask, mask_bits, sinks, dst, p);
             return true;
         }
         return false;
@@ -419,7 +438,7 @@ static void launch_soft_max_kernels(const float * x, const T * mask, const float
 
     //default case
     CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, 0, 0, T>), smpbo);
-    soft_max_f32<true, 0, 0><<<block_nums, block_dims, nbytes_shared, stream>>>(x, mask, sinks, dst, p);
+    soft_max_f32<true, 0, 0><<<block_nums, block_dims, nbytes_shared, stream>>>(x, mask, mask_bits, sinks, dst, p);
 }
 
 template <int n_elem_per_thread = 0>
@@ -445,6 +464,7 @@ __launch_bounds__(8*WARP_SIZE, 1) static __global__ void soft_max_f32_paralleliz
 template <typename T>
 static void soft_max_f32_cuda(const float *                                x,
                               const T *                                    mask,
+                              const uint32_t *                             mask_bits,
                               const float *                                sinks,
                               float *                                      dst,
                               const soft_max_params &                      params,
@@ -458,7 +478,7 @@ static void soft_max_f32_cuda(const float *                                x,
         const uint3 ne02_fdv = init_fastdiv_values(params.ne02);
         const uint3 ne12_fdv = init_fastdiv_values(params.ne12);
         const uint3 ne13_fdv = init_fastdiv_values(params.ne13);
-        soft_max_f32_short<<<(params.nrows_x + 255) / 256, 256, 0, stream>>>(x, mask, sinks, dst, params, ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
+        soft_max_f32_short<<<(params.nrows_x + 255) / 256, 256, 0, stream>>>(x, mask, mask_bits, sinks, dst, params, ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
         return;
     }
 
@@ -473,7 +493,7 @@ static void soft_max_f32_cuda(const float *                                x,
     // ne02, and the launch failed with "invalid argument", taking the server down.
     soft_max_params p_flat = params;
     if (block_nums.y > 65535 || block_nums.z > 65535) {
-        GGML_ASSERT(mask == nullptr && sinks == nullptr && params.max_bias == 0.0f &&
+        GGML_ASSERT(mask == nullptr && mask_bits == nullptr && sinks == nullptr && params.max_bias == 0.0f &&
                     "soft_max: more than 65535 rows on dim 2 or 3 with a mask, sinks or ALiBi");
         block_nums  = dim3(params.nrows_x, 1, 1);
         p_flat.ne01 = params.nrows_x;
@@ -490,7 +510,7 @@ static void soft_max_f32_cuda(const float *                                x,
 
 
     if (nbytes_shared <= smpbo) {
-        launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(x, mask, sinks, dst, params_l, stream, block_dims, block_nums, nbytes_shared);
+        launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(x, mask, mask_bits, sinks, dst, params_l, stream, block_dims, block_nums, nbytes_shared);
     } else {
         // Parallelize across SMs for top-p/dist-sampling
         // The heuristic for parallelizing rows across SMs vs parallelizing single row & looping over all rows was done on the basis of a B6000 GPU and
@@ -530,7 +550,7 @@ static void soft_max_f32_cuda(const float *                                x,
         } else {
             const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
             soft_max_f32<false, 0, 0>
-                <<<block_nums, block_dims, nbytes_shared_low, stream>>>(x, mask, sinks, dst, params_l);
+                <<<block_nums, block_dims, nbytes_shared_low, stream>>>(x, mask, mask_bits, sinks, dst, params_l);
         }
     }
 }
@@ -559,7 +579,7 @@ void ggml_cuda_op_soft_max(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
 
-    GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32); // src1 contains mask and it is optional
+    GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_MASK_BIT); // src1 contains mask and it is optional
 
     const int64_t nrows_x = ggml_nrows(src0);
     const int64_t nrows_y = src0->ne[1];
@@ -572,7 +592,8 @@ void ggml_cuda_op_soft_max(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
-    const bool use_f16 = (src1 && src1->type == GGML_TYPE_F16);
+    const bool use_f16  = (src1 && src1->type == GGML_TYPE_F16);
+    const bool use_bits = (src1 && src1->type == GGML_TYPE_MASK_BIT);
 
     const int64_t nb11 = src1 ? src1->nb[1] : 1;
     const int64_t nb12 = src1 ? src1->nb[2] : 1;
@@ -608,10 +629,12 @@ void ggml_cuda_op_soft_max(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     params.m0 = m0;
     params.m1 = m1;
 
-    if (use_f16) {
-        soft_max_f32_cuda(src0_d, (const half *) src1_d, (const float *) src2_d, dst_d, params, stream, ctx);
+    if (use_bits) {
+        soft_max_f32_cuda(src0_d, (const half *) nullptr, (const uint32_t *) src1_d, (const float *) src2_d, dst_d, params, stream, ctx);
+    } else if (use_f16) {
+        soft_max_f32_cuda(src0_d, (const half *) src1_d, nullptr, (const float *) src2_d, dst_d, params, stream, ctx);
     } else {
-        soft_max_f32_cuda(src0_d, (const float *) src1_d, (const float *) src2_d, dst_d, params, stream, ctx);
+        soft_max_f32_cuda(src0_d, (const float *) src1_d, nullptr, (const float *) src2_d, dst_d, params, stream, ctx);
     }
 }
 

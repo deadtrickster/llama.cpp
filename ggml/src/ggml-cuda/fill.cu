@@ -13,6 +13,15 @@ static __global__ void fill_kernel(T * dst, const int64_t k, const T value) {
     dst[i] = value;
 }
 
+static __global__ void fill_mask_bits_kernel(uint32_t * dst, const int64_t k, const int64_t n_words, const int64_t n_kv) {
+    const int64_t i = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const int64_t rem = n_kv - (i % n_words)*32;
+    dst[i] = rem >= 32 ? 0xFFFFFFFFu : rem > 0 ? ((1u << rem) - 1u) : 0u;
+}
+
 void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     void * dst_d = dst->data;
     cudaStream_t stream = ctx.stream();
@@ -21,6 +30,20 @@ void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     float value;
     memcpy(&value, dst->op_params, sizeof(float));
+
+    if (dst->type == GGML_TYPE_MASK_BIT) {
+        const bool visible = value == 0.0f;
+        GGML_ASSERT(visible || (isinf(value) && value < 0.0f));
+        const int64_t n_kv = ggml_mask_n_kv(dst);
+        const int64_t k = (int64_t) (ggml_nbytes(dst) / sizeof(uint32_t));
+        const int64_t num_blocks = (k + CUDA_FILL_BLOCK_SIZE - 1) / CUDA_FILL_BLOCK_SIZE;
+        if (visible) {
+            fill_mask_bits_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((uint32_t *)dst_d, k, dst->ne[0]/32, n_kv);
+        } else {
+            fill_kernel<uint32_t><<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((uint32_t *)dst_d, k, 0u);
+        }
+        return;
+    }
 
     const int64_t k = ggml_nelements(dst);
     const int64_t num_blocks = (k + CUDA_FILL_BLOCK_SIZE - 1) / CUDA_FILL_BLOCK_SIZE;

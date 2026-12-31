@@ -3403,6 +3403,77 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// bit-packed kq_mask: bit set = visible (0.0f), clear = masked (-inf). Padded bits stay clear.
+static void set_input_attn_mask_bits_impl(const args_set_input_attn_mask & args, uint32_t * data, bool causal_attn) {
+    GGML_ASSERT(!args.hparams.use_alibi);
+
+    const auto & ubatch  = args.ubatch;
+    const auto & v_cells = args.v_cells;
+    const auto & seq_to_stream = args.seq_to_stream;
+
+    const bool   swa      = args.swa_type != LLAMA_SWA_TYPE_NONE;
+    const bool   causal   = causal_attn;
+    const bool   is_2d    = ubatch->is_pos_2d();
+    const int64_t n_kv     = args.n_kv;
+    const int64_t n_tps    = args.n_tps;
+    const int64_t n_words  = (n_kv + 31)/32;
+
+    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+    uint32_t seq_first[LLAMA_MAX_SEQ];
+    std::fill(seq_first, seq_first + LLAMA_MAX_SEQ, ubatch->n_tokens);
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
+    }
+
+    for (uint32_t s = 0; s < (uint32_t) args.n_stream; ++s) {
+        const int32_t * rows = args.rows ? args.rows + s*n_kv : nullptr;
+        const int64_t ii1 = args.ii1 < 0 ? n_tps : args.ii1;
+        for (int64_t ii = args.ii0; ii < ii1; ++ii) {
+            const uint32_t i = (uint32_t) (s*n_tps + ii);
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+
+            const uint32_t iq = args.block_uniform ? seq_first[seq_id] : i;
+            const llama_pos p1   = ubatch->pos[iq];
+            const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
+            const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
+
+            uint32_t * row = data + (size_t) i*n_words;
+            memset(row, 0, n_words*sizeof(uint32_t));
+
+            for (int64_t jj = 0; jj < n_kv; ++jj) {
+                const int32_t j = rows ? rows[jj] : (int32_t) jj;
+                if (j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                    continue;
+                }
+                const llama_pos p0 = cells.pos_get(j);
+                if (causal) {
+                    if (p0 > p1) {
+                        continue;
+                    }
+                    if (is_2d && p0 == p1) {
+                        const auto & p0_ext = cells.ext_get(j);
+                        if (p0_ext.is_2d_gt(p1_x, p1_y)) {
+                            continue;
+                        }
+                    }
+                }
+                if (swa) {
+                    const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL &&
+                        p0 >= seq_pos_min[seq_id];
+                    if (!in_span && llama_hparams::is_masked_swa(args.n_swa, args.swa_type, p0, p1)) {
+                        continue;
+                    }
+                }
+                row[jj >> 5] |= 1u << (jj & 31);
+            }
+        }
+    }
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -3426,7 +3497,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
-        const int64_t n_kv     = dst->ne[0];
+        const int64_t n_kv     = dst->type == GGML_TYPE_MASK_BIT ? ggml_mask_n_kv(dst) : dst->ne[0];
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
@@ -3471,7 +3542,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             args_set_input_attn_mask a = args;
             a.ii0 = r0;
             a.ii1 = r1;
-            if (dst->type == GGML_TYPE_F16) {
+            if (dst->type == GGML_TYPE_MASK_BIT) {
+                set_input_attn_mask_bits_impl(a, (uint32_t *) dst->data, causal_attn);
+            } else if (dst->type == GGML_TYPE_F16) {
                 set_input_attn_mask_impl<ggml_fp16_t>(a, (ggml_fp16_t *) dst->data, causal_attn);
             } else {
                 set_input_attn_mask_impl<float>(a, (float *) dst->data, causal_attn);

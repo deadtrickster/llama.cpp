@@ -261,7 +261,8 @@ extern "C" {
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        GGML_TYPE_MASK_BIT = 144, // 1 bit per element, 32 bits per u32, rows padded to 32 columns
+        GGML_TYPE_COUNT   = 145,
     };
 
     // [TAG_GGML_PREC]
@@ -554,7 +555,11 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
-        char padding[8];
+        union {
+            // GGML_TYPE_MASK_BIT: the real number of columns; ne[0] is padded to a multiple of 32
+            int64_t mask_n_kv;
+            char padding[8];
+        };
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
@@ -2628,6 +2633,17 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor  * w_down,
             struct ggml_tensor  * w_inject);
+
+    // bit-packed attention masks: GGML_TYPE_MASK_BIT holds one bit per element (bit 1 = visible, 0 = masked),
+    // packed 32 bits per u32 along dim 0. ne[0] is the real width padded to a multiple of 32; mask_n_kv keeps the
+    // real width. Rows are padded to whole u32 words as the kernels need.
+    GGML_API struct ggml_tensor * ggml_new_tensor_mask_1d(struct ggml_context * ctx, int64_t n_kv);
+    GGML_API struct ggml_tensor * ggml_new_tensor_mask_2d(struct ggml_context * ctx, int64_t n_kv, int64_t ne1);
+    GGML_API struct ggml_tensor * ggml_new_tensor_mask_3d(struct ggml_context * ctx, int64_t n_kv, int64_t ne1, int64_t ne2);
+    GGML_API struct ggml_tensor * ggml_new_tensor_mask_4d(struct ggml_context * ctx, int64_t n_kv, int64_t ne1, int64_t ne2, int64_t ne3);
+    GGML_API void ggml_mask_set_n_kv(struct ggml_tensor * t, int64_t n_kv);
+    GGML_API int64_t ggml_mask_n_kv(const struct ggml_tensor * t);
+    GGML_API bool ggml_is_mask_bits(enum ggml_type type);
 
     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
     //

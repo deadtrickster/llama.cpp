@@ -51,11 +51,56 @@ static __device__ __forceinline__ float fattn_normalize(float value, float rowsu
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
 }
 
+// Bit-packed attention mask: one bit per (key, row), bit 1 = visible (0.0f), bit 0 = masked (-INFINITY),
+// 32 keys per uint32_t along keys. k0 is a multiple of 32 for every tile these kernels pass in.
+// class: 0 = all masked, 1 = all visible, 2 = boundary.
+static __device__ __forceinline__ int fattn_mask_bits_class(const uint32_t * row, int k0, int valid) {
+    if (valid <= 0) {
+        return 0;
+    }
+    const int k1 = k0 + valid;
+    const int w0 = k0 >> 5;
+    const int w1 = (k1 - 1) >> 5;
+    uint32_t any_vis = 0u;
+    uint32_t any_msd = 0u;
+    for (int w = w0; w <= w1; ++w) {
+        uint32_t m = 0xFFFFFFFFu;
+        if (w == w0) {
+            m &= 0xFFFFFFFFu << (k0 & 31);
+        }
+        if (w == w1) {
+            const int rem = k1 & 31;
+            if (rem != 0) {
+                m &= (1u << rem) - 1u;
+            }
+        }
+        const uint32_t bits = row[w];
+        any_vis |= bits & m;
+        any_msd |= (~bits) & m;
+    }
+    return any_msd == 0u ? 1 : (any_vis == 0u ? 0 : 2);
+}
+
+// Expand a row's packed bits for the tile [k0, k0+n) into half 0/-INFINITY. Loads each u32 once.
+static __device__ __forceinline__ void fattn_mask_bits_expand_row(const uint32_t * row, int k0, int n, int valid, half * dst) {
+    for (int i = 0; i < n; ++i) {
+        dst[i] = half(-INFINITY);
+    }
+    for (int i = 0; i < valid; i += 32) {
+        const uint32_t word = row[(k0 + i) >> 5];
+        const int m = valid - i < 32 ? valid - i : 32;
+        for (int b = 0; b < m; ++b) {
+            dst[i + b] = ((word >> b) & 1u) ? half(0.0f) : half(-INFINITY);
+        }
+    }
+}
+
 using fattn_kernel_t = void (*)(
         const float2 * __restrict__ Q,
         const char   * __restrict__ K,
         const char   * __restrict__ V,
         const half   * __restrict__ mask,
+        const uint32_t * __restrict__ mask_bits,
         const float  * __restrict__ sinks,
         const int    * __restrict__ KV_max,
         const int    * __restrict__ KV_rows,
@@ -805,7 +850,9 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_MASK_BIT);
+    const bool mask_is_bits = mask && mask->type == GGML_TYPE_MASK_BIT;
+    GGML_ASSERT(!mask_is_bits || !use_sparse);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -976,7 +1023,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_mask = !bias_indexed && !use_sparse && mask && !mask_is_bits && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1127,7 +1174,8 @@ void launch_fattn(
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
-        mask ? ((const half *) mask->data) : nullptr,
+        mask && !mask_is_bits ? ((const half *) mask->data) : nullptr,
+        mask_is_bits ? ((const uint32_t *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
@@ -1139,9 +1187,9 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        mask ? int32_t(mask->nb[1] / (mask_is_bits ? sizeof(uint32_t) : sizeof(half))) : 0,
+        mask ? int64_t(mask->nb[2] / (mask_is_bits ? sizeof(uint32_t) : sizeof(half))) : 0,
+        mask ? int64_t(mask->nb[3] / (mask_is_bits ? sizeof(uint32_t) : sizeof(half))) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,

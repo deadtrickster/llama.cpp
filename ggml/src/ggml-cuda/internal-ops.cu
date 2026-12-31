@@ -1315,7 +1315,7 @@ void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
-        (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+        (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_MASK_BIT);
 }
 
 // see ggml_compute_forward_top_k_lead: the top_k of a run's score [n_loc, nt], picks moved to the row's lead in the

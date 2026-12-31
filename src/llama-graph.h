@@ -42,6 +42,10 @@ class llama_memory_hybrid_iswa_context;
 
 class llm_graph_input_kpool;
 
+// LLAMA_MASK_BITS (default 1): dense 0/-inf attention masks are bit-packed (GGML_TYPE_MASK_BIT).
+// Set to 0 to go back to the dense f16/f32 mask path for the GPU A/B and rollback.
+bool llama_mask_bits_enabled();
+
 // certain models (typically multi-modal) can produce different types of graphs
 enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,

@@ -27,6 +27,7 @@ static __global__ void flash_attn_ext_vec(
         const char   * K_ptr,
         const char   * V_ptr,
         const half   * mask_ptr,
+        const uint32_t * mask_bits_ptr,
         const float * sinks_ptr,
         const int   * KV_max_ptr,
         const int   * KV_rows_ptr,
@@ -52,6 +53,7 @@ static __global__ void flash_attn_ext_vec(
     const char  * GGML_CUDA_RESTRICT K        = K_ptr;
     const char  * GGML_CUDA_RESTRICT V        = V_ptr;
     const half  * GGML_CUDA_RESTRICT mask     = mask_ptr;
+    const uint32_t * GGML_CUDA_RESTRICT mask_bits = mask_bits_ptr;
     const float * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
     const int   * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
     float       * GGML_CUDA_RESTRICT dst      = dst_ptr;
@@ -59,7 +61,7 @@ static __global__ void flash_attn_ext_vec(
 
     // Skip unused kernel variants for faster compilation:
     if (use_logit_softcap && !(D == 128 || D == 256)) {
-        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+        GGML_UNUSED_VARS(Q, K, V, mask, mask_bits, sinks, KV_max, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
                   s01,  s02,  s03,
@@ -118,6 +120,7 @@ static __global__ void flash_attn_ext_vec(
     V += s23*sequence + s22*(head / gqa_ratio);
 
     const half * maskh  = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
+    const uint32_t * maskb = mask_bits ? mask_bits + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -295,6 +298,33 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
+        // packed mask: classify each tile row from its 4 words held in registers
+        uint32_t mb_words[ncols][nthreads/32];
+        int mb_cls[ncols];
+        bool mb_all_masked = false;
+        if (maskb) {
+            mb_all_masked = true;
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                uint32_t any_vis = 0u, any_msd = 0u;
+                const uint32_t * mb_row = maskb + int64_t(j)*s31 + (k_VKQ_0 >> 5);
+#pragma unroll
+                for (int w = 0; w < nthreads/32; ++w) {
+                    const uint32_t word = mb_row[w];
+                    mb_words[j][w] = word;
+                    any_vis |= word;
+                    any_msd |= ~word;
+                }
+                mb_cls[j] = any_msd == 0u ? 1 : (any_vis == 0u ? 0 : 2);
+                if (mb_cls[j] != 0) {
+                    mb_all_masked = false;
+                }
+            }
+        }
+        if (mb_all_masked) {
+            continue;
+        }
+
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
@@ -310,7 +340,16 @@ static __global__ void flash_attn_ext_vec(
                 }
 
                 if constexpr (!bias_indexed) {
-                    if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                    if (maskb) {
+                        if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                            if (mb_cls[j] == 0) {
+                                sum += -INFINITY;
+                            } else if (mb_cls[j] == 2) {
+                                const uint32_t word = mb_words[j][i_KQ >> 5];
+                                sum += slope * (((word >> (i_KQ & 31)) & 1u) ? 0.0f : -INFINITY);
+                            }
+                        }
+                    } else if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
                         sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
                     }
 
@@ -555,7 +594,7 @@ static __global__ void flash_attn_ext_vec(
         dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
     }
 #else
-    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, mask_bits_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
         ne00, ne01, ne02, ne03,
               s01,  s02,  s03,

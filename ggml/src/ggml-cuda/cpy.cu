@@ -428,7 +428,49 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     return spitch >= width && dpitch >= width;
 }
 
+static __global__ void cpy_mask_bits_f32_kernel(
+        const char * src, char * dst, const int64_t n_kv, const int64_t nrows,
+        const int64_t ne1, const int64_t ne2, const int64_t n_words,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    const int64_t idx = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (idx >= nrows*n_words) {
+        return;
+    }
+    const int64_t row = idx / n_words;
+    const int64_t w   = idx % n_words;
+    const int64_t i1  = row % ne1;
+    const int64_t i2  = (row / ne1) % ne2;
+    const int64_t i3  = row / (ne1*ne2);
+    const uint32_t word = *(const uint32_t *)(src + i1*nb01 + i2*nb02 + i3*nb03 + w*sizeof(uint32_t));
+    float * out = (float *)(dst + i1*nb11 + i2*nb12 + i3*nb13) + w*32;
+    const int64_t i0 = w*32;
+    const int64_t m = n_kv - i0 < 32 ? n_kv - i0 : 32;
+    for (int64_t k = 0; k < m; ++k) {
+        out[k] = ((word >> k) & 1u) ? 0.0f : -INFINITY;
+    }
+}
+
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
+    cudaStream_t main_stream = ctx.stream();
+
+    if (src0->type == GGML_TYPE_MASK_BIT && src1->type == GGML_TYPE_F32) {
+        const int64_t n_kv = ggml_mask_n_kv(src0);
+        GGML_ASSERT(src1->ne[0] == n_kv);
+        GGML_ASSERT(src0->ne[1] == src1->ne[1] && src0->ne[2] == src1->ne[2] && src0->ne[3] == src1->ne[3]);
+        GGML_ASSERT(src0->nb[0] == sizeof(uint32_t) && src1->nb[0] == sizeof(float));
+        const int64_t n_words = src0->ne[0] / 32;
+        const int64_t nrows   = ggml_nrows(src0);
+        const int64_t n       = nrows*n_words;
+        const int block = 256;
+        const dim3 grid((unsigned) ((n + block - 1) / block));
+        cpy_mask_bits_f32_kernel<<<grid, block, 0, main_stream>>>(
+            (const char *) src0->data, (char *) src1->data, n_kv, nrows, src0->ne[1], src0->ne[2], n_words,
+            src0->nb[1], src0->nb[2], src0->nb[3], src1->nb[1], src1->nb[2], src1->nb[3]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
 
@@ -453,8 +495,6 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     const int64_t nb11 = src1->nb[1];
     const int64_t nb12 = src1->nb[2];
     const int64_t nb13 = src1->nb[3];
-
-    cudaStream_t main_stream = ctx.stream();
 
     char * src0_ddc = (char *) src0->data;
     char * src1_ddc = (char *) src1->data;
