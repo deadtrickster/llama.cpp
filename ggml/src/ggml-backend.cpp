@@ -1679,8 +1679,15 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     }
 }
 
+// how often the scheduler re-splits and re-reserves, beside the split profile: a reused graph that is
+// re-split every round pays the whole assignment over again
+static int64_t ggml_backend_sched_n_split_graph = 0;
+static int64_t ggml_backend_sched_n_alloc_splits = 0;
+static int64_t ggml_backend_sched_n_reset = 0;
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    ggml_backend_sched_n_split_graph++;
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -2349,6 +2356,7 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+    ggml_backend_sched_n_alloc_splits++;
     // the current ids are written up to n_nodes/n_leafs by the split, the previous ones only up to the last graph's
     if ((size_t) sched->graph.n_nodes > sched->node_ids_init) {
         memset(sched->prev_node_backend_ids + sched->node_ids_init, 0, (sched->graph.n_nodes - sched->node_ids_init) * sizeof(int));
@@ -2757,7 +2765,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     }
 
     if (split_prof_ms >= 0 && ggml_time_us() - sp_t0 >= split_prof_ms*1000LL) {
-        GGML_LOG_WARN("sched-split-prof: %d splits, host %.1f ms%s\n", sched->n_splits, (ggml_time_us() - sp_t0)/1e3, sp_line.c_str());
+        GGML_LOG_WARN("sched-split-prof: %d splits, host %.1f ms | so far split_graph %" PRId64 " alloc_splits %" PRId64 " reset %" PRId64 "%s\n",
+                sched->n_splits, (ggml_time_us() - sp_t0)/1e3, ggml_backend_sched_n_split_graph,
+                ggml_backend_sched_n_alloc_splits, ggml_backend_sched_n_reset, sp_line.c_str());
     }
 
     if (prof && prof_n > 0) {
@@ -2933,6 +2943,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_n_reset++;
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
