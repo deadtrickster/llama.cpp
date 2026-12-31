@@ -746,6 +746,9 @@ struct server_prompt_cache {
     // [shard] the writer thread's sends for a job whose conversation another box owns
     void l2_forward_rows(l2_write_job & job);
     void l2_forward_record(l2_write_job & job);
+    // [shard] a forwarded write-through job whose owner refused it is written here: the groups and checkpoint states
+    // the record names that this box's stores do not hold are read from the peers' stores first
+    void l2_local_fallback_copy(l2_write_job & job);
     void fwd_failed(const l2_write_job & job);
 
     // [shard] the owner's side: a forwarded body (on the serving thread), and its records indexed on the loop

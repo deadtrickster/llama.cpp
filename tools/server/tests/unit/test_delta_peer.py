@@ -1,3 +1,4 @@
+import glob
 import os
 import re
 import subprocess
@@ -80,7 +81,8 @@ class Sidecar:
 class Pool:
     """boxes that read each other through their sidecars, each the only writer of its own directory"""
 
-    def __init__(self, tmp_path, names: list[str], *, extra: dict | None = None, env: dict | None = None):
+    def __init__(self, tmp_path, names: list[str], *, extra: dict | None = None, env: dict | None = None,
+                 factory=None, peer_forward: bool = True):
         self.boxes = {}
         for name in names:
             d = tmp_path / name
@@ -92,12 +94,15 @@ class Pool:
         for name in names:
             b = self.boxes[name]
             # a budget no test reaches: an evicted conversation is a 409 by design, and that is not what is measured
-            srv = make_server(b["tmp"], disk=True, disk_mib=8192, extra_env=env)
+            srv = factory(b["tmp"], env) if factory is not None else make_server(b["tmp"], disk=True, disk_mib=8192,
+                                                                                 extra_env=env)
             srv.slot_save_path = b["dir"]
             srv.cache_wt_tokens = 32
             srv.cache_group_tokens = 32
             srv.extra_args += ["--cache-tier-serve", f"127.0.0.1:{b['write_port']}", "--cache-tier-serve-ingest",
-                               "--cache-tier-serve-advertise", b["side"].base, "--cache-tier-peer-forward"]
+                               "--cache-tier-serve-advertise", b["side"].base]
+            if peer_forward:
+                srv.extra_args += ["--cache-tier-peer-forward"]
             for other in names:
                 if other != name:
                     srv.extra_args += ["--cache-tier-peer-url", self.boxes[other]["side"].base]
@@ -327,3 +332,50 @@ def test_a_peer_that_says_disk_names_its_record_file_and_the_asker_reads_it(tmp_
             x.stop()
         y.stop()
         x_side.stop()
+
+
+def test_a_forwarded_write_through_whose_owner_ingest_refuses_stays_local(tmp_path):
+    """class 2: y restored the conversation from x's disk and forwards its write-through record to x's sidecar;
+    x's server is dead, so the ingest refuses the connection. The record must be written on y's own disk instead
+    of vanishing: y's flush says disk, not none, and z can answer the next delta"""
+    pool = Pool(tmp_path, ["x", "y", "z"], extra={n: ["--cache-tier-peer-fallback"] for n in ("x", "y", "z")},
+                env={"LLAMA_ARG_DELTA_DURABLE_MS": "0"})
+    try:
+        a = Conversation(pool.srv("x"), "W")
+        st1 = state_of(a.turn())
+        assert st1["response_id"], st1
+        xdir = pool.boxes["x"]["dir"]
+        for _ in range(100):
+            if glob.glob(os.path.join(xdir, "l2p-*.spill")):
+                break
+            time.sleep(0.2)
+        assert glob.glob(os.path.join(xdir, "l2p-*.spill")), sorted(os.listdir(xdir))
+        pool.srv("x").stop()
+
+        a.server = pool.srv("y")
+        a.add_user("Continue the story.")
+        st2 = state_of(a.turn())
+        id2 = st2["response_id"]
+        assert id2, st2
+
+        ydir = pool.boxes["y"]["dir"]
+        for _ in range(100):
+            if glob.glob(os.path.join(ydir, "l2p-*.spill")):
+                break
+            time.sleep(0.2)
+        logy = pool.log("y")
+        assert "writing the write-through record here" in logy, logy[-4000:]
+        assert glob.glob(os.path.join(ydir, "l2p-*.spill")), sorted(os.listdir(ydir))
+
+        flushed = requests.post(pool.boxes["y"]["side"].base + "/cache/v1/flush", data=id2, timeout=30)
+        assert flushed.status_code == 200, flushed.text
+        said = flushed.json()
+        assert said.get("state") == "disk", said
+
+        a.server = pool.srv("z")
+        a.add_user("And then?")
+        st3 = state_of(a.turn())
+        assert st3["response_id"], st3
+        assert "no peer holds it" not in pool.log("z"), pool.log("z")[-3000:]
+    finally:
+        pool.stop()

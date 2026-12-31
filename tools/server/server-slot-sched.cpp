@@ -1002,6 +1002,9 @@ struct server_prompt_cache::l2_write_job {
     // punch may take for it. A group it deduped belongs to whoever wrote it, and is another record's to name
     std::vector<cache_group_id> wrote;
     std::vector<cache_group_id> wrote_ckpt;
+    // [shard] this job first tried its owner and came back to write here: its groups and states may be the
+    // owner's, read back from the peers' stores before the record lands locally
+    bool local_fallback = false;
 
     // [wear] an entry from RAM written as row groups: the writer splits these blobs by window, and the header is
     // built there once the list is known. split_dft is null when the draft rides whole in `drft`
@@ -7457,6 +7460,12 @@ void server_prompt_cache::l2_worker() {
                 job->new_groups.clear();
             }
 
+            // [shard] a job that came back from an owner it could not reach names groups that may sit only in the
+            // peers' stores: bring those home first, so the record that lands here names rows this box holds
+            if (job->local_fallback) {
+                l2_local_fallback_copy(*job);
+            }
+
             // the groups go first: a record must not name rows the store does not hold
             l2_append_rows(*job);
 
@@ -7819,6 +7828,73 @@ void server_prompt_cache::l2_append_ckpt(l2_write_job & job) {
     wear_add(L2_WEAR_CHECKPOINTS, job.trigger, job.bytes_ckpt_written);
 
     job.new_ckpt_states.clear();
+}
+
+void server_prompt_cache::l2_local_fallback_copy(l2_write_job & job) {
+    if (job.status != 0) {
+        return;
+    }
+    const auto copy = [&](cache_pack_store * local, cache_pack_store * peer, const std::vector<cache_group_id> & ids,
+                          const std::vector<std::pair<cache_group_id, l2_bytes>> & staged, const char * what) {
+        if (local == nullptr || ids.empty()) {
+            return;
+        }
+        const auto is_staged = [&](const cache_group_id & id) {
+            for (const auto & s : staged) {
+                if (s.first == id) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::vector<cache_group_id> missing;
+        std::vector<std::vector<uint8_t>> payloads;
+        for (const auto & id : ids) {
+            if (id.hash_hi == 0 && id.hash_lo == 0) {
+                continue;
+            }
+            if (local->exists_or_pinned(id) || is_staged(id)) {
+                continue;
+            }
+            if (peer == nullptr) {
+                job.status = -1;
+                job.err    = std::string("no peer holds the ") + what + " this record names";
+                return;
+            }
+            std::vector<uint8_t> bytes;
+            std::string          err;
+            if (!peer->read(id, bytes, true, err) || bytes.empty()) {
+                job.status = -1;
+                job.err    = std::string("the ") + what + " this record names is not in the peers' stores" +
+                             (err.empty() ? "" : ": " + err);
+                return;
+            }
+            missing.push_back(id);
+            payloads.push_back(std::move(bytes));
+        }
+        if (missing.empty()) {
+            return;
+        }
+        std::vector<cache_pack_store::group_write> batch;
+        batch.reserve(missing.size());
+        for (size_t i = 0; i < missing.size(); i++) {
+            batch.push_back(cache_pack_store::group_write { missing[i], payloads[i].data(), payloads[i].size() });
+        }
+        std::vector<char> deduped, written;
+        std::string       err;
+        local->append_groups(batch, deduped, written, err);
+        for (size_t i = 0; i < batch.size(); i++) {
+            if (!written[i]) {
+                job.status = -1;
+                job.err    = err.empty() ? std::string("a ") + what + " did not land" : err;
+                return;
+            }
+        }
+    };
+    // draft rows share new_groups with the target's, so one list of staged payloads covers both
+    copy(packs.get(), peer_store(false), job.groups, job.new_groups, "row group");
+    copy(packs.get(), peer_store(false), job.draft_groups, job.new_groups, "draft row group");
+    copy(packs_ckpt.get(), peer_store(true), job.ckpt_named, job.new_ckpt_states, "checkpoint state");
 }
 
 // the rows a job staged go to the packs; a failure fails the job. A split job calls it once per batch
@@ -8225,6 +8301,73 @@ void server_prompt_cache::poll_writes() {
                 // [shard] the owner refused or could not be reached: the seat's list names the owner's groups,
                 // so it starts over and the next pass sends what the owner lacks
                 mark_wt_chunk_failure(job->seq);
+            }
+            // [shard] a forwarded write-through record whose owner did not take it is written here instead: the
+            // entry, the staged bytes and the seat's ownership all stay, so the id remains answerable
+            const std::string rdir = peer_fallback && job->through && !job->forward.empty() && !job->groups_only &&
+                                             !job->streamed && !job->plan && !job->split_tgt ? record_dir() : std::string();
+            if (!rdir.empty()) {
+                if (job->seq >= 0 && std::find(fwd_refused_seqs.begin(), fwd_refused_seqs.end(), job->seq) ==
+                                             fwd_refused_seqs.end()) {
+                    fwd_refused_seqs.push_back(job->seq);
+                }
+                const std::string owner = job->forward;
+                const std::string local_path = rdir + "/" + std::filesystem::path(job->path).filename().string();
+                const size_t kept = job->bytes + job->ckpt.size() + job->bytes_groups + job->bytes_ckpt + job->bytes_drft_tail;
+                auto nj = std::make_shared<l2_write_job>();
+                nj->uid              = job->uid;
+                nj->holds_entry      = job->holds_entry;
+                job->holds_entry     = false;
+                nj->path             = local_path;
+                nj->header           = std::move(job->header);
+                nj->main             = std::move(job->main);
+                nj->drft             = std::move(job->drft);
+                nj->ckpt             = std::move(job->ckpt);
+                nj->n_ckpt_states    = job->n_ckpt_states;
+                nj->ckpt_meta        = std::move(job->ckpt_meta);
+                nj->ckpt_sizes       = std::move(job->ckpt_sizes);
+                nj->ckpt_named       = std::move(job->ckpt_named);
+                nj->new_ckpt_states  = std::move(job->new_ckpt_states);
+                nj->bytes_ckpt       = job->bytes_ckpt;
+                nj->n_ckpt_new       = job->n_ckpt_new;
+                nj->bytes_ckpt_written = job->bytes_ckpt_written;
+                nj->bytes            = job->bytes;
+                nj->release_ram      = job->release_ram;
+                nj->through          = true;
+                nj->n_tokens         = job->n_tokens;
+                nj->trigger          = job->trigger;
+                nj->bytes_meta       = job->bytes_meta;
+                nj->batch            = job->batch;
+                nj->version          = job->version;
+                nj->seq              = -1;
+                nj->t_start          = ggml_time_us();
+                nj->groups           = std::move(job->groups);
+                nj->new_groups       = std::move(job->new_groups);
+                nj->tail             = std::move(job->tail);
+                nj->has_tail         = job->has_tail;
+                nj->draft_groups     = std::move(job->draft_groups);
+                nj->drft_tail        = std::move(job->drft_tail);
+                nj->bytes_drft_tail  = job->bytes_drft_tail;
+                nj->n_draft_new      = job->n_draft_new;
+                nj->bytes_draft_written = job->bytes_draft_written;
+                nj->bytes_groups     = job->bytes_groups;
+                nj->n_groups_new     = job->n_groups_new;
+                nj->bytes_groups_written = job->bytes_groups_written;
+                nj->wrote            = std::move(job->wrote);
+                nj->wrote_ckpt       = std::move(job->wrote_ckpt);
+                nj->release          = std::move(job->release);
+                nj->tip_adoptable    = job->tip_adoptable;
+                nj->local_fallback   = true;
+
+                state.writing   = true;
+                state.from_peer = false;
+                note_owner_now(state.prompt.tokens, owner);
+                state.prompt.owner.clear();
+                wt_staged_bytes += kept;
+                SRV_WRN(" - L2: the owner %s did not take %d tokens (%s): writing the write-through record here at %s, "
+                        "this box owns them now\n", owner.c_str(), job->n_tokens, job->err.c_str(), local_path.c_str());
+                l2_enqueue(std::move(nj));
+                continue;
             }
             if (!job->forward.empty() && job->seq < 0 && !job->through && peer_fallback) {
                 // [shard] an entry whose owner did not take it: it is written here once this pass is over
