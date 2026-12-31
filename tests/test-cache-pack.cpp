@@ -1252,13 +1252,63 @@ static void test_read_direct_range() {
         return;
     }
 
-    // the write left the file in the page cache; the read is direct, so it must not have put it back
+    // the write left the file in the page cache; the read is direct, so it must not have put it back. The pages
+    // are written out and dropped first, and a filesystem that keeps them anyway (tmpfs accepts O_DIRECT and reads
+    // through its own pages) is not asked
     {
         const int w = ::open(path.c_str(), O_RDWR);
 
         if (w >= 0) {
+            ::fsync(w);
             ::posix_fadvise(w, 0, 0, POSIX_FADV_DONTNEED);
             ::close(w);
+        }
+
+        const long page = sysconf(_SC_PAGESIZE);
+
+        if (page <= 0) {
+            printf("  (the page size is unknown: the page cache is not asked about)\n");
+            return;
+        }
+
+        const size_t n_pages = n_bytes / (size_t) page;
+
+        auto resident_pages = [&]() -> long {
+            const int m = ::open(path.c_str(), O_RDONLY);
+
+            if (m < 0) {
+                return -1;
+            }
+
+            void * map = mmap(nullptr, n_bytes, PROT_READ, MAP_SHARED, m, 0);
+            long   res = -1;
+
+            if (map != MAP_FAILED) {
+                std::vector<unsigned char> vec(n_pages);
+
+                if (mincore(map, n_bytes, vec.data()) == 0) {
+                    res = 0;
+                    for (const auto b : vec) {
+                        res += b & 1u;
+                    }
+                }
+
+                munmap(map, n_bytes);
+            }
+
+            ::close(m);
+            return res;
+        };
+
+        bool        check_cache = false;
+        const long  before      = resident_pages();
+
+        if (before >= 0 && (size_t) before * 4 < n_pages) {
+            check_cache = true;
+        } else if (before < 0) {
+            printf("  (mincore is unavailable: the page cache is not asked about)\n");
+        } else {
+            printf("  (this filesystem keeps the file's pages after fsync and DONTNEED: the page cache is not asked about)\n");
         }
 
         bool        again = false;
@@ -1271,33 +1321,11 @@ static void test_read_direct_range() {
 
         cache_close_read(r);
 
-        const int  m    = ::open(path.c_str(), O_RDONLY);
-        const long page = sysconf(_SC_PAGESIZE);
+        if (check_cache) {
+            const long after = resident_pages();
 
-        if (m >= 0 && page > 0) {
-            void * map = mmap(nullptr, n_bytes, PROT_READ, MAP_SHARED, m, 0);
-
-            if (map != MAP_FAILED) {
-                std::vector<unsigned char> vec(n_bytes / (size_t) page);
-
-                const int  rc       = mincore(map, n_bytes, vec.data());
-                size_t     resident = 0;
-
-                if (rc == 0) {
-                    for (const auto b : vec) {
-                        resident += b & 1u;
-                    }
-                }
-
-                CHECK(rc == 0 && resident * 4 < vec.size(),
-                      "the direct read left %zu of %zu pages in the page cache", resident, vec.size());
-
-                munmap(map, n_bytes);
-            }
-        }
-
-        if (m >= 0) {
-            ::close(m);
+            CHECK(after >= 0 && (size_t) after * 4 < n_pages,
+                  "the direct read left %ld of %zu pages in the page cache", after, n_pages);
         }
     }
 #endif

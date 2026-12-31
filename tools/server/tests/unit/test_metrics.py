@@ -1,3 +1,5 @@
+import glob
+import os
 import re
 import threading
 import time
@@ -6,6 +8,12 @@ import pytest
 from utils import *
 
 server = ServerPreset.tinyllama2()
+
+
+def _embedding_model_cached() -> bool:
+    cache = os.environ.get("LLAMA_CACHE", "tmp")
+    return bool(glob.glob(os.path.join(cache, "models--ggml-org-dev--bert-bge-small-GGUF", "snapshots", "*",
+                                       "ggml-model-f16.gguf")))
 
 
 @pytest.fixture(autouse=True)
@@ -280,6 +288,8 @@ def test_the_batch_counters_move_while_a_prefill_runs():
 
 def test_metrics_embedding_prompt_is_counted():
     global server
+    if not _embedding_model_cached():
+        pytest.skip("bert-bge-small is not in LLAMA_CACHE; run the suite once without LLAMA_TESTS_SKIP_LOAD_ALL")
     server = ServerPreset.bert_bge_small()
     server.server_metrics = True
     server.start()
