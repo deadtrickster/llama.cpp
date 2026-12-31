@@ -2639,6 +2639,10 @@ static enum ggml_status ggml_backend_sched_compute_split_yield(ggml_backend_sche
     return GGML_STATUS_SUCCESS;
 }
 
+// host time and steps of the scheduler prologue before the split loop: reset, then the graph alloc
+static int64_t ggml_backend_sched_prologue_us = 0;
+static int     ggml_backend_sched_prologue_what = 0;
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2804,8 +2808,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     }
 
     if (split_prof_ms >= 0 && ggml_time_us() - sp_t0 >= split_prof_ms*1000LL) {
-        GGML_LOG_WARN("sched-split-prof: %d splits, host %.1f ms | so far split_graph %lld alloc_splits %lld reset %lld%s\n",
-                sched->n_splits, (ggml_time_us() - sp_t0)/1e3, (long long) ggml_backend_sched_n_split_graph,
+        GGML_LOG_WARN("sched-split-prof: %d splits, host %.1f ms, prologue %.1f ms (%s) | so far split_graph %lld alloc_splits %lld reset %lld%s\n",
+                sched->n_splits, (ggml_time_us() - sp_t0)/1e3, ggml_backend_sched_prologue_us/1e3,
+                ggml_backend_sched_prologue_what == 0 ? "-" : ggml_backend_sched_prologue_what == 1 ? "reset" :
+                ggml_backend_sched_prologue_what == 2 ? "alloc" : "reset+alloc",
+                (long long) ggml_backend_sched_n_split_graph,
                 (long long) ggml_backend_sched_n_alloc_splits, (long long) ggml_backend_sched_n_reset, sp_line.c_str());
     }
 
@@ -3080,15 +3087,20 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    const int64_t pro_t0 = ggml_time_us();
+    ggml_backend_sched_prologue_what = 0;
     if (!sched->is_reset && !sched->is_alloc) {
         ggml_backend_sched_reset(sched);
+        ggml_backend_sched_prologue_what |= 1;
     }
 
     if (!sched->is_alloc) {
         if (!ggml_backend_sched_alloc_graph(sched, graph)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
+        ggml_backend_sched_prologue_what |= 2;
     }
+    ggml_backend_sched_prologue_us = ggml_time_us() - pro_t0;
 
     return ggml_backend_sched_compute_splits(sched);
 }
