@@ -1922,9 +1922,11 @@ def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
     try:
         miss = complete(server, PROMPT_A)["timings"]
         res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "geom.bin"})
-        text = read_log(log_b)
     finally:
         server.stop()
+
+    # the server's stdout is block buffered into the log file: a line is in it only once the process exits
+    text = read_log(log_b)
 
     assert miss["cache_n"] == 0, f"the other geometry's record was read and laid out: {miss}"
     assert res.status_code == 200, \
