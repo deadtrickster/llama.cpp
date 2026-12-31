@@ -221,6 +221,16 @@ struct ggml_backend_cuda_context {
     cudaEvent_t stage_ev[2]  = { nullptr, nullptr };
     int         stage_next   = 0;
 
+    // [pinned-host-input] GGML_HIP_PINNED_HOST_INPUT: a host input (graph tokens, positions, the recurrent-state
+    // copy) is memcpy'd into a pinned ring slot and goes to the device from there, so the cudaMemcpyAsync out of
+    // pageable memory does not stall the host, and the caller's buffer is free on return. A slot is reused once its
+    // event has fired.
+    static constexpr int PIN_IN_SLOTS = 32;
+    void *      pin_in_buf[PIN_IN_SLOTS] = {};
+    size_t      pin_in_cap[PIN_IN_SLOTS] = {};
+    cudaEvent_t pin_in_ev[PIN_IN_SLOTS]  = {};
+    int         pin_in_next = 0;
+
     // [moe-h16] the f16 GLU rows pending their down, per stream, owned by this context
     ggml_moe_h16_registry moe_h16;
 

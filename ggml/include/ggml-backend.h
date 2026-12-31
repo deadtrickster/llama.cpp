@@ -190,6 +190,9 @@ extern "C" {
         bool mmap_support;
         // set_tensor_async from host memory can be ordered with the graph computation and can therefore be faster than a blocking write
         bool fast_async_host_input;
+        // set_tensor_async copies the host bytes into its own staging before returning, so the caller's buffer is free at
+        // once and the split does not have to wait for the copy before the host reuses it
+        bool set_tensor_async_pins_host;
     };
 
     // all the device properties

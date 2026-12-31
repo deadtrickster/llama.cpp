@@ -2980,11 +2980,60 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+// GGML_HIP_PINNED_HOST_INPUT=1: host inputs go to the device from a pinned ring slot
+static bool ggml_cuda_pinned_host_input() {
+    static const bool on = getenv("GGML_HIP_PINNED_HOST_INPUT") != nullptr && atoi(getenv("GGML_HIP_PINNED_HOST_INPUT")) != 0;
+    return on;
+}
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(ggml_backend_buft_is_cuda_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
+
+    if (ggml_cuda_pinned_host_input()) {
+        // a cudaMemcpyAsync out of pageable memory is staged by the driver from the host, so it blocks the caller
+        // until the stream reaches it; a stream that first waits on the other card makes that a whole card's work
+        constexpr int N = ggml_backend_cuda_context::PIN_IN_SLOTS;
+        cudaStream_t stream = cuda_ctx->stream();
+        int k = -1;
+        for (int t = 0; t < N; ++t) {
+            const int i = (cuda_ctx->pin_in_next + t) % N;
+            if (cuda_ctx->pin_in_ev[i] == nullptr) {
+                k = i;
+                break;
+            }
+            const cudaError_t q = cudaEventQuery(cuda_ctx->pin_in_ev[i]);
+            if (q == cudaSuccess) {
+                k = i;
+                break;
+            }
+            (void) cudaGetLastError();
+        }
+        if (k < 0) {
+            k = cuda_ctx->pin_in_next % N;
+            CUDA_CHECK(cudaEventSynchronize(cuda_ctx->pin_in_ev[k]));
+        }
+        cuda_ctx->pin_in_next = k + 1;
+        if (cuda_ctx->pin_in_cap[k] < size) {
+            if (cuda_ctx->pin_in_buf[k] != nullptr) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaFreeHost(cuda_ctx->pin_in_buf[k]));
+                cuda_ctx->pin_in_buf[k] = nullptr;
+                cuda_ctx->pin_in_cap[k] = 0;
+            }
+            CUDA_CHECK(cudaHostAlloc(&cuda_ctx->pin_in_buf[k], size, cudaHostAllocDefault));
+            cuda_ctx->pin_in_cap[k] = size;
+        }
+        if (cuda_ctx->pin_in_ev[k] == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->pin_in_ev[k], cudaEventDisableTiming));
+        }
+        memcpy(cuda_ctx->pin_in_buf[k], data, size);
+        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, cuda_ctx->pin_in_buf[k], size, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->pin_in_ev[k], stream));
+        return;
+    }
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -5156,6 +5205,7 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .events                = */ events,
         /* .mmap_support          = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
         /* .fast_async_host_input = */ true,
+        /* .set_tensor_async_pins_host = */ ggml_cuda_pinned_host_input(),
     };
 }
 

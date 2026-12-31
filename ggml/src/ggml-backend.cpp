@@ -2459,6 +2459,13 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0 &&
             (!ggml_backend_is_meta(split_backend) || ggml_is_contiguous(input_cpy))) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        // a backend that stages the host bytes itself has left nothing for the caller to keep alive: without this the
+        // split syncs after its copies, which on a stream that first waits on the other card is a whole card's work
+        ggml_backend_dev_props dp;
+        ggml_backend_dev_get_props(ggml_backend_get_device(split_backend), &dp);
+        if (dp.caps.set_tensor_async_pins_host) {
+            return false;
+        }
         return true;
     }
 
