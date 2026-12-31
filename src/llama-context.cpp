@@ -3935,8 +3935,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const int64_t hp_t1 = ggml_time_us();
     llama_memory_context_ptr mctx;
 
+    // LLAMA_DECODE_SPLIT_SEQS=<n>: a decode batch of several sequences goes to the memory in micro-batches of n
+    // sequences. With pipeline parallelism on (n_copies > 1) the scheduler then has one card on the next micro-batch
+    // while the other finishes this one, instead of both halves of one graph serialized.
+    static const int decode_split_seqs = [] {
+        const char * e = getenv("LLAMA_DECODE_SPLIT_SEQS");
+        return e != nullptr ? std::max(0, atoi(e)) : 0;
+    }();
+    uint32_t n_ubatch_cur = cparams.n_ubatch;
+    if (decode_split_seqs > 0 && balloc->get_n_tokens() > 0 && balloc->get_n_tokens() <= 64) {
+        const auto & sb = balloc->get_batch();
+        std::vector<llama_seq_id> uniq;
+        for (uint32_t i = 0; i < sb.n_tokens; ++i) {
+            if (sb.n_seq_id[i] <= 0) {
+                continue;
+            }
+            const llama_seq_id s = sb.seq_id[i][0];
+            if (std::find(uniq.begin(), uniq.end(), s) == uniq.end()) {
+                uniq.push_back(s);
+            }
+        }
+        if ((int) uniq.size() > decode_split_seqs) {
+            const uint32_t tps = sb.n_tokens / (uint32_t) uniq.size();
+            n_ubatch_cur = std::max<uint32_t>(1, tps * (uint32_t) decode_split_seqs);
+        }
+    }
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_cur, embd_all);
         if (!mctx) {
             return -2;
         }
