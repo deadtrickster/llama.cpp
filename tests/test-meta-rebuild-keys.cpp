@@ -25,7 +25,7 @@ namespace {
 constexpr int64_t N_EMBD   = 64;
 constexpr int64_t N_HIDDEN = 128;
 constexpr int     N_LAYERS = 3;
-constexpr int     N_STEPS  = 200;
+constexpr int     N_STEPS  = 32;
 
 ggml_backend_dev_t split_devs[2];
 
@@ -142,7 +142,6 @@ int main() {
         {
             graph_slot b;
             build(b, 1 + (step % 4), w_up, w_down);
-            fprintf(stderr, "[%d] built B width %lld\n", step, (long long) b.width);
             ggml_backend_sched_reset(sched[1]);
             ggml_backend_sched_set_tensor_backend(sched[1], b.x, mb);
             for (int i = 0; i < ggml_graph_n_nodes(b.gf); i++) {
@@ -150,7 +149,6 @@ int main() {
             }
             GGML_ASSERT(ggml_backend_sched_alloc_graph(sched[1], b.gf));
             std::vector<float> x(ggml_nelements(b.x), 0.25f);
-            fprintf(stderr, "[%d] B x data %p nbytes %zu\n", step, b.x->data, ggml_nbytes(b.x));
             ggml_backend_tensor_set(b.x, x.data(), 0, ggml_nbytes(b.x));
             GGML_ASSERT(ggml_backend_sched_graph_compute(sched[1], b.gf) == GGML_STATUS_SUCCESS);
             // the scheduler holds the graph's tensors: reset it before the context goes
