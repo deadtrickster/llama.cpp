@@ -339,6 +339,11 @@ struct ggml_cuda_ar_pipeline {
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
+    // GGML_CUDA_AR_PEER_WIRE=1: the chunked kernel's wire is the peer's own device memory (written over
+    // the PCIe BAR) instead of pinned host memory, so neither side stages a round trip through the host.
+    // peer_buf[i] is allocated on device i and read by device i; the peer writes into it.
+    char *                    peer_buf[GGML_CUDA_MAX_DEVICES] = {};
+    bool                      peer_wire = false;
     ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
     cudaStream_t             streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
@@ -571,6 +576,41 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
+    // GGML_CUDA_AR_PEER_WIRE=1: device-memory wire between the two ranks, only when both can reach the
+    // other's memory. A store into the peer's buffer is a PCIe write; the kernel fences with
+    // __threadfence_system before it signals, exactly as it does for the pinned-host wire.
+    if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_PEER_WIRE", 0) != 0) {
+        bool ok = true;
+        for (size_t i = 0; i < n_devices && ok; ++i) {
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, p->devices[i], p->devices[1 - i]) != cudaSuccess || !can) {
+                ok = false;
+                break;
+            }
+            ggml_cuda_set_device(p->devices[i]);
+            const cudaError_t err = cudaDeviceEnablePeerAccess(p->devices[1 - i], 0);
+            if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
+                ok = false;
+            }
+            (void) cudaGetLastError();
+        }
+        for (size_t i = 0; i < n_devices && ok; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (cudaMalloc(reinterpret_cast<void **>(&p->peer_buf[i]), host_buf_total) != cudaSuccess) {
+                ok = false;
+                break;
+            }
+        }
+        p->peer_wire = ok;
+        if (ok) {
+            GGML_LOG_INFO("%s: [ar-peer-wire] the chunked kernel writes the peer's device memory (%zu KB, %zu slots)\n",
+                    __func__, p->buf_bytes >> 10, (size_t) GGML_CUDA_AR_POOL_SIZE);
+        } else {
+            GGML_LOG_WARN("%s: [ar-peer-wire] peer access unavailable; the wire stays in pinned host memory\n", __func__);
+        }
+        (void) cudaGetLastError();
+    }
+
     // Copy-engine path: pinned host staging + device scratch, sized for the
     // largest tensor we accept on this path (GGML_CUDA_AR_COPY_MAX_BYTES).
     // dev_tmp is single-buffered; cross-AR safety is enforced by an explicit
@@ -614,6 +654,11 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     for (int i = 0; i < p->n_devices; ++i) {
         p->host_buf[i].free();
         p->host_large[i].free();
+        if (p->peer_buf[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->peer_buf[i]));
+            p->peer_buf[i] = nullptr;
+        }
         if (p->dev_tmp[i]) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaFree(p->dev_tmp[i]));
@@ -1004,12 +1049,17 @@ bool ggml_cuda_ar_allreduce(
                     CUDA_CHECK(cudaMemsetAsync(data, 0, chunk_dst_bytes, stream));
                 }
 
+                // the wire: pinned host memory, or with GGML_CUDA_AR_PEER_WIRE the peer's own device buffer
+                char *       wire_mine  = p->peer_wire ? p->peer_buf[peer] : (char *) p->host_buf[i].dev;
+                const char * wire_other = p->peer_wire ? p->peer_buf[i]    : (const char *) p->host_buf[peer].dev;
+                const size_t wire_off   = (size_t) slot * p->buf_bytes;
+
 #define LAUNCH_AR_KERNEL(T_dst, T_wire) \
                 ggml_cuda_ar_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
                     reinterpret_cast<const T_dst *>(data), \
                     reinterpret_cast<T_dst *>(data), \
-                    reinterpret_cast<T_wire *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes), \
-                    reinterpret_cast<const T_wire *>(p->host_buf[peer].dev + (size_t) slot * p->buf_bytes), \
+                    reinterpret_cast<T_wire *>(wire_mine + wire_off), \
+                    reinterpret_cast<const T_wire *>(wire_other + wire_off), \
                     static_cast<int>(chunk_elems), \
                     ggml_cuda_ar_arrival_ptr(p, slot, i), \
                     ggml_cuda_ar_arrival_ptr(p, slot, peer), \
