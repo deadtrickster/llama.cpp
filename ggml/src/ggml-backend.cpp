@@ -2669,10 +2669,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
+        // GGML_SCHED_SPLIT_PROF: the slow inputs, by name and size, so a blocking copy in the bucket has a name
+        std::string sp_in;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                const int64_t in_t0 = split_prof_ms >= 0 ? ggml_time_us() : 0;
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+                if (split_prof_ms >= 0 && ggml_time_us() - in_t0 >= 200) {
+                    sp_in += string_format(" | in %s %.0fKB %.1fms", input->name, ggml_nbytes(input)/1024.0, (ggml_time_us() - in_t0)/1e3);
+                }
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
@@ -2760,6 +2766,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 snprintf(buf, sizeof(buf), " | #%d %s n%d in%d: copy %.1f compute %.1f", split_id, ggml_backend_name(split_backend),
                     split->graph.n_nodes, split->n_inputs, (sp_b - sp_a)/1e3, (sp_c - sp_b)/1e3);
                 sp_line += buf;
+                sp_line += sp_in;
             }
         }
     }
