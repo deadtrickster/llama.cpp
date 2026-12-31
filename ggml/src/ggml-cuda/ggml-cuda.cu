@@ -3047,6 +3047,59 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (backend_src != backend_dst) {
+        // GGML_HIP_STAGED_COPY=1: when the two devices cannot reach each other's memory, a peer copy blocks the
+        // host until the source's kernels finish (on lab1x3 that is card 0's whole half of the verify). Stage through
+        // a pinned host buffer with events instead, so the host returns at once and can enqueue the rest.
+        static const bool staged_copy = getenv("GGML_HIP_STAGED_COPY") != nullptr && atoi(getenv("GGML_HIP_STAGED_COPY")) != 0;
+        if (staged_copy) {
+            const int src_phys = ggml_cuda_get_physical_device(cuda_ctx_src->device);
+            const int dst_phys = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
+            int can_peer = 0;
+            if (src_phys != dst_phys) {
+                ggml_cuda_set_device(src_phys);
+                (void) cudaDeviceCanAccessPeer(&can_peer, src_phys, dst_phys);
+                (void) cudaGetLastError();
+            }
+            if (src_phys != dst_phys && !can_peer) {
+                ggml_backend_cuda_context * sc = cuda_ctx_src;
+                const int    k      = sc->stage_next & 1;
+                const size_t nbytes = ggml_nbytes(dst);
+                sc->stage_next++;
+                if (sc->stage_cap[k] < nbytes) {
+                    if (sc->stage_buf[k] != nullptr) {
+                        CUDA_CHECK(cudaDeviceSynchronize());
+                        CUDA_CHECK(cudaFreeHost(sc->stage_buf[k]));
+                        sc->stage_buf[k] = nullptr;
+                        sc->stage_cap[k] = 0;
+                    }
+                    CUDA_CHECK(cudaHostAlloc(&sc->stage_buf[k], nbytes, cudaHostAllocDefault));
+                    sc->stage_cap[k] = nbytes;
+                }
+                if (sc->stage_ev[k] == nullptr) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&sc->stage_ev[k], cudaEventDisableTiming));
+                }
+                if (!cuda_ctx_dst->copy_event) {
+                    ggml_cuda_set_device(cuda_ctx_dst->device);
+                    CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
+                }
+                if (!cuda_ctx_src->copy_event) {
+                    ggml_cuda_set_device(cuda_ctx_src->device);
+                    CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_src->copy_event, cudaEventDisableTiming));
+                }
+                // dst may still be read by earlier work on its own stream
+                CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
+                // the slot's previous H2D must be done before this D2H overwrites it
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), sc->stage_ev[k], 0));
+                CUDA_CHECK(cudaMemcpyAsync(sc->stage_buf[k], src->data, nbytes, cudaMemcpyDeviceToHost, cuda_ctx_src->stream()));
+                CUDA_CHECK(cudaEventRecord(cuda_ctx_src->copy_event, cuda_ctx_src->stream()));
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
+                CUDA_CHECK(cudaMemcpyAsync(dst->data, sc->stage_buf[k], nbytes, cudaMemcpyHostToDevice, cuda_ctx_dst->stream()));
+                CUDA_CHECK(cudaEventRecord(sc->stage_ev[k], cuda_ctx_dst->stream()));
+                return true;
+            }
+        }
+
         // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
         if (!cuda_ctx_dst->copy_event) {
             ggml_cuda_set_device(cuda_ctx_dst->device);

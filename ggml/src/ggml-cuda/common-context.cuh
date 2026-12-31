@@ -213,6 +213,14 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // [staged-copy] GGML_HIP_STAGED_COPY: a cross-device copy between cards that cannot reach each other's memory
+    // stages through a pinned host buffer, enqueued with events so the host returns at once. A peer copy there
+    // blocks the host until the source's kernels finish, which on lab1x3 is card 0's whole half of the verify.
+    void *      stage_buf[2] = { nullptr, nullptr };
+    size_t      stage_cap[2] = { 0, 0 };
+    cudaEvent_t stage_ev[2]  = { nullptr, nullptr };
+    int         stage_next   = 0;
+
     // [moe-h16] the f16 GLU rows pending their down, per stream, owned by this context
     ggml_moe_h16_registry moe_h16;
 
