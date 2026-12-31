@@ -100,7 +100,9 @@ what it sent.
   record carries it), `never_seen`. Before answering it, a server with `--cache-tier-peer-url` asks its peers
   (`POST /cache/v1/flush`): the one holding the id writes it, and the request waits for the record while a peer is
   writing it or still running the turn that continues it (at most `--delta-peer-wait-ms`, default 600000). `peer` in
-  the error says what each peer answered. `full_hits_prefix` says whether the
+  the error says what each peer answered; a peer that answered `disk` also names the record file it is in (`dir`,
+  which of the directories it serves, d0 first, and `name`), the asker reads that file directly, and one it cannot
+  read is named in `peer` with the reason. `full_hits_prefix` says whether the
   full body that follows will start from the previous turn's bytes on this server (the ingest path holds them for
   this `X-Session-Id`). Last, the server reads the id's stub (below) from its own and its peers' cache
   directories.

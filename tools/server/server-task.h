@@ -286,6 +286,9 @@ struct server_task {
     std::string delta_lookup_id;
     // [delta-peer] list the peers before the lookup, past their rate limit
     bool        delta_lookup_refresh = false;
+    // [delta-peer] record files a peer named in its flush (its "dir" and "name"): read and indexed before the lookup,
+    // so a record this box's own listing of the peers does not carry is still found
+    std::vector<std::string> delta_lookup_from;
     // [delta-peer] a peer was sent this id: write the state that carries it, answer where it is
     std::string delta_flush_id;
 

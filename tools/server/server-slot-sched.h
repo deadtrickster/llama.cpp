@@ -1414,7 +1414,10 @@ struct server_prompt_cache {
     // the miss test and the rate limit, then refresh_peers(). The caller runs this before it prices a restore, or the price is for an entry the peers have already replaced
     void refresh_peers_for(const server_tokens & tokens_new, const std::string & owner_hint = "");
     // adopt one peer record's header into the index, the entry index_disk() would have built for it. False when the file is not (yet) a record this process can read
-    bool index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used);
+    bool index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used, std::string * why = nullptr);
+    // [delta-peer] a peer named a record file on its disk: read and indexed here now, so a lookup finds it even when
+    // this box's own listing of the peers did not. `why` says what refused it
+    bool fetch_peer_record(const std::string & path, std::string & why);
 
     // where a conversation's newest record ends and whether a pass wrote one. In and out: the caller keeps it per
     // seat, the pass reads it to decide whether another record is due and sets it when it writes one
