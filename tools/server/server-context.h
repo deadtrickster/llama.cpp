@@ -211,8 +211,12 @@ private:
     // lora: probe under this adapter config, nullptr = the server's default
     json delta_probe(const server_http_req & req, server_tokens tokens, const server_lora_id * lora = nullptr);
     // the record of a response id, from whichever tier holds its state (seat, RAM, disk, peer); nullptr when none does
+    // [delta-peer] `from`: record files a peer's flush named, read and indexed here before the lookup; `refused`: what of
+    // those could not be indexed, and why
     std::shared_ptr<server_delta_record> delta_lookup(const server_http_req & req, const std::string & id,
-                                                      bool refresh = false, delta_lora_info * lora = nullptr) const;
+                                                      bool refresh = false, delta_lora_info * lora = nullptr,
+                                                      const std::vector<std::string> & from = {},
+                                                      std::string * refused = nullptr) const;
     // [delta-peer] an id no tier here holds: the peers are asked to write it, and its record is waited for
     std::shared_ptr<server_delta_record> delta_from_peers(const server_http_req & req, const std::string & id,
                                                           json & extra, delta_lora_info * lora = nullptr) const;

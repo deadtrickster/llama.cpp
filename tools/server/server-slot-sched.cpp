@@ -13309,7 +13309,8 @@ static size_t l2_view_state_bytes(const server_prompt_cache_state & st) {
 }
 
 // adopt a peer's record into the index, as the scan at startup would have: the header names the tokens and the groups, and the entry holds those and the peer's path. Nothing is read past the header, and nothing is written
-bool server_prompt_cache::index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used) {
+bool server_prompt_cache::index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used,
+                                            std::string * why) {
     const auto     fp = cache_vfs_istream(path);
     std::istream & f  = *fp;
     uint32_t      version    = 0;
@@ -13319,6 +13320,9 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 
     if (!f || !l2_read_header(f, path, has_mtmd, &idx, &version, &bad_header) || idx.tokens.size() == 0) {
         // a record the peer is still writing reads as no header for a moment: it is left where it is, and a later listing reads it again
+        if (why != nullptr) {
+            *why = !f ? "the file could not be read" : "no header, or no tokens in it yet";
+        }
         return false;
     }
 
@@ -13335,6 +13339,9 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
             const cache_pack_store * salvage_in = peer_store(false);
 
             if (salvage_in == nullptr || !l2_salvage_grouped(path, idx, *salvage_in, state_recurrent)) {
+                if (why != nullptr) {
+                    *why = "no manifest, and its rows could not be salvaged from the peer's packs";
+                }
                 return false;
             }
 
@@ -13344,6 +13351,9 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 
     if (grouped_record(idx) && peer_store(false) == nullptr) {
         // its rows are in the peer's packs and this process could not open them: indexed now it would win a match and then cannot install
+        if (why != nullptr) {
+            *why = "its rows are in the peer's packs, which this box could not open";
+        }
         return false;
     }
 
@@ -13378,6 +13388,31 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
     state.draft_groups = idx.draft_groups;
 
     states.push_back(std::move(state));
+
+    return true;
+}
+
+// [delta-peer] a peer said the record is on its disk and named the file: index it here now, so the lookup that
+// follows finds it even when this box's own listing of the peers did not (a view the index's cap dropped keeps its
+// file marked as seen, a listing that ran out of its budget, a directory this box does not list)
+bool server_prompt_cache::fetch_peer_record(const std::string & path, std::string & why) {
+    for (const auto & st : states) {
+        if (st.from_peer && st.spill_path == path) {
+            return true;   // already indexed: the lookup reads it from here
+        }
+    }
+
+    uint64_t size = 0;
+    if (!cache_vfs_stat(path, size) || size == 0) {
+        why = "the peer serves no such file (or it is empty)";
+        return false;
+    }
+
+    if (!index_peer_record(path, (size_t) size, ggml_time_us(), &why)) {
+        return false;
+    }
+
+    trim_peer_index();
 
     return true;
 }

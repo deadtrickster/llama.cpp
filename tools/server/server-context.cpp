@@ -13346,6 +13346,8 @@ private:
                 }
                 if (r->window_lazy) {
                     if (path == nullptr || !prompt_cache->hydrate_delta(*path, r)) {
+                        SRV_WRN("[delta] %s: %s carries the record but its header could not be read back\n", id.c_str(),
+                                path != nullptr ? path->c_str() : "(no file)");
                         continue;
                     }
                 }
@@ -13357,6 +13359,8 @@ private:
                     }
                     return;
                 }
+                SRV_WRN("[delta] %s: the record in %s does not resolve against the %zu tokens of its state\n", id.c_str(),
+                        path != nullptr ? path->c_str() : "(no file)", p.tokens.size());
             }
         };
         for (const auto & slot : slots) {
@@ -13389,6 +13393,11 @@ private:
                     bool materialized = false;
                     if (st.view_indexed() && st.prompt.delta && st.prompt.tokens.empty()) {
                         materialized = prompt_cache->materialize_view(st);
+                        const auto par = st.prompt.delta->parent();
+                        if (!materialized && (delta_link_is(st.prompt.delta, id) || (par && par->id == id))) {
+                            SRV_WRN("[delta] %s: %s names the id but its tokens could not be read back\n", id.c_str(),
+                                    st.spill_path.c_str());
+                        }
                     }
                     consider(st.prompt, &st.spill_path);
                     if (st.view_indexed() && st.prompt.delta && (materialized || !st.prompt.tokens.empty())) {
@@ -13494,7 +13503,19 @@ private:
             }
             const auto par = st.prompt.delta->parent();
             if (delta_link_is(st.prompt.delta, id) || (par && par->id == id)) {
-                return answer("disk", st.n_tokens_indexed());
+                json out = answer("disk", st.n_tokens_indexed());
+                // [delta-peer] the file the record is in, as this box serves its directories (d0 is the first): the
+                // asker reads it even when its own listing of the peers does not carry it
+                const auto dirs   = prompt_cache->own_dirs();
+                const auto parent = std::filesystem::path(st.spill_path).parent_path().lexically_normal().string();
+                for (size_t d = 0; d < dirs.size(); d++) {
+                    if (std::filesystem::path(dirs[d]).lexically_normal().string() == parent) {
+                        out["dir"]  = (int) d;
+                        out["name"] = std::filesystem::path(st.spill_path).filename().string();
+                        break;
+                    }
+                }
+                return out;
             }
         }
         for (const auto & h : delta_held_finals) {
@@ -15204,11 +15225,29 @@ private:
                         if (!task.delta_flush_id.empty()) {
                             res->data = delta_flush(task.delta_flush_id);
                         } else if (!task.delta_lookup_id.empty()) {
+                            // [delta-peer] a peer said the record is on its disk and named the file: read it here
+                            // first, so a listing that missed it does not lose the id. What refused it is said here
+                            // and handed back to the caller
+                            json refused = json::array();
+                            for (const auto & from : task.delta_lookup_from) {
+                                std::string why;
+                                if (prompt_cache && prompt_cache->fetch_peer_record(from, why)) {
+                                    continue;
+                                }
+                                if (!prompt_cache) {
+                                    why = "this box has no cache tier";
+                                }
+                                SRV_WRN("[delta-peer] %s: the record a peer named at %s could not be read: %s\n",
+                                        task.delta_lookup_id.c_str(), from.c_str(), why.c_str());
+                                refused.push_back(json{ { "name", std::filesystem::path(from).filename().string() },
+                                                        { "why", why } });
+                            }
                             if (task.delta_lookup_refresh && prompt_cache) {
                                 prompt_cache->refresh_peers(/*force*/ true);
                             }
                             res->delta    = delta_find(task.delta_lookup_id, &res->delta_lora);
                             res->req_lora = get_task_lora_id(task);
+                            res->data     = json{ { "refused", std::move(refused) } };
                         } else {
                             res->data = cache_probe(task.tokens, task.cache_probe_media,
                                                     task.cache_probe_lora_set ? task.cache_probe_lora : get_task_lora_id(task));
@@ -26568,13 +26607,16 @@ static llama_tokens delta_token_view(const server_tokens & t) {
 }
 
 std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id,
-                                                                bool refresh, delta_lora_info * lora) const {
+                                                                bool refresh, delta_lora_info * lora,
+                                                                const std::vector<std::string> & from,
+                                                                std::string * refused) const {
     // a lookup reads no state of the routes; the response generator is only its channel to the loop
     auto res = const_cast<server_routes *>(this)->create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id                   = res->rd.get_new_id();
     task.delta_lookup_id      = id;
     task.delta_lookup_refresh = refresh;
+    task.delta_lookup_from    = from;
     if (lora != nullptr) {
         task.params.lora = lora->req_scales;
     }
@@ -26586,6 +26628,16 @@ std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_ht
         if (probe->delta) {
             lora->rec = probe->delta_lora;
         }
+    }
+    if (probe != nullptr && refused != nullptr) {
+        std::string why;
+        if (probe->data.is_object()) {
+            for (const auto & r : probe->data.value("refused", json::array())) {
+                why += why.empty() ? "" : ", ";
+                why += json_value(r, "name", std::string("?")) + " (" + json_value(r, "why", std::string("?")) + ")";
+            }
+        }
+        *refused = why;
     }
     return probe != nullptr ? probe->delta : nullptr;
 }
@@ -26706,6 +26758,8 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         std::string base;
         int         status = 0;
         std::string state;
+        int         dir    = -1;     // "disk": the directory the peer serves its record from, and its file
+        std::string name;
         bool        seen   = false;   // it answered once: a later failure is a box going down, not one that was down
     };
     std::vector<asked> peers;
@@ -26714,7 +26768,9 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         while (!base.empty() && base.back() == '/') {
             base.pop_back();
         }
-        peers.push_back({ base });
+        asked a;
+        a.base = base;
+        peers.push_back(a);
     }
     int64_t t_active   = ggml_time_ms();
     int64_t t_stopping = 0;
@@ -26740,7 +26796,12 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
                     return;
                 }
                 try {
-                    p.state = json_value(json::parse(reply), "state", std::string("none"));
+                    const json said = json::parse(reply);
+                    p.state = json_value(said, "state", std::string("none"));
+                    if (p.state == "disk") {
+                        p.dir  = json_value(said, "dir", -1);
+                        p.name = json_value(said, "name", std::string());
+                    }
                 } catch (const std::exception &) {
                     p.state = "none";   // an older peer that has no such route
                 }
@@ -26779,23 +26840,33 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
     // a peer that holds the id writes it; one still running the turn that continues it writes it when that turn
     // ends. Either way the record comes, and the wait ends when it does, when no peer holds the id any more, or at
     // the bound. A peer that stops answering holds nothing
+    std::vector<std::string> named;   // [delta-peer] the record files peers said are on their disks
+    std::string              refused; // what of those could not be read here, and why
     int n_asks = 0;
     int64_t t_asked = 0;
     while (!req.should_stop()) {
         if (n_asks == 0 || ggml_time_ms() - t_asked >= 1000) {
             n_asks++;
             t_asked = ggml_time_ms();
-            if (!ask()) {
+            const bool pending = ask();
+            named.clear();
+            for (const auto & p : peers) {
+                if (p.state == "disk" && p.dir >= 0 && !p.name.empty()) {
+                    named.push_back(p.base + "/d" + std::to_string(p.dir) + "/" + p.name);
+                }
+            }
+            if (!pending) {
                 // the record may have landed between the listing and the answer
-                if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
+                if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora, named, &refused)) {
                     return rec;
                 }
-                SRV_INF("[delta-peer] %s: no peer holds it (%s), %lld ms\n", id.c_str(),
-                        extra.value("peer", std::string()).c_str(), (long long) (ggml_time_ms() - t0));
+                SRV_INF("[delta-peer] %s: no peer holds it (%s%s), %lld ms\n", id.c_str(),
+                        extra.value("peer", std::string()).c_str(), refused.empty() ? "" : (", " + refused).c_str(),
+                        (long long) (ggml_time_ms() - t0));
                 return nullptr;
             }
         }
-        if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
+        if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora, named, &refused)) {
             SRV_INF("[delta-peer] %s: %s, the record landed after %lld ms (%d asks)\n", id.c_str(),
                     extra.value("peer", std::string()).c_str(), (long long) (ggml_time_ms() - t0), n_asks);
             return rec;
@@ -26805,8 +26876,8 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
-    SRV_WRN("[delta-peer] %s: %s, no record within %lld ms\n", id.c_str(), extra.value("peer", std::string()).c_str(),
-            (long long) (ggml_time_ms() - t0));
+    SRV_WRN("[delta-peer] %s: %s%s, no record within %lld ms\n", id.c_str(), extra.value("peer", std::string()).c_str(),
+            refused.empty() ? "" : (", " + refused).c_str(), (long long) (ggml_time_ms() - t0));
     return nullptr;
 }
 

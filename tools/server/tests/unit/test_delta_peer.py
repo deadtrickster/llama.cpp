@@ -28,11 +28,12 @@ def sidecar_bin() -> str:
 
 
 class Sidecar:
-    def __init__(self, cache_dir: str, log: str, forward_port: int):
+    def __init__(self, cache_dir, log: str, forward_port: int):
         self.bin = sidecar_bin()
         if not os.path.exists(self.bin):
             pytest.skip(f"llama-cache-serve is not built: {self.bin}")
-        self.cache_dir = cache_dir
+        # one directory, or several in the server's own order (d0 is the first)
+        self.cache_dirs = [cache_dir] if isinstance(cache_dir, str) else list(cache_dir)
         self.log_path = log
         self.forward = f"http://127.0.0.1:{forward_port}"
         self.port = 0
@@ -45,7 +46,8 @@ class Sidecar:
             self.port = claim_port()
             self.base = f"http://127.0.0.1:{self.port}"
             self.log = open(self.log_path, "w")
-            self.proc = subprocess.Popen([self.bin, "--dir", self.cache_dir, "--listen", f"127.0.0.1:{self.port}",
+            dirs = [a for d in self.cache_dirs for a in ("--dir", d)]
+            self.proc = subprocess.Popen([self.bin, *dirs, "--listen", f"127.0.0.1:{self.port}",
                                           "--forward", self.forward], stdout=self.log, stderr=self.log)
             deadline = time.time() + 20
             while time.time() < deadline and self.proc.poll() is None:
@@ -225,3 +227,103 @@ def test_a_seat_taken_while_its_save_is_refused_keeps_the_conversation(pool2):
     # installs is find_better's choice (on an attention-only model a shorter pure prefix can win on f_keep)
     depths = [int(m) for m in re.findall(r"\[delta\] \S+ -> \S+: hit \w+ depth (\d+)", pool.log("y"))]
     assert depths and depths[-1] > 1500, depths
+
+
+def read_log(path: str) -> str:
+    with open(path, errors="replace") as f:
+        return f.read()
+
+
+def free_port(start: int) -> int:
+    """a port this call can bind, outside the block claim_port() hands out (that one collides with the servers a
+    suite's own fixtures start before the test)"""
+    import socket
+    for p in range(start, start + 200):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", p))
+            return p
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    raise RuntimeError(f"no free port from {start}")
+
+
+def test_a_peer_that_says_disk_names_its_record_file_and_the_asker_reads_it(tmp_path):
+    """[delta-peer] x serves two directories and writes its record into the second. y was started while x was down,
+    so it takes x to serve one directory and lists only the first, which holds nothing. x's flush says the record is
+    on its disk and names the file, and y reads that file as it is named. Before, the flush answered "disk" and y's
+    own listing had nothing: 409 unknown_id after the wait"""
+    xa, xb, yc = str(tmp_path / "x0"), str(tmp_path / "x1"), str(tmp_path / "y" / "cache")
+    for d in (xa, xb, yc):
+        os.makedirs(d, exist_ok=True)
+    block = int(os.environ.get("LLAMA_SERVER_TEST_PORT_BASE", "8400")) + 100
+    x_write = free_port(block)
+    x_port = free_port(x_write + 1)
+
+    y = make_server(tmp_path / "y", disk=True, disk_mib=256, extra_env={"LLAMA_ARG_DELTA_DURABLE_MS": "0"})
+    y.slot_save_path = yc
+    y.extra_args += ["--cache-tier-wt-tokens", "32", "--cache-tier-group-tokens", "32",
+                     "--cache-tier-peer-url", f"http://127.0.0.1:{x_port}", "--cache-tier-peer-forward"]
+    y.log_path = str(tmp_path / "y" / "server.log")
+    y.start()
+
+    x_side = Sidecar([xa, xb], str(tmp_path / "x-side.log"), x_write)
+    x_side.port = x_port
+    x_side.base = f"http://127.0.0.1:{x_port}"
+    x = None
+    try:
+        # x is not there when y starts: y takes it to serve one directory (d0) and lists only that
+        assert "does not answer" in read_log(y.log_path), "precondition: y saw x's directories at startup"
+
+        x_side.log = open(x_side.log_path, "w")
+        dirs = [a for d in (xa, xb) for a in ("--dir", d)]
+        x_side.proc = subprocess.Popen([x_side.bin, *dirs, "--listen", f"127.0.0.1:{x_port}",
+                                        "--forward", f"http://127.0.0.1:{x_write}"],
+                                       stdout=x_side.log, stderr=x_side.log)
+        up = False
+        for _ in range(200):
+            try:
+                if requests.get(x_side.base + "/cache/v1/dirs", timeout=2).status_code == 200:
+                    up = True
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        assert up, "x's sidecar did not start"
+
+        # x: its first directory read-only, so every record lands in the second
+        x = make_server(tmp_path / "x", disk=False, extra_env={"LLAMA_ARG_DELTA_DURABLE_MS": "0"})
+        # the pool's first directory is the slot directory, given here as read-only: the records go to the second
+        x.slot_save_path = xa
+        x.extra_args += ["--cache-tier-dir", xa + "@ro", "--cache-tier-dir", xb + "@2048",
+                         "--cache-tier-wt-tokens", "32", "--cache-tier-group-tokens", "32",
+                         "--cache-tier-serve", f"127.0.0.1:{x_write}", "--cache-tier-serve-ingest",
+                         "--cache-tier-serve-advertise", x_side.base]
+        x.log_path = str(tmp_path / "x" / "server.log")
+        x.start()
+
+        a = Conversation(x, "D")
+        st1 = state_of(a.turn())
+        assert st1["response_id"], st1
+        for _ in range(60):
+            if glob.glob(os.path.join(xb, "l2p-*.spill")):
+                break
+            time.sleep(0.2)
+        assert glob.glob(os.path.join(xb, "l2p-*.spill")), sorted(os.listdir(xb))
+        assert not glob.glob(os.path.join(xa, "l2p-*.spill")), sorted(os.listdir(xa))
+
+        # the next turn names the id on y: x's flush says "disk" and names the file
+        a.server = y
+        a.add_user("Continue the story.")
+        st = state_of(a.turn())
+        assert st["response_id"], st
+        assert st["hit"] in ("peer", "disk"), st
+        assert "no peer holds it" not in read_log(y.log_path), read_log(y.log_path)[-3000:]
+    finally:
+        if x is not None:
+            x.stop()
+        y.stop()
+        x_side.stop()

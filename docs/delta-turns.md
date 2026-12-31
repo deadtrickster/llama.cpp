@@ -100,7 +100,9 @@ what it sent.
   record carries it), `never_seen`. Before answering it, a server with `--cache-tier-peer-url` asks its peers
   (`POST /cache/v1/flush`): the one holding the id writes it, and the request waits for the record while a peer is
   writing it or still running the turn that continues it (at most `--delta-peer-wait-ms`, default 600000). `peer` in
-  the error says what each peer answered. `full_hits_prefix` says whether the
+  the error says what each peer answered; a peer that answered `disk` also names the record file it is in (`dir`,
+  which of the directories it serves, d0 first, and `name`), the asker reads that file directly, and one it cannot
+  read is named in `peer` with the reason. `full_hits_prefix` says whether the
   full body that follows will start from the previous turn's bytes on this server (the ingest path holds them for
   this `X-Session-Id`). Last, the server reads the id's stub (below) from its own and its peers' cache
   directories.
@@ -184,9 +186,12 @@ it at compaction with a short tail.
   carries a new `id` and `delta_state` as any other turn (`completion_tokens: 0`). Without
   `add_generation_prompt: false` the state ends in a generation prompt the next extension does not continue,
   and a recurrent model then resumes from an earlier checkpoint.
-- Do not end an extension with an assistant message: the server reads a trailing assistant message as a reply
-  to continue (`continue_final_message`), and on the darwin template that request fails today. End it with the
-  chunk's user (or system) message.
+- A tail that ends with an assistant message is a prefill continuation: the server continues that message, so the
+  prompt ends inside it. The turn still names its id as any other turn does (`delta_state.response_id`, a stub at
+  the turn start): the record's stable part is the prompt up to that message, its seam is the message rendered as
+  history renders it, and the next turn resumes there. Send an extension with the chunk's user (or system) message
+  unless that continuation is what you want; a full body ending with an assistant message answers `500` today from
+  the message-span renders (`common/chat.cpp` renders the history prefixes with the continuation still set).
 - Templates that write something after the last message (darwin's effort line follows the last non-assistant
   message) re-render the end of the previous extension. With `--chat-input-special` (the default) the server
   resumes at the special token before that point; with `--no-chat-input-special` such an extension is a
