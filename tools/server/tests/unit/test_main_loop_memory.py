@@ -5,8 +5,9 @@ The [mem] line carries the accounted bytes (its `heap bytes:` segment and the `M
 fields), so every bound below is read off the server's own log instead of a temporary probe:
 
 - a suspended-then-resumed conversation leaves no state on its sequence record once the seat took it back;
-- the sequence registry's prompts and checkpoints are bounded in bytes (--seq-registry-mib) and evicted through
-  the prompt cache rather than kept until an id or cells run out;
+- the sequence registry's heap (prompt tokens and record lists) is bounded in bytes (--seq-registry-mib) and
+  evicted through the prompt cache rather than kept until an id or cells run out; checkpoint state slabs are
+  state buffers and are not priced again there;
 - a floor seat gives back the buffers a long turn grew at reset (SEAT_KEEP_BYTES), except the speculative
   checkpoint slab;
 - the last task a seat keeps drops its prompt token list, and the finals held for their records are bounded
@@ -32,6 +33,17 @@ BYTES = re.compile(
     r" rss anon (\d+), gpu runtime (\d+), gpu pool (\d+)")
 
 MIB = re.compile(r"MiB: rss (\d+), live (\d+), cache (\d+), pooled (\d+)")
+
+# the [mem] line's MiB tail, column by column: each column is its byte figure on the same line >> 20
+MIB_TAIL = re.compile(
+    r"MiB: rss (\d+), live (\d+), cache (\d+), pooled (\d+), staging (\d+), cache data (\d+), cache ckpt (\d+),"
+    r" cache entries (\d+), cache resident (\d+), cache held (\d+), cache held entries (\d+), cache budget (\d+),"
+    r" seq registry (\d+), registry budget (\d+), seat heap (\d+), seq heap (\d+), last task (\d+),"
+    r" held finals (\d+), rss anon (\d+), gpu runtime (\d+), gpu pool (\d+), sequence copies (\d+)")
+MIB_TAIL_KEYS = ["rss", "live", "cache", "pooled", "staging", "cache_data", "cache_ckpt", "cache_entries",
+                 "cache_resident", "cache_held", "cache_held_entries", "cache_budget", "seq_registry",
+                 "registry_budget", "seat_heap", "seq_heap", "last_task", "held_finals", "rss_anon",
+                 "gpu_runtime", "gpu_pool", "sequence_copies"]
 
 SEQS = re.compile(r"over (\d+) sequences")
 
@@ -114,6 +126,10 @@ def _last_heap(log: str) -> dict:
     return lines[-1]
 
 
+def _mib_tails(log: str) -> list[dict]:
+    return [dict(zip(MIB_TAIL_KEYS, (int(g) for g in m.groups()))) for m in MIB_TAIL.finditer(_log(log))]
+
+
 def _seq_counts(log: str) -> list[int]:
     return [int(m.group(1)) for m in SEQS.finditer(_log(log))]
 
@@ -173,13 +189,13 @@ def test_a_resumed_sequence_keeps_no_stale_state_on_its_record():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# 2. the registry's prompts and checkpoints have a byte budget
+# 2. the registry's heap has a byte budget; checkpoint state slabs are not heap
 # ---------------------------------------------------------------------------------------------------------------------
 
 def test_the_sequence_registry_is_bounded_by_bytes_and_evicts():
-    """Conversations left resident (--no-cache-idle-slots, no prompt cache) past --seq-registry-mib 1: the registry
-    evicts through the prompt cache / drops instead of keeping every finished conversation's prompt and
-    checkpoints until an id or cells are short, and the evicted conversations still answer identically."""
+    """A genuine heap overrun still evicts: conversations left resident (--no-cache-idle-slots, no prompt cache)
+    whose prompt token vectors pass --seq-registry-mib 1 are evicted through the prompt cache / dropped instead
+    of kept until an id or cells are short, and the evicted conversations still answer identically."""
     prompt = SENT * 316   # ~9200 tokens, a 16384-token capacity per record (64 KiB)
     n_conv = 19           # 19 * 64 KiB = 1.2 MiB > 1 MiB
     cap = 1 << 20
@@ -199,7 +215,10 @@ def test_the_sequence_registry_is_bounded_by_bytes_and_evicts():
             # one more pass to print the settled [mem] lines
             _gen(sp, "#probe# " + ("a " * 50), 400, cache=False)
             text = _log(log)
-            rsss["registry"] = [h["registry"] for h in _heap_lines(log)]
+            heaps = _heap_lines(log)
+            rsss["registry"] = [h["registry"] for h in heaps]
+            rsss["heaps"] = heaps
+            rsss["tails"] = _mib_tails(log)
             rsss["seqs"] = _seq_counts(log)
             rsss["evictions"] = text.count("the sequence registry is over its byte budget")
             rsss["lines"] = len(rsss["registry"])
@@ -220,6 +239,77 @@ def test_the_sequence_registry_is_bounded_by_bytes_and_evicts():
         f"no registry eviction happened while the records passed the budget: registry max {worst}, "
         f"sequences over time {capped['seqs'][-5:]}")
     assert capped_tokens == ref_tokens, "a conversation evicted and re-prefilled answered differently"
+    # the MiB tail carries the same registry in MiB and the configured budget, not shifted columns
+    assert len(capped["tails"]) == len(capped["heaps"]), "a [mem] line lost its MiB tail"
+    assert any(h["registry"] >= cap for h in capped["heaps"]), "precondition: the heap crossed the budget"
+    assert all(t["seq_registry"] == h["registry"] >> 20 and t["registry_budget"] == 1
+               for h, t in zip(capped["heaps"], capped["tails"])), (
+        "the [mem] MiB tail does not carry the registry bytes and the 1 MiB budget")
+
+
+CHECKPOINT_MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+CKPT = re.compile(r"registry checkpoints ([0-9.]+) in (\d+) over (\d+) sequences")
+
+
+def _checkpoint_server(log: str, budget: str) -> ServerProcess:
+    if not os.path.exists(CHECKPOINT_MODEL):
+        pytest.skip(f"test model not available: {CHECKPOINT_MODEL}")
+    sp = ServerProcess()
+    sp.model_file = CHECKPOINT_MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.n_slots = 1
+    sp.n_ctx = 32768
+    sp.n_predict = None
+    sp.n_batch = 512
+    sp.n_ubatch = 512
+    sp.temperature = 0.0
+    sp.kv_unified = True
+    sp.seq_max = 8
+    sp.no_cache_idle_slots = True
+    sp.cache_ram = 0
+    sp.n_ctx_checkpoints = 4
+    sp.checkpoint_min_step = 256
+    sp.override_kv = "qwen4exp.context_length=int:16384"
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": "50",
+              "LLAMA_SERVER_SEQ_REGISTRY_MS": "50", "LLAMA_ARG_SEQ_REGISTRY_MIB": budget}
+    return sp
+
+
+def test_registry_trim_does_not_evict_stopped_sequences_with_checkpoints():
+    """The registry budget prices the records' heap vectors only. Context checkpoints are common_state_buf: the
+    state arena or the state-buf pool, not heap. Four deep stopped conversations with 4 checkpoints each hold
+    ~32 MiB of state-buffer capacity while their prompt tokens are ~32 KiB, all under a 1 MiB heap budget;
+    counting the checkpoint slabs evicted them and made every returning client wait for a restore."""
+    log = server_log_path()
+    sp = _checkpoint_server(log, "1")
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompt = "the quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 80
+        for i in range(4):
+            _gen(sp, f"#{i}# " + prompt, 4)
+        _gen(sp, "#probe# " + ("a " * 50), 50, cache=False)
+        time.sleep(0.2)
+        text = _log(log)
+        heaps = _heap_lines(log)
+        ckpts = [(int(n), int(m)) for _, n, m in CKPT.findall(text)]
+    finally:
+        sp.stop()
+    assert ckpts, "the [mem] line carried no registry checkpoints column"
+    assert max(n for n, _ in ckpts) >= 4, f"no checkpoint states were made: {ckpts[-5:]}"
+    assert max(m for _, m in ckpts) >= 4, f"stopped conversations were dropped: {ckpts[-5:]}"
+    assert text.count("the sequence registry is over its byte budget") == 0, (
+        "the registry trim evicted stopped conversations whose checkpoint state is state buffers, not heap")
+    assert heaps, "no [mem] line carried the heap bytes segment"
+    assert max(h["registry"] for h in heaps) < (1 << 20), (
+        f"the records' heap crossed the 1 MiB budget: {max(h['registry'] for h in heaps)}")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -374,7 +464,7 @@ def test_the_mem_line_names_the_heap_holders_and_device_bytes():
     counted in bytes, RssAnon is read from /proc/self/status, and the device runtime and pool counters are carried
     next to them. The old MiB tail keeps its columns and order."""
     log = server_log_path()
-    sp = _server(log, ctx=4096)
+    sp = _server(log, ctx=4096, seq_registry_mib="64")
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
@@ -403,5 +493,17 @@ def test_the_mem_line_names_the_heap_holders_and_device_bytes():
                          r" cache budget \d+, seq registry \d+, registry budget \d+, seat heap \d+, seq heap \d+,"
                          r" last task \d+, held finals \d+, rss anon \d+, gpu runtime \d+, gpu pool \d+,"
                          r" sequence copies \d+", text), "the [mem] MiB tail changed shape"
+        # every MiB tail column is its own byte column on the same line, >> 20; the budget is the flag's
+        tails = _mib_tails(log)
+        assert len(tails) == len(lines), "a [mem] line lost its MiB tail"
+        t = tails[lines.index(best)]
+        assert t["seq_registry"] == registry >> 20, f"seq registry MiB {t['seq_registry']} vs bytes {registry}"
+        assert t["registry_budget"] == 64, f"the registry budget column is not the flag's 64: {t['registry_budget']}"
+        assert t["seat_heap"] == seat >> 20, f"seat heap MiB {t['seat_heap']} vs bytes {seat}"
+        assert t["seq_heap"] == seq >> 20, f"seq heap MiB {t['seq_heap']} vs bytes {seq}"
+        assert t["last_task"] == last_task >> 20, f"last task MiB {t['last_task']} vs bytes {last_task}"
+        assert t["held_finals"] == finals >> 20, f"held finals MiB {t['held_finals']} vs bytes {finals}"
+        assert t["rss_anon"] == anon >> 20, f"rss anon MiB {t['rss_anon']} vs bytes {anon}"
+        assert t["gpu_runtime"] == gpu_rt >> 20 and t["gpu_pool"] == gpu_pool >> 20, "gpu MiB columns are not the device bytes"
     finally:
         sp.stop()
