@@ -309,9 +309,9 @@ def test_registry_trim_does_not_evict_stopped_sequences_with_checkpoints():
         sp.stop()
     assert ckpts, "the [mem] line carried no registry checkpoints column"
     assert max(n for n, _ in ckpts) >= 4, f"no checkpoint states were made: {ckpts[-5:]}"
-    assert max(m for _, m in ckpts) >= 4, f"stopped conversations were dropped: {ckpts[-5:]}"
     assert text.count("the sequence registry is over its byte budget") == 0, (
         "the registry trim evicted stopped conversations whose checkpoint state is state buffers, not heap")
+    assert max(m for _, m in ckpts) >= 4, f"stopped conversations were dropped: {ckpts[-5:]}"
     assert heaps, "no [mem] line carried the heap bytes segment"
     assert max(h["registry"] for h in heaps) < (1 << 20), (
         f"the records' heap crossed the 1 MiB budget: {max(h['registry'] for h in heaps)}")
