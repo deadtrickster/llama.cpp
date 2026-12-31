@@ -1936,6 +1936,15 @@ struct server_prompt_cache {
         r = r > 0.0 ? r + 0.2 * (x - r) : x;
     }
 
+    // [restore-price] what each device directory measured when a restore's rows came off it: bytes per ms,
+    // blended toward each restore's own read. A record whose read would outlast the prefill it replaces is not
+    // chosen, and the price of waiting for cells is the prefill's price less the read it would still take
+    mutable std::mutex read_rate_mtx;
+    std::map<std::string, std::pair<double, uint64_t>> device_read_rate; // dir -> {bytes per ms, samples}
+    void   note_device_read(const std::string & dir, size_t bytes, double ms);
+    void   note_stream_read_rate(cache_pack_store::stream & rows, double wall_ms);
+    double restore_read_eta_ms(const server_prompt_cache_state & st);
+
     // [restore-priced-exit] end an install at its price with what landed kept: the sequence holds the record's
     // positions [0, covered) and the seat is handed a prompt that says so, so it prefills the rest. False when
     // nothing landed, or the shape cannot be cut there (a recurrent state, a media prompt), and the caller rolls

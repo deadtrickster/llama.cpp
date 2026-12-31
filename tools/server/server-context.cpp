@@ -11214,6 +11214,34 @@ private:
             return cur != nullptr && !cur->spilled() ? "from the RAM tier" : "from the disk tier";
         };
 
+        // [restore-price] the read priced at what the devices that hold the record last measured: a restore whose
+        // bytes would outlast the prefill it replaces is not chosen - the prefill runs now, with no wait at all
+        if (restore_priced_exit()) {
+            const double tps = metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
+                ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
+                : 0.0;
+            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+            if (tps > 0.0 && cur != nullptr) {
+                const double read_ms    = prompt_cache->restore_read_eta_ms(*cur);
+                const double prefill_ms = n_tokens / tps * 1000.0;
+
+                if (read_ms > 0.0 && read_ms >= prefill_ms) {
+                    SRV_WRN("[pool] restore not chosen: reading %.3f MiB %s takes ~%.1f s at the measured device read "
+                            "rate, no shorter than the prefill of %zu tokens at %.1f t/s (~%.1f s); prefilling now\n",
+                            read_now() / (1024.0 * 1024.0), read_src(), read_ms / 1000.0, n_tokens, tps,
+                            prefill_ms / 1000.0);
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_READ_TOO_SLOW__\n");
+                    if (wait_deadline_ms != nullptr) {
+                        *wait_deadline_ms = 0;
+                    }
+                    if (wait_started_ms != nullptr) {
+                        *wait_started_ms = 0;
+                    }
+                    return false;
+                }
+            }
+        }
+
         // [pool-restore-wait] a restore that lands after its wait says so, as its timeout does below: the
         // two lines are how rescued restores are counted against timed-out ones
         const auto wait_landed = [&]() {
@@ -11348,7 +11376,13 @@ private:
                         const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
                         int64_t       bound_ms = cap_ms;
                         if (priced && tps > 0.0) {
-                            bound_ms = std::max<int64_t>(1, std::min<int64_t>(est_ms, cap_ms));
+                            // [restore-price] the wait is what the prefill is worth less the read the record would
+                            // take at the measured device rates: a wait of the whole price and then the read still
+                            // outlasts the prefill this switch is for
+                            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+                            const int64_t read_ms = cur != nullptr
+                                ? (int64_t) prompt_cache->restore_read_eta_ms(*cur) : 0;
+                            bound_ms = std::max<int64_t>(0, std::min<int64_t>(est_ms, cap_ms) - read_ms);
                         }
                         if (stalled && bound_ms > 1) {
                             SRV_WRN("[pool] restore wait stalled: %zu cells short for %zu passes with the pool at %u "
@@ -12552,6 +12586,7 @@ private:
                         SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_DOWN_WAIT__\n");
                     }
                 }
+                bool                 read_too_slow = false;
                 if (restore_priced_exit() && task.arena_wait_started_ms != 0) {
                     // priced once, when the wait was armed: a relaunch on a write or arena event looks nothing up
                     cap_ms = task.arena_wait_cap_ms;
@@ -12562,38 +12597,53 @@ private:
                     const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
                     const size_t n_rec = cur != nullptr ? cur->n_tokens_indexed() : 0;
                     if (tps > 0.0 && n_rec > 0) {
-                        cap_ms = std::max<int64_t>(1, std::min<int64_t>(cap_ms,
-                                (int64_t) (n_rec / tps * 1000.0)));
-                        if (task.arena_wait_started_ms == 0) {
-                            SLT_WRN(slot, "[restore-wait] no room in the state arena for the record of %zu tokens: the "
-                                    "task waits for it up to %lld ms - the price of the prefill it replaces at %.1f "
-                                    "t/s - instead of %d ms\n", n_rec, (long long) cap_ms, tps,
-                                    params_base.pool_restore_wait_ms);
-                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_ARENA_PRICED__\n");
+                        const int64_t price_ms = (int64_t) (n_rec / tps * 1000.0);
+                        const double  read_ms  = cur != nullptr ? prompt_cache->restore_read_eta_ms(*cur) : 0.0;
+                        if (read_ms > 0.0 && read_ms >= price_ms) {
+                            read_too_slow = true;
+                            SLT_WRN(slot, "[restore-wait] restore not chosen: reading the record of %zu tokens takes "
+                                    "~%.1f s at the measured device read rate, no shorter than the prefill it replaces "
+                                    "at %.1f t/s (~%.1f s); prefilling now\n", n_rec, read_ms / 1000.0, tps,
+                                    n_rec / tps);
+                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_READ_TOO_SLOW__\n");
+                            cap_ms = 0;
+                        } else {
+                            cap_ms = std::max<int64_t>(1, std::min<int64_t>(cap_ms, price_ms - (int64_t) read_ms));
+                            if (task.arena_wait_started_ms == 0) {
+                                SLT_WRN(slot, "[restore-wait] no room in the state arena for the record of %zu tokens: the "
+                                        "task waits for it up to %lld ms - the price of the prefill it replaces at %.1f "
+                                        "t/s, less the ~%.1f s its read takes - instead of %d ms\n", n_rec, (long long) cap_ms,
+                                        tps, read_ms / 1000.0, params_base.pool_restore_wait_ms);
+                                SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_ARENA_PRICED__\n");
+                            }
                         }
                     }
                 }
-                if (task.arena_wait_started_ms == 0) {
-                    task.arena_wait_started_ms = now;
-                    task.arena_wait_cap_ms     = cap_ms;
-                    n_restore_arena_waits++;
-                    SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
-                            "to %lld ms\n", (long long) cap_ms);
+                if (!read_too_slow) {
+                    if (task.arena_wait_started_ms == 0) {
+                        task.arena_wait_started_ms = now;
+                        task.arena_wait_cap_ms     = cap_ms;
+                        n_restore_arena_waits++;
+                        SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
+                                "to %lld ms\n", (long long) cap_ms);
+                    }
+                    const int64_t deadline = task.arena_wait_started_ms + cap_ms;
+                    if (now < deadline) {
+                        task.restore_wait_deadline_ms = deadline;
+                        task.restore_wait_started_ms  = task.arena_wait_started_ms;
+                        // [wait-event] an arena wait asks again when a write lands or the arena's use drops
+                        task.wait_events = WAIT_EV_WRITE | WAIT_EV_ARENA;
+                        sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_ARENA, deadline - now);
+                        prompt_cache->update();
+                        return false;
+                    }
+                    n_restore_timeouts++;
+                    task.restore_wait_deadline_ms = 0;
+                    SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms: prefilling now\n",
+                            (long long) (now - task.arena_wait_started_ms));
+                } else {
+                    task.restore_wait_deadline_ms = 0;
                 }
-                const int64_t deadline = task.arena_wait_started_ms + cap_ms;
-                if (now < deadline) {
-                    task.restore_wait_deadline_ms = deadline;
-                    task.restore_wait_started_ms  = task.arena_wait_started_ms;
-                    // [wait-event] an arena wait asks again when a write lands or the arena's use drops
-                    task.wait_events = WAIT_EV_WRITE | WAIT_EV_ARENA;
-                    sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_ARENA, deadline - now);
-                    prompt_cache->update();
-                    return false;
-                }
-                n_restore_timeouts++;
-                task.restore_wait_deadline_ms = 0;
-                SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms: prefilling now\n",
-                        (long long) (now - task.arena_wait_started_ms));
             }
 
             prompt_cache->update();
@@ -14779,8 +14829,24 @@ private:
             task.fetch_key = prompt_cache->submit_fetch_key(*st);
             prompt_cache->watch_next.reset();
         } else if (st != nullptr && st->spilled() && !st->resident) {
-            // [row-prefetch] a grouped record: its rows are read into the prefetch arena while the task waits
-            prompt_cache->prefetch_rows(*st);
+            // [row-prefetch] a grouped record: its rows are read into the prefetch arena while the task waits. A
+            // record whose read the devices would take longer on than the prefill it replaces is not read ahead:
+            // the launch will prefill instead, and reading it would only take the arena from one that restores
+            // [restore-price] the same price the restore decision charges
+            bool worth = true;
+            if (restore_priced_exit() && restore_rate_min_tokens() <= metrics.prompt.count && metrics.prompt.time > 0 &&
+                    !st->groups.empty()) {
+                const double tps = (double) metrics.prompt.count / metrics.prompt.time * 1e6;
+                const double read_ms = prompt_cache->restore_read_eta_ms(*st);
+                const double prefill_ms = (double) st->n_tokens_indexed() / tps * 1000.0;
+                if (read_ms > 0.0 && read_ms >= prefill_ms) {
+                    worth = false;
+                    SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_SKIPPED_READ_TOO_SLOW__\n");
+                }
+            }
+            if (worth) {
+                prompt_cache->prefetch_rows(*st);
+            }
         }
         return true;
     }

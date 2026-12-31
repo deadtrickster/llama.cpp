@@ -159,6 +159,14 @@ public:
     size_t   max_idle_bytes() const { return max_idle_; }
     size_t   max_out_bytes() const { return max_out_; }
     bool     fixed() const { return fixed_; }
+    // [read-size] the largest single ask this pool can serve: one buffer of a fixed pool or a region, a fresh
+    // allocation's cap for the heap, SIZE_MAX when nothing caps it
+    size_t   max_buf_bytes() const {
+        if (fixed_) {
+            return region_bytes_ > 0 ? region_bytes_ : buf_cap_;
+        }
+        return max_out_ > 0 ? max_out_ : SIZE_MAX;
+    }
     // the readers' cap in bytes, 0 = none: for tests, which cannot set it per pool through the environment
     void     set_max_out_bytes(size_t n) { std::lock_guard<std::mutex> lk(mtx_); max_out_ = n; }
 
@@ -172,6 +180,7 @@ private:
     std::condition_variable cv_out_; // a give_back, for a reader told "not now"
     std::vector<item>       idle_; // oldest first: an over-cap give_back frees from the front
     size_t                  max_idle_;
+    size_t                  buf_cap_ = 0; // a fixed pool's one buffer's size
     uint8_t *               region_base_  = nullptr;
     size_t                  region_bytes_ = 0;
     granule_arena           region_;
@@ -418,6 +427,27 @@ public:
     static std::string holes_path(const std::string & pack_path);
     bool locate_one(const cache_group_id & id, located_group & out) const;
 
+    // [read-rate] the device directory a located dir index names: a peer store's preferred local copy is named
+    // by this box's directory, not the peer's. Empty when no directory of the store has that index
+    std::string dir_path(int dir) const;
+
+    // [read-rate] the bytes these ids hold per device directory, resolved from the index alone (no read): what
+    // a restore of them would pull off each device
+    bool bytes_by_device(const std::vector<cache_group_id> & ids, std::map<std::string, size_t> & out,
+                         const std::string & owner = std::string()) const;
+
+    // [read-size] what the group reads asked the device for since the last reset: the calls, their bytes, the
+    // largest request, and how many stream reads the queue let run at once over its depth
+    struct read_stats {
+        uint64_t calls          = 0;
+        uint64_t bytes          = 0;
+        uint64_t max_bytes      = 0;
+        uint64_t peak_in_flight = 0;
+        uint64_t queue_depth    = 0;
+    };
+    static read_stats read_stats_get();
+    static void       read_stats_reset();
+
     // [l2-reserve] one group read in pieces through memory the caller owns, for a group larger than the caller's
     // buffer: the bytes come out in order, and the caller hashes them as they come if it needs the verify the
     // stream makes before handing a whole group over. Resolved the way locate() does, including a local copy a
@@ -505,6 +535,9 @@ public:
         static void set_workers(int n);
         static int  workers();
 
+        // [read-rate] the bytes this stream read from each device directory: what a restore's rate was, per device
+        std::vector<std::pair<std::string, size_t>> device_bytes();
+
         size_t n_devices() const { return n_dev_; }
         bool   started()   const { return started_; }
         // [row-prefetch] the groups not read yet come from `pool` from now on. An install that claims a read-ahead
@@ -526,54 +559,71 @@ public:
             int               state = 0; // 0 free, 1 being read, 2 ready
         };
 
+        // [read-size] a run of groups contiguous in one pack: one aligned read (up to the coalescing cap) serves
+        // every group of the run, instead of a read of its own per group
+        struct group_run {
+            size_t       first = 0; // index into want_ of its first group
+            size_t       n     = 0; // groups in it
+            size_t       bytes = 0; // sum of their ALIGN-rounded sizes, what one read asks for
+            int          dir   = 0;
+            std::string  path;
+            std::string  dir_name;
+        };
+
         struct job {
             std::string         path;
             int                 dir = 0;
-            std::vector<size_t> at; // indices into want_, in the order the groups were appended
+            std::vector<size_t> at; // indices into runs_, in the order they were appended
         };
 
         void finish();
-        // the group the caller holds is done with: its slot may take the group `ring` places ahead
+        // the groups the caller holds are done with: their slot may take the run `ring` places ahead
         void release_held();
         // every slot's buffer back to the pool, once no worker can touch them
         void drop_bufs();
         // whether a buffer of `cap` serves a group of `need` without a size-class change
         bool buf_fits(size_t cap, size_t need) const;
-        // under mtx_: the buffers free slots kept for later groups go back to the pool. A slot told not-now
+        // under mtx_: the buffers free slots kept for later runs go back to the pool. A slot told not-now
         // calls this first, so a stream never waits on bytes it holds itself
         size_t drop_kept_locked(size_t except);
-        // one admitted turn: its buffer, the read and the verify. False when the worker should stop
-        bool read_turn(size_t turn, int fd, bool direct);
-        // under mtx_: whether `turn` may take a buffer now (the ring's order, slots and bytes)
-        bool admit_ok_locked(size_t turn) const;
+        // one admitted run: its buffer, the read and the verify of every group in it. False when the worker
+        // should stop
+        bool read_run(size_t run, int fd, bool direct);
+        // under mtx_: whether `run` may take a buffer now (the ring's order, slots and bytes)
+        bool admit_ok_locked(size_t run) const;
 
         std::atomic<cache_buf_pool *> pool_ {nullptr};   // [row-prefetch] swapped once when an install claims a read-ahead
         cache_pack_store *         store_ = nullptr; // [copies] told which copy failed, so the next read skips it
         bool                       no_wait_ = false;
         bool                       held_      = false;
         size_t                     held_slot_ = 0;
+        size_t                     held_run_  = 0;
         std::vector<located_group> want_;
         std::vector<size_t>        need_; // per group: the bytes its read asks for (ALIGN rounded)
+        std::vector<group_run>     runs_;
+        std::vector<size_t>        run_of_;
+        std::vector<size_t>        need_run_; // per run: the bytes its one read asks for (ALIGN rounded)
         std::vector<job>           jobs_;
         std::vector<slot>          slots_;
         std::vector<std::thread>   threads_;
+        std::vector<std::pair<std::string, size_t>> read_bytes_; // per device directory, under mtx_
         std::mutex                 mtx_;
         std::condition_variable    cv_;
         std::string                err_;
         size_t                     turn_      = 0; // the next group the caller takes
-        size_t                     delivered_ = 0; // how many the caller has taken back: what frees a slot
-        size_t                     admitted_  = 0; // the next group allowed to take a buffer: they go in order
+        size_t                     delivered_runs_ = 0; // how many runs the caller has released: what frees a slot
+        size_t                     admitted_  = 0; // the next run allowed to take a buffer: they go in order
         size_t                     ring_bytes_ = 0;
         size_t                     held_bytes_ = 0; // what the slots' buffers hold, under mtx_
         size_t                     max_group_ = 0;
         bool                       too_big_   = false;
         size_t                     n_dev_     = 0;
         size_t                     n_jobs_    = 0;
-        size_t                     claim_     = 0; // [read-workers] the next turn a worker takes, under mtx_
+        size_t                     claim_     = 0; // [read-workers] the next run a worker takes, under mtx_
         bool                       started_   = false;
-        bool                       stop_      = false;
+        std::atomic<bool>          stop_ {false};
         bool                       failed_    = false;
-        size_t                     fail_turn_ = SIZE_MAX; // the earliest turn that failed
+        size_t                     fail_turn_ = SIZE_MAX; // the earliest group index that failed
 
         // what the read cost, for the restore's phase line: the disk time and the verify time summed over the
         // reader threads, and when the read began. Read by the caller once the drain is done

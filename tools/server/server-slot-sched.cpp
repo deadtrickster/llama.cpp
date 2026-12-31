@@ -4795,6 +4795,90 @@ void server_prompt_cache::spill_cost_saw_read(size_t bytes, double ms) {
     spill_cost_blend(spill_read_bytes_per_ms, spill_n_read, (double) bytes / ms);
 }
 
+// [restore-price] one device directory's measured read rate: bytes per ms, blended toward each restore's own read
+// so a device that got slow prices the restores it holds, and one that came back does too
+void server_prompt_cache::note_device_read(const std::string & dir, size_t bytes, double ms) {
+    if (dir.empty() || bytes < SPILL_COST_MIN_BYTES || ms <= 0.0) {
+        return;
+    }
+    const double sample = (double) bytes / ms;
+    std::lock_guard<std::mutex> lk(read_rate_mtx);
+    auto & r = device_read_rate[dir];
+    r.first  = r.second == 0 ? sample : r.first * 0.6 + sample * 0.4;
+    r.second++;
+}
+
+// a restore that finished says what each device delivered and how long the rows took to come off them
+void server_prompt_cache::note_stream_read_rate(cache_pack_store::stream & rows, double wall_ms) {
+    if (wall_ms <= 0.0) {
+        return;
+    }
+    for (const auto & d : rows.device_bytes()) {
+        note_device_read(d.first, d.second, wall_ms);
+    }
+}
+
+// [restore-price] estimated ms to read a record's own bytes at the rate each device that holds them measured.
+// Devices read in parallel, so the slowest one bounds; the record's payload is one file, priced at the measured
+// whole-restore read rate. 0 when nothing has been measured for a device that holds it
+// (callers treat that as "not priced yet" and restore as before)
+double server_prompt_cache::restore_read_eta_ms(const server_prompt_cache_state & st) {
+    double fallback = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(spill_cost_mtx);
+        if (spill_n_read > 0) {
+            fallback = spill_read_bytes_per_ms;
+        }
+    }
+
+    cache_pack_store * rows = st.from_peer ? peer_store(false) : packs.get();
+    std::map<std::string, size_t> by_dev;
+    if (rows != nullptr) {
+        for (const auto * list : { &st.groups, &st.draft_groups }) {
+            std::map<std::string, size_t> one;
+            if (list->empty() || !rows->bytes_by_device(*list, one)) {
+                continue; // an unlocatable list cannot be priced, and prices nothing
+            }
+            for (const auto & d : one) {
+                by_dev[d.first] += d.second;
+            }
+        }
+    }
+
+    double eta      = 0.0;
+    double min_rate = 0.0;
+    bool   any      = false;
+    for (const auto & d : by_dev) {
+        double r = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(read_rate_mtx);
+            const auto it = device_read_rate.find(d.first);
+            if (it != device_read_rate.end()) {
+                r = it->second.first;
+            }
+        }
+        if (r <= 0.0) {
+            r = fallback;
+        }
+        if (r <= 0.0) {
+            return 0.0; // a device holding the record has no measured rate yet
+        }
+        eta = std::max(eta, (double) d.second / r);
+        min_rate = min_rate <= 0.0 ? r : std::min(min_rate, r);
+        any = true;
+    }
+
+    if (st.spill_bytes > 0) {
+        const double r = fallback > 0.0 ? fallback : min_rate;
+        if (r > 0.0) {
+            eta += (double) st.spill_bytes / r;
+            any = true;
+        }
+    }
+
+    return any ? eta : 0.0;
+}
+
 // true when re-prefilling the entry costs more than SPILL_COST_MARGIN times the disk round trip of its bytes
 bool server_prompt_cache::spill_cost_worth(int n_tokens, size_t bytes) {
     double pref = 0.0;
@@ -7043,11 +7127,17 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
         return false;
     }
 
+    // [row-prefetch] a stream already reading these exact groups is the one to keep: a peer refresh re-indexes a
+    // record under a new uid, and starting its read again from group 0 threw away the arena it had filled (lu3:
+    // 154 GB fetched in 1.5 h, the same record read again on every peer refresh)
+    for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
+        if (it->groups == st.groups) {
+            it->uid = st.uid; // the entry this read is for now
+            return true;
+        }
+    }
     for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
         if (it->uid == st.uid) {
-            if (it->groups == st.groups) {
-                return true;
-            }
             it->s->cancel();
             row_prefetches.erase(it);
             break;
@@ -7083,8 +7173,11 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
     pf.t_ms   = ggml_time_ms();
     pf.s      = std::make_unique<cache_pack_store::stream>();
 
-    if (!pf.s->begin(*store, st.groups, st.groups.size(), prefetch_pool.get(), /*no_wait =*/ false,
-                     prefetch_pool->max_idle_bytes())) {
+    // [row-prefetch] a stream's read-ahead is a fair share of the arena: every deferred restore reads ahead, and
+    // one stream that took the whole arena left the rest waiting on it (lu3: 37 deferred restores, one arena)
+    const size_t share = std::max<size_t>(1, prefetch_pool->max_idle_bytes() / (row_prefetches.size() + 1));
+
+    if (!pf.s->begin(*store, st.groups, st.groups.size(), prefetch_pool.get(), /*no_wait =*/ false, share)) {
         return false;
     }
 
@@ -7098,31 +7191,40 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
 }
 
 std::unique_ptr<cache_pack_store::stream> server_prompt_cache::take_row_prefetch(const server_prompt_cache_state & st) {
-    for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
-        if (it->uid != st.uid) {
-            continue;
+    auto it = std::find_if(row_prefetches.begin(), row_prefetches.end(), [&](const row_prefetch & p) {
+        return p.uid == st.uid;
+    });
+    if (it == row_prefetches.end() || it->groups != st.groups) {
+        // [row-prefetch] a read of these exact groups serves the entry whatever uid the peer refresh gave it
+        auto it_g = std::find_if(row_prefetches.begin(), row_prefetches.end(), [&](const row_prefetch & p) {
+            return p.groups == st.groups;
+        });
+        if (it_g != row_prefetches.end()) {
+            it = it_g;
         }
-        std::unique_ptr<cache_pack_store::stream> s = std::move(it->s);
-        const bool same = it->groups == st.groups;
-        const int64_t age = ggml_time_ms() - it->t_ms;
-        row_prefetches.erase(it);
-        if (!same || s == nullptr || !s->started() || s->failed_now()) {
-            if (s) {
-                s->cancel();
-            }
-            return nullptr;
-        }
-        n_row_prefetch_used++;
-        // the groups still to read come from the shared read pool: the arena's buffers are held by restores that
-        // wait for cells, and an install waiting on them held its seat while they waited for it (lu2 12-28 22:53)
-        if (cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get()) {
-            s->use_pool(store->buf_pool());
-        }
-        SRV_INF(" - L2: [row-prefetch] the install starts on rows read ahead for %lld ms\n", (long long) age);
-        SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_USED__\n");
-        return s;
     }
-    return nullptr;
+    if (it == row_prefetches.end()) {
+        return nullptr;
+    }
+    std::unique_ptr<cache_pack_store::stream> s = std::move(it->s);
+    const bool same = it->groups == st.groups;
+    const int64_t age = ggml_time_ms() - it->t_ms;
+    row_prefetches.erase(it);
+    if (!same || s == nullptr || !s->started() || s->failed_now()) {
+        if (s) {
+            s->cancel();
+        }
+        return nullptr;
+    }
+    n_row_prefetch_used++;
+    // the groups still to read come from the shared read pool: the arena's buffers are held by restores that
+    // wait for cells, and an install waiting on them held its seat while they waited for it (lu2 12-28 22:53)
+    if (cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get()) {
+        s->use_pool(store->buf_pool());
+    }
+    SRV_INF(" - L2: [row-prefetch] the install starts on rows read ahead for %lld ms\n", (long long) age);
+    SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_USED__\n");
+    return s;
 }
 
 // a prefetch whose entry is gone, or that nobody claimed within the restore wait, gives its arena back
@@ -7132,8 +7234,10 @@ void server_prompt_cache::prune_row_prefetches() {
     }
     const int64_t now = ggml_time_ms();
     for (auto it = row_prefetches.begin(); it != row_prefetches.end();) {
+        // [row-prefetch] alive by its groups as well as its uid: a peer refresh re-indexes the record under a new
+        // uid, and the read-ahead of the same bytes is not dropped and restarted for it
         const bool alive = std::any_of(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
-            return st.uid == it->uid;
+            return st.uid == it->uid || st.groups == it->groups;
         });
         if (!alive || now - it->t_ms > 30 * 60 * 1000) {
             it->s->cancel();
@@ -10589,6 +10693,11 @@ void server_prompt_cache::install_report(l2_install_job & job) {
             job.bytes / (1024.0 * 1024.0), job.it->data.main.size() / (1024.0 * 1024.0), src, t_ms);
     note_restore_rate(job.it->prompt.n_tokens(), t_ms, job.it->from_peer);
 
+    // [restore-price] what each device delivered, at what rate: the next restore of this record is priced with it
+    if (job.streamed && job.rows != nullptr) {
+        note_stream_read_rate(*job.rows, job.rows->wall_us() / 1000.0);
+    }
+
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
     // the read took while the read overlapped the install
@@ -11171,6 +11280,11 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
             (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
             state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
     note_restore_rate(state.prompt.n_tokens(), t_ms, state.from_peer);
+
+    // [restore-price] what each device delivered, at what rate: the next restore of this record is priced with it
+    if (streamed && pre != nullptr) {
+        note_stream_read_rate(*pre, pre->wall_us() / 1000.0);
+    }
 
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
