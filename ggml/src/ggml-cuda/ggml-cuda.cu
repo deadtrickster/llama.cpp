@@ -3072,7 +3072,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                         sc->stage_buf[k] = nullptr;
                         sc->stage_cap[k] = 0;
                     }
-                    CUDA_CHECK(cudaHostAlloc(&sc->stage_buf[k], nbytes, cudaHostAllocDefault));
+                    CUDA_CHECK(cudaHostAlloc(&sc->stage_buf[k], nbytes, 0));
                     sc->stage_cap[k] = nbytes;
                 }
                 if (sc->stage_ev[k] == nullptr) {
