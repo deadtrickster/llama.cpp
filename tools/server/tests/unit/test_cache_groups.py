@@ -1725,8 +1725,13 @@ def test_orphan_groups_are_punched_at_startup(tmp_path):
 def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
     """Over the disk budget the cache evicted the oldest spilled conversation while groups no record named any
     more still held their bytes on the same disk: the punch that would have paid for them ran only when there
-    was nothing left to evict. The dead rows here are most of the overage, so a build that punches first keeps
-    the live conversation and one that evicts first loses it."""
+    was nothing left to evict. The dead rows here are the ones a superseded record leaves behind, so a build
+    that punches first keeps the live conversation and one that evicts first loses it.
+
+    The live conversation is longer than one window: a record is cut from whole windows and a state under one
+    window names no group, so no record can hold it (4d441af7ff). The checkpoint states are named from the store
+    rather than rewritten (73d79316ad), so the dead bytes here are the row groups and states the superseded
+    record held that the newest one does not name."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
@@ -1739,16 +1744,15 @@ def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
     server.start()
     try:
         complete(server, PROMPT_A)
-        # the same conversation, longer: its earlier record is superseded and the groups and states it named are
-        # nobody's, which is exactly the space a punch gives back
+        # the same conversation, longer: its earlier record is superseded and what it named that the new one does
+        # not is nobody's, which is exactly the space a punch gives back
         complete(server, PROMPT_A + "And then the fox went home. ")
         settle_bytes(cache_dir, "pkp-")
         tick_writer(server)     # apply the supersede: from here the old record's groups are reclaimable
 
-        # now spend the budget with live conversations, on a disk that already holds dead rows
-        last = "The last conversation. " + BOAT_SENTENCE
+        # now spend the budget with a live conversation, on a disk that already holds dead rows
+        last = "The last conversation. " + BOAT_SENTENCE * 2
         complete(server, last)
-        complete(server, BOAT_SENTENCE * 2)
         settle_bytes(cache_dir, "pkp-")
 
         tick_writer(server)
@@ -1763,7 +1767,7 @@ def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
     server.n_ctx = 256
     server.start()
     try:
-        back = complete(server, "The last conversation. " + BOAT_SENTENCE)["timings"]
+        back = complete(server, "The last conversation. " + BOAT_SENTENCE * 2)["timings"]
     finally:
         server.stop()
 
