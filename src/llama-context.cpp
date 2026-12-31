@@ -2794,9 +2794,7 @@ int32_t llama_context::snapshot_max() const {
     if (mem == nullptr || (cparams.n_rs_seq > 0 && !cparams.rs_replay)) {
         return 0;
     }
-    if (!mem->snap_alloc(n_max)) {
-        return 0;
-    }
+    // the snapshot planes are allocated when a decode asks for its columns, not here: none is held before one does
     return n_max;
 }
 
@@ -2807,9 +2805,28 @@ void llama_context::snapshot_request(llama_seq_id seq_id, const llama_pos * pos,
     if (n <= 0 || n > snapshot_max()) {
         return;
     }
+    auto * mem = snap_mem();
+    if (mem == nullptr) {
+        return;
+    }
+    const size_t before = mem->snap_bytes();
+    if (!mem->snap_alloc(n)) {
+        return; // no room for the planes: this decode takes none, the checkpoint is dropped like one not taken
+    }
+    if (mem->snap_bytes() != before) {
+        // the planes moved: the kept graphs and the previous graph name the old ones (a device buffer free drops the
+        // captured graphs that named it; the next decode rebuilds either way)
+        graph_width_clear();
+        gf_res_prev_active = nullptr;
+    }
     snap_seq = seq_id;
     snap_req.assign(pos, pos + n);
     snap_ok.assign(n, false);
+}
+
+size_t llama_context::snapshot_bytes() const {
+    auto * mem = snap_mem();
+    return mem ? mem->snap_bytes() : 0;
 }
 
 bool llama_context::snapshot_taken(int32_t i) const {
@@ -8395,4 +8412,8 @@ void llama_snapshot_select(llama_context * ctx, int32_t i) {
 bool llama_snapshot_pos(llama_context * ctx, llama_pos pos) {
     ctx->synchronize();
     return ctx->snapshot_pos(pos);
+}
+
+size_t llama_snapshot_bytes(llama_context * ctx) {
+    return ctx->snapshot_bytes();
 }

@@ -3156,6 +3156,7 @@ private:
     // [in-pass checkpoint] snapshots per decode (0 = checkpoints break the batch, as before), and whether the batch
     // being built holds a slot that takes them
     int32_t snap_max_n = -1;
+    size_t  snap_planes_logged = 0; // [in-pass checkpoint] the snapshot plane bytes last named in the log
     bool    snap_locked = false;
 
     // [chunk] the smallest capped prefill chunk: n_ubatch, because the near-end checkpoint 4 + n_ubatch tokens from
@@ -3227,6 +3228,13 @@ private:
         }
         if (!pos.empty()) {
             llama_snapshot_request(ctx_tgt, seq, pos.data(), (int32_t) pos.size());
+            // the planes are lazy: they grow to the columns a decode asks for, and this names what they hold now
+            const size_t bytes = llama_snapshot_bytes(ctx_tgt);
+            if (bytes != snap_planes_logged) {
+                SRV_INF("[in-pass checkpoint] %d column(s) asked, snapshot planes %.2f MiB (%d slot(s) the model allows)\n",
+                        (int) pos.size(), bytes / (1024.0 * 1024.0), snap_max());
+                snap_planes_logged = bytes;
+            }
         }
     }
 
@@ -3531,6 +3539,8 @@ private:
     int64_t t_avail_min_ms    = 0;
     size_t  avail_min         = SIZE_MAX;
     size_t  rss_at_avail_min  = 0;
+    int64_t arena_peak_written = 0; // [mem-static] the state arena peak last written to the measured file
+    int64_t snap_bytes_written = 0; // [mem-plan] the target's snapshot plane bytes last written to the measured file
     bool    plan_measured     = false;
     double  plan_cell_bytes   = 0.0;
     size_t  plan_dev_model    = 0, plan_dev_ctx = 0, plan_dev_compute = 0, plan_host = 0;
@@ -5369,6 +5379,21 @@ private:
             SRV_ERR("%s", "[mem-static] needs a state arena: --state-arena-mib N (or LLAMA_STATE_BUF_ARENA_MIB)\n");
             return false;
         }
+        // the arena is prefaulted and locked at load, so its whole size is paid for the whole run: size it from the peak
+        // the last run measured plus a margin, capped by the configured size, instead of locking the cap
+        constexpr double MiB = 1024.0 * 1024.0;
+        constexpr size_t ARENA_PEAK_MARGIN = 512ull << 20;
+        size_t arena_bytes = (size_t) arena_mib << 20;
+        common_mem_plan_measured meas_arena;
+        if (common_mem_plan_measured_read(params_base, meas_arena) && meas_arena.arena_peak > 0) {
+            const size_t peak      = (size_t) meas_arena.arena_peak;
+            const size_t from_peak = common_state_buf_arena_bytes_for_peak(peak, ARENA_PEAK_MARGIN, arena_bytes);
+            if (from_peak < arena_bytes) {
+                SRV_INF("[mem-static] state arena from the measured peak: %.1f MiB peak + %zu MiB margin = %.1f MiB "
+                        "(cap %lld MiB)\n", peak / MiB, ARENA_PEAK_MARGIN >> 20, from_peak / MiB, (long long) arena_mib);
+                arena_bytes = from_peak;
+            }
+        }
         const size_t read_bytes = params_base.read_buf_mib >= 0 ? (size_t) params_base.read_buf_mib << 20
                                                                 : cache_buf_pool::readers_cap();
         if (read_bytes == 0) {
@@ -5376,8 +5401,8 @@ private:
             return false;
         }
         const int64_t t0 = ggml_time_us();
-        if (!common_state_buf_arena_init((size_t) arena_mib << 20, /*exact*/ true, /*strict*/ true)) {
-            SRV_ERR("[mem-static] cannot make the state arena of %lld MiB (or it was made before)\n", (long long) arena_mib);
+        if (!common_state_buf_arena_init(arena_bytes, /*exact*/ true, /*strict*/ true)) {
+            SRV_ERR("[mem-static] cannot make the state arena of %zu MiB (or it was made before)\n", arena_bytes >> 20);
             return false;
         }
         if (!cache_buf_pool::make_shared_static(read_bytes)) {
@@ -5394,8 +5419,8 @@ private:
             SRV_WRN("%s", "[mem-static] --no-warmup: the device pools grow under the first long prompt\n");
         }
         params_base.warmup_ubatch = true;
-        SRV_INF("[mem-static] state arena %lld MiB (exact runs, strict), group-read region %zu MiB, direct-write "
-                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", (long long) arena_mib,
+        SRV_INF("[mem-static] state arena %zu MiB (exact runs, strict), group-read region %zu MiB, direct-write "
+                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", arena_bytes >> 20,
                 read_bytes >> 20, n_direct, CACHE_DIRECT_BUF_CAP >> 20, (ggml_time_us() - t0) / 1000.0);
         return true;
     }
@@ -5483,6 +5508,7 @@ private:
         const int64_t dev0  = dev_used();
         int32_t n_shapes = 0, n_kept = 0, n_new = 0, n_fail = 0;
         int64_t graph_dev = -1, graph_dev_dft = -1; // device bytes one captured graph holds, target and draft
+        int32_t graph_devs_tgt = 0, graph_devs_dft = 0; // graphs the two contexts captured
         std::string wide_desc;
         for (llama_context * c : { ctx_tgt, ctx_dft }) {
             if (c == nullptr) {
@@ -5540,6 +5566,7 @@ private:
             if (!devs.empty() && n_cap > 0) {
                 const int64_t g_dev = (dev_used() - dev_c0) - (rt_used() - rt_c0);
                 (tgt ? graph_dev : graph_dev_dft) = std::max<int64_t>(g_dev / n_cap, 0);
+                (tgt ? graph_devs_tgt : graph_devs_dft) = n_cap;
             }
         }
         const double  ms    = (ggml_time_us() - t0) / 1000.0;
@@ -5565,7 +5592,10 @@ private:
             m.kept_graph_host = n_new > 0 ? std::max<int64_t>(host / n_new, 0) : -1;
             m.dev_pools       = rt_now > 0 ? rt_now : -1;
             m.dev_graph       = devs.empty() ? -1 : graph_dev;
+            m.dev_graph_dft   = devs.empty() ? -1 : graph_dev_dft;
             m.dev_graphs      = devs.empty() ? 0 : n_shapes - n_fail;
+            m.dev_graphs_tgt  = devs.empty() ? 0 : graph_devs_tgt;
+            m.dev_graphs_dft  = devs.empty() ? 0 : graph_devs_dft;
             common_mem_plan_measured_write(params_base, m);
             const std::string kept_to = common_mem_plan_measured_path(params_base);
             SRV_INF("[mem-plan] for the next start: kept graph %.1f MiB%s, runtime pools %.1f MiB, device graph %.1f MiB "
@@ -18630,6 +18660,34 @@ private:
                                 "asked %zu MiB, peak %zu MiB in use, %zu MiB asked | largest free %zu MiB (%s)\n",
                                 ar_used >> 20, ar_size >> 20, ar_fb, ar_need >> 20, ar_peak_used >> 20, ar_peak_need >> 20,
                                 ar_largest >> 20, ar_exact ? "exact" : "buddy");
+                        // the next load sizes the arena from this peak, so it pays for the peak and not the cap
+                        const size_t ar_peak = std::max(ar_peak_used, ar_peak_need);
+                        if ((int64_t) ar_peak > arena_peak_written) {
+                            common_mem_plan_measured pm;
+                            if (!common_mem_plan_measured_read(params_base, pm)) {
+                                pm = common_mem_plan_measured();
+                            }
+                            pm.arena_peak = (int64_t) ar_peak;
+                            common_mem_plan_measured_write(params_base, pm);
+                            arena_peak_written = (int64_t) ar_peak;
+                        }
+                    }
+                }
+                // the snapshot planes are lazy: they hold the columns this run's decodes asked for, and the next plan
+                // prices them from what they grew to here
+                if (ctx_tgt != nullptr) {
+                    const size_t snap_now = llama_snapshot_bytes(ctx_tgt);
+                    if (snap_now > 0) {
+                        SRV_INF("[mem] snapshot planes: %.1f MiB\n", snap_now / (1024.0 * 1024.0));
+                    }
+                    if ((int64_t) snap_now > snap_bytes_written) {
+                        common_mem_plan_measured pm;
+                        if (!common_mem_plan_measured_read(params_base, pm)) {
+                            pm = common_mem_plan_measured();
+                        }
+                        pm.dev_snap = (int64_t) snap_now;
+                        common_mem_plan_measured_write(params_base, pm);
+                        snap_bytes_written = (int64_t) snap_now;
                     }
                 }
                 if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {

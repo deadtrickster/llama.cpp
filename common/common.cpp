@@ -1929,8 +1929,18 @@ static bool common_mem_plan_measured_read(const common_params & params, common_m
                 m.dev_pools = std::stoll(v);
             } else if (k == "dev_graph") {
                 m.dev_graph = std::stoll(v);
+            } else if (k == "dev_graph_dft") {
+                m.dev_graph_dft = std::stoll(v);
             } else if (k == "dev_graphs") {
                 m.dev_graphs = std::stoi(v);
+            } else if (k == "dev_graphs_tgt") {
+                m.dev_graphs_tgt = std::stoi(v);
+            } else if (k == "dev_graphs_dft") {
+                m.dev_graphs_dft = std::stoi(v);
+            } else if (k == "arena_peak") {
+                m.arena_peak = std::stoll(v);
+            } else if (k == "dev_snap") {
+                m.dev_snap = std::stoll(v);
             }
         } catch (const std::exception &) {
             if (!quiet) {
@@ -1974,8 +1984,23 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         if (out.dev_graph <= 0) {
             out.dev_graph = keep.dev_graph;
         }
+        if (out.dev_graph_dft <= 0) {
+            out.dev_graph_dft = keep.dev_graph_dft;
+        }
+        if (out.dev_graphs_tgt <= 0) {
+            out.dev_graphs_tgt = keep.dev_graphs_tgt;
+        }
+        if (out.dev_graphs_dft <= 0) {
+            out.dev_graphs_dft = keep.dev_graphs_dft;
+        }
         if (out.dev_warm < 0) {
             out.dev_warm = keep.dev_warm;
+        }
+        if (out.arena_peak <= 0) {
+            out.arena_peak = keep.arena_peak;
+        }
+        if (out.dev_snap < 0) {
+            out.dev_snap = keep.dev_snap;
         }
     }
     const std::string tmp = path + ".tmp";
@@ -1986,7 +2011,12 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         f << "dev_warm=" << out.dev_warm << "\n";
         f << "dev_pools=" << out.dev_pools << "\n";
         f << "dev_graph=" << out.dev_graph << "\n";
+        f << "dev_graph_dft=" << out.dev_graph_dft << "\n";
         f << "dev_graphs=" << out.dev_graphs << "\n";
+        f << "dev_graphs_tgt=" << out.dev_graphs_tgt << "\n";
+        f << "dev_graphs_dft=" << out.dev_graphs_dft << "\n";
+        f << "arena_peak=" << out.arena_peak << "\n";
+        f << "dev_snap=" << out.dev_snap << "\n";
         if (!f) {
             COM_WRN("[mem-plan] cannot write %s\n", tmp.c_str());
             return;
@@ -1997,6 +2027,14 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
     if (ec) {
         COM_WRN("[mem-plan] cannot write %s: %s\n", path.c_str(), ec.message().c_str());
     }
+}
+
+int64_t common_mem_plan_graph_map_bytes(int64_t per_graph_bytes, int32_t measured_count, int64_t map_max) {
+    if (per_graph_bytes <= 0 || map_max <= 0) {
+        return 0;   // an uncapped map is not priced
+    }
+    const int64_t count = measured_count > 0 ? std::min<int64_t>(measured_count, map_max) : map_max;
+    return per_graph_bytes * count;
 }
 
 // [mem-plan] what a context of n_ctx cells costs beside the weights, measured without allocating: context and compute
@@ -2153,6 +2191,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
                          : pools_meas ? meas.dev_pools : (nd > 0 ? (int64_t) 512 << 20 : 0);
     const int64_t srv_host = params.mem_plan_host_fixed;
     const int64_t srv_dev  = params.mem_plan_dev_fixed;
+    // the in-pass checkpoint snapshot planes: lazy, so a run holds the columns its decodes asked for and a warm-up
+    // that asked for none holds none. Measured after the last run; unmeasured is priced at none, as it was before
+    const bool    snap_meas = have_meas && meas.dev_snap >= 0;
+    const int64_t snap      = snap_meas ? meas.dev_snap : 0;
 
     // the graphs each context keeps by shape, at the cap: a meta buffer and a scheduler each, on the host. Their
     // device compute is the shared compute buffers, which the dry runs count
@@ -2177,10 +2219,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
         }
     }
 
-    // the device graph map: GGML_CUDA_GRAPH_MAX captured graphs per context and device, each priced per target
-    // graph from the warm-up's measurement of one captured graph, and scaled by its context's nodes; and the node
-    // property spares each map keeps on the host. The runtime pools are a line of their own (pools above), off
-    // the backend's own counter, so a graph is counted here whatever the warm-up ran it for
+    // the device graph map: each context's captured graphs, priced at the count the warm-up measured and the bytes
+    // one captured graph of it holds, never above GGML_CUDA_GRAPH_MAX; the node property spares each map keeps on
+    // the host. The runtime pools are a line of their own (pools above), off the backend's own counter, so a graph
+    // is counted here whatever the warm-up ran it for
     const int64_t map_max   = common_mem_plan_env("GGML_CUDA_GRAPH_MAX", 64);
     const int64_t map_spare = common_mem_plan_env("GGML_CUDA_GRAPH_SPARE_MB", 64) << 20;
     const bool    map_meas  = params.mem_plan_graph_map_mib < 0 && have_meas && meas.dev_graph > 0;
@@ -2195,14 +2237,30 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             continue;
         }
         const bool first = map_desc.empty();
-        for (const auto & g : m1.ctx_graphs) {
+        for (size_t gi = 0; gi < m1.ctx_graphs.size(); gi++) {
+            const auto & g = m1.ctx_graphs[gi];
+            const bool tgt_ctx = gi == 0;
             const double scale = tgt_nodes > 0 ? (double) g.nodes / tgt_nodes : 1.0;
-            const int64_t per = (int64_t) (map_per * std::min(1.0, scale));
-            map_dev[i] += per * map_max;
+            // per-graph bytes: the warm-up's measurement of that context's captured graph, else the target's scaled
+            int64_t per;
+            if (params.mem_plan_graph_map_mib >= 0) {
+                per = map_per;
+            } else if (map_meas && !tgt_ctx && meas.dev_graph_dft > 0) {
+                per = meas.dev_graph_dft;
+            } else if (map_meas) {
+                per = (int64_t) (map_per * std::min(1.0, scale));
+            } else {
+                per = map_per;
+            }
+            // the map holds at most GGML_CUDA_GRAPH_MAX graphs a context; price the count the warm-up captured
+            const int32_t meas_n = tgt_ctx ? meas.dev_graphs_tgt : meas.dev_graphs_dft;
+            const bool    have_n = map_meas && meas_n > 0 && map_max > 0;
+            const int64_t count  = have_n ? std::min<int64_t>(meas_n, map_max) : map_max;
+            map_dev[i] += common_mem_plan_graph_map_bytes(per, have_n ? meas_n : 0, map_max);
             map_host   += map_spare;
             if (first) {
                 map_desc += string_format("%s%s %lld x %.1f MiB%s", map_desc.empty() ? "" : ", ", g.name,
-                    (long long) map_max, per / MiB, map_meas ? " measured" : "");
+                    (long long) count, per / MiB, map_meas ? (have_n ? " measured" : " measured graph") : "");
             }
         }
     }
@@ -2224,11 +2282,11 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     for (size_t i = 0; i < nd; i++) {
         if (ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             ram_pc += dev_pc[i];
-            ram_fx += dev_fx[i] + pools + srv_dev + map_dev[i];
+            ram_fx += dev_fx[i] + pools + srv_dev + map_dev[i] + snap;
         }
     }
     if (nd == 0) {
-        ram_fx += srv_dev;
+        ram_fx += srv_dev + snap;
     }
     int64_t cells = ram_pc > 0 ? (int64_t) ((avail - margin - ram_fx) / ram_pc) : INT64_MAX;
     const char * bound = "memory available";
@@ -2241,7 +2299,7 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
         dev_free[i]  = (int64_t) fr;
         dev_total[i] = (int64_t) tot;
         if (dev_pc[i] > 0 && fr > 0) {
-            dev_cells[i] = (int64_t) ((dev_free[i] - (1ll << 30) - dev_fx[i] - pools - srv_dev - map_dev[i]) / dev_pc[i]);
+            dev_cells[i] = (int64_t) ((dev_free[i] - (1ll << 30) - dev_fx[i] - pools - srv_dev - map_dev[i] - snap) / dev_pc[i]);
             if (dev_cells[i] < cells) {
                 cells = dev_cells[i];
                 bound = "device memory";
@@ -2273,6 +2331,10 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     }
     b += string_format("[mem-plan]  - device runtime pools (scratches, graph scratches) %8.1f MiB%s\n", pools / MiB,
         pools_meas ? string_format(" (measured at the last warm-up: %d graphs captured)", meas.dev_graphs).c_str() : "");
+    if (snap > 0) {
+        b += string_format("[mem-plan]  - checkpoint snapshot planes                    %10.1f MiB (measured after the last run)\n",
+            snap / MiB);
+    }
     b += string_format("[mem-plan]  - server buffers made after the context (host)  %10.1f MiB\n", srv_host / MiB);
     b += string_format("[mem-plan]  - server buffers made after the context (device)%10.1f MiB\n", srv_dev / MiB);
     if (m1.dft_model > 0) {
@@ -3848,8 +3910,8 @@ struct state_buf_pool {
         return kib ? kib << 10 : SIZE_MAX;
     }
 
-    // [arena] LLAMA_STATE_BUF_ARENA_MIB: one mapping made at first use, locked, and carved by a buddy allocator in
-    // 2 MiB granules. Every state buffer comes out of it and goes back into it, so the serving path maps nothing; a
+    // [arena] LLAMA_STATE_BUF_ARENA_MIB: one mapping made at first use, carved by a buddy allocator in 2 MiB
+    // granules. Every state buffer comes out of it and goes back into it, so the serving path maps nothing; a
     // request the arena cannot place (full or fragmented) falls back to a counted mapping of its own. Fixed-size
     // bookkeeping, no allocation on take or give
     struct arena_t {
@@ -3874,6 +3936,7 @@ struct state_buf_pool {
         size_t need_total = 0;
         size_t peak_used = 0;
         size_t peak_need = 0;
+        bool   locked = false;                    // the whole mapping is mlocked
 
         bool contains(const uint8_t * p) const { return base != nullptr && p >= base && p < base + n_g * G; }
 
@@ -3896,13 +3959,15 @@ struct state_buf_pool {
                 return false;
             }
             exact = exact_runs;
+            // bounded by construction: the whole mapping is prefaulted and locked here, once at load. The serving path
+            // never faults pages in or takes memory from the OS
             void * m = mmap(nullptr, n_g * G, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
             if (m == MAP_FAILED) {
                 n_g = 0;
                 return false;
             }
             base = (uint8_t *) m;
-            mlock(base, n_g * G);
+            locked = mlock(base, n_g * G) == 0;
             need_at.assign(n_g, 0);
             if (exact) {
                 ga.init((uint32_t) n_g);
@@ -3910,7 +3975,6 @@ struct state_buf_pool {
             }
             next.assign(n_g, -1); prev.assign(n_g, -1);
             free_order.assign(n_g, -1); used_order.assign(n_g, -1);
-            need_at.assign(n_g, 0);
             top_order.assign(n_g, 0); top_start.assign(n_g, 0);
             head.fill(-1);
             // top blocks: the arena split greedily into powers of two, each its own buddy tree
@@ -4052,15 +4116,21 @@ struct state_buf_pool {
                 bytes = (v != nullptr ? (size_t) std::strtoull(v, nullptr, 10) : 0) << 20;
             }
             if (bytes > 0 && arena.init(bytes, arena_exact)) {
-                locked_total += arena.n_g * arena_t::G;
-                n_fresh++;
-                b_fresh += arena.n_g * arena_t::G;
-                if (pin_cap >= arena.n_g * arena_t::G) {
+                const size_t arena_bytes = arena.n_g * arena_t::G;
+                bool pinned_ok = false;
+                if (pin_cap >= arena_bytes) {
                     resolve_pin();
-                    if (pin_fn && pin_fn(arena.base, arena.n_g * arena_t::G)) {
-                        pinned_total += arena.n_g * arena_t::G;
-                        arena_pinned = true;
-                    }
+                    pinned_ok = pin_fn != nullptr && pin_fn(arena.base, arena_bytes);
+                }
+                std::lock_guard<std::mutex> lk(mtx);
+                n_fresh++;
+                b_fresh += arena_bytes;
+                if (arena.locked) {
+                    locked_total += arena_bytes;
+                }
+                if (pinned_ok) {
+                    pinned_total += arena_bytes;
+                    arena_pinned = true;
                 }
             }
         });
@@ -4341,6 +4411,15 @@ bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict) {
     p.arena_init();
     std::lock_guard<std::mutex> lk(p.mtx);
     return p.arena.base != nullptr;
+}
+
+size_t common_state_buf_arena_bytes_for_peak(size_t peak_bytes, size_t margin_bytes, size_t cap_bytes) {
+    constexpr size_t G = 2ull << 20;
+    if (peak_bytes == 0 || cap_bytes == 0) {
+        return cap_bytes;
+    }
+    const size_t want = ((peak_bytes + margin_bytes + G - 1) / G) * G;
+    return std::min(cap_bytes, want);
 }
 
 void common_state_buf_arena_frag(size_t & largest_free, bool & exact) {

@@ -293,10 +293,10 @@ public:
 
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
-    // pool_cells_seq (I32 [n_pool_seq, n_runs], can be null): each run's pools; then pool_mask is [n_pool_seq, n_tokens]
-    // over the token's own run and pool_lead (I32 [n_tokens]) is where those pools start in the pool list
+    // pool_cells_seq (I32 [n_pool_seq, n_runs], can be null): each run's pools; then pool_lead (I32 [n_tokens]) is
+    // where those pools start in the pool list and the mask is one visible-key count per row, not a dense row mask
     // mask_chunks (null: the one pool_mask holds every row): host inputs holding the mask rows in ubatch order, one
-    // chunk of tokens each; then pool_mask is the first of them
+    // chunk of tokens each (I32 [1, rows]: the row's visible-key count); then pool_mask is the first of them
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
