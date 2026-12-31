@@ -5155,17 +5155,33 @@ ggml_status llama_context::graph_compute(
         pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
     }
 
+    // LLAMA_GRAPH_TIMING: the phases of the host wrap around ggml_backend_sched_graph_compute_async, which the
+    // split profile does not cover: the thread setting before it and the expert-copy reset
+    static int64_t gc_us_threads = 0, gc_us_sched = 0, gc_n = 0;
+    const int64_t gc_t0 = ggml_time_us();
     graph_set_threads(batched);
 
     copy_experts.reset();
+    const int64_t gc_t1 = ggml_time_us();
+    gc_us_threads += gc_t1 - gc_t0;
 
     const bool prof = batched && llama_offload_prof();
     copy_experts.prof_on = prof;
     const int64_t prof_t0 = prof ? ggml_time_us() : 0;
 
     auto status = ggml_backend_sched_graph_compute_async(sched_cur(), gf);
+    gc_us_sched += ggml_time_us() - gc_t1;
+    gc_n++;
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+    static const int64_t gc_every = [] {
+        const char * e = getenv("LLAMA_GRAPH_TIMING");
+        return e != nullptr && atoi(e) > 1 ? (int64_t) atoi(e) : (int64_t) 0;
+    }();
+    if (gc_every > 0 && gc_n % gc_every == 0) {
+        LLAMA_LOG_WARN("graph-compute: %lld graphs | per graph ms: threads %.3f sched %.3f\n",
+                (long long) gc_n, gc_us_threads / 1e3 / gc_n, gc_us_sched / 1e3 / gc_n);
     }
 
     if (prof && batched) {
