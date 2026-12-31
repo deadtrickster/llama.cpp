@@ -2669,11 +2669,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
+        // GGML_SCHED_HOST_INPUT_FIRST=1: the host inputs of the split go before its device-to-device ones. The host copy
+        // is a hipMemcpyAsync out of pageable memory, which the driver stages from the host, so it blocks until the
+        // stream reaches it - and after a staged cross-device copy the stream first waits for the other card. Issued
+        // first, the host inputs meet a stream with no cross-card wait on it, and the device copies follow async.
+        static const bool host_input_first = getenv("GGML_SCHED_HOST_INPUT_FIRST") != nullptr &&
+            atoi(getenv("GGML_SCHED_HOST_INPUT_FIRST")) != 0;
         // GGML_SCHED_SPLIT_PROF: the slow inputs, by name and size, so a blocking copy in the bucket has a name
         std::string sp_in;
+        for (int pass = 0; pass < (host_input_first ? 2 : 1); pass++) {
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                if (host_input_first) {
+                    ggml_backend_t in_b = ggml_backend_sched_get_tensor_backend(sched, input);
+                    const bool is_host = in_b != NULL &&
+                        ggml_backend_dev_type(ggml_backend_get_device(in_b)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                    if ((pass == 0) != is_host) {
+                        continue;
+                    }
+                }
                 const int64_t in_t0 = split_prof_ms >= 0 ? ggml_time_us() : 0;
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
                 if (split_prof_ms >= 0 && ggml_time_us() - in_t0 >= 200) {
@@ -2689,6 +2704,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     sp_in += b;
                 }
             }
+        }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
