@@ -3047,6 +3047,38 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    // GGML_HIP_MMVQ_PAD_3_6=1: run the 3- and 6-column MVQ through the 4- and 8-column instantiations. On gfx12 those
+    // two instantiations are ~2.3x slower per byte than their neighbours (q8-matmul-bench, 12288x2048 Q8_0: 175 us
+    // for 3 columns against 76 us for 4 and 70 us for 1), which is the 1-stream verify width. The extra columns hold
+    // a copy of column 0 and their outputs are dropped; each column is an independent dot product, so the real
+    // columns come out bit-identical. Plain F32 MUL_MAT only (no ids, no fusion, one channel and sample).
+    static const bool pad_3_6 = getenv("GGML_HIP_MMVQ_PAD_3_6") != nullptr && atoi(getenv("GGML_HIP_MMVQ_PAD_3_6")) != 0;
+    if (pad_3_6 && !ids && fusion == nullptr && src0->type == GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_F32 &&
+            (ncols_dst == 3 || ncols_dst == 6) && nchannels_dst == 1 && ne3 == 1 && dst->nb[1] == ne0 * ts_dst &&
+            src1->nb[1] == ne10 * ts_src1) {
+        const int64_t pad          = ncols_dst == 3 ? 4 : 8;
+        const size_t  col_y_bytes  = (size_t) stride_col_y * sizeof(block_q8_1);
+        const size_t  col_d_bytes  = (size_t) ne0 * ts_dst;
+        ggml_cuda_pool_alloc<char> y_pad(ctx.pool());
+        ggml_cuda_pool_alloc<char> d_pad(ctx.pool());
+        y_pad.alloc((size_t) pad * col_y_bytes);
+        d_pad.alloc((size_t) pad * col_d_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(y_pad.get(), src1_q8_1_d, (size_t) ncols_dst * col_y_bytes, cudaMemcpyDeviceToDevice, stream));
+        for (int64_t j = ncols_dst; j < pad; j++) {
+            CUDA_CHECK(cudaMemcpyAsync(y_pad.get() + j * col_y_bytes, src1_q8_1_d, col_y_bytes, cudaMemcpyDeviceToDevice, stream));
+        }
+        mul_mat_vec_q_switch_type(
+            src0->data, src0->type, y_pad.get(), nullptr, fusion_local, d_pad.get(), GGML_TYPE_F32, ne00,
+            ne01, pad, ne0, s01, stride_col_y, ne0,
+            ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+            ne03, ne3, s03, s13, s3, 0, stream, &ctx.pool());
+        for (int64_t j = 0; j < ncols_dst; j++) {
+            CUDA_CHECK(cudaMemcpyAsync((char *) dst_d + j * stride_col_dst * ts_dst, d_pad.get() + j * col_d_bytes,
+                col_d_bytes, cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
         ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
