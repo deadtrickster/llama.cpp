@@ -827,6 +827,45 @@ static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
     }
 }
 
+static void llama_sampler_chain_backend_get_inputs(struct llama_sampler * smpl, struct ggml_tensor ** out, size_t * n) {
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    size_t total = 0;
+
+    for (auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
+            break;
+        }
+        if (!entry.ptr->iface->backend_get_inputs) {
+            continue;
+        }
+        size_t count = 0;
+        entry.ptr->iface->backend_get_inputs(entry.ptr, nullptr, &count);
+        if (out != nullptr && total + count <= *n) {
+            entry.ptr->iface->backend_get_inputs(entry.ptr, out + total, &count);
+        }
+        total += count;
+    }
+    *n = total;
+}
+
+static void llama_sampler_chain_backend_set_inputs(struct llama_sampler * smpl, struct ggml_tensor * const * in, size_t n) {
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    size_t used = 0;
+
+    for (auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
+            break;
+        }
+        if (!entry.ptr->iface->backend_get_inputs || !entry.ptr->iface->backend_set_inputs) {
+            continue;
+        }
+        size_t count = 0;
+        entry.ptr->iface->backend_get_inputs(entry.ptr, nullptr, &count);
+        entry.ptr->iface->backend_set_inputs(entry.ptr, in + used, std::min(count, n - used));
+        used += count;
+    }
+}
+
 static void llama_sampler_chain_backend_reset(struct llama_sampler * smpl) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
@@ -870,6 +909,8 @@ static struct llama_sampler_i llama_sampler_chain_i = {
     /* .backend_set_input = */ llama_sampler_chain_backend_set_input,
     /* .backend_reset     = */ llama_sampler_chain_backend_reset,
     /* .copy_state        = */ llama_sampler_chain_copy_state,
+    /* .backend_get_inputs = */ llama_sampler_chain_backend_get_inputs,
+    /* .backend_set_inputs = */ llama_sampler_chain_backend_set_inputs,
 };
 
 struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_params params) {
@@ -1395,6 +1436,20 @@ static void llama_sampler_dist_backend_reset(struct llama_sampler * smpl) {
     sctx->inp_uniforms.clear();
 }
 
+static void llama_sampler_dist_backend_get_inputs(struct llama_sampler * smpl, struct ggml_tensor ** out, size_t * n) {
+    auto * sctx = (llama_sampler_dist *) smpl->ctx;
+    const size_t count = std::min(*n, sctx->inp_uniforms.size());
+    if (out != nullptr) {
+        std::copy(sctx->inp_uniforms.begin(), sctx->inp_uniforms.begin() + count, out);
+    }
+    *n = sctx->inp_uniforms.size();
+}
+
+static void llama_sampler_dist_backend_set_inputs(struct llama_sampler * smpl, struct ggml_tensor * const * in, size_t n) {
+    auto * sctx = (llama_sampler_dist *) smpl->ctx;
+    sctx->inp_uniforms.assign(in, in + n);
+}
+
 static void llama_sampler_dist_accept(struct llama_sampler * smpl, llama_token token) {
     GGML_UNUSED(token);
 
@@ -1423,6 +1478,8 @@ static struct llama_sampler_i llama_sampler_dist_i = {
     /* .backend_set_input = */ llama_sampler_dist_backend_set_input,
     /* .backend_reset     = */ llama_sampler_dist_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_dist>,
+    /* .backend_get_inputs = */ llama_sampler_dist_backend_get_inputs,
+    /* .backend_set_inputs = */ llama_sampler_dist_backend_set_inputs,
 };
 
 struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {

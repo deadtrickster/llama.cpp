@@ -894,6 +894,13 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
+    // the input tensors each sampler's build made for this graph: set_input points the sampler at them, so the
+    // graph can be reused after another one was built
+    void capture_inputs();
+    // every sampler that binds inputs keeps a list this graph captured
+    bool inputs_owned = true;
+
+    std::map<const llama_sampler *, std::vector<ggml_tensor *>> graph_inputs;
     std::map<llama_seq_id, llama_sampler *> samplers;
 };
 
@@ -1121,6 +1128,9 @@ public:
 
     // the bound samplers point at this graph's inputs (build_sampling ran)
     bool sampling_bound = false;
+    // the sampling input owns the tensors it writes (llm_graph_input_sampling::capture_inputs), so another
+    // graph built later does not take them
+    bool sampling_owned = false;
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;

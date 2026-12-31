@@ -1579,6 +1579,13 @@ extern "C" {
         // copy mutable state from src into dst while keeping dst's references to the current sampling graph
         // src and dst must have the same type and configuration
         void (*copy_state)(const struct llama_sampler * src, struct llama_sampler * dst);
+
+        // the input tensors the last built sampling graph created for this sampler: a kept graph owns the list it
+        // was built with, so it can be reused after another graph was built (backend_set_input writes into the list)
+        // copy the list into out (at most *n entries) and set *n to its length; NULL if the sampler keeps none
+        void (*backend_get_inputs)(struct llama_sampler * smpl, struct ggml_tensor ** out, size_t * n);
+        // make the list backend_set_input writes into the given one
+        void (*backend_set_inputs)(struct llama_sampler * smpl, struct ggml_tensor * const * in, size_t n);
     };
 
     struct llama_sampler {

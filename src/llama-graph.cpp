@@ -1724,8 +1724,31 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
         }
 
         if (active) {
+            // this graph's own uniform tensors: another graph built later pointed the sampler at its own
+            const auto it = graph_inputs.find(sampler);
+            if (it != graph_inputs.end() && sampler->iface->backend_set_inputs) {
+                sampler->iface->backend_set_inputs(sampler, it->second.data(), it->second.size());
+            }
             sampler->iface->backend_set_input(sampler);
         }
+    }
+}
+
+void llm_graph_input_sampling::capture_inputs() {
+    for (const auto & [seq_id, sampler] : samplers) {
+        if (!sampler->iface->backend_set_input) {
+            continue;
+        }
+        if (!sampler->iface->backend_get_inputs || !sampler->iface->backend_set_inputs) {
+            inputs_owned = false;
+            continue;
+        }
+        size_t n = 0;
+        sampler->iface->backend_get_inputs(sampler, nullptr, &n);
+        std::vector<ggml_tensor *> list(n);
+        sampler->iface->backend_get_inputs(sampler, list.data(), &n);
+        list.resize(n);
+        graph_inputs[sampler] = std::move(list);
     }
 }
 
@@ -1775,6 +1798,7 @@ void llm_graph_result::reset() {
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
     sampling_bound = false;
+    sampling_owned = false;
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -5631,6 +5655,7 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    llm_graph_input_sampling * inp_sampling_raw = inp_sampling.get();
     res->add_input(std::move(inp_sampling));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
@@ -5722,6 +5747,10 @@ void llm_graph_context::build_sampling() const {
             }
         }
     }
+
+    // this graph's own sampler inputs: a kept graph is reused after another graph was built
+    inp_sampling_raw->capture_inputs();
+    res->sampling_owned = inp_sampling_raw->inputs_owned;
 
     // TODO: Call backend_accept after all samplers have been applied.
     /*

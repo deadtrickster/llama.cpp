@@ -3116,6 +3116,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         mix(ubatch.embd_state != nullptr ? 1u : 0u);
         mix(ubatch.data && !ubatch.data->embd_row.empty() ? 1u : 0u);
         mix((uint64_t) (int64_t) cparams.nextn_layer_offset);
+        // the recurrent state either sits in the ubatch's own cells or is gathered: two different graphs (can_reuse
+        // checks it), so each needs its key or they evict each other every round - the MTP draft graph rebuilt on
+        // hybrid:rs_in_place that way
+        if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_context *>(mctx); hyb != nullptr && hyb->get_recr() != nullptr) {
+            mix(hyb->get_recr()->get_rs_in_place() ? 1u : 0u);
+        }
         if (ubatch.equal_seqs() || key_seqs) {
             for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
                 mix((uint32_t) ubatch.seq_id_unq[s]);
@@ -3166,9 +3172,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // LLAMA_PREFILL_HOST_TIMING=1: the same phases for ubatches of >= 256 tokens, one line per graph,
     // with compute synced so host phases and GPU time separate
     static const bool prefill_timing = getenv("LLAMA_PREFILL_HOST_TIMING") != nullptr;
+    // LLAMA_GRAPH_BUILD_LOG=1: the phases of the first builds of each (context, width), to see what a new graph
+    // width costs (a prompt eval after the cache, or a batch change at several streams)
+    static const bool build_log = getenv("LLAMA_GRAPH_BUILD_LOG") != nullptr;
     static graph_timing_acc gt[3];
     const bool timed_pp = prefill_timing && ubatch.n_tokens >= 256;
-    const bool timed = (graph_timing && ubatch.n_tokens <= 64) || timed_pp;
+    const bool timed = (graph_timing && ubatch.n_tokens <= 64) || timed_pp || (build_log && ubatch.n_tokens <= 512);
     graph_timing_acc & acc = timed_pp ? gt[2] : gt[cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP];
     const graph_timing_acc acc0 = acc;
     int64_t t_ph = timed ? ggml_time_us() : 0;
@@ -3210,7 +3219,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && (lane ? gf_res_lane_alloc : (keep || gf_res_prev_active == res)) &&
-            (sampling.samplers.empty() || sampling_res == res || !res->sampling_bound) &&
+            (sampling.samplers.empty() || sampling_res == res || !res->sampling_bound || res->sampling_owned) &&
             res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_use)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -3403,6 +3412,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     ggml_backend_sched_set_yield_callback(sched_use, nullptr, nullptr);
     phase(acc.t_compute);
+    if (build_log && ubatch.n_tokens <= 512 && acc.n_built != acc0.n_built) {
+        static std::map<uint64_t, int> n_logged;
+        const uint64_t k = ((uint64_t) cparams.ctx_type << 32) | ubatch.n_tokens;
+        if (n_logged[k]++ < 8) {
+            LLAMA_LOG_WARN("graph-build: ctx_type %d n_tokens %u gtype %d | ms: params %.2f build %.2f alloc %.2f inputs %.2f compute %.2f\n",
+                    (int) cparams.ctx_type, ubatch.n_tokens, (int) gtype,
+                    (acc.t_params - acc0.t_params) / 1e3, (acc.t_build - acc0.t_build) / 1e3,
+                    (acc.t_alloc - acc0.t_alloc) / 1e3, (acc.t_inputs - acc0.t_inputs) / 1e3,
+                    (acc.t_compute - acc0.t_compute) / 1e3);
+        }
+    }
     if (timed_pp) {
         ggml_backend_sched_synchronize(sched.get());
         int64_t t_gpu = 0;
