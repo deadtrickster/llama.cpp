@@ -29,7 +29,10 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
 }
 
 // GGML_HIP_MOE_REDUCE_VEC (default off): F32 float4 form, all expert loads of a thread issued together.
-// Same products and summation order as the scalar kernel.
+// Same products and summation order as the scalar kernel, and the same rounding: the scalar loop compiles to a
+// mul then an fma per expert, so the explicit __fmul_rn/__fmaf_rn below keep the two bit-identical. Plain
+// operators left the float4 form one ulp off the reference (standalone check: 831 of 6144 values differ, 1.2e-7
+// max), which is enough to move qwen4's logits by KL 0.009 at 2k and 32k depth.
 template <int NE>
 static __global__ void moe_weighted_reduction_vec(const float4 * __restrict__ experts,
                                                   const float *  __restrict__ expert_scale,
@@ -51,16 +54,17 @@ static __global__ void moe_weighted_reduction_vec(const float4 * __restrict__ ex
     {
         const float sc = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
         const float w  = weights[first_row];
-        sum = make_float4((v[0].x * sc) * w, (v[0].y * sc) * w, (v[0].z * sc) * w, (v[0].w * sc) * w);
+        sum = make_float4(__fmul_rn(__fmul_rn(v[0].x, sc), w), __fmul_rn(__fmul_rn(v[0].y, sc), w),
+                          __fmul_rn(__fmul_rn(v[0].z, sc), w), __fmul_rn(__fmul_rn(v[0].w, sc), w));
     }
 #pragma unroll
     for (int e = 1; e < NE; ++e) {
         const float sc = expert_scale != nullptr ? expert_scale[first_row + e] : 1.0f;
         const float w  = weights[first_row + e];
-        sum.x += (v[e].x * sc) * w;
-        sum.y += (v[e].y * sc) * w;
-        sum.z += (v[e].z * sc) * w;
-        sum.w += (v[e].w * sc) * w;
+        sum.x = __fmaf_rn(__fmul_rn(v[e].x, sc), w, sum.x);
+        sum.y = __fmaf_rn(__fmul_rn(v[e].y, sc), w, sum.y);
+        sum.z = __fmaf_rn(__fmul_rn(v[e].z, sc), w, sum.z);
+        sum.w = __fmaf_rn(__fmul_rn(v[e].w, sc), w, sum.w);
     }
     dst[token * n_embd4 + col] = sum;
 }
