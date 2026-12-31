@@ -25,7 +25,7 @@ namespace {
 constexpr int64_t N_EMBD   = 64;
 constexpr int64_t N_HIDDEN = 128;
 constexpr int     N_LAYERS = 3;
-constexpr int     N_STEPS  = 32;
+constexpr int     N_STEPS  = 200;
 
 ggml_backend_dev_t split_devs[2];
 
@@ -141,7 +141,7 @@ int main() {
         // width does; freed again right after its compute
         {
             graph_slot b;
-            build(b, 1 + (step % 2), w_up, w_down);
+            build(b, 1 + (step % 4), w_up, w_down);
             ggml_backend_sched_reset(sched[1]);
             ggml_backend_sched_set_tensor_backend(sched[1], b.x, mb);
             for (int i = 0; i < ggml_graph_n_nodes(b.gf); i++) {
