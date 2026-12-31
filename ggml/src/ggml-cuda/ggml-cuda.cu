@@ -3206,7 +3206,13 @@ static void ggml_cuda_invalidate_graphs(int device, const char * why) {
 }
 #endif // USE_CUDA_GRAPH
 
+// the stats block is defined below, the walks it counts are here (same forward declaration as the one before
+// ggml_cuda_graph_update_required, kept local to this function's first use)
+struct ggml_cuda_graph_stats;
+static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get();
+
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+    ggml_cuda_graph_stats_get().n_compat_walk++;
 
     bool use_cuda_graph = true;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
@@ -3293,6 +3299,10 @@ static bool ggml_cuda_graph_stats_on() {
     return on;
 }
 
+// the stats block is defined below; the walks it counts are here
+struct ggml_cuda_graph_stats;
+static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get();
+
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
@@ -3301,6 +3311,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
+        ggml_cuda_graph_stats_get().n_uid_fast++;
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
         }
@@ -3308,6 +3319,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         return false;
     }
 
+    ggml_cuda_graph_stats_get().n_uid_walk++;
     graph->uid = cgraph->uid;
 
     // the map's node digests come from buffers made once, one per entry the map may hold, each as large as a graph
@@ -4134,6 +4146,8 @@ struct ggml_cuda_graph_stats {
     int64_t cnt[65][4] = {};
     int64_t us[65][4]  = {};
     int64_t n_incompatible = 0;   // no-graph runs whose graph failed the compatibility check
+    // the two per-call node walks: a uid that matches skips both, a new split uid pays them on every call
+    int64_t n_uid_fast = 0, n_uid_walk = 0, n_compat_walk = 0;
 };
 
 static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get() {
@@ -4176,6 +4190,8 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
         }
         GGML_LOG_WARN("cuda-graph-stats: %" PRId64 " graphs, %" PRId64 " incompatible, map %zu (%zu captured) (count/host ms: nograph eager capture replay)%s\n",
                 s.n, s.n_incompatible, n_map, n_captured, line.c_str());
+        GGML_LOG_WARN("cuda-graph-walks: uid fast %" PRId64 " walk %" PRId64 " (nodes each) compat walks %" PRId64 "\n",
+                s.n_uid_fast, s.n_uid_walk, s.n_compat_walk);
         std::vector<std::pair<int64_t, std::string>> why;
         for (const auto & [k, v] : ggml_cuda_graph_change_reasons()) {
             why.emplace_back(v, k);
