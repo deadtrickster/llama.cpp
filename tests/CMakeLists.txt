@@ -741,6 +741,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-qsa-pad-skip.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-qsa-top-k-lead.cpp LABEL "behavior backend" LINK ggml)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+    llama_build_and_test(test-mask-rowlim.cpp LABEL "behavior backend" LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

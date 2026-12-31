@@ -8,6 +8,7 @@
 #include "unary-ops.h"
 #include "vec.h"
 #include "../ggml-moe-route.h"
+#include "../ggml-row-lim.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -6027,8 +6028,28 @@ static void ggml_compute_forward_soft_max_f32(
                 ggml_fp16_t * mp_f16 = src1 ? (ggml_fp16_t *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
                 float       * mp_f32 = src1 ? (float       *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
 
+                const bool mask_lim = src1 && ggml_mask_row_lim(src1);
+                int64_t lim_lo[2] = { 0, 0 }, lim_hi[2] = { 0, 0 };
+                int     lim_nr    = 0;
+                if (mask_lim) {
+                    lim_nr = ggml_row_lim_ranges((const int32_t *)((const char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13),
+                            (int) src1->ne[0], ne00, lim_lo, lim_hi);
+                }
+
                 // scale src0 and add the mask/ALiBi bias straight into dst, saving the per-thread workspace and one to two sweeps per row.
-                if (mp_f32) {
+                if (mask_lim) {
+                    // a row-limit mask is 0 inside its ranges and -inf outside: no mask reads, the bounds live in registers
+                    ggml_vec_mad1_f32(ne00, dp, sp, scale, 0.0f);
+                    for (int i = 0; i < ne00; ++i) {
+                        bool vis = false;
+                        for (int r = 0; r < lim_nr; ++r) {
+                            vis = vis || (i >= lim_lo[r] && i < lim_hi[r]);
+                        }
+                        if (!vis) {
+                            dp[i] = -INFINITY;
+                        }
+                    }
+                } else if (mp_f32) {
                     if (use_f16) {
                         // f16 mask: f16->f32 blocks SIMD, keep scalar
                         // one expression: two statements store dp[i] twice
@@ -9023,6 +9044,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const int64_t rv3 = neq3/nev3;
 
     const int64_t n_bins = bias ? bias->ne[0] : 0;
+    // mask columns: the kv_rows list when rows are used, the k rows otherwise
+    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     // parallelize by q rows using ggml_vec_dot_f32
 
@@ -9073,6 +9096,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         memset(VKQ32, 0, DV*sizeof(float));
 
         const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const bool mask_lim = mask && ggml_mask_row_lim(mask);
+        int64_t lim_lo[2] = { 0, 0 }, lim_hi[2] = { 0, 0 };
+        int     lim_nr    = 0;
+        if (mask_lim) {
+            lim_nr = ggml_row_lim_ranges((const int32_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]),
+                    (int) mask->ne[0], n_kv_cols, lim_lo, lim_hi);
+        }
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -9096,7 +9126,18 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            float mv = 0.0f;
+            if (mask_lim) {
+                bool vis = false;
+                for (int r = 0; r < lim_nr; ++r) {
+                    vis = vis || (ic >= lim_lo[r] && ic < lim_hi[r]);
+                }
+                if (!vis) {
+                    continue;
+                }
+            } else if (mp) {
+                mv = GGML_CPU_FP16_TO_FP32(mp[ic]);
+            }
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
                 mv += bias_row[bins[ic]];
@@ -9358,36 +9399,70 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, n_kv_cols - ic);
 
             bool has_neg_inf = false;
+            bool tile_plain  = false;
 
             // skip the tile entirely if all the masks are -inf
             if (mask) {
-                bool can_skip = true;
-                has_neg_inf = (kv_tile < KV_TILE_SZ);
+                const bool mask_lim = ggml_mask_row_lim(mask);
+                int64_t ll[Q_TILE_SZ][2], lh[Q_TILE_SZ][2];
+                int     ln[Q_TILE_SZ];
+                bool    all_in = mask_lim && kv_tile == KV_TILE_SZ;
                 for (int tq = 0; tq < tile_rows; tq++) {
-                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
-                    const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
-                    const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
-                    for (int tk = 0; tk < kv_tile; tk++) {
-                        float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
-                        if (bias_row) {
-                            GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
-                            m += bias_row[bins[ic + tk]];
+                    ln[tq] = 0;
+                    if (mask_lim) {
+                        ln[tq] = ggml_row_lim_ranges((const int32_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]),
+                                (int) mask->ne[0], n_kv_cols, ll[tq], lh[tq]);
+                        bool covers = false;
+                        for (int r = 0; r < ln[tq]; ++r) {
+                            covers = covers || (ll[tq][r] <= ic && ic + KV_TILE_SZ <= lh[tq][r]);
                         }
-                        mask32[tq * KV_TILE_SZ + tk] = slope * m;
-                        if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
-                            can_skip = false;
-                        } else {
-                            has_neg_inf = true;
-                        }
-                    }
-                    // Pad remaining mask entries with -inf
-                    for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
-                        mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                        all_in = all_in && covers;
                     }
                 }
+                tile_plain = all_in && bias == nullptr;
+                if (!tile_plain) {
+                    bool can_skip = true;
+                    has_neg_inf = (kv_tile < KV_TILE_SZ);
+                    for (int tq = 0; tq < tile_rows; tq++) {
+                        const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                        const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+                        const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
+                        for (int tk = 0; tk < kv_tile; tk++) {
+                            float m;
+                            if (mask_lim) {
+                                bool vis = false;
+                                for (int r = 0; r < ln[tq]; ++r) {
+                                    vis = vis || (ic + tk >= ll[tq][r] && ic + tk < lh[tq][r]);
+                                }
+                                if (!vis) {
+                                    mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                                    has_neg_inf = true;
+                                    continue;
+                                }
+                                m = 0.0f;
+                            } else {
+                                m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                            }
+                            if (bias_row) {
+                                GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
+                                m += bias_row[bins[ic + tk]];
+                            }
+                            mask32[tq * KV_TILE_SZ + tk] = slope * m;
+                            if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
+                                can_skip = false;
+                            } else {
+                                has_neg_inf = true;
+                            }
+                        }
+                        // Pad remaining mask entries with -inf
+                        for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
+                            mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                        }
+                    }
 
-                if (can_skip) {
-                    continue;
+                    if (can_skip) {
+                        continue;
+                    }
                 }
             }
 
@@ -9430,7 +9505,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
-            if (mask) {
+            if (mask && !tile_plain) {
                 const int n_kq = tile_rows * KV_TILE_SZ;
                 if (has_neg_inf) {
                     for (int i = 0; i < n_kq; i++) {
@@ -12112,12 +12187,15 @@ static void ggml_compute_forward_lim_mask_t(const ggml_compute_params * params, 
         const int64_t i2 = (ir / dst->ne[1]) % dst->ne[2];
         const int64_t i3 = ir / (dst->ne[1]*dst->ne[2]);
 
-        const int32_t l  = *(const int32_t *) ((const char *) lim->data + i1*lim->nb[1] + i2*lim->nb[2] + i3*lim->nb[3]);
-        const int64_t nv = std::clamp<int64_t>(l, 0, n);
+        const int32_t * lp = (const int32_t *) ((const char *) lim->data + i1*lim->nb[1] + i2*lim->nb[2] + i3*lim->nb[3]);
+        int64_t lo[2], hi[2];
+        const int nr = ggml_row_lim_ranges(lp, (int) lim->ne[0], n, lo, hi);
 
         T * row = (T *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
-        std::fill_n(row,      nv,     zero);
-        std::fill_n(row + nv, n - nv, ninf);
+        std::fill_n(row, n, ninf);
+        for (int r = 0; r < nr; ++r) {
+            std::fill_n(row + lo[r], hi[r] - lo[r], zero);
+        }
     }
 }
 
@@ -13595,10 +13673,10 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    // F16: the dense mask [n_kv, n_tokens]. I32: one visible-key count per row, [1, n_tokens], keys 0 .. nv-1
-    // visible and the rest -inf, the block-diagonal prompt mask of qwen4exp without its n_kv-wide bytes
-    GGML_ASSERT(m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
-    const bool    m_nv = m->type == GGML_TYPE_I32;
+    // F16: the dense mask [n_kv, n_tokens]. I32: a row-limit mask [1|2|4, n_tokens], the visible keys in
+    // ranges and the rest -inf: the kpool masks of qwen4exp without their n_kv-wide bytes
+    GGML_ASSERT(m->type == GGML_TYPE_F16 || ggml_mask_row_lim(m));
+    const bool    m_lim = m->type == GGML_TYPE_I32;
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -13645,12 +13723,22 @@ void ggml_compute_forward_lightning_indexer(
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             const int32_t     *   v_row = (int32_t   *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            const int             nv    = m_nv ? v_row[0] : n_kv;
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            int64_t lim_lo[2] = { 0, 0 }, lim_hi[2] = { 0, 0 };
+            int     lim_nr    = 0;
+            if (m_lim) {
+                lim_nr = ggml_row_lim_ranges(v_row, (int) m->ne[0], n_kv, lim_lo, lim_hi);
+            }
             for (int ik = ir0; ik < ir1; ++ik) {
-                if (m_nv && ik >= nv) {
-                    dst_row[ik] = -INFINITY;
-                    continue;
+                if (m_lim) {
+                    bool vis = false;
+                    for (int r = 0; r < lim_nr; ++r) {
+                        vis = vis || (ik >= lim_lo[r] && ik < lim_hi[r]);
+                    }
+                    if (!vis) {
+                        dst_row[ik] = -INFINITY;
+                        continue;
+                    }
                 }
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
@@ -13668,7 +13756,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = m_nv ? score : score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = m_lim ? score : score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
         }
     }

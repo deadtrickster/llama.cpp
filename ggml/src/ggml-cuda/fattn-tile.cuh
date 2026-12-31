@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "fattn-common.cuh"
+#include "row-lim.cuh"
 
 // nbatch_fa == number of KQ rows to process per iteration
 // nbatch_K == number of K columns to load in parallel for KQ calculation
@@ -552,7 +553,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         const int k_VKQ_max,
         const int col_Q_0,
         const fattn_bias_indexed bias,
-        const int32_t * const __restrict__ rows) {
+        const int32_t * const __restrict__ rows,
+        const int32_t * const __restrict__ limh,
+        const int n_lim,
+        const int64_t lm_b1,
+        const int n_kv_cols) {
     constexpr int cpy_nb = 16;
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -598,6 +603,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
         const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
 
+        // classify the KV tile once per row: 1 plain (no mask work), 0 outside, 2 boundary
+        row_lim rl;
+        int ts = 1;
+        if (limh) {
+            rl.load((const int32_t *)((const char *) limh + int64_t(j)*lm_b1), n_lim, n_kv_cols);
+            ts = rl.tile(k_VKQ_0, min(k_VKQ_0 + k_VKQ_sup, n_kv_cols));
+        }
+
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
             const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
@@ -613,7 +626,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
 
             if (!oob_check || i_KQ < k_VKQ_sup) {
-                if (bias_indexed || ncols2 > 1 || mask) {
+                if (limh) {
+                    if (ts != 1 && !(ts == 2 && rl.vis(k_VKQ_0 + i_KQ))) {
+                        KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] = -INFINITY;
+                    }
+                } else if (bias_indexed || ncols2 > 1 || mask) {
                     const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
                     __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
                     const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
@@ -795,7 +812,10 @@ static __global__ void flash_attn_tile(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias) {
+        const fattn_bias_indexed bias,
+        const int32_t * __restrict__ mask_lim_ptr,
+        const int n_lim,
+        const int64_t lm_b1, const int64_t lm_b2, const int64_t lm_b3) {
 #ifdef FLASH_ATTN_AVAILABLE
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
@@ -829,7 +849,7 @@ static __global__ void flash_attn_tile(
                   s11,  s12,  s13,
                   s21,  s22,  s23,
                   ne31, ne32, ne33,
-                  s31,  s32,  s33);
+                  s31,  s32,  s33, mask_lim_ptr, n_lim, lm_b1, lm_b2, lm_b3);
         NO_DEVICE_CODE;
         return;
     }
@@ -890,6 +910,8 @@ static __global__ void flash_attn_tile(
     const T_V   * V_h2 = V + s23*sequence + s22*(head0 / gqa_ratio); // K and V have same shape
 
     const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
+    const bool mask_lim = mask_lim_ptr != nullptr;
+    const int32_t * limh = mask_lim ? (const int32_t *)((const char *) mask_lim_ptr + lm_b3*(sequence % ne33) + lm_b2*(head0 % ne32)) : nullptr;
 
     const int stride_K2   = s11;
     const int stride_V2   = s21;
@@ -984,29 +1006,52 @@ static __global__ void flash_attn_tile(
     // Main loop over KV cache:
     const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
         KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    // a KV tile is skipped when no query row of the block sees any of its columns
+    auto chunk_visible = [&](int k0) -> bool {
+        if (!limh) {
+            return true;
+        }
+        const int k1 = min(k0 + nbatch_fa, k_VKQ_max);
+        for (int q = 0; q < ncols1; ++q) {
+            row_lim rl;
+            rl.load((const int32_t *)((const char *) limh + int64_t(fastmodulo(col_Q_0 + q, ne01))*lm_b1), n_lim, ne11);
+            if (rl.tile(k0, k1) != 0) {
+                return true;
+            }
+        }
+        return false;
+    };
     if (ncols2 == 1 || use_sparse) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
-            constexpr bool oob_check = false;
-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+            if (chunk_visible(k_VKQ_0)) {
+                constexpr bool oob_check = false;
+                flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+                    (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                    stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows,
+                    limh, n_lim, lm_b1, ne11);
+            }
             k_VKQ_0 += gridDim.y*nbatch_fa;
         }
-        if (k_VKQ_0 < k_VKQ_max) {
+        if (k_VKQ_0 < k_VKQ_max && chunk_visible(k_VKQ_0)) {
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows,
+                limh, n_lim, lm_b1, ne11);
         }
     } else {
         // Branch without out-of-bounds checks.
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
+            if (!chunk_visible(k_VKQ_0)) {
+                continue;
+            }
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows,
+                limh, n_lim, lm_b1, ne11);
         }
     }
 
@@ -1173,7 +1218,7 @@ static __global__ void flash_attn_tile(
               s11,  s12,  s13,
               s21,  s22,  s23,
               ne31, ne32, ne33,
-              s31,  s32,  s33, bias);
+              s31,  s32,  s33, bias, mask_lim_ptr, n_lim, lm_b1, lm_b2, lm_b3);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }

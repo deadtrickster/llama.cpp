@@ -32,6 +32,14 @@
 #include <string>
 #include <unordered_set>
 
+bool llm_mask_rowlim() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MASK_ROWLIM");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 // dedup helpers
 
 // [moe-route] LLAMA_MOE_OEA=keep,rank,min_rows and LLAMA_MOE_TOPP=p,min_kept: default-off routing changes for
@@ -107,6 +115,26 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+// arches whose graph builder reads self_attn_mask.raw itself (adds to it, concats or rewrites it): their
+// mask stays dense; the rest only hand it to build_attn_mha, which takes a row-limit mask
+static bool arch_mask_dense_only(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_CLEF:
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM5NEXT:
+        case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_LFM2:
+        case LLM_ARCH_MINIMAX_M3:
+        case LLM_ARCH_NEMOCHONK:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
@@ -132,7 +160,7 @@ static bool can_reuse_attn_mask(
     res &= attn_mask.n_kv == mctx->get_n_kv();
     res &= attn_mask.rows->ne[0] == n_kv_rows;
     res &= attn_mask.rows->ne[1] == n_slices;
-    res &= attn_mask.raw->ne[0] == n_kv_rows;
+    res &= attn_mask.raw->ne[0] == (ggml_mask_row_lim(attn_mask.raw) ? 2 : (int64_t) n_kv_rows);
     res &= attn_mask.raw->ne[1] == n_tokens/n_slices;
     res &= attn_mask.raw->ne[3] == n_slices;
 
@@ -144,7 +172,9 @@ static llm_attn_mask build_attn_inp_attn_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams,
+        const llama_hparams & hparams,
+        bool allow_lim) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
@@ -161,9 +191,16 @@ static llm_attn_mask build_attn_inp_attn_mask(
         ggml_set_input(attn_mask.rows);
         ggml_set_name(attn_mask.rows, "attn_inp_kv_rows");
 
-        attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
+        // a row-limit mask when the visible cells of a row are one range of the slice's cell list: the list
+        // is sorted by position (one sequence per slice), no ALiBi values and no 2D position ties
+        const bool lim = allow_lim && llm_mask_rowlim() && !hparams.use_alibi && !ubatch.is_pos_2d() &&
+            (n_slices > 1 || ubatch.n_seqs_unq == 1) &&
+            (cparams.causal_attn || hparams.non_causal_type != LLAMA_NON_CAUSAL_TYPE_SWA_FULL);
+        attn_mask.raw = lim
+            ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, ubatch.n_tokens/n_slices, 1, n_slices)
+            : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
         ggml_set_input(attn_mask.raw);
-        ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        ggml_set_name(attn_mask.raw, lim ? "attn_inp_kq_lim" : "attn_inp_kq_mask");
     }
 
     return attn_mask;
@@ -3842,6 +3879,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    // mask columns (a kv_rows list, or the cache) for materializing a row-limit mask when a bias is added
+    const int64_t n_kv_mask_cols = kv_rows ? kv_rows->ne[0] : k->ne[1];
 
     if (use_flash_attn && !v_trans) {
         build_attn_gather_file_kv(k, v, kv_rows);
@@ -3919,6 +3958,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
                 bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
                 bias_dense = ggml_permute(ctx0, bias_dense, 2, 0, 1, 3);
+            }
+            if (ggml_mask_row_lim(kq_mask)) {
+                // the bias needs a dense mask: materialize the limits on the device first
+                kq_mask = ggml_lim_mask(ctx0, kq_mask, kv_rows ? kv_rows->ne[0] : k->ne[1],
+                        cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
             }
             bias_dense = ggml_cast(ctx0, bias_dense, kq_mask->type);
             cb(bias_dense, "kq_bias", il);
@@ -4087,7 +4131,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
-    const llama_kv_cache_context * mctx_cur) {
+    const llama_kv_cache_context * mctx_cur,
+    bool allow_lim) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
 
@@ -4097,7 +4142,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, hparams, allow_lim);
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -4109,7 +4154,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
-    auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur, !arch_mask_dense_only(model.arch));
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
@@ -4792,7 +4837,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, hparams, !arch_mask_dense_only(model.arch));
     }
 
     {
@@ -4801,7 +4846,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams, hparams, !arch_mask_dense_only(model.arch));
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
@@ -5126,7 +5171,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), !arch_mask_dense_only(model.arch));
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -5326,14 +5371,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_attn_mask = build_attn_inp_attn_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        inp_attn->self_attn_mask = build_attn_inp_attn_mask(ctx0, attn_ctx->get_base(), ubatch, cparams, hparams, !arch_mask_dense_only(model.arch));
     }
 
     {
         inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        inp_attn->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams, hparams, !arch_mask_dense_only(model.arch));
     }
 
     inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();

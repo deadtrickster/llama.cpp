@@ -155,3 +155,68 @@ def test_block_diag_mask_inputs_are_a_visible_key_count(tmp_path):
     assert m, "no visible-key count input in the size dump"
     for n, mib in m:
         assert int(n) >= 1 and float(mib) <= 0.01, f"the nv input is {mib} MiB: {m}"
+
+
+# LLAMA_MASK_ROWLIM (default 1): the range attention masks are row-limit tensors (a few ints per row); 0 builds
+# the dense F16 [n_kv, rows] rows. Both must give the same tokens and logprobs, byte for byte.
+STORIES = os.environ.get("CACHE_CAP_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "stories15M_MOE-F16.gguf"))
+
+
+def _greedy(sp: ServerProcess, prompt: list) -> list:
+    res = sp.make_request("POST", "/completion", data={
+        "prompt": prompt, "n_predict": 8, "temperature": 0.0, "top_k": 1, "cache_prompt": False,
+        "n_probs": 8, "ignore_eos": True}, timeout=300)
+    assert res.status_code == 200, res.body
+    return [(c["id"], [(t["id"], t["logprob"]) for t in c["top_logprobs"]]) for c in res.body["completion_probabilities"]]
+
+
+def test_rowlim_same_output(tmp_path):
+    """LLAMA_MASK_ROWLIM=0 and 1 give the same greedy tokens and logprobs on darwin (qwen4exp kpool masks) and on a
+    standard causal-attention model (llama kq_mask)"""
+    if not os.path.exists(MODEL) or not os.path.exists(STORIES):
+        pytest.skip("test models not available")
+    rng = random.Random(4242)
+    prompt_q = [rng.randrange(3, 128) for _ in range(300)]
+    prompt_s = [rng.randrange(3, 128) for _ in range(200)]
+    outs = {}
+    for name, env in (("off", {"LLAMA_MASK_ROWLIM": "0"}), ("on", {"LLAMA_MASK_ROWLIM": "1"})):
+        sp = _mk(tmp_path, f"q_{name}", 1, 1024, {**env, "LLAMA_GRAPH_SIZE_DUMP": "300"}, n_ctx=2048)
+        sp.start(timeout_seconds=120)
+        try:
+            outs[("qwen", name)] = _greedy(sp, prompt_q)
+        finally:
+            sp.stop()
+        log = open(sp.log_path, errors="replace").read()
+        assert ("kpool_pool_lim" in log) == (name == "on"), log[-2000:]
+        sp = ServerProcess()
+        sp.model_file = STORIES
+        sp.model_hf_repo = None
+        sp.model_hf_file = None
+        sp.model_alias = "stories"
+        sp.offline = True
+        sp.n_gpu_layer = 0
+        sp.n_threads = 4
+        sp.n_slots = 1
+        sp.seq_max = 1
+        sp.n_ctx = 1024
+        sp.n_batch = 256
+        sp.n_ubatch = 256
+        sp.kv_unified = True
+        sp.fa = "on"
+        sp.temperature = 0.0
+        sp.spec_type = "none"
+        sp.cache_ram = 0
+        sp.log_path = str(tmp_path / f"s_{name}.log")
+        sp.env = {"CUDA_VISIBLE_DEVICES": "", **env, "LLAMA_GRAPH_SIZE_DUMP": "300"}
+        sp.debug = True
+        sp.start(timeout_seconds=120)
+        try:
+            outs[("llama", name)] = _greedy(sp, prompt_s)
+        finally:
+            sp.stop()
+        log = open(sp.log_path, errors="replace").read()
+        assert ("attn_inp_kq_lim" in log) == (name == "on"), log[-2000:]
+    assert outs[("qwen", "on")] == outs[("qwen", "off")], "the kpool row-limit mask changed the output"
+    assert outs[("llama", "on")] == outs[("llama", "off")], "the kq_mask row-limit mask changed the output"
+

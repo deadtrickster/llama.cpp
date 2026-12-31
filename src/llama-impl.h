@@ -40,6 +40,11 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 // helpers
 //
 
+// LLAMA_MASK_ROWLIM (default 1): the 0/-inf attention masks that are ranges are row-limit tensors
+// (one or a few ints per row) instead of dense [n_kv, rows] values; 0 restores the dense masks for the
+// GPU A/B and rollback
+bool llm_mask_rowlim();
+
 template <typename T>
 struct no_init {
     T value;

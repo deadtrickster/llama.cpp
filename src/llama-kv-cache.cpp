@@ -3431,8 +3431,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
-        if (rows) {
+        const bool lim = dst->type == GGML_TYPE_I32;
+        if (rows && !lim) {
             GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
+        }
+        if (lim) {
+            GGML_ASSERT(rows != nullptr && n_stream == 1 && attn_mask.rows->ne[1] == n_stream);
+            GGML_ASSERT(n_kv == 2);
         }
 
         GGML_ASSERT(n_tokens%n_stream == 0);
@@ -3447,6 +3452,90 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         }
         if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
             causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
+        }
+
+        if (lim) {
+            // row-limit mask: the visible cells of a row are one [lo, hi) range of the slice's cell list.
+            // The list is sorted by position (one sequence per slice), so the range is binary-searched.
+            const auto & cells = v_cells[0];
+            const int64_t n_rows = attn_mask.rows->ne[0];
+            const int64_t n_sl   = attn_mask.rows->ne[1];
+            const int32_t * rows_all = rows;
+            const auto & ub  = *ubatch;
+
+            uint32_t seq_first[LLAMA_MAX_SEQ];
+            std::fill(seq_first, seq_first + LLAMA_MAX_SEQ, ub.n_tokens);
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                const llama_seq_id seq_id = ub.seq_id[i][0];
+                seq_first[seq_id] = std::min(seq_first[seq_id], i);
+            }
+
+            for (int64_t s = 0; s < n_sl; ++s) {
+                GGML_ASSERT(s < (int64_t) rows_slices.size() && rows_slices[s].seq_ids.size() == 1);
+                const llama_seq_id seq_slice = rows_slices[s].seq_ids[0];
+                const int32_t * list = rows_all + s*n_rows;
+
+                int64_t valid = 0;
+                while (valid < n_rows && list[valid] >= 0) {
+                    ++valid;
+                }
+                auto pos_at = [&](int64_t c) -> int64_t {
+                    return cells.pos_get(list[c]);
+                };
+
+                for (int64_t ii = 0; ii < n_tps; ++ii) {
+                    const int64_t i = s*n_tps + ii;
+                    const llama_seq_id seq_id = ub.seq_id[i][0];
+                    GGML_ASSERT(seq_id == seq_slice);
+                    const uint32_t iq = attn_mask.block_uniform ? seq_first[seq_id] : (uint32_t) i;
+                    const int64_t  p1 = ub.pos[iq];
+
+                    int64_t L = INT32_MIN, U = INT32_MAX;
+                    if (causal_attn) {
+                        U = p1;
+                    }
+                    switch (swa_type) {
+                        case LLAMA_SWA_TYPE_NONE:
+                            break;
+                        case LLAMA_SWA_TYPE_STANDARD:
+                            L = (int64_t) p1 - (int64_t) n_swa + 1;
+                            break;
+                        case LLAMA_SWA_TYPE_CHUNKED:
+                            L = ((int64_t) p1/(int64_t) n_swa)*(int64_t) n_swa;
+                            break;
+                        case LLAMA_SWA_TYPE_SYMMETRIC:
+                            L = (int64_t) p1 - (int64_t) (n_swa/2);
+                            U = std::min(U, (int64_t) p1 + (int64_t) (n_swa/2));
+                            break;
+                    }
+
+                    int64_t lo = 0;
+                    if (L > INT32_MIN) {
+                        int64_t a = 0, b = valid;
+                        while (a < b) {
+                            const int64_t m = (a + b)/2;
+                            if (pos_at(m) < L) { a = m + 1; } else { b = m; }
+                        }
+                        lo = a;
+                    }
+                    int64_t hi = valid;
+                    if (U < INT32_MAX) {
+                        int64_t a = lo, b = valid;
+                        while (a < b) {
+                            const int64_t m = (a + b)/2;
+                            if (pos_at(m) <= U) { a = m + 1; } else { b = m; }
+                        }
+                        hi = a;
+                    }
+                    if (hi < lo) {
+                        hi = lo;
+                    }
+                    int32_t * lp = (int32_t *) ((char *) dst->data + ii*dst->nb[1] + s*dst->nb[3]);
+                    lp[0] = (int32_t) lo;
+                    lp[1] = (int32_t) hi;
+                }
+            }
+            return;
         }
 
         //const int64_t t_start = ggml_time_us();

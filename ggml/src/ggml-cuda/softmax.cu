@@ -4,6 +4,7 @@
 #include "common-math.cuh"
 #include "ggml.h"
 #include "softmax.cuh"
+#include "row-lim.cuh"
 
 #ifdef GGML_USE_HIP
 #include <hip/hip_cooperative_groups.h>
@@ -46,6 +47,8 @@ struct soft_max_params {
     float max_bias;
     float m0;
     float m1;
+    int   mask_lim; // mask is a row-limit mask (I32 [n_lim, rows])
+    int   n_lim;
 };
 
 // When ncols_template == 0 the bounds for the loops in this function are not known and can't be unrolled.
@@ -73,8 +76,14 @@ static __global__ void soft_max_f32(
     const int64_t i13 = i03 % p.ne13;
 
     x    += int64_t(rowx)*ncols;
-    mask += (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
+    const T * mask_row = mask ? mask + (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) : nullptr;
+    const int32_t * lim_row = p.mask_lim ? (const int32_t *) ((const char *) mask + i11*p.nb11 + i12*p.nb12 + i13*p.nb13) : nullptr;
     dst  += int64_t(rowx)*ncols;
+
+    row_lim rl;
+    if (lim_row != nullptr) {
+        rl.load(lim_row, p.n_lim, (int32_t) ncols);
+    }
 
     const int block_size = block_size_template == 0 ? blockDim.x : block_size_template;
 
@@ -95,7 +104,20 @@ static __global__ void soft_max_f32(
             break;
         }
 
-        const float val = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
+        float val;
+        if (lim_row) {
+            // the tile is classified once: whole tile visible -> plain path, none -> -inf, boundary -> vis()
+            const int ts = rl.tile(col0, min(col0 + block_size, ncols));
+            if (ts == 0) {
+                val = -INFINITY;
+            } else if (ts == 1 || rl.vis(col)) {
+                val = x[col]*p.scale;
+            } else {
+                val = -INFINITY;
+            }
+        } else {
+            val = x[col]*p.scale + (mask_row ? slope*t2f32(mask_row[col]) : 0.0f);
+        }
 
         vals[col] = val;
         max_val = max(max_val, val);
@@ -167,8 +189,14 @@ static __global__ void soft_max_f32_short(
     const int ncols = p.ncols;
 
     x    += (int64_t) rowx*ncols;
-    mask += (i01*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
+    const T * mask_row = mask ? mask + (i01*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) : nullptr;
+    const int32_t * lim_row = p.mask_lim ? (const int32_t *) ((const char *) mask + i01*p.nb11 + i12*p.nb12 + i13*p.nb13) : nullptr;
     dst  += (int64_t) rowx*ncols;
+
+    row_lim rl;
+    if (lim_row != nullptr) {
+        rl.load(lim_row, p.n_lim, (int32_t) ncols);
+    }
 
     const float slope = get_alibi_slope(p.max_bias, i02, p.n_head_log2, p.m0, p.m1);
 
@@ -178,7 +206,11 @@ static __global__ void soft_max_f32_short(
 #pragma unroll
     for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
         if (col < ncols) {
-            vals[col] = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
+            if (lim_row) {
+                vals[col] = rl.vis(col) ? x[col]*p.scale : -INFINITY;
+            } else {
+                vals[col] = x[col]*p.scale + (mask_row ? slope*t2f32(mask_row[col]) : 0.0f);
+            }
             max_val = max(max_val, vals[col]);
         }
     }
@@ -559,7 +591,7 @@ void ggml_cuda_op_soft_max(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
 
-    GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32); // src1 contains mask and it is optional
+    GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_F32 || ggml_mask_row_lim(src1)); // src1 contains mask and it is optional
 
     const int64_t nrows_x = ggml_nrows(src0);
     const int64_t nrows_y = src0->ne[1];
@@ -607,6 +639,8 @@ void ggml_cuda_op_soft_max(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     params.max_bias = max_bias;
     params.m0 = m0;
     params.m1 = m1;
+    params.mask_lim = src1 && ggml_mask_row_lim(src1) ? 1 : 0;
+    params.n_lim = params.mask_lim ? (int) src1->ne[0] : 0;
 
     if (use_f16) {
         soft_max_f32_cuda(src0_d, (const half *) src1_d, (const float *) src2_d, dst_d, params, stream, ctx);

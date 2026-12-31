@@ -1254,13 +1254,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (mask_split) {
         mask_rows = 0;
         for (ggml_tensor * nc : *mask_chunks) {
-            GGML_ASSERT(nc->type == GGML_TYPE_I32 && nc->ne[0] == 1);
+            GGML_ASSERT(ggml_mask_row_lim(nc) ? nc->ne[0] == 1 : nc->ne[0] == (int64_t) n_mask);
             GGML_ASSERT(!sel_inputs || ggml_backend_buffer_is_host(nc->buffer));
             mask_rows += (uint32_t) nc->ne[1];
         }
     }
     GGML_ASSERT(mask_rows == n_tokens && bd == mask_split);
-    GGML_ASSERT(mask_split || pool_mask->ne[0] == (int64_t) n_mask);
+    GGML_ASSERT(mask_split || (ggml_mask_row_lim(pool_mask) ? pool_mask->ne[0] == 2 : pool_mask->ne[0] == (int64_t) n_mask));
     GGML_ASSERT(!bd || (pool_lead != nullptr && pool_lead->ne[0] == (int64_t) n_tokens &&
                         pool_cells_seq->ne[1] == (int64_t) st.runs.size() && n_mask == st.n_pool_seq_graph()));
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
@@ -1523,15 +1523,41 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             data[i - t0] = (int32_t) nv;
         }
     };
+    // a single range per row: [p0, p0 + nv) (or [0, nv) over the run for block-diagonal chunks)
+    auto fill_lim_rows = [&](int32_t * data, uint32_t t0, uint32_t nt) {
+        for (uint32_t t = t0; t < t0 + nt; ++t) {
+            const uint32_t     i = t;
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const llama_pos    p = ubatch->pos[i];
+
+            const uint32_t p0 = seq_pool_start[s];
+            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+            const uint32_t m0 = bd ? 0 : p0;
+            int32_t * row = data + 2*(size_t) (i - t0);
+            row[0] = (int32_t) m0;
+            row[1] = (int32_t) (m0 + nv);
+        }
+    };
     if (mask_split) {
         GGML_ASSERT(gm == nullptr); // the split mask is a block-diagonal prompt graph, which has no sel_mask
         uint32_t t0 = 0;
         for (ggml_tensor * nc : *mask_chunks) {
             const uint32_t nt = (uint32_t) nc->ne[1];
-            fill_nv_rows((int32_t *) nc->data, t0, nt);
+            if (ggml_mask_row_lim(nc)) {
+                GGML_ASSERT(nc->ne[0] == 1);
+                fill_nv_rows((int32_t *) nc->data, t0, nt);
+            } else if (nc->type == GGML_TYPE_F16) {
+                fill_mask_rows((ggml_fp16_t *) nc->data, t0, nt);
+            } else {
+                fill_mask_rows((float *) nc->data, t0, nt);
+            }
             t0 += nt;
         }
         GGML_ASSERT(t0 == n_tokens);
+    } else if (ggml_mask_row_lim(pool_mask)) {
+        fill_lim_rows((int32_t *) pool_mask->data, 0, n_tokens);
     } else if (pool_mask->type == GGML_TYPE_F16) {
         fill_mask_rows((ggml_fp16_t *) pool_mask->data, 0, n_tokens);
     } else {

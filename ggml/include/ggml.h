@@ -2649,13 +2649,24 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
-    // causal limit mask: res[j, i1, i2, i3] = j < lim[0, i1, i2, i3] ? 0 : -inf
-    // lim: [1, ne1, ne2, ne3] i32; res: [n, ne1, ne2, ne3] f16 or f32
+    // causal limit mask: res[j, i1, i2, i3] = row j in lim[i1, i2, i3] ? 0 : -inf
+    // lim: [nl, ne1, ne2, ne3] i32 row-limit mask (see ggml_mask_row_lim); res: [n, ne1, ne2, ne3] f16 or f32
     GGML_API struct ggml_tensor * ggml_lim_mask(
             struct ggml_context * ctx,
             struct ggml_tensor  * lim,
             int64_t               n,
             enum ggml_type        type);
+
+    // Row-limit mask: a 0 / -inf mask given as a few ints per row instead of [n_kv, rows] values.
+    // An I32 tensor [nl, ne1, ne2, ne3] with nl in {1, 2, 4} holds, for each row:
+    //   nl == 1: visible columns [0, v0)
+    //   nl == 2: visible columns [v0, v1)
+    //   nl == 4: visible columns [v0, v1) and [v2, v3)
+    // Columns index the mask's kv axis (a kv cell, or an entry of a kv_rows list). Limits are clamped to
+    // [0, n_kv] and an empty range has hi <= lo. Every column inside the ranges is 0, every other is -inf.
+    // Accepted by ggml_flash_attn_ext, ggml_flash_attn_ext_rows, ggml_soft_max_ext and
+    // ggml_lightning_indexer wherever a dense 0 / -inf mask is taken.
+    GGML_API bool ggml_mask_row_lim(const struct ggml_tensor * t);
 
     // top_k_mask with the cells of pre in front: res[0:n_pre, i] = pre[:, i], res[n_pre:, i] = ggml_top_k_mask(mask, top_k)
     // pre: [n_pre, ne1, ne2, ne3] same type as mask; one write instead of a concat behind the selection

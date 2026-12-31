@@ -4250,12 +4250,19 @@ static struct ggml_tensor * ggml_soft_max_impl(
     GGML_ASSERT(ggml_is_contiguous(a));
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
-        GGML_ASSERT(ggml_is_contiguous(mask));
-        GGML_ASSERT(mask->ne[0] == a->ne[0]);
-        GGML_ASSERT(mask->ne[1] >= a->ne[1]);
-        GGML_ASSERT(a->ne[2]%mask->ne[2] == 0);
-        GGML_ASSERT(a->ne[3]%mask->ne[3] == 0);
+        if (ggml_mask_row_lim(mask)) {
+            GGML_ASSERT(ggml_is_contiguous(mask));
+            GGML_ASSERT(mask->ne[1] >= a->ne[1]);
+            GGML_ASSERT(a->ne[2]%mask->ne[2] == 0);
+            GGML_ASSERT(a->ne[3]%mask->ne[3] == 0);
+        } else {
+            GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_is_contiguous(mask));
+            GGML_ASSERT(mask->ne[0] == a->ne[0]);
+            GGML_ASSERT(mask->ne[1] >= a->ne[1]);
+            GGML_ASSERT(a->ne[2]%mask->ne[2] == 0);
+            GGML_ASSERT(a->ne[3]%mask->ne[3] == 0);
+        }
     }
 
     if (max_bias > 0.0f) {
@@ -5578,7 +5585,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
+        GGML_ASSERT(mask && (ggml_mask_row_lim(mask) || mask->ne[0] == kv_rows->ne[0]));
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
@@ -5589,10 +5596,11 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || ggml_mask_row_lim(mask));
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 
+        GGML_ASSERT(mask->ne[1] >= q->ne[1]);
         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
         GGML_ASSERT(q->ne[3] % mask->ne[3] == 0);
     }
@@ -6752,12 +6760,10 @@ struct ggml_tensor * ggml_lightning_indexer(
 
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
-    // F16: the dense mask [n_kv, n_tokens]. I32: one visible-key count per row, [1, n_tokens], the row's keys
-    // 0 .. nv-1 visible and the rest -inf
-    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
+    // F16: the dense mask [n_kv, n_tokens]. I32: a row-limit mask [1|2|4, n_tokens]
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || ggml_mask_row_lim(mask));
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
     GGML_ASSERT(mask->type != GGML_TYPE_F16 || mask->ne[0] == k->ne[2]);
-    GGML_ASSERT(mask->type != GGML_TYPE_I32 || mask->ne[0] == 1);
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
     GGML_ASSERT(   mask->ne[1] == q->ne[2]);
@@ -6967,12 +6973,16 @@ struct ggml_tensor * ggml_dsv4_hc_read(
 
 // ggml_lim_mask
 
+bool ggml_mask_row_lim(const struct ggml_tensor * t) {
+    return t != NULL && t->type == GGML_TYPE_I32 && (t->ne[0] == 1 || t->ne[0] == 2 || t->ne[0] == 4);
+}
+
 struct ggml_tensor * ggml_lim_mask(
         struct ggml_context * ctx,
         struct ggml_tensor  * lim,
         int64_t               n,
         enum ggml_type        type) {
-    GGML_ASSERT(lim->type == GGML_TYPE_I32 && lim->ne[0] == 1);
+    GGML_ASSERT(ggml_mask_row_lim(lim) && lim != NULL);
     GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
     GGML_ASSERT(n > 0);
 

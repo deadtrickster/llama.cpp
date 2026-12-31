@@ -4,6 +4,7 @@
 #include "common-math.cuh"
 #include "fattn-common.cuh"
 #include "fattn-vec-quant.cuh"
+#include "row-lim.cuh"
 
 static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
     return 128;
@@ -45,7 +46,10 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias) {
+        const fattn_bias_indexed bias,
+        const int32_t * __restrict__ mask_lim_ptr,
+        const int n_lim,
+        const int64_t lm_b1, const int64_t lm_b2, const int64_t lm_b3) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -67,7 +71,7 @@ static __global__ void flash_attn_ext_vec(
                   s11,  s12,  s13,
                   s21,  s22,  s23,
                   ne31, ne32, ne33,
-                  s31,  s32,  s33);
+                  s31,  s32,  s33, mask_lim_ptr, n_lim, lm_b1, lm_b2, lm_b3);
         NO_DEVICE_CODE;
         return;
     }
@@ -118,6 +122,8 @@ static __global__ void flash_attn_ext_vec(
     V += s23*sequence + s22*(head / gqa_ratio);
 
     const half * maskh  = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
+    const bool mask_lim = mask_lim_ptr != nullptr;
+    const int32_t * limh = mask_lim ? (const int32_t *)((const char *) mask_lim_ptr + lm_b3*(sequence % ne33) + lm_b2*(head % ne32)) : nullptr;
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -281,10 +287,33 @@ static __global__ void flash_attn_ext_vec(
         K += blockIdx.y*nthreads * s11;
         V += blockIdx.y*nthreads * s21;
     }
+    row_lim rls[ncols];
+    int     rls_ts_cur[ncols];
+    if (mask_lim) {
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                rls[j].load((const int32_t *)((const char *) limh + int64_t(ic0 + j)*lm_b1), n_lim, ne11);
+            }
+        }
+    }
     maskh += blockIdx.y*nthreads;
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
+        if (mask_lim) {
+            // classify the whole KV chunk once per row: 1 plain (no mask work), 0 outside (skip), 2 boundary
+            bool any = false;
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                rls_ts_cur[j] = (ncols == 1 || ic0 + j < int(ne01.z)) ?
+                    rls[j].tile(k_VKQ_0, min(k_VKQ_0 + nthreads, (int) ne11)) : 0;
+                any = any || rls_ts_cur[j] != 0;
+            }
+            if (!any) {
+                continue;
+            }
+        }
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -312,6 +341,11 @@ static __global__ void flash_attn_ext_vec(
                 if constexpr (!bias_indexed) {
                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
                         sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                    } else if (mask_lim && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                        // tile fully visible: plain path (no mask work); boundary: limits in registers
+                        if (rls_ts_cur[j] != 1 && !rls[j].vis(k_VKQ_0 + i_KQ)) {
+                            sum = -INFINITY;
+                        }
                     }
 
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -563,7 +597,7 @@ static __global__ void flash_attn_ext_vec(
               s11,  s12,  s13,
               s21,  s22,  s23,
               ne31, ne32, ne33,
-              s31,  s32,  s33, bias);
+              s31,  s32,  s33, bias, mask_lim_ptr, n_lim, lm_b1, lm_b2, lm_b3);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }

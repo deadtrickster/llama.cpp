@@ -1113,6 +1113,196 @@ struct test_lim_mask : public test_case {
     }
 };
 
+// row-limit mask vs dense 0/-inf mask: the two paths must be bit-identical. Shared helper: fill a row-limit
+// mask (nl in {1, 2, 4}) and the dense mask the limits spell out
+static void init_rowlim_and_dense(int32_t * lim, ggml_fp16_t * dense, int64_t nl, int64_t n_kv, int64_t rows, uint32_t seed) {
+    std::mt19937 gen(seed);
+    std::uniform_int_distribution<int32_t> dist(-3, (int32_t) n_kv + 3);
+    auto cl = [&](int32_t x) -> int32_t { return x < 0 ? 0 : x > (int32_t) n_kv ? (int32_t) n_kv : x; };
+    for (int64_t r = 0; r < rows; ++r) {
+        int32_t v[4] = { 0, 0, 0, 0 };
+        for (int64_t c = 0; c < nl; ++c) {
+            v[c] = dist(gen);
+        }
+        // every row keeps at least one visible column: an all-masked softmax row is NaN by nature
+        bool any = false;
+        for (int64_t c = 0; c < n_kv; ++c) {
+            if (nl == 1) {
+                any = any || c < cl(v[0]);
+            } else if (nl == 2) {
+                any = any || (c >= cl(v[0]) && c < cl(v[1]));
+            } else {
+                any = any || (c >= cl(v[0]) && c < cl(v[1])) || (c >= cl(v[2]) && c < cl(v[3]));
+            }
+        }
+        if (!any && nl == 1) { v[0] = (int32_t) (r % n_kv) + 1; }
+        if (!any && nl == 2) { v[0] = 0; v[1] = 1; }
+        if (!any && nl == 4) { v[0] = 0; v[1] = 1; }
+        for (int64_t c = 0; c < nl; ++c) {
+            lim[r*nl + c] = v[c];
+        }
+        for (int64_t c = 0; c < n_kv; ++c) {
+            bool vis = false;
+            if (nl == 1) {
+                vis = c < cl(v[0]);
+            } else if (nl == 2) {
+                vis = c >= cl(v[0]) && c < cl(v[1]);
+            } else {
+                vis = (c >= cl(v[0]) && c < cl(v[1])) || (c >= cl(v[2]) && c < cl(v[3]));
+            }
+            dense[r*n_kv + c] = vis ? ggml_fp32_to_fp16(0.0f) : ggml_fp32_to_fp16(-INFINITY);
+        }
+    }
+}
+
+// bit-identical check: memcmp of the two outputs
+struct test_rowlim_base : public test_case {
+    // exact on the CPU paths; other backends differ from the CPU reference in float rounding
+    double max_err() override { return 0.0; }
+    double max_err(ggml_backend_t backend) override {
+        return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU ? 0.0 : 1e30;
+    }
+    double err(const float * a, const float * b, size_t n) override {
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+            bad += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        }
+        return (double) bad;
+    }
+};
+
+// GGML_OP_SOFT_MAX with a row-limit mask vs the dense F16 mask it spells out
+struct test_soft_max_rowlim : public test_rowlim_base {
+    const int64_t nl, ne0, nr;
+    test_soft_max_rowlim(int64_t nl, int64_t ne0 = 300, int64_t nr = 17) : nl(nl), ne0(ne0), nr(nr) {}
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "SOFT_MAX"; }
+    std::string vars() override { return VARS_TO_STR3(nl, ne0, nr); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, nr);
+        ggml_set_name(a, "a");
+        ggml_tensor * md = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ne0, nr);
+        ggml_set_name(md, "md");
+        ggml_tensor * lim = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, nl, nr);
+        ggml_set_name(lim, "lim");
+        ggml_tensor * o1 = ggml_soft_max_ext(ctx, a, md, 1.0f, 0.0f);
+        ggml_tensor * o2 = ggml_soft_max_ext(ctx, a, lim, 1.0f, 0.0f);
+        // add, not sub: (-inf) - (-inf) is NaN, while -inf + -inf stays -inf and a finite limit mismatch shows
+        ggml_tensor * out = ggml_add(ctx, o1, o2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<int32_t> lim(nl*nr);
+        std::vector<ggml_fp16_t> md(ne0*nr);
+        init_rowlim_and_dense(lim.data(), md.data(), nl, ne0, nr, 0x510F + (uint32_t) nl);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "lim") == 0) {
+                ggml_backend_tensor_set(t, lim.data(), 0, lim.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "md") == 0) {
+                ggml_backend_tensor_set(t, md.data(), 0, md.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_FLASH_ATTN_EXT (and _rows) with a row-limit mask vs the dense F16 mask it spells out
+struct test_flash_attn_ext_rowlim : public test_rowlim_base {
+    const int64_t nl, kv, nb;
+    const bool use_rows;
+    test_flash_attn_ext_rowlim(int64_t nl, int64_t kv = 256, int64_t nb = 16, bool use_rows = false)
+        : nl(nl), kv(kv), nb(nb), use_rows(use_rows) {}
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "FLASH_ATTN_EXT"; }
+    std::string vars() override { return VARS_TO_STR4(nl, kv, nb, use_rows); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hsk = 128, nh = 4;
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsk, kv, nh, 1);
+        ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsk, kv, nh, 1);
+        ggml_set_name(v, "v");
+        ggml_tensor * md = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(md, "md");
+        ggml_tensor * lim = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, nl, nb, 1, 1);
+        ggml_set_name(lim, "lim");
+        ggml_tensor * o1, * o2;
+        if (use_rows) {
+            ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, 1);
+            ggml_set_name(rows, "rows");
+            o1 = ggml_flash_attn_ext_rows(ctx, q, k, v, md, rows, 0.1f, 0.0f, 0.0f);
+            o2 = ggml_flash_attn_ext_rows(ctx, q, k, v, lim, rows, 0.1f, 0.0f, 0.0f);
+        } else {
+            o1 = ggml_flash_attn_ext(ctx, q, k, v, md, 0.1f, 0.0f, 0.0f);
+            o2 = ggml_flash_attn_ext(ctx, q, k, v, lim, 0.1f, 0.0f, 0.0f);
+        }
+        ggml_tensor * out = ggml_add(ctx, o1, o2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<int32_t> lim(nl*nb);
+        std::vector<ggml_fp16_t> md(kv*nb);
+        init_rowlim_and_dense(lim.data(), md.data(), nl, kv, nb, 0x8A17 + (uint32_t) nl);
+        std::vector<int32_t> rows(kv);
+        for (int64_t i = 0; i < kv; ++i) {
+            rows[i] = (int32_t) ((i*97 + 13) % kv);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "lim") == 0) {
+                ggml_backend_tensor_set(t, lim.data(), 0, lim.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "md") == 0) {
+                ggml_backend_tensor_set(t, md.data(), 0, md.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "rows") == 0) {
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_LIGHTNING_INDEXER with a row-limit mask vs the dense F16 mask it spells out
+struct test_lightning_indexer_rowlim : public test_rowlim_base {
+    const int64_t nl, kv, nb;
+    test_lightning_indexer_rowlim(int64_t nl, int64_t kv = 256, int64_t nb = 16) : nl(nl), kv(kv), nb(nb) {}
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "LIGHTNING_INDEXER"; }
+    std::string vars() override { return VARS_TO_STR3(nl, kv, nb); }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hsk = 64, nh = 4;
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsk, 1, kv, 1);
+        ggml_set_name(k, "k");
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, 1);
+        ggml_set_name(w, "w");
+        ggml_tensor * md = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(md, "md");
+        ggml_tensor * lim = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, nl, nb, 1, 1);
+        ggml_set_name(lim, "lim");
+        ggml_tensor * o1 = ggml_lightning_indexer(ctx, q, k, w, md);
+        ggml_tensor * o2 = ggml_lightning_indexer(ctx, q, k, w, lim);
+        ggml_tensor * out = ggml_add(ctx, o1, o2);
+        ggml_set_name(out, "out");
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<int32_t> lim(nl*nb);
+        std::vector<ggml_fp16_t> md(kv*nb);
+        init_rowlim_and_dense(lim.data(), md.data(), nl, kv, nb, 0x3D19 + (uint32_t) nl);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "lim") == 0) {
+                ggml_backend_tensor_set(t, lim.data(), 0, lim.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "md") == 0) {
+                ggml_backend_tensor_set(t, md.data(), 0, md.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK with window cells in front (ggml_top_k_mask_pre)
 struct test_top_k_mask_pre : public test_case {
     const ggml_type type;
@@ -1531,6 +1721,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lim_mask(type));
         test_cases.emplace_back(new test_lim_mask(type, 4097, 64, 4));
         test_cases.emplace_back(new test_lim_mask(type, 333, 19, 3, true));
+    }
+
+    // row-limit masks vs the dense 0/-inf mask they spell out: bit-identical on every backend
+    for (int64_t nl : {1, 2, 4}) {
+        test_cases.emplace_back(new test_soft_max_rowlim(nl));
+        test_cases.emplace_back(new test_soft_max_rowlim(nl, 37, 5));
+        test_cases.emplace_back(new test_flash_attn_ext_rowlim(nl));
+        test_cases.emplace_back(new test_flash_attn_ext_rowlim(nl, 256, 16, true));
+        test_cases.emplace_back(new test_lightning_indexer_rowlim(nl));
+    }
+
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_top_k_mask_pre(type));
         test_cases.emplace_back(new test_top_k_mask_pre(type, 2176, 4096, 512, 33, 1));
         test_cases.emplace_back(new test_top_k_mask_pre(type, 13, 517, 31, 5, 3));
