@@ -5080,6 +5080,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
     }();
+    static const bool stats = getenv("GGML_CUDA_CONVERT_SCRATCH_STATS") != nullptr;
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
@@ -5139,6 +5140,10 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
+        if (stats) {
+            fprintf(stderr, "convert-scratch: %s [%lld,%lld] -> last node %d, %zu bytes\n", producer->name,
+                    (long long) producer->ne[0], (long long) producer->ne[1], info.last, nbytes);
+        }
     }
 }
 
