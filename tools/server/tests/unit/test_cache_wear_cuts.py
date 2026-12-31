@@ -76,6 +76,9 @@ def make_server(cache_dir: str, log: str, dense: bool = False, **kw) -> ServerPr
     sp.n_predict = 16
     sp.cache_ram = 16
     sp.slot_save_path = cache_dir
+    # these tests measure the punch and the trail-keep pin, which act on the store's reference count of a state: with
+    # [ckpt-tier] on the tier's own pin holds every state a live checkpoint names, so nothing is punched at all
+    sp.cache_ckpt_tier = False
     # no disk budget: with one, a punch waits for the dead part to reach a slice of the limit, and these tests are
     # about what a punch takes back, not about whether the budget asked for it in time
     sp.cache_tier_disk_mib = -1

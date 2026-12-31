@@ -2831,6 +2831,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_CKPT_INTERVAL_NAMES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-ckpt-tier"},
+        {"--no-cache-tier-ckpt-tier"},
+        string_format("[ckpt-tier] keep only the newest checkpoint state of a live conversation, and its pinned "
+            "preamble rung, in the state arena: an older state goes to the checkpoint store the records already name "
+            "their states in, and its arena slab is given back. A cut below the newest reads the state back from "
+            "the store when it needs it, so the arena holds the resident states plus the reads in flight instead of "
+            "every checkpoint of every conversation (24 x 125 MiB over 6 conversations on darwin). Needs the "
+            "checkpoint store, which a disk tier opens. (default: %s)",
+            params.cache_ckpt_tier ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_ckpt_tier = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_CKPT_TIER").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-wt-trail-keep"}, "N",
         string_format("[wear] a whole-state record that supersedes a grouped one of the same conversation holds the "
             "superseded record's row groups, up to N of them. A whole state covers those rows inside its own file but "

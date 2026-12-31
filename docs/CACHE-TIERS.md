@@ -200,6 +200,34 @@ bytes back. With the flag a closed gate still names the states the record carrie
 over a conversation whose gate closed after its first state, 5 states named across 2 records became 21 across 18,
 at the same bytes per state.
 
+### `--cache-tier-ckpt-tier`: only the newest checkpoint state stays in the arena
+
+A checkpoint state is a whole copy of the recurrent state (125 MiB on darwin), and a conversation holds up to
+`--ctx-checkpoints` of them: measured on lu2 (2026-12-31, smaps of `llama-server`), the state arena was a 4,776 MiB
+mlocked mapping with 3.0-3.2 GiB in use - 24 states over 6 conversations, 4 per conversation - and a 4.0 GiB peak.
+Of those 24, only the newest of each conversation is what a continuing turn resumes from (see
+`--cache-tier-ckpt-tokens`); the older ones are read only by a cut that lands below the tip.
+
+With the flag (default on) the arena keeps the newest state of every live conversation and its pinned preamble rung,
+and an older state goes to the checkpoint store the records already name their states in. Its arena slab is given
+back the moment the store holds it (a state the store already has costs no write: the pass names it and releases the
+slab at once). A cut below the newest reads the state it resumes from back into the arena for that restore; when the
+arena has no room the cut falls to the next lower candidate, or to a full re-prefill, and counts a refusal - nothing
+falls back to malloc. The arena is then sized by what it holds, about 6 x 125 MiB plus the read-backs in flight,
+rather than by the 4,776 MiB cap. The measured-file's `arena_peak` is only reused by a run with the same policy.
+
+A checkpoint state that is tiered is still a resume point: `get_reuse()` selects it, `empty()` is false for it, and
+`load_tgt()` refuses it (an empty buffer answering true would skip tokens nobody computed). The draft's context state
+and the speculative state are not tiered: only the target state goes to the store, so a restore from a tiered state
+re-prefills the draft, as a restore from a record's checkpoint state already did.
+
+`--no-cache-tier-ckpt-tier` is the old behaviour: every checkpoint state stays in the arena. Without a checkpoint
+store (no disk tier) the flag is inert and the server says so at start.
+
+The `[mem]` block reports the tier once a minute as `[ckpt-tier] on: R state(s) resident (X MiB), T in the store
+(Y MiB) | N tiered (X MiB), F write failure(s), M read back (X MiB in Z ms, R MiB/s), U refused (no room), E
+read-back failure(s)`.
+
 ### `--cache-tier-record-at-tip`: one record per reply, not two
 
 The record a reply ends with stopped at the last whole window, and the release a second later - the same
@@ -326,7 +354,7 @@ about a third. What that ratio is on a real conversation comes from phase 1 inst
 
 - `cache_write_bytes_total{kind=...}`: header, main (the non-row state), draft, checkpoints, rows,
   draft_rows, chunk_rows, tail.
-- `cache_write_trigger_bytes_total{trigger=...}`: per_turn, idle, evict, shutdown, mirror, chunk.
+- `cache_write_trigger_bytes_total{trigger=...}`: per_turn, idle, evict, shutdown, mirror, chunk, ckpt_tier.
 - `cache_records_total`, `cache_records_never_read_total`, `cache_records_never_read_bytes_total`: what
   was written and what no restore ever read.
 - `cache_checkpoint_uses_total{depth=...}`: how deep below the newest checkpoint a restore resumed.

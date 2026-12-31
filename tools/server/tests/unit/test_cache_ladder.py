@@ -54,6 +54,9 @@ def _mk(log, cache_ram_mib, disk=None):
     # real pressure without needing a large model
     sp.cache_ram = cache_ram_mib
     sp.checkpoint_min_step = MIN_STEP
+    # the ladder is what is under test: with [ckpt-tier] on the checkpoint states are not in the RAM tier at all, so
+    # a handful of conversations no longer fills it and the ladder never runs
+    sp.cache_ckpt_tier = False
     if disk:
         sp.slot_save_path = disk
         sp.cache_tier_disk_mib = 1024

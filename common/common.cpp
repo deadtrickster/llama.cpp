@@ -1939,6 +1939,8 @@ static bool common_mem_plan_measured_read(const common_params & params, common_m
                 m.dev_graphs_dft = std::stoi(v);
             } else if (k == "arena_peak") {
                 m.arena_peak = std::stoll(v);
+            } else if (k == "ckpt_tier") {
+                m.ckpt_tier = std::stoi(v);
             } else if (k == "dev_snap") {
                 m.dev_snap = std::stoll(v);
             }
@@ -1958,6 +1960,11 @@ static bool common_mem_plan_measured_read(const common_params & params, common_m
         }
         return false;
     }
+    // [ckpt-tier] a peak measured while every checkpoint state stayed resident does not size the arena a tiered run
+    // holds: the arena is sized from the cap this start configured, and the first tiered run measures its own peak
+    if (m.ckpt_tier != (params.cache_ckpt_tier ? 1 : 0)) {
+        m.arena_peak = -1;
+    }
     out = m;
     return true;
 }
@@ -1975,6 +1982,7 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
     // while it warmed must not erase a good figure. The state arena peak and the snapshot planes are high-water
     // marks across runs: a short run that used little of either must not shrink the size the next start is built from
     common_mem_plan_measured keep, out = m;
+    out.ckpt_tier = params.cache_ckpt_tier ? 1 : 0;
     if (common_mem_plan_measured_read(params, keep, true)) {
         if (out.kept_graph_host <= 0) {
             out.kept_graph_host = keep.kept_graph_host;
@@ -1999,7 +2007,7 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         }
         if (out.arena_peak <= 0) {
             out.arena_peak = keep.arena_peak;
-        } else if (keep.arena_peak > out.arena_peak) {
+        } else if (keep.ckpt_tier == out.ckpt_tier && keep.arena_peak > out.arena_peak) {
             out.arena_peak = keep.arena_peak;
         }
         if (out.dev_snap < 0) {
@@ -2021,6 +2029,7 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         f << "dev_graphs_tgt=" << out.dev_graphs_tgt << "\n";
         f << "dev_graphs_dft=" << out.dev_graphs_dft << "\n";
         f << "arena_peak=" << out.arena_peak << "\n";
+        f << "ckpt_tier=" << (params.cache_ckpt_tier ? 1 : 0) << "\n";
         f << "dev_snap=" << out.dev_snap << "\n";
         if (!f) {
             COM_WRN("[mem-plan] cannot write %s\n", tmp.c_str());
@@ -3693,7 +3702,22 @@ size_t common_prompt_checkpoint::size() const {
 }
 
 bool common_prompt_checkpoint::empty() const {
-    return data_tgt.empty();
+    return !has_tgt();
+}
+
+void common_prompt_checkpoint::tier_set(uint64_t hi, uint64_t lo, uint64_t n) {
+    tier_tgt.hi = hi;
+    tier_tgt.lo = lo;
+    tier_tgt.n  = n;
+    tier_pending = false;
+    // the store is the copy now: the arena slab goes back (clear() alone keeps the mapping)
+    data_tgt.clear();
+    data_tgt.shrink_to_fit();
+}
+
+void common_prompt_checkpoint::tier_clear() {
+    tier_tgt     = {};
+    tier_pending = false;
 }
 
 void common_prompt_checkpoint::clear() {
@@ -3701,6 +3725,8 @@ void common_prompt_checkpoint::clear() {
 
     pos_min = 0;
     pos_max = 0;
+    tier_tgt     = {};
+    tier_pending = false;
 
     // the checkpoint is being dropped, not refilled: give its slab back instead of keeping the deepest one mapped
     data_tgt.clear();
@@ -3724,6 +3750,7 @@ void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) {
+    tier_clear();
     if (ctx == nullptr) {
         return;
     }
@@ -3765,7 +3792,9 @@ bool common_prompt_checkpoint::load_tgt(
     }
 
     if (data_tgt.empty()) {
-        return true;
+        // [ckpt-tier] a state in the store is not resident: the caller reads it back and installs the bytes itself.
+        // Answering true here (as an empty buffer does) would skip tokens nobody computed
+        return !tiered_tgt();
     }
 
     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);

@@ -55,7 +55,7 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, int64_t below) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -77,6 +77,11 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
         checkpoints.rend(),
         [&](const auto & ckpt) {
             const auto & cur = *ckpt;
+            // [ckpt-tier] a state in the store is a resume point like a resident one (the cut reads it back); whether
+            // the state is really there is the restore's question, which falls to the next lower candidate when not
+            if ((int64_t) cur.n_tokens >= below) {
+                return false;
+            }
             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
             SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
@@ -834,6 +839,12 @@ static uint32_t l2_record_version(bool named, common_cache_state_dtype dtype) {
     return named ? L2_SPILL_VERSION_DRAFT : L2_SPILL_VERSION_SECTIONS;
 }
 
+// [ckpt-tier] whether a record this build writes can name a state the store holds (v8 and up). A pinned older layout
+// (LLAMA_SERVER_L2_RECORD_VERSION) carries the states inline, so a tiered state would leave the record with no bytes
+bool l2_ckpt_named_records() {
+    return l2_record_version(true, COMMON_CACHE_STATE_DTYPE_F32) >= L2_SPILL_VERSION_NAMED;
+}
+
 llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype, llama_state_seq_flags base) {
     switch (dtype) {
         case COMMON_CACHE_STATE_DTYPE_F8:   return base | LLAMA_STATE_SEQ_FLAGS_STATE_F8;
@@ -964,6 +975,12 @@ struct server_prompt_cache::l2_write_job {
     // a chunked snapshot: the rows go to the packs and nothing else. no file, no header, no index entry, so the
     // result is routed back to the sequence that walked them rather than to an entry
     bool        groups_only = false;
+    // [ckpt-tier] one checkpoint state's write and nothing else: the tier pass gives an older checkpoint's arena
+    // slab back once its bytes are in the store. `tier_ckpt` is the checkpoint whose state this is
+    bool        ckpt_only = false;
+    std::shared_ptr<const common_prompt_checkpoint> tier_ckpt;
+    cache_group_id tier_id;
+    size_t      tier_n = 0;
     int         seq         = -1;
     // the record's version, which decides how the payload behind the header is laid out: v4 back to back, v7 as
     // sections with a manifest. The header carries it too; the writer needs it before the header is on disk
@@ -4277,6 +4294,30 @@ static void l2_ckpt_hash(const common_state_buf & d, size_t n, uint64_t & hi, ui
     cache_pack_store::hash128(d.data(), n, hi, lo);
 }
 
+// [ckpt-tier] the id the checkpoint store keys a checkpoint's target state on: its depth and the hash over its
+// bytes. A tiered state names the hash its descriptor carries instead of hashing an empty buffer
+static void l2_ckpt_id(const common_prompt_checkpoint & c, cache_group_id & id) {
+    id.key.pos_lo   = (llama_pos) c.n_tokens;
+    id.key.n_window = 1;
+    if (!c.data_tgt.empty()) {
+        l2_ckpt_hash(c.data_tgt, c.data_tgt.size(), id.hash_hi, id.hash_lo);
+    } else {
+        id.hash_hi = c.tier_tgt.hi;
+        id.hash_lo = c.tier_tgt.lo;
+    }
+}
+
+// [ckpt-tier] whether the checkpoint store holds this state now: a resident state when the store already has it or a
+// write of it is on its way, a tiered one when the bytes are in the index (its pin is ours, and a pin is not bytes)
+static bool l2_ckpt_in_store(const common_prompt_checkpoint & c, cache_pack_store * store) {
+    if (store == nullptr) {
+        return false;
+    }
+    cache_group_id id;
+    l2_ckpt_id(c, id);
+    return c.tiered_tgt() ? store->exists(id) : store->exists_or_pinned(id);
+}
+
 // fills `out` with the hashes of the prompt's checkpoint states and makes it the one l2_ckpt_hash reads until the
 // scope ends. The states must not change in that scope: the server thread is the only writer, and it is in here
 struct l2_ckpt_hash_scope {
@@ -4365,7 +4406,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
                 return sizes;   // the record has a resume point below its tip already
             }
         }
-        if (!c->data_tgt.empty() && (int64_t) c->n_tokens < tip &&
+        if (c->has_tgt() && (int64_t) c->n_tokens < tip &&
                 (best == sizes.size() || c->n_tokens > std::next(prompt.checkpoints.begin(), best)->get()->n_tokens)) {
             best = i;
         }
@@ -4374,7 +4415,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
     if (best == sizes.size()) {
         return sizes;
     }
-    const size_t n = std::next(prompt.checkpoints.begin(), best)->get()->data_tgt.size();
+    const size_t n = std::next(prompt.checkpoints.begin(), best)->get()->bytes_tgt();
     if (carried >= max_ckpt || used + n > budget) {
         return sizes;
     }
@@ -4464,10 +4505,8 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
                 return false;
             }
             cache_group_id id;
-            id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
-            id.key.n_window = 1;
-            l2_ckpt_hash(ckpts[i]->data_tgt, ckpts[i]->data_tgt.size(), id.hash_hi, id.hash_lo);
-            return store->exists_or_pinned(id);
+            l2_ckpt_id(*ckpts[i], id);
+            return l2_ckpt_in_store(*ckpts[i], store);
         };
 
         // the shared prefix moves by a few hundred tokens between folds, so the rung at the pin and the one under
@@ -4478,7 +4517,7 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
         size_t name = ckpts.size();   // the one under that, as a name only
 
         for (size_t i = 0; i < ckpts.size(); i++) {
-            if (ckpts[i]->data_tgt.empty()) {
+            if (!ckpts[i]->has_tgt()) {
                 continue;
             }
             if (ckpts[i]->n_tokens <= band && (pay == ckpts.size() || ckpts[i]->n_tokens > ckpts[pay]->n_tokens)) {
@@ -4486,7 +4525,7 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
             }
         }
         for (size_t i = 0; pay != ckpts.size() && i < ckpts.size(); i++) {
-            if (ckpts[i]->data_tgt.empty() || ckpts[i]->n_tokens >= ckpts[pay]->n_tokens) {
+            if (!ckpts[i]->has_tgt() || ckpts[i]->n_tokens >= ckpts[pay]->n_tokens) {
                 continue;
             }
             if (name == ckpts.size() || ckpts[i]->n_tokens > ckpts[name]->n_tokens) {
@@ -4498,7 +4537,10 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
             if (i == ckpts.size() || sizes[i] != 0) {
                 continue;
             }
-            const size_t n = ckpts[i]->data_tgt.size();
+            if (ckpts[i]->tiered_tgt() && !l2_ckpt_in_store(*ckpts[i], store)) {
+                continue;
+            }
+            const size_t n = ckpts[i]->bytes_tgt();
 
             // a reserved rung spends the budget and takes a slot like any rung the record carries: the record
             // stays inside --cache-tier-spill-checkpoint-mib, and what the fold costs is one state near the tip
@@ -4518,8 +4560,12 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
     }
 
     for (const auto i : order) {
-        const size_t n = ckpts[i]->data_tgt.size();
-        if (n == 0) {
+        const size_t n = ckpts[i]->bytes_tgt();
+        if (n == 0 || !ckpts[i]->has_tgt()) {
+            continue;
+        }
+        // [ckpt-tier] a tiered state the store no longer holds cannot be named: there are no bytes to write for it
+        if (ckpts[i]->tiered_tgt() && !l2_ckpt_in_store(*ckpts[i], store)) {
             continue;
         }
         if (sizes[i] != 0) {
@@ -4548,15 +4594,11 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
             // a state the store holds is named, not carried: the id is the one the header would give it. One it
             // does not hold costs its bytes, which is why only --cache-tier-carry-ckpt-trail takes that trade
             cache_group_id id;
-
-            id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
-            id.key.n_window = 1;
-
-            l2_ckpt_hash(ckpts[i]->data_tgt, n, id.hash_hi, id.hash_lo);
+            l2_ckpt_id(*ckpts[i], id);
 
             // a state an earlier pass has promised but not landed yet counts as here: asking exists() here left a
             // state the store was about to hold out of this record's list, and a reader then resumed one depth higher
-            if (!store->exists_or_pinned(id) && !carry) {
+            if (!l2_ckpt_in_store(*ckpts[i], store) && !carry) {
                 continue;
             }
         }
@@ -4571,13 +4613,12 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
     // state below it, and that is the case the report is about
     if (!order.empty()) {
         const size_t d  = order.back();
-        const size_t dn = ckpts[d]->data_tgt.size();
-        if (sizes[d] == 0 && dn > 0 && (int) carried < max_ckpt && used + dn <= budget) {
+        const size_t dn = ckpts[d]->bytes_tgt();
+        if (sizes[d] == 0 && dn > 0 && ckpts[d]->has_tgt() && (int) carried < max_ckpt && used + dn <= budget &&
+                !(ckpts[d]->tiered_tgt() && !l2_ckpt_in_store(*ckpts[d], store))) {
             if (store != nullptr) {
                 cache_group_id id;
-                id.key.pos_lo   = (llama_pos) ckpts[d]->n_tokens;
-                id.key.n_window = 1;
-                l2_ckpt_hash(ckpts[d]->data_tgt, dn, id.hash_hi, id.hash_lo);
+                l2_ckpt_id(*ckpts[d], id);
                 if (!store->exists(id) && !carry) {
                     return sizes;
                 }
@@ -4604,14 +4645,12 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
 static int l2_stored_ckpt_depth(const server_prompt & prompt, cache_pack_store * store) {
     int depth = 0;
     for (const auto & c : prompt.checkpoints) {
-        if (c->data_tgt.empty() || c->n_tokens <= depth) {
+        if (!c->has_tgt() || c->n_tokens <= depth) {
             continue;
         }
         cache_group_id id;
-        id.key.pos_lo   = (llama_pos) c->n_tokens;
-        id.key.n_window = 1;
-        l2_ckpt_hash(c->data_tgt, c->data_tgt.size(), id.hash_hi, id.hash_lo);
-        if (store->exists_or_pinned(id)) {
+        l2_ckpt_id(*c, id);
+        if (l2_ckpt_in_store(*c, store)) {
             depth = (int) c->n_tokens;
         }
     }
@@ -4664,32 +4703,36 @@ static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vecto
     job.new_ckpt_states.clear();
     job.bytes_ckpt = 0;
 
-    // the states are hundreds of MiB each and independent: hashed on a few threads, then named in order
+    // the states are hundreds of MiB each and independent: hashed on a few threads, then named in order. A tiered
+    // state already has its hash (the descriptor), so only the resident bytes are hashed here
     if (store != nullptr) {
-        std::vector<size_t> todo;
-        size_t              k = 0;
+        std::vector<size_t>                   todo;
+        std::vector<const common_state_buf *> bufs(prompt.checkpoints.size(), nullptr);
+        size_t                                k = 0;
         for (const auto & c : prompt.checkpoints) {
             if (k >= sizes.size()) {
                 break;
             }
             if (sizes[k] != 0) {
-                todo.push_back(k);
                 cache_group_id & id = job.ckpt_named[k];
                 id.key.pos_lo   = (llama_pos) c->n_tokens;
                 id.key.n_window = 1;
+                if (c->tiered_tgt()) {
+                    id.hash_hi = c->tier_tgt.hi;
+                    id.hash_lo = c->tier_tgt.lo;
+                } else {
+                    todo.push_back(k);
+                    bufs[k] = &c->data_tgt;
+                }
             }
             k++;
         }
 
-        std::vector<const common_state_buf *> bufs(prompt.checkpoints.size(), nullptr);
-        k = 0;
-        for (const auto & c : prompt.checkpoints) {
-            bufs[k++] = &c->data_tgt;
-        }
-
+        // j is a position in todo, not a checkpoint index: the states that need hashing are the resident ones only
         const auto hash_one = [&](size_t j) {
-            const common_state_buf & d  = *bufs[todo[j]];
-            cache_group_id &         id = job.ckpt_named[todo[j]];
+            const size_t             k  = todo[j];
+            const common_state_buf & d  = *bufs[k];
+            cache_group_id &         id = job.ckpt_named[k];
             l2_ckpt_hash(d, d.size(), id.hash_hi, id.hash_lo);
         };
 
@@ -4731,10 +4774,21 @@ static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vecto
                 // and the one the "each state is written once" promise rests on. A checkpoint's state is immutable
                 // once captured, so the job shares its payload instead of copying it
                 if (!store->exists_or_pinned(id)) {
+                    if (d.empty()) {
+                        // [ckpt-tier] a tiered state the store no longer holds: no bytes to write, so the record
+                        // leaves it out rather than name a state nothing can read
+                        i++;
+                        continue;
+                    }
                     job.new_ckpt_states.emplace_back(id, l2_bytes(d, 0, d.size()));
                     job.bytes_ckpt += d.size();
                 }
             } else {
+                if (d.empty()) {
+                    // [ckpt-tier] no store and no resident bytes: nothing inline to carry
+                    i++;
+                    continue;
+                }
                 job.ckpt.insert(job.ckpt.end(), d.data(), d.data() + d.size());
             }
             n_carried++;
@@ -5724,6 +5778,150 @@ bool server_prompt_cache::open_ckpt_store(std::string & err) {
     SRV_INF(" - L2: checkpoint store: %s\n", packs_ckpt->summary().c_str());
 
     return true;
+}
+
+// [ckpt-tier] move a checkpoint's target state to the checkpoint store and give its arena slab back. The store is
+// content-addressed, so a state a record already wrote is named rather than written again. A state the store lacks
+// is staged on the writer thread (a job of its own, no record): the checkpoint stays resident until the write lands,
+// so a cut that arrives in between reads the resident bytes. Server thread only
+bool server_prompt_cache::tier_ckpt(const std::shared_ptr<const common_prompt_checkpoint> & cp) {
+    if (!ckpt_tier_on() || !cp || cp->data_tgt.empty() || cp->tier_pending) {
+        return false;
+    }
+    common_prompt_checkpoint * c = const_cast<common_prompt_checkpoint *>(cp.get());
+    const size_t n = c->data_tgt.size();
+    if (n == 0) {
+        return false;
+    }
+    cache_group_id id;
+    id.key.pos_lo   = (llama_pos) c->n_tokens;
+    id.key.n_window = 1;
+    cache_pack_store::hash128(c->data_tgt.data(), n, id.hash_hi, id.hash_lo);
+
+    if (packs_ckpt->exists(id)) {
+        // the store holds it (a record named it, or a pass wrote it): the slab goes now, and the store entry is pinned
+        // for as long as the checkpoint lives, since no record may name it yet
+        c->tier_set(id.hash_hi, id.hash_lo, n);
+        if (ckpt_tier_pins.insert(id).second) {
+            packs_ckpt->pin({ id });
+        }
+        n_ckpt_tiered++;
+        bytes_ckpt_tiered += n;
+        return true;
+    }
+    const int64_t now = ggml_time_ms();
+    if (c->tier_retry_ms != 0 && now < c->tier_retry_ms) {
+        return false;
+    }
+
+    auto job = std::make_shared<l2_write_job>();
+    job->ckpt_only   = true;
+    job->groups_only = true;   // the state is the whole job: no record, no file
+    job->trigger     = L2_WEAR_CKPT_TIER;
+    job->tier_ckpt   = cp;
+    job->tier_id     = id;
+    job->tier_n      = n;
+    job->ckpt_named  = { id };   // l2_enqueue pins it; poll_writes keeps the pin when the bytes land
+    job->new_ckpt_states.emplace_back(id, l2_bytes(c->data_tgt, 0, n));
+    job->t_start     = ggml_time_us();
+    c->tier_pending  = true;
+    l2_enqueue(std::move(job));
+    return true;
+}
+
+// [ckpt-tier] read a tiered checkpoint's target state back into an arena buffer. The hash is verified by the store;
+// an arena with no room throws common_state_buf_full before a byte is read, and nothing here falls back to malloc
+bool server_prompt_cache::ckpt_read_back(const common_prompt_checkpoint & c, common_state_buf & out, std::string & err) {
+    if (!c.data_tgt.empty()) {
+        return true;   // resident: the caller reads c.data_tgt
+    }
+    if (!c.tier_tgt.valid()) {
+        err = "the checkpoint carries no state";
+        return false;
+    }
+    if (packs_ckpt == nullptr) {
+        err = "no checkpoint store is open";
+        return false;
+    }
+    const size_t n = (size_t) c.tier_tgt.n;
+    out.resize(n);
+    cache_group_id id;
+    id.key.pos_lo   = (llama_pos) c.n_tokens;
+    id.key.n_window = 1;
+    id.hash_hi      = c.tier_tgt.hi;
+    id.hash_lo      = c.tier_tgt.lo;
+    std::vector<cache_group_id>  ids  { id };
+    std::vector<cache_group_dst> dsts { cache_group_dst{ out.data(), n, out.capacity() } };
+    const int64_t t0 = ggml_time_us();
+    packs_ckpt->read_many_into(ids, dsts, err);
+    if (!err.empty()) {
+        out.clear();
+        out.shrink_to_fit();
+        n_ckpt_readback_fail++;
+        return false;
+    }
+    const int64_t us = ggml_time_us() - t0;
+    n_ckpt_readback++;
+    bytes_ckpt_readback += n;
+    us_ckpt_readback += (uint64_t) (us > 0 ? us : 0);
+    return true;
+}
+
+// [ckpt-tier] make a tiered checkpoint resident again (its pin moved onto it): read the state back and attach it.
+// Throws common_state_buf_full when the arena has no room; the caller leaves it tiered and asks again later
+bool server_prompt_cache::ckpt_make_resident(const std::shared_ptr<const common_prompt_checkpoint> & cp, std::string & err) {
+    if (packs_ckpt == nullptr || !cp || !cp->tiered_tgt()) {
+        return false;
+    }
+    common_prompt_checkpoint * c = const_cast<common_prompt_checkpoint *>(cp.get());
+    const uint64_t hi = c->tier_tgt.hi, lo = c->tier_tgt.lo, n = c->tier_tgt.n;
+    c->data_tgt.resize((size_t) n);
+    cache_group_id id;
+    id.key.pos_lo   = (llama_pos) c->n_tokens;
+    id.key.n_window = 1;
+    id.hash_hi      = hi;
+    id.hash_lo      = lo;
+    std::vector<cache_group_id>  ids  { id };
+    std::vector<cache_group_dst> dsts { cache_group_dst{ c->data_tgt.data(), (size_t) n, c->data_tgt.capacity() } };
+    const int64_t t0 = ggml_time_us();
+    packs_ckpt->read_many_into(ids, dsts, err);
+    if (!err.empty()) {
+        c->data_tgt.clear();
+        c->data_tgt.shrink_to_fit();
+        n_ckpt_readback_fail++;
+        return false;
+    }
+    c->tier_clear();
+    const int64_t us = ggml_time_us() - t0;
+    n_ckpt_readback++;
+    bytes_ckpt_readback += n;
+    us_ckpt_readback += (uint64_t) (us > 0 ? us : 0);
+    return true;
+}
+
+// [ckpt-tier] the store entries the live checkpoints still keep tiered stay pinned; the ones no live checkpoint names
+// any more are let go, so the disk budget can take their bytes back
+void server_prompt_cache::ckpt_tier_sync(const std::vector<cache_group_id> & desired) {
+    if (packs_ckpt == nullptr) {
+        return;
+    }
+    std::vector<cache_group_id> drop;
+    for (const auto & id : ckpt_tier_pins) {
+        if (std::find(desired.begin(), desired.end(), id) == desired.end()) {
+            drop.push_back(id);
+        }
+    }
+    if (!drop.empty()) {
+        packs_ckpt->unpin(drop);
+        for (const auto & id : drop) {
+            ckpt_tier_pins.erase(id);
+        }
+    }
+    for (const auto & id : desired) {
+        if (ckpt_tier_pins.insert(id).second) {
+            packs_ckpt->pin({ id });
+        }
+    }
 }
 
 // whether a snapshot of this context should be written as groups: the window is set, the store is open, and the
@@ -8257,6 +8455,38 @@ void server_prompt_cache::poll_writes() {
     std::vector<cache_group_id> dead_ckpt;
 
     for (auto & job : done) {
+        if (job->ckpt_only) {
+            // [ckpt-tier] one checkpoint state's write: the checkpoint gives its arena slab back, and the store entry
+            // stays pinned for as long as the checkpoint lives (the enqueue pin is kept, not dropped below)
+            auto cp = job->tier_ckpt;
+            common_prompt_checkpoint * c = cp ? const_cast<common_prompt_checkpoint *>(cp.get()) : nullptr;
+            if (job->status == 1) {
+                if (c != nullptr) {
+                    c->tier_set(job->tier_id.hash_hi, job->tier_id.hash_lo, job->tier_n);
+                    // a second pin for the same entry would never be given back: the set holds one per checkpoint
+                    if (!ckpt_tier_pins.insert(job->tier_id).second && packs_ckpt) {
+                        packs_ckpt->unpin({ job->tier_id });
+                    }
+                    job->ckpt_named.clear();   // the pin is ours now: the landing loop must not give it back
+                    n_ckpt_tiered++;
+                    bytes_ckpt_tiered += job->tier_n;
+                    SRV_INF(" - L2: [ckpt-tier] the checkpoint state at %d tokens (%.3f MiB) is in the checkpoint store: its "
+                            "arena slab is given back\n", (int) c->n_tokens, job->tier_n / (1024.0 * 1024.0));
+                } else if (packs_ckpt) {
+                    packs_ckpt->unpin({ job->tier_id });
+                    job->ckpt_named.clear();
+                }
+            } else {
+                if (c != nullptr) {
+                    c->tier_pending  = false;
+                    c->tier_retry_ms = ggml_time_ms() + 1000;
+                }
+                n_ckpt_tier_fail++;
+                SRV_WRN(" - L2: [ckpt-tier] the checkpoint state at %d tokens did not land (%s): it stays in the arena\n",
+                        c != nullptr ? (int) c->n_tokens : 0, job->err.c_str());
+            }
+            continue;
+        }
         if (job->groups_only) {
             // a chunk has no entry to update: it only moved rows into the store. one that did not land leaves its
             // seat's list naming rows that are not there, so the seat is told to drop the list
@@ -10678,16 +10908,39 @@ bool server_prompt_cache::install_salvage_commit(l2_install_job & job) {
     llama_memory_t mem = llama_get_memory(job.ctx);
 
     std::shared_ptr<const common_prompt_checkpoint> ck;
+    common_state_buf rb;   // [ckpt-tier] a tiered state's bytes, read back for this install only
 
     if (state_recurrent) {
         // the list is deepest first
         for (const auto & c : job.it->prompt.checkpoints) {
-            if (c && c->n_tokens > 0 && c->n_tokens <= keep && !c->data_tgt.empty()) {
+            if (c && c->n_tokens > 0 && c->n_tokens <= keep && c->has_tgt()) {
                 ck = c;
                 break;
             }
         }
-        if (!ck || !ck->load_tgt(job.ctx, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        if (!ck) {
+            return false;
+        }
+        bool loaded = false;
+        if (!ck->data_tgt.empty()) {
+            loaded = ck->load_tgt(job.ctx, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        } else {
+            std::string err;
+            try {
+                loaded = ckpt_read_back(*ck, rb, err) &&
+                         llama_state_seq_set_data_ext(job.ctx, rb.data(), rb.size(), job.seq_id,
+                                                      LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == rb.size();
+            } catch (const common_state_buf_full &) {
+                n_ckpt_readback_refused++;
+                SRV_WRN("%s", " - L2: [ckpt-tier] no room in the state arena to read the checkpoint back: the cut waits\n");
+                return false;
+            }
+            if (!loaded && !err.empty()) {
+                SRV_WRN(" - L2: [ckpt-tier] the checkpoint at %d tokens did not read back (%s)\n", (int) ck->n_tokens,
+                        err.c_str());
+            }
+        }
+        if (!loaded) {
             return false;
         }
         llama_memory_seq_rm(mem, job.seq_id, ck->pos_max + 1, -1);
@@ -11499,7 +11752,7 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
         if (state_recurrent) {
             const bool any = std::any_of(it->prompt.checkpoints.begin(), it->prompt.checkpoints.end(),
                 [&](const std::shared_ptr<const common_prompt_checkpoint> & c) {
-                    return c && c->n_tokens > 0 && c->n_tokens <= miss.key.pos_lo && !c->data_tgt.empty();
+                    return c && c->n_tokens > 0 && c->n_tokens <= miss.key.pos_lo && c->has_tgt();
                 }) || std::any_of(it->spilled_checkpoints.begin(), it->spilled_checkpoints.end(),
                 [&](const common_prompt_checkpoint & c) { return c.n_tokens > 0 && c.n_tokens <= miss.key.pos_lo; });
             if (!any) {

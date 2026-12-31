@@ -117,6 +117,35 @@ Net: about 0.3-0.5 GiB of host memory comes back (the arenas), and 0.8-1.3 GiB t
 unannounced are now plan lines. Cells: +9-15k from the arenas; the plan lines cost the cells they always cost,
 only knowingly.
 
+## The two lu2 smaps questions (2026-12-31)
+
+A smaps dump of a halo (`llama-server`, RSS 9.08 GiB, lu2) left two items of the ledger without a name: an unlabelled
+512 MiB mlocked anonymous mapping, and a glibc heap 934 MiB resident of which 1.0 GiB was in use and 0.8 GiB free and
+still held.
+
+### The 512 MiB mlocked mapping is the group-read region
+
+It is `cache_buf_pool::make_shared_static(read_bytes)` in `mem_static_make()` (server-context.cpp), the buffer the
+row-group restores read into. `read_bytes` is `--read-buf-mib` when set, else `cache_buf_pool::readers_cap()`
+(cache-pack.cpp): `rings x ring_bytes` = 8 (default, `LLAMA_SERVER_L2_RINGS`) x 64 MiB (default,
+`LLAMA_SERVER_L2_RING_MIB` / `_BYTES`), so 512 MiB, and `LLAMA_SERVER_L2_BUF_OUT_MIB` / `_BYTES` override the total.
+`cache_buf_pool(region_t, bytes)` mlocks it. It is not `--mem-plan-heap-mib 512`: that is the request path's heap line
+and is not locked.
+
+`--read-buf-mib N` shrinks it. The floor is what concurrent row restores need - one ring, 64 MiB - and what the bytes
+buy is restore throughput and reads that are not deferred (a restore that finds no ring is asked again later, "not
+now"). So the 512 MiB can come back at the cost of restores that wait, not of correctness.
+
+### The glibc heap's 0.8 GiB held free
+
+The `[mem]` block prints `glibc heap in use, free, mmapped (trimmed)` and calls `malloc_trim(0)` whenever
+`mallinfo2().fordblks` is above `LLAMA_SERVER_MALLOC_TRIM_MIB` (default 512 MiB). `--malloc-arena-max 8` under
+`--mem-static` (63ef3cab5e) bounds the number of arenas, not each arena's high-water mark; the 0.8 GiB is that mark.
+`malloc_trim(0)` at idle should return whole free pages (glibc's `mtrim` madvises them `MADV_DONTNEED`), so most of
+the 0.8 GiB should come back once the free half is over the threshold or the threshold is lowered with
+`LLAMA_SERVER_MALLOC_TRIM_MIB=64`. Reasoned from the code and from glibc's rule, not measured on a halo: on the CPU
+small model a trim at 64 MiB changed nothing (nothing was left to trim there), and the halos were not touched.
+
 ## Not verified
 
 - The arena high-water mark on a halo (10-25 MiB is an estimate from 6-25 MiB marks on the small model) and the

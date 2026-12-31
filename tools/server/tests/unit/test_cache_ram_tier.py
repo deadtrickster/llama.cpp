@@ -267,6 +267,9 @@ def test_a_shed_resume_point_is_read_back_from_the_record(tmp_path):
     sp.cache_wt_tokens = 0            # the eviction path: the entry keeps its states until the ladder takes them
     sp.cache_group_tokens = 0
     sp.checkpoint_min_step = 64
+    # a conversation's checkpoint states are what pushes the tier over its limit here: with [ckpt-tier] on only the
+    # newest stays in the RAM tier and nothing has to be shed
+    sp.cache_ckpt_tier = False
     sp.slot_save_path = cache_dir
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": MEM_LOG_MS, "LLAMA_STATE_BUF_POOL_MIB": "0"}

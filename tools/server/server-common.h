@@ -751,6 +751,7 @@ enum server_l2_wear_trigger : int {
     L2_WEAR_TIP,          // [tip] a tip record under the --cache-tier-tip-budget-mib budget
     L2_WEAR_INGEST,       // [shard] a record another box forwarded for a conversation this box owns
     L2_WEAR_PERIODIC,     // [ram-first] the checkpointer: power-loss insurance for a conversation RAM still holds
+    L2_WEAR_CKPT_TIER,    // [ckpt-tier] an older checkpoint state moved to the checkpoint store to give its arena slab back
     L2_WEAR_TRIGGER_COUNT,
 };
 

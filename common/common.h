@@ -937,6 +937,11 @@ struct common_params {
     // and not a coverage cliff: the record keeps the resume points the store has, it only stops adding new ones.
     // false = a closed gate drops the whole trail, which is what it did before the flag
     bool cache_ckpt_interval_names = true;
+    // [ckpt-tier] keep only the newest checkpoint state of a live conversation (and the pinned preamble rung) in the
+    // state arena; an older one goes to the checkpoint store the records already name their states in, and its arena
+    // slab is given back. A cut below the newest reads the state back on demand. Off = every checkpoint state stays
+    // resident, which is what the arena held before (24 x 125 MiB over 6 conversations on darwin)
+    bool cache_ckpt_tier = true;
     // [wear] hold a superseded record's ROW groups for the longer record that replaced it. A whole-state snapshot
     // covers those rows inside its own file but names no window list, so the record that dies was the only namer of
     // them, the next punch takes the bytes, and the seat still writing the conversation - whose cursor names those
@@ -1912,6 +1917,7 @@ struct common_mem_plan_measured {
     int32_t dev_graphs_dft  = 0;  // device draft or MTP graphs the graph warm-up captured
     int64_t arena_peak      = -1; // state arena bytes in use at its peak since start, a high-water mark across runs
     int64_t dev_snap        = -1; // bytes the target's in-pass checkpoint snapshot planes held, a high-water mark across runs
+    int32_t ckpt_tier       = -1; // [ckpt-tier] whether the run that measured arena_peak kept only the newest checkpoint resident
 };
 // read: false when there is no file or it was measured for another shape.
 // write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0,
@@ -1954,10 +1960,37 @@ struct common_prompt_checkpoint {
     // (e.g. eagle3's deferred-boundary g_embd row)
     common_state_buf data_spec;
 
+    // [ckpt-tier] the checkpoint store's entry for the target state when the arena does not hold it: the hash over
+    // the bytes (cache_pack_store::hash128) and the byte count. The id is (pos_lo = n_tokens, n_window = 1), the same
+    // one a record names. A valid descriptor with an empty data_tgt says the state is on the disk tier and is read
+    // back when a cut needs it. Written on the server thread only: the checkpoint is shared by the seat, the
+    // registry and the cache entry, so the tier transition is a const_cast on that one thread, never a copy
+    struct tier_desc {
+        uint64_t hi = 0;
+        uint64_t lo = 0;
+        uint64_t n  = 0;   // bytes of the state in the store
+        bool valid() const { return n > 0 && (hi != 0 || lo != 0); }
+    };
+    tier_desc tier_tgt;
+    bool      tier_pending  = false;   // [ckpt-tier] a tier write is on the writer thread
+    int64_t   tier_retry_ms = 0;       // [ckpt-tier] a failed tier write waits until this time
+
     size_t size() const;
 
     bool empty() const;
     void clear();
+
+    // [ckpt-tier] whether the target state exists at all (resident or in the store), its bytes, and whether the
+    // arena does not hold it. A checkpoint with a tiered state is not empty: load_tgt() refuses it, and the cut
+    // reads the bytes back first
+    bool   has_tgt() const { return !data_tgt.empty() || tier_tgt.valid(); }
+    size_t bytes_tgt() const { return data_tgt.empty() ? (size_t) tier_tgt.n : data_tgt.size(); }
+    bool   tiered_tgt() const { return data_tgt.empty() && tier_tgt.valid(); }
+    size_t state_bytes() const { return bytes_tgt() + data_dft.size() + data_spec.size(); }
+    // the tier transition (server thread, on the shared object): tier_set records the store entry and gives the
+    // arena slab back; tier_clear says the bytes are resident again
+    void tier_set(uint64_t hi, uint64_t lo, uint64_t n);
+    void tier_clear();
 
     void update_pos(
             int64_t n_tokens,

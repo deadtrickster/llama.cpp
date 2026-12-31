@@ -152,8 +152,11 @@ struct server_prompt {
     // has_new_tokens: the new prompt is longer than n_prefix
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
+    // below: [ckpt-tier] only a checkpoint shorter than this depth is a candidate (a cut whose state could not be
+    // read back asks again for the next one under it)
     // n_past == 0 without a checkpoint means that nothing can be reused
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min,
+                                  int64_t below = INT64_MAX) const;
 
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
 };
@@ -428,6 +431,10 @@ bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_
 // dtype - but the size a write prices has to be priced with the flags it is written with, so both sides come here
 llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype,
         llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE);
+
+// [ckpt-tier] whether the records this build writes can name a state the store holds (v8 and up). A pinned older
+// layout (LLAMA_SERVER_L2_RECORD_VERSION) carries the states inline, so a tiered state would leave it without bytes
+bool l2_ckpt_named_records();
 
 // a record's row-group list is in window order, window 0 first. A window is one id, or a run of ids sharing its key
 // when its positions hold more rows than the window has positions (media): each id is then at most that many rows.
@@ -1446,6 +1453,29 @@ struct server_prompt_cache {
     // there is a disk tier, whatever the row-group setting; without one a record carries the states inline
     std::unique_ptr<cache_pack_store> packs_ckpt;
     bool open_ckpt_store(std::string & err);
+
+    // [ckpt-tier] keep only the newest checkpoint state of a live conversation (and its pinned preamble rung) in the
+    // arena; an older one goes to packs_ckpt and its slab comes back. A cut reads a tiered state back on demand.
+    // The policy is set from --cache-tier-ckpt-tier; without the checkpoint store it does nothing
+    bool ckpt_tier_enabled = false;
+    // the store entries this process holds a pin on: the state of a tiered checkpoint that no record names yet must
+    // not be punched. Reconciled against the live checkpoints on the loop; poll_writes adds what a tier write landed
+    std::set<cache_group_id> ckpt_tier_pins;
+    bool ckpt_tier_on() const { return ckpt_tier_enabled && packs_ckpt != nullptr && l2_ckpt_named_records(); }
+    // move a checkpoint's target state to the store (write it if the store lacks it) and give its arena slab back
+    // when the bytes are there. Server thread only. False when nothing was done (no store, no resident state)
+    bool tier_ckpt(const std::shared_ptr<const common_prompt_checkpoint> & c);
+    // read a tiered checkpoint's target state back into an arena buffer, verifying the hash. Throws
+    // common_state_buf_full when the arena has no room ("not now"): the caller skips or prefills, never a malloc
+    bool ckpt_read_back(const common_prompt_checkpoint & c, common_state_buf & out, std::string & err);
+    // make a tiered checkpoint resident again (a pin moved onto it): reads the state back and attaches it
+    bool ckpt_make_resident(const std::shared_ptr<const common_prompt_checkpoint> & c, std::string & err);
+    // hold the store entry of every tiered checkpoint the caller still keeps, and let go of the ones gone
+    void ckpt_tier_sync(const std::vector<cache_group_id> & desired);
+    // [ckpt-tier] what the tier did: states tiered (bytes), reads back (bytes, time), and the refusals by reason
+    std::atomic<uint64_t> n_ckpt_tiered{0}, bytes_ckpt_tiered{0}, n_ckpt_tier_fail{0};
+    std::atomic<uint64_t> n_ckpt_readback{0}, bytes_ckpt_readback{0}, n_ckpt_readback_refused{0}, n_ckpt_readback_fail{0};
+    std::atomic<uint64_t> us_ckpt_readback{0};
 
     // whether a snapshot of this context should be written as groups: the window, an open store, and a model
     // whose serializer can produce a position window at all
