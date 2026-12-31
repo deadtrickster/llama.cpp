@@ -5028,12 +5028,28 @@ static bool ggml_cuda_convert_shape_ok(const ggml_tensor * producer, const ggml_
 }
 
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
+    static const bool cs_stats = getenv("GGML_CUDA_CONVERT_SCRATCH_STATS") != nullptr;
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;
     }
 
     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
     const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
+    if (cs_stats) {
+        static long long n_l = 0, n_s = 0, n_shape = 0, n_rows = 0;
+        n_l++;
+        n_s += scratch != nullptr;
+        if (scratch != nullptr) {
+            n_shape += producer->type == src1->type && producer->data == src1->data &&
+                       ggml_nelements(producer) == ggml_nelements(src1) && ggml_cuda_convert_shape_ok(producer, src1);
+            const int64_t want = ggml_nrows(src1) == 1 && ggml_nrows(producer) > 1 ? ggml_nrows(producer) : ggml_nrows(src1);
+            n_rows += ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) == want &&
+                      ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) == type;
+        }
+        if (n_l % 1024 == 0) {
+            fprintf(stderr, "convert-scratch-lookup: %lld calls, scratch %lld, shape %lld, rows %lld\n", n_l, n_s, n_shape, n_rows);
+        }
+    }
     if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
             ggml_nelements(producer) != ggml_nelements(src1) || !ggml_cuda_convert_shape_ok(producer, src1)) {
         return nullptr;
