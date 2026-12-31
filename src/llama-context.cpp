@@ -4072,12 +4072,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }();
     struct ubatch_stats_t {
         int64_t calls = 0, ubatches = 0, seqs = 0, tokens = 0, split = 0;
+        int64_t us_proc = 0, us_rest = 0; // host time in process_ubatch, and in the rest of the loop
     };
     static ubatch_stats_t ubs[2];
     const bool ubs_on = ubatch_stats > 0 && n_tokens_all <= 64 && balloc->get_n_used_seqs() > 1;
     int32_t ubs_n = 0;
 
     do {
+        const int64_t ub_l0 = ubs_on ? ggml_time_us() : 0;
+        int64_t ub_proc = 0;
         const auto & ubatch = mctx->get_ubatch();
         ubs_n++;
 
@@ -4104,7 +4107,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!nested) {
             yield_n_outputs = n_outputs_all;
         }
+        const int64_t ub_t0 = ubs_on ? ggml_time_us() : 0;
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (ubs_on) {
+            ub_proc = ggml_time_us() - ub_t0;
+            ubs[0].us_proc += ub_proc;
+        }
         yield_first_ubatch = false;
         if (res) {
             for (size_t i = 0; i < snap_cur_at.size(); ++i) {
@@ -4282,6 +4290,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+        if (ubs_on) {
+            ubs[0].us_rest += ggml_time_us() - ub_l0 - ub_proc;
+        }
     } while (mctx->next());
     dtime.mark(3);
 
@@ -4294,8 +4305,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         u.split    += ubs_n > 1;
         if (u.calls % ubatch_stats == 0) {
             LLAMA_LOG_INFO("%s: ubatch-stats: %" PRId64 " multi-seq calls, %.2f seqs and %.1f tokens per call, "
-                    "%.2f ubatches per call, %" PRId64 " split\n", __func__, u.calls, (double) u.seqs / u.calls,
-                    (double) u.tokens / u.calls, (double) u.ubatches / u.calls, u.split);
+                    "%.2f ubatches per call, %" PRId64 " split, per call ms: process_ubatch %.1f, rest of the loop %.1f\n",
+                    __func__, u.calls, (double) u.seqs / u.calls, (double) u.tokens / u.calls, (double) u.ubatches / u.calls,
+                    u.split, u.us_proc / 1e3 / u.calls, u.us_rest / 1e3 / u.calls);
         }
     }
 
