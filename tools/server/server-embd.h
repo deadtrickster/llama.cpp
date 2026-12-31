@@ -1,0 +1,55 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+// [media-embd] the vision tower's output for an image chunk: the rows it produced, as fed to the model. They are
+// keyed by the chunk's own key - its metadata, which holds the image's SHA-256 and the slice it is - under the
+// identity of the projector that made them, so another mmproj is another entry. The rows are written the first
+// time a chunk is encoded and read back when a later prompt needs the same image and has no bytes for it: a
+// resumed prefill, a delta record's placeholder. The tower then runs once per image, whatever happens to the
+// bytes. On disk beside the cache tier (one file an entry, O_DIRECT), the most used also in RAM, both capped.
+
+using server_embd_key = std::array<uint8_t, 32>;
+
+// dir: the cache directory the entries live in; ns: the projector's identity; disk_bytes: the cap of all entries
+// on disk; hot_bytes: the cap of their RAM copies. A dir empty or a disk cap of 0 leaves the store off
+void server_embd_init(const std::string & dir, const std::string & ns, size_t disk_bytes, size_t hot_bytes);
+bool server_embd_enabled();
+
+// the store's key of a chunk: its key under this projector's identity
+server_embd_key server_embd_key_of(const server_embd_key & chunk_key);
+
+bool server_embd_has(const server_embd_key & key);
+// false: not stored (the store is off, the entry is larger than the cap, or the write failed)
+// `image_id`: the image's own SHA-256 hex, kept in the entry so an eviction can find the records that name it
+bool server_embd_put(const server_embd_key & key, const float * embd, size_t n_tokens, size_t n_embd,
+                     const std::string & image_id);
+bool server_embd_get(const server_embd_key & key, size_t n_tokens, size_t n_embd, std::vector<float> & out);
+
+// called with every entry that leaves the disk: its key and the image it was made from, for the records that name
+// it to go with it
+void server_embd_set_evict_cb(std::function<void(const server_embd_key & key, const std::string & image_id)> fn);
+// what the callback removed, for the log and the counters
+void server_embd_note_evicted_records(uint64_t n);
+
+struct server_embd_counters {
+    uint64_t puts           = 0;
+    uint64_t gets           = 0;
+    uint64_t hits           = 0;
+    uint64_t misses         = 0;
+    uint64_t evicted        = 0;
+    uint64_t evicted_records = 0;
+    uint64_t failed         = 0;
+    uint64_t bytes          = 0;  // entries on disk
+    uint64_t n_entries      = 0;
+    uint64_t cap            = 0;
+    uint64_t hot_bytes      = 0;
+    uint64_t hot_entries    = 0;
+    uint64_t hot_cap        = 0;
+};
+server_embd_counters server_embd_get_counters();

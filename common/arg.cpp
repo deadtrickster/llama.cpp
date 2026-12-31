@@ -5755,6 +5755,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_STORE_MIB"));
     add_opt(common_arg(
+        {"--media-embd-mib"}, "N",
+        string_format("[media-embd] the vision tower's rows, kept on disk beside the cache tier by the image they "
+            "were made from: an image encoded once is decoded from them instead of running the tower again. 0 = "
+            "none (default: %d)", params.media_embd_mib),
+        [](common_params & params, int value) {
+            params.media_embd_mib = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_EMBD_MIB"));
+    add_opt(common_arg(
+        {"--media-embd-hot-mib"}, "N",
+        string_format("[media-embd] the byte cap of their RAM copies (default: %d)", params.media_embd_hot_mib),
+        [](common_params & params, int value) {
+            params.media_embd_hot_mib = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_EMBD_HOT_MIB"));
+    add_opt(common_arg(
         {"--http-wait-mib"}, "N",
         string_format("[admit] raw request bytes the waiting requests may hold; a request over it is answered 503 with "
             "Retry-After. 0 = no cap (default: %d)", params.http_wait_mib),

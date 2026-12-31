@@ -16,6 +16,8 @@ add_library(${TARGET} STATIC
     server-common.cpp
     server-media.cpp
     server-media.h
+    server-embd.cpp
+    server-embd.h
     server-delta.cpp
     server-delta.h
     server-common.h

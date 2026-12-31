@@ -228,6 +228,8 @@ struct server_media_ref {
     const mtmd_input_chunk * get() const { return full ? full.get() : meta.get(); }
     explicit operator bool() const { return get() != nullptr; }
     bool has_data() const { const auto * c = get(); return c != nullptr && !mtmd_input_chunk_is_placeholder(c); }
+    // [media-embd] no key: a chunk the media store never named (the store was off when it was made)
+    bool key_empty() const { return key == server_media_key{}; }
 };
 
 // [media-store] the decoded data of a chunk did not match the chunk its file header made
@@ -237,6 +239,12 @@ struct server_media_mismatch : std::runtime_error {
 
 // [media-store] the client went away while its media waited for room in the store
 struct server_media_gone : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// [delta-media] a chunk the prefill has to encode and which nothing can supply: it came from a record, so it has no
+// file, and the store no longer holds its data. The conversation has to be sent whole
+struct server_media_lost : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
@@ -343,6 +351,16 @@ public:
 
     // appends server tokens, updates the media map. shares media chunks.
     void push_back(const server_tokens & tokens);
+
+    // [delta-media] a media chunk read from a record: the record keeps its metadata only, so the part of its file
+    // and the key the store files it under are worked out here, as the tokenizer works them out, and the store can
+    // then hand back the data of a chunk another prompt still holds
+    void push_back_chunk(server_media_chunk meta);
+
+    // [delta-media] whether every chunk that starts at or past `from` can be encoded: a chunk below it is in the KV
+    // and is never encoded again, while one past it needs its data, in the chunk or in the store, or a file to
+    // decode it from. false names the first chunk that has none of the three
+    bool media_from_ok(size_t from, const server_media_ref ** lost = nullptr) const;
 
     // [media-store] after tokenizing with chunks made from file headers: the files go into the store, the chunks'
     // data is found there or decoded into it, and chunks decoded at tokenization are counted. `wait`: block for room

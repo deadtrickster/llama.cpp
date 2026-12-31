@@ -11,6 +11,7 @@
 #include "hash/xxhash/xxhash.h"
 
 #include "server-common.h"
+#include "server-embd.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -880,6 +881,57 @@ void server_tokens::push_back(const server_media_ref & ref) {
     map_idx_to_media[start_idx] = ref;
 }
 
+// [delta-media] the identity of a chunk a record kept: which part of its file it is - a run of chunks sharing one
+// id are slices of one file, as the tokenizer counts them - and the key the store files its data under
+static void media_ref_identify(server_media_ref & ref, const server_media_ref * prev) {
+    const char * id_c    = mtmd_input_chunk_get_id(ref.meta.get());
+    const std::string id = id_c != nullptr ? id_c : "";
+    if (!id.empty() && prev != nullptr) {
+        const char * prev_id = mtmd_input_chunk_get_id(prev->meta.get());
+        if (prev_id != nullptr && id == prev_id) {
+            ref.part = prev->part + 1;
+        }
+    }
+    if (server_media_enabled()) {
+        ref.key = server_media_chunk_key(ref.meta.get(), ref.part);
+    }
+}
+
+// [delta-media] a chunk a record kept: its metadata names the chunk, and the store files the data under a key of
+// that metadata, so a prompt built from a record can still find the bytes while any prompt holds them
+void server_tokens::push_back_chunk(server_media_chunk meta) {
+    GGML_ASSERT(has_mtmd && meta);
+    server_media_ref ref;
+    ref.meta = std::move(meta);
+    media_ref_identify(ref, map_idx_to_media.empty() ? nullptr : &map_idx_to_media.rbegin()->second);
+    const size_t start_idx = mut().size();
+    mut().insert(mut().end(), mtmd_input_chunk_get_n_tokens(ref.meta.get()), LLAMA_TOKEN_NULL);
+    map_idx_to_media[start_idx] = std::move(ref);
+}
+
+// [delta-media] the chunks the prefill from `from` on has to encode: one whose data the store still holds, whose
+// file it can decode again, or whose rows the vision tower made (they are in the embd store) can be; one with
+// none of the three cannot, and the record that named it is treated as gone rather than answered with a 500
+bool server_tokens::media_from_ok(size_t from, const server_media_ref ** lost) const {
+    for (const auto & [idx, ref] : map_idx_to_media) {
+        const size_t n_tok = mtmd_input_chunk_get_n_tokens(ref.get());
+        if (idx + n_tok <= from || ref.has_data()) {
+            continue;
+        }
+        if (ref.file || server_media_find(ref.key)) {
+            continue;
+        }
+        if (server_embd_has(server_embd_key_of(ref.key))) {
+            continue;
+        }
+        if (lost != nullptr) {
+            *lost = &ref;
+        }
+        return false;
+    }
+    return true;
+}
+
 void server_tokens::push_back_placeholder(const server_media_ref & ref) {
     GGML_ASSERT(has_mtmd && ref);
     // no file: a prompt that is not going to encode the chunk must not hold its bytes in the store
@@ -985,6 +1037,9 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
         }
         server_media_ref ref;
         ref.meta = server_media_chunk(chunk, mtmd_input_chunk_free);
+        // [delta-media] a prompt read back from a record names its chunks to the store, as one tokenized from its
+        // files does: the data of a chunk some other prompt still holds is then found instead of lost
+        media_ref_identify(ref, result.map_idx_to_media.empty() ? nullptr : &result.map_idx_to_media.rbegin()->second);
         result.map_idx_to_media[start_idx] = std::move(ref);
     }
 
@@ -1573,12 +1628,15 @@ server_media_status server_tokens::ensure_data(mtmd_context * mctx, size_t idx) 
     if (ref.has_data()) {
         return SERVER_MEDIA_OK;
     }
-    if (!ref.file) {
-        // nothing to decode it from: a chunk read from a record, or a prompt tokenized for counting only
-        throw std::runtime_error("a media chunk to encode has no data");
-    }
+    // [delta-media] the store may still hold the chunk: one read from a record has no file, and its key is what
+    // names the data any other prompt of this box is still holding
     if ((ref.full = server_media_find(ref.key))) {
         return SERVER_MEDIA_OK;
+    }
+    if (!ref.file) {
+        // nothing left to decode it from: a chunk read from a record whose data the store let go, or a prompt
+        // tokenized for counting only. Typed: the conversation has to be sent whole, this is not a server fault
+        throw server_media_lost("a media chunk to encode has no data");
     }
     // this chunk and every later one of the same file that needs it, out of one decode
     std::vector<const server_media_ref *> refs;

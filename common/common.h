@@ -775,6 +775,8 @@ struct common_params {
     int32_t http_wait_mib       = 512;   // [admit] raw bytes the waiting requests may hold; over it a 503
     int32_t media_store_chunks  = 64;    // [media-store] decoded media chunks held at once; 0 = no store, no cap
     int32_t media_store_mib     = 0;     // [media-store] byte cap; 0 = the chunks times the largest chunk the projector makes
+    int32_t media_embd_mib      = 1024;  // [media-embd] the vision tower's rows kept on disk beside the cache tier; 0 = none
+    int32_t media_embd_hot_mib  = 64;    // [media-embd] and their RAM hot set; 0 = disk only
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task

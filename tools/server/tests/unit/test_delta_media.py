@@ -1,0 +1,198 @@
+import base64
+import glob
+import os
+import struct
+import time
+import zlib
+
+import pytest
+import requests
+
+from utils import *
+
+from test_ingest_mtmd import IMAGE, SYSTEM, _delta_body, _post
+
+# [media-embd] a delta turn keeps the prefix of the previous turn, and that prefix may hold an image. The record
+# keeps the chunk as metadata only - no pixels, no file - so a prefill that reaches it has nothing to encode. The
+# vision tower's rows for each image are kept on disk beside the cache tier, keyed by the image's bytes under the
+# projector that made them, and written the first time the image is encoded: a later prompt that needs the image
+# decodes those rows and the tower runs once per image ever. Below the depth a tier restores the chunk is in the
+# KV and nothing is encoded at all.
+
+SESSION = "mtmd-delta-media"
+
+# an image of its own per test run: the store is keyed by the image's bytes, so a second test's image is a second
+# entry and its own eviction
+def _png(seed: int, w: int = 32, h: int = 32) -> bytes:
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    raw = b"".join(b"\x00" + bytes([(seed * 37) % 256, (seed * 11) % 256, (seed * 53) % 256]) * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def image_of(seed: int) -> str:
+    return "data:image/png;base64," + base64.b64encode(_png(seed)).decode()
+
+
+def _server(cache_dir: str | None = None, reply_end: str | None = None, groups: bool = False,
+            embd_mib: int = 64):
+    s = ServerPreset.tinygemma3()
+    s.offline = False
+    s.n_slots = 1
+    s.n_ctx = 4096
+    s.n_predict = 1
+    s.n_threads = 4
+    s.jinja = True
+    # the delta render starts at a window of the history: gemma's template refuses one that opens on an assistant
+    s.chat_template_file = "../../../models/templates/Qwen4-35B-A3B.jinja"
+    s.extra_args = ["--delta-turns"]
+    s.server_metrics = True
+    s.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_INGEST": "1", "LLAMA_DELTA_VERIFY": "1",
+             "LLAMA_SERVER_TOKEN_CACHE_MIB": "64",
+             # production: finals are not held for their record, the crash window is open
+             "LLAMA_ARG_DELTA_DURABLE_MS": "0",
+             "LLAMA_ARG_MEDIA_EMBD_MIB": str(embd_mib)}
+    if cache_dir is not None:
+        s.slot_save_path = cache_dir
+        s.cache_tier_disk_mib = 256
+    if reply_end is not None:
+        s.cache_write_at_reply_end = reply_end
+    if groups:
+        s.cache_wt_tokens = 256
+        s.cache_group_tokens = 256
+    return s
+
+
+def text_history() -> list:
+    return [SYSTEM, {"role": "user", "content": "Name three rivers."}]
+
+
+def image_history(seed: int) -> list:
+    """the image in the history, the last message text: a record's seam is the end of the prompt, which the server
+    reads as text"""
+    return text_history() + [
+        {"role": "assistant", "content": "Nile, Amazon, Danube."},
+        {"role": "user", "content": [{"type": "text", "text": "What colour is this?"},
+                                     {"type": "image_url", "image_url": {"url": image_of(seed)}}]},
+        {"role": "assistant", "content": "Blue."},
+        {"role": "user", "content": "And the sky?"},
+    ]
+
+
+TAIL = [{"role": "assistant", "content": "Red."}, {"role": "user", "content": "And the sea?"}]
+
+
+def metrics(server: ServerProcess) -> dict:
+    res = server.make_request("GET", "/metrics")
+    assert res.status_code == 200, res.body
+    out = {}
+    for line in res.body.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        name, _, value = line.rpartition(" ")
+        out[name.replace("llamacpp:", "")] = float(value)
+    return out
+
+
+def stubs(cache_dir: str) -> list:
+    return sorted(glob.glob(os.path.join(cache_dir, "dls-*.bin")))
+
+
+def kill(srv: ServerProcess) -> None:
+    srv.process.kill()
+    srv.process.wait()
+
+
+def test_a_delta_on_an_image_history_runs_and_never_encodes_the_image_again(tmp_path):
+    """the state is on the seat, past the image: the tail is all the prefill does, and the tower ran once"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _server(cache)
+    s.start(timeout_seconds=300)
+    try:
+        b1, h1 = _delta_body(image_history(1))
+        r1 = _post(s, b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        st1 = r1.json()["delta_state"]
+        assert st1["response_id"], st1
+        m1 = metrics(s)
+        assert m1["media_tower_runs_total"] == 1, m1
+        assert m1["media_embd_puts_total"] == 1, m1
+
+        b2, _ = _delta_body(TAIL, previous_response_id=st1["response_id"], conversation_hash=h1)
+        r2 = _post(s, b2, SESSION)
+        assert r2.status_code == 200, r2.text
+        assert r2.headers["x-llama-delta-hit"] in ("seat", "ram"), r2.headers
+        m2 = metrics(s)
+        assert m2["media_tower_runs_total"] == 1, f"the tower ran again for an image it had: {m2}"
+    finally:
+        s.stop()
+
+
+def test_a_delta_after_a_restart_decodes_the_rows_the_tower_made(tmp_path):
+    """the box restarts, the delta resolves from the stub, and the state the disk holds stops before the image: the
+    gap is prefilled from the rows the tower stored, not by running it again"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _server(cache, reply_end="off", groups=True)
+    s.start(timeout_seconds=300)
+    try:
+        # turn 1 is text only: its write-through record on the disk stops at a group boundary, before the image
+        b1, _ = _delta_body(text_history())
+        r1 = _post(s, b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        # turn 2 adds the image: the tower runs, the rows are stored. A media record is cut at its tip only and the
+        # reply-end write is off, so this state never reaches the disk
+        b2, h2 = _delta_body(image_history(2))
+        r2 = _post(s, b2, SESSION)
+        assert r2.status_code == 200, r2.text
+        st2 = r2.json()["delta_state"]
+        assert st2["response_id"], st2
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 1 and m["media_embd_puts_total"] == 1, m
+        # PRECONDITION: the id's stub is on the disk and its image's rows are too
+        assert stubs(cache), f"no stub for the image turn: {os.listdir(cache)}"
+        assert m["media_embd_entries"] == 1, m
+    finally:
+        kill(s)
+
+    s = _server(cache, reply_end="off", groups=True)
+    s.start(timeout_seconds=300)
+    try:
+        b3, _ = _delta_body(TAIL, previous_response_id=st2["response_id"], conversation_hash=h2)
+        r3 = _post(s, b3, SESSION)
+        assert r3.status_code == 200, r3.text[:400]
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 0, f"the tower ran for an image whose rows were on the disk: {m}"
+        assert m["media_embd_hits_total"] >= 1, f"the stored rows were not decoded: {m}"
+    finally:
+        s.stop()
+
+
+def test_rows_are_evicted_with_the_stub_that_names_them(tmp_path):
+    """the store is capped: a further image's rows push the first's out, and the stub that named them goes with them"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    # 1 MiB holds a handful of these images' rows (135 KiB an entry): eight of them fill it and the oldest goes
+    s = _server(cache, embd_mib=1)
+    s.start(timeout_seconds=300)
+    try:
+        first = None
+        for seed in range(3, 11):
+            b, _ = _delta_body(image_history(seed))
+            r = _post(s, b, SESSION)
+            assert r.status_code == 200, r.text
+            if first is None:
+                first = stubs(cache)
+            m = metrics(s)
+            if m["media_embd_evicted_total"] >= 1:
+                break
+        assert first, f"no stub on the disk: {os.listdir(cache)}"
+        m = metrics(s)
+        assert m["media_embd_evicted_total"] >= 1, f"the cap took nothing: {m}"
+        assert m["media_embd_evicted_records_total"] >= 1, f"no record was evicted with the rows it named: {m}"
+        now = stubs(cache)
+        assert set(now) != set(first), f"the stub that named the evicted rows is still there: {now}"
+    finally:
+        s.stop()

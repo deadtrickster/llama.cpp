@@ -134,6 +134,10 @@ server_delta_record_ptr server_delta_stub_decode(const std::string & bytes, cons
 // random, after "chatcmpl-". An unknown id is then told apart: another backend's, an earlier process's, or ours
 std::string server_delta_new_id(const std::string & backend);
 
+// [media-embd] the stubs in `dir` that name `image_id` go with the rows whose eviction named it: they can no
+// longer be continued from the tower output they expected to find. Returns how many files were removed
+int server_delta_stub_evict_image(const std::string & dir, const std::string & key, const std::string & image_id);
+
 // the ids of this process's responses that reached their final result (the last 64k), so an unknown id of ours is
 // told apart: its state left every tier, or the response never finished
 void server_delta_note_final(const std::string & id);

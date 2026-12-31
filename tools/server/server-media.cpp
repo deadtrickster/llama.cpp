@@ -376,6 +376,15 @@ void server_media_note_hit() {
     s.st.hits++;
 }
 
+void server_media_note_tower(bool reencode) {
+    media_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    s.st.tower_runs++;
+    if (reencode) {
+        s.st.tower_reencodes++;
+    }
+}
+
 server_media_stats server_media_get_stats() {
     media_store & s = store();
     std::lock_guard<std::mutex> lk(s.mtx);

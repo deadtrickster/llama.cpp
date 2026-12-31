@@ -1,0 +1,461 @@
+#include "server-embd.h"
+
+#include "hash/hash.h"
+#include "log.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <list>
+#include <mutex>
+#include <unordered_map>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+constexpr char     EMB_MAGIC[4]   = { 'M', 'E', 'M', '1' };
+constexpr uint32_t EMB_VERSION    = 1;
+constexpr size_t   EMB_ALIGN      = 4096;
+
+struct embd_header {
+    char     magic[4];
+    uint32_t version;
+    uint64_t n_tokens;
+    uint64_t n_embd;
+    uint64_t ns_hash;   // the projector's identity, again in the file: the name already carries it
+    char     image_id[65]; // the image's own SHA-256 hex: what a record that names it is found by
+};
+
+struct em_store {
+    std::mutex mtx;
+    bool       on        = false;
+    std::string dir;
+    std::string ns;        // 16 hex chars
+    uint64_t   ns_hash   = 0;
+    size_t     cap       = 0;
+    size_t     hot_cap   = 0;
+
+    // the RAM copies, most recently used first
+    struct hot_entry {
+        server_embd_key key;
+        std::shared_ptr<const std::vector<float>> data;
+    };
+    std::list<hot_entry> hot;
+    size_t hot_bytes = 0;
+
+    std::function<void(const server_embd_key &, const std::string &)> on_evict;
+    server_embd_counters st;
+};
+
+em_store & store() {
+    static em_store s;
+    return s;
+}
+
+std::string key_hex(const server_embd_key & key) {
+    static const char * digits = "0123456789abcdef";
+    std::string out(key.size() * 2, '0');
+    for (size_t i = 0; i < key.size(); i++) {
+        out[2 * i]     = digits[key[i] >> 4];
+        out[2 * i + 1] = digits[key[i] & 0xf];
+    }
+    return out;
+}
+
+std::string path_of(const em_store & s, const server_embd_key & key) {
+    return s.dir + "/me-" + s.ns + "-" + key_hex(key) + ".emb";
+}
+
+// the payload of one entry: the header and the rows, padded to a whole block so it can be written with O_DIRECT
+std::vector<uint8_t> encode_entry(const em_store & s, const float * embd, size_t n_tokens, size_t n_embd,
+                                  const std::string & image_id) {
+    embd_header h;
+    memcpy(h.magic, EMB_MAGIC, sizeof(h.magic));
+    h.version  = EMB_VERSION;
+    h.n_tokens = n_tokens;
+    h.n_embd   = n_embd;
+    h.ns_hash  = s.ns_hash;
+    memset(h.image_id, 0, sizeof(h.image_id));
+    strncpy(h.image_id, image_id.c_str(), sizeof(h.image_id) - 1);
+
+    const size_t payload = n_tokens * n_embd * sizeof(float);
+    size_t total = sizeof(h) + payload;
+    total = (total + EMB_ALIGN - 1) / EMB_ALIGN * EMB_ALIGN;
+    std::vector<uint8_t> buf(total, 0);
+    memcpy(buf.data(), &h, sizeof(h));
+    memcpy(buf.data() + sizeof(h), embd, payload);
+    return buf;
+}
+
+// a block-aligned write: O_DIRECT like the records where the buffer and the size allow it, buffered otherwise
+bool write_all(const std::string & path, const std::vector<uint8_t> & buf) {
+    const std::string tmp = path + ".w";
+#if !defined(_WIN32)
+    void * mem = nullptr;
+    if (posix_memalign(&mem, EMB_ALIGN, buf.size()) == 0) {
+        memcpy(mem, buf.data(), buf.size());
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+        if (fd >= 0) {
+            const ssize_t n = ::write(fd, mem, buf.size());
+            ::close(fd);
+            free(mem);
+            if (n == (ssize_t) buf.size()) {
+                std::error_code ec;
+                std::filesystem::rename(tmp, path, ec);
+                if (!ec) {
+                    return true;
+                }
+            }
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        free(mem);
+    }
+#endif
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    const size_t n = fwrite(buf.data(), 1, buf.size(), f);
+    fclose(f);
+    if (n != buf.size()) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    return !ec;
+}
+
+bool read_entry(const std::string & path, const em_store & s, size_t n_tokens, size_t n_embd,
+                std::vector<float> & out) {
+    const size_t want = sizeof(embd_header) + n_tokens * n_embd * sizeof(float);
+#if !defined(_WIN32)
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        const size_t read_size = (want + EMB_ALIGN - 1) / EMB_ALIGN * EMB_ALIGN;
+        void * mem = nullptr;
+        if (posix_memalign(&mem, EMB_ALIGN, read_size) == 0) {
+            const ssize_t n = ::pread(fd, mem, read_size, 0);
+            ::close(fd);
+            if (n >= (ssize_t) want) {
+                embd_header h;
+                memcpy(&h, mem, sizeof(h));
+                const bool ok = memcmp(h.magic, EMB_MAGIC, sizeof(h.magic)) == 0 && h.version == EMB_VERSION &&
+                                h.n_tokens == n_tokens && h.n_embd == n_embd && h.ns_hash == s.ns_hash;
+                if (ok) {
+                    out.resize(n_tokens * n_embd);
+                    memcpy(out.data(), (const uint8_t *) mem + sizeof(h), n_tokens * n_embd * sizeof(float));
+                }
+                free(mem);
+                return ok;
+            }
+            free(mem);
+            return false;
+        }
+        ::close(fd);
+    }
+#endif
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    std::vector<uint8_t> buf(want);
+    const size_t n = fread(buf.data(), 1, want, f);
+    fclose(f);
+    if (n < want) {
+        return false;
+    }
+    embd_header h;
+    memcpy(&h, buf.data(), sizeof(h));
+    if (memcmp(h.magic, EMB_MAGIC, sizeof(h.magic)) != 0 || h.version != EMB_VERSION || h.n_tokens != n_tokens ||
+            h.n_embd != n_embd || h.ns_hash != s.ns_hash) {
+        return false;
+    }
+    out.resize(n_tokens * n_embd);
+    memcpy(out.data(), buf.data() + sizeof(h), n_tokens * n_embd * sizeof(float));
+    return true;
+}
+
+struct file_row {
+    std::string                   path;
+    server_embd_key               key;
+    std::string                   image_id;
+    std::filesystem::file_time_type t;
+    uint64_t                      bytes = 0;
+};
+
+// the entries on disk, oldest first, and the bytes they hold
+std::vector<file_row> list_entries(const em_store & s, uint64_t & total) {
+    std::vector<file_row> out;
+    total = 0;
+    std::error_code ec;
+    const std::string prefix = "me-" + s.ns + "-";
+    for (const auto & e : std::filesystem::directory_iterator(s.dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind(prefix, 0) != 0 || fn.size() != prefix.size() + 64 + 4 || fn.compare(fn.size() - 4, 4, ".emb") != 0) {
+            continue;
+        }
+        file_row r;
+        r.path = e.path().string();
+        bool ok = true;
+        for (size_t i = 0; i < 32 && ok; i++) {
+            for (int h = 0; h < 2; h++) {
+                const char c = fn[prefix.size() + 2 * i + h];
+                int v = c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1);
+                if (v < 0) {
+                    ok = false;
+                    break;
+                }
+                r.key[i] = (uint8_t) ((r.key[i] << 4) | v);
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        std::error_code ec2;
+        const uint64_t n = e.file_size(ec2);
+        r.t = e.last_write_time(ec2);
+        if (ec2) {
+            continue;
+        }
+        // the image the entry was made from, out of its header: what an eviction has to look for in the records
+        {
+            FILE * f = fopen(r.path.c_str(), "rb");
+            if (f != nullptr) {
+                embd_header h;
+                if (fread(&h, 1, sizeof(h), f) == sizeof(h) && memcmp(h.magic, EMB_MAGIC, sizeof(h.magic)) == 0) {
+                    h.image_id[sizeof(h.image_id) - 1] = '\0';
+                    r.image_id = h.image_id;
+                }
+                fclose(f);
+            }
+        }
+        r.bytes = n;
+        total += n;
+        out.push_back(std::move(r));
+    }
+    std::sort(out.begin(), out.end(), [](const file_row & a, const file_row & b) { return a.t < b.t; });
+    return out;
+}
+
+void hot_drop_locked(em_store & s, const server_embd_key & key) {
+    for (auto it = s.hot.begin(); it != s.hot.end(); ++it) {
+        if (it->key == key) {
+            s.hot_bytes -= it->data->size() * sizeof(float);
+            s.hot.erase(it);
+            return;
+        }
+    }
+}
+
+void hot_add_locked(em_store & s, const server_embd_key & key, std::shared_ptr<const std::vector<float>> data) {
+    if (s.hot_cap == 0) {
+        return;
+    }
+    const size_t n = data->size() * sizeof(float);
+    if (n > s.hot_cap) {
+        return;
+    }
+    hot_drop_locked(s, key);
+    s.hot.push_front({ key, std::move(data) });
+    s.hot_bytes += n;
+    while (s.hot_bytes > s.hot_cap && !s.hot.empty()) {
+        s.hot_bytes -= s.hot.back().data->size() * sizeof(float);
+        s.hot.pop_back();
+    }
+}
+
+} // namespace
+
+void server_embd_init(const std::string & dir, const std::string & ns, size_t disk_bytes, size_t hot_bytes) {
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    s.dir     = dir;
+    s.ns      = ns;
+    s.ns_hash = 0xcbf29ce484222325ull;
+    for (char c : ns) {
+        s.ns_hash = (s.ns_hash ^ (uint8_t) c) * 0x100000001b3ull;
+    }
+    s.cap     = disk_bytes;
+    s.hot_cap = hot_bytes;
+    s.on       = !dir.empty() && disk_bytes > 0 && !ns.empty();
+    s.st       = server_embd_counters();
+    s.st.cap   = s.on ? disk_bytes : 0;
+    s.st.hot_cap = s.on ? hot_bytes : 0;
+    s.hot.clear();
+    s.hot_bytes = 0;
+    if (!s.on) {
+        return;
+    }
+    uint64_t total = 0;
+    const auto rows = list_entries(s, total);
+    s.st.bytes     = total;
+    s.st.n_entries = rows.size();
+}
+
+bool server_embd_enabled() {
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    return s.on;
+}
+
+server_embd_key server_embd_key_of(const server_embd_key & chunk_key) {
+    em_store & s = store();
+    server_embd_key out = {};
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.on) {
+        return out;
+    }
+    std::string buf;
+    buf.append((const char *) chunk_key.data(), chunk_key.size());
+    buf.append((const char *) &s.ns_hash, sizeof(s.ns_hash));
+    buf.append(s.ns);
+    const std::array<uint8_t, 32> h = hash_sha256(buf.data(), buf.size());
+    memcpy(out.data(), h.data(), out.size());
+    return out;
+}
+
+void server_embd_set_evict_cb(std::function<void(const server_embd_key &, const std::string &)> fn) {
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    s.on_evict = std::move(fn);
+}
+
+void server_embd_note_evicted_records(uint64_t n) {
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    s.st.evicted_records += n;
+}
+
+bool server_embd_has(const server_embd_key & key) {
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.on) {
+        return false;
+    }
+    for (const auto & h : s.hot) {
+        if (h.key == key) {
+            return true;
+        }
+    }
+    std::error_code ec;
+    return std::filesystem::exists(path_of(s, key), ec);
+}
+
+bool server_embd_put(const server_embd_key & key, const float * embd, size_t n_tokens, size_t n_embd,
+                     const std::string & image_id) {
+    em_store & s = store();
+    if (embd == nullptr || n_tokens == 0 || n_embd == 0) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lk(s.mtx);
+    if (!s.on) {
+        return false;
+    }
+    const uint64_t entry = sizeof(embd_header) + n_tokens * n_embd * sizeof(float);
+    if (entry > s.cap) {
+        s.st.failed++;
+        return false;
+    }
+    const std::string path = path_of(s, key);
+    const bool written = write_all(path, encode_entry(s, embd, n_tokens, n_embd, image_id));
+    if (!written) {
+        s.st.failed++;
+        LOG_WRN("srv  %12.*s: [media-embd] %zu x %zu rows could not be written to %s\n", 12, __func__, n_tokens,
+                n_embd, path.c_str());
+        return false;
+    }
+    s.st.puts++;
+    std::vector<float> rows(embd, embd + n_tokens * n_embd);
+    hot_add_locked(s, key, std::make_shared<const std::vector<float>>(std::move(rows)));
+    lk.unlock();
+    // the cap, and the records that name what it takes: outside the lock, the callback reads the disk
+    {
+        std::unique_lock<std::mutex> lk2(s.mtx);
+        std::vector<std::pair<server_embd_key, std::string>> evicted;
+        uint64_t total = 0;
+        auto rows_on_disk = list_entries(s, total);
+        size_t removed = 0;
+        for (const auto & r : rows_on_disk) {
+            if (total <= s.cap) {
+                break;
+            }
+            std::error_code ec;
+            if (!std::filesystem::remove(r.path, ec)) {
+                continue;
+            }
+            total -= r.bytes;
+            removed++;
+            s.st.evicted++;
+            evicted.emplace_back(r.key, r.image_id);
+            hot_drop_locked(s, r.key);
+        }
+        s.st.bytes     = total;
+        s.st.n_entries = rows_on_disk.size() - removed;
+        auto cb = s.on_evict;
+        lk2.unlock();
+        if (cb) {
+            for (const auto & [k, image] : evicted) {
+                cb(k, image);
+            }
+        }
+        if (!evicted.empty()) {
+            LOG_INF("srv  %12.*s: [media-embd] evicted %zu entr%s, %.1f MiB left of a %.1f MiB cap\n", 12, __func__,
+                    evicted.size(), evicted.size() == 1 ? "y" : "ies", total / 1048576.0, s.cap / 1048576.0);
+        }
+    }
+    return true;
+}
+
+bool server_embd_get(const server_embd_key & key, size_t n_tokens, size_t n_embd, std::vector<float> & out) {
+    em_store & s = store();
+    std::unique_lock<std::mutex> lk(s.mtx);
+    if (!s.on) {
+        return false;
+    }
+    s.st.gets++;
+    for (const auto & h : s.hot) {
+        if (h.key == key) {
+            if (h.data->size() != n_tokens * n_embd) {
+                s.st.misses++;
+                return false;
+            }
+            out = *h.data;
+            s.st.hits++;
+            return true;
+        }
+    }
+    const std::string path = path_of(s, key);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        s.st.misses++;
+        return false;
+    }
+    if (!read_entry(path, s, n_tokens, n_embd, out)) {
+        s.st.misses++;
+        LOG_WRN("srv  %12.*s: [media-embd] %s does not read back as %zu x %zu rows\n", 12, __func__, path.c_str(),
+                n_tokens, n_embd);
+        return false;
+    }
+    s.st.hits++;
+    hot_add_locked(s, key, std::make_shared<const std::vector<float>>(out));
+    return true;
+}
+
+server_embd_counters server_embd_get_counters() {
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    server_embd_counters st = s.st;
+    st.hot_bytes   = s.hot_bytes;
+    st.hot_entries = s.hot.size();
+    return st;
+}

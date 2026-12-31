@@ -40,6 +40,8 @@ struct server_media_stats {
     uint64_t too_big  = 0;
     uint64_t lazy     = 0;   // prompts sent on without their data, decoded at prefill
     uint64_t dropped  = 0;   // chunk data let go by a prompt once in the KV
+    uint64_t tower_runs     = 0;   // image chunks the vision tower encoded
+    uint64_t tower_reencodes = 0;  // of those, images this server had encoded before: a second tower run
 };
 
 // bytes and entries held for a decode in flight; what an interned entry does not take goes back on destruction
@@ -95,5 +97,8 @@ void server_media_note_lazy();
 void server_media_note_dropped(uint64_t n);
 void server_media_note_decode();
 void server_media_note_hit();
+// an image chunk the tower encoded: `reencode` when the image was encoded before (a restore landed before it, or a
+// parked prefill resumed below it)
+void server_media_note_tower(bool reencode);
 
 server_media_stats server_media_get_stats();

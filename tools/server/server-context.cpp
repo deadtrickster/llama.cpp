@@ -9,6 +9,7 @@
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-embd.h"
 #include "server-decision.h"
 #include "server-http.h"
 #include "server-task.h"
@@ -336,9 +337,12 @@ struct server_mbatch {
     std::shared_ptr<mtmd_batch> batch;
     size_t first = 0;
     size_t last = 0;
+    // [media-embd] the rows came from the store, not from an encode: `embd` holds them, n_tokens x n_embd
+    bool   embd_ready = false;
+    std::vector<float> embd;
 
     bool contains(size_t idx) const {
-        return batch && first <= idx && idx <= last;
+        return (batch || embd_ready) && first <= idx && idx <= last;
     }
 };
 
@@ -751,6 +755,30 @@ static std::string server_stall_metrics(server_queue & queue_tasks, server_respo
             { "media_store_not_now_total",  "Prefill steps that found no room and waited",                 "counter", ms.not_now },
             { "media_store_lazy_total",     "Prompts sent on without their data, decoded at prefill",      "counter", ms.lazy },
             { "media_store_dropped_total",  "Chunk data let go by a prompt once in the KV",                "counter", ms.dropped },
+            { "media_tower_runs_total",     "Image chunks the vision tower encoded",                      "counter", ms.tower_runs },
+            { "media_tower_reencodes_total","Of those, images this server had encoded before",           "counter", ms.tower_reencodes },
+        };
+        for (const auto & r : rows) {
+            out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\nllamacpp:%s %llu\n",
+                                 r.name, r.help, r.name, r.type, r.name, r.v);
+        }
+    }
+    {
+        const server_embd_counters es = server_embd_get_counters();
+        const struct { const char * name; const char * help; const char * type; unsigned long long v; } rows[] = {
+            { "media_embd_cap_bytes",          "Byte cap of the vision tower's stored rows on disk",        "gauge",   es.cap },
+            { "media_embd_bytes",              "Bytes the stored rows hold on disk",                     "gauge",   es.bytes },
+            { "media_embd_entries",            "Entries on disk",                                        "gauge",   es.n_entries },
+            { "media_embd_hot_cap_bytes",      "Byte cap of their RAM copies",                           "gauge",   es.hot_cap },
+            { "media_embd_hot_bytes",          "Bytes of their RAM copies held",                         "gauge",   es.hot_bytes },
+            { "media_embd_hot_entries",        "Entries held in RAM",                                    "gauge",   es.hot_entries },
+            { "media_embd_puts_total",         "Tower outputs written",                                  "counter", es.puts },
+            { "media_embd_gets_total",         "Tower outputs asked for",                                "counter", es.gets },
+            { "media_embd_hits_total",         "Tower outputs found and decoded into the KV",            "counter", es.hits },
+            { "media_embd_misses_total",       "Tower outputs asked for and not there",                  "counter", es.misses },
+            { "media_embd_failed_total",       "Tower outputs that could not be written",                "counter", es.failed },
+            { "media_embd_evicted_total",      "Entries evicted for the disk cap",                       "counter", es.evicted },
+            { "media_embd_evicted_records_total", "Records evicted with the rows they named",            "counter", es.evicted_records },
         };
         for (const auto & r : rows) {
             out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\nllamacpp:%s %llu\n",
@@ -2863,10 +2891,32 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
+    // [media-embd] the rows the vision tower made for this image before: no tower run, and no bytes needed. Not
+    // beside a draft: the draft's rows are mirrored from the embeddings as they are decoded, which this path does
+    // not walk, so a chunk the store holds is encoded again while a draft rides this slot
+    if (server_embd_enabled() && slot.spec == nullptr &&
+            mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE && !chunk.key_empty()) {
+        const size_t n_tok  = mtmd_input_chunk_get_n_tokens(chunk.get());
+        const size_t n_embd = llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+        std::vector<float> rows;
+        if (server_embd_get(server_embd_key_of(chunk.key), n_tok, n_embd, rows)) {
+            SLT_INF(slot, "[media-embd] decoding image chunk at %zu from the rows the tower made (%zu x %zu floats)\n",
+                    idx, n_tok, n_embd);
+            cache = {};
+            cache.first      = idx;
+            cache.last       = idx;
+            cache.embd_ready = true;
+            cache.embd       = std::move(rows);
+            return 0;
+        }
+    }
+
     // [media-store] the batch keeps the chunks it encoded alive: the prompt lets go of a chunk's data once it is in
     // the KV, and a pending decode still reads the chunk through the batch
     std::vector<server_media_chunk> keep;
     keep.push_back(chunk.full ? chunk.full : chunk.meta);
+    std::vector<std::pair<size_t, server_media_key>> encoded;
+    encoded.emplace_back(idx, chunk.key);
 
     mtmd::batch_ptr mbatch(mtmd_batch_init(mctx));
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
@@ -2885,6 +2935,7 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
             n_added++;
             idx_cur = next_idx;
             keep.push_back(next_chunk->full);
+            encoded.emplace_back(next_idx, next_chunk->key);
         }
         SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
         // if res != 0, batch is full or chunk is not compatible -> this loop breaks
@@ -2898,6 +2949,33 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
+    }
+
+    // [media-embd] the rows the tower just made, kept by the image: an image is encoded once, whatever later
+    // happens to its bytes. And whether this was a second run for an image the server already had: the restore
+    // that landed below it, the parked prefill that resumed below it
+    {
+        const size_t n_embd = llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+        for (const auto & [ci, ckey] : encoded) {
+            const mtmd_input_chunk * ch = input_tokens.find_chunk(ci).get();
+            if (mtmd_input_chunk_get_type(ch) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                continue;
+            }
+            const bool known = server_embd_enabled() && ckey != server_media_key{} &&
+                               server_embd_has(server_embd_key_of(ckey));
+            server_media_note_tower(known);
+            if (known) {
+                SLT_WRN(slot, "[media-embd] the tower ran again on the image at %zu of %zu prompt tokens "
+                        "(prefix reused %d, chunk %s)\n", ci, input_tokens.size(),
+                        (int) slot.stats.n_prompt_cached, mtmd_input_chunk_get_id(ch) ? mtmd_input_chunk_get_id(ch) : "?");
+            }
+            const float * rows = mtmd_batch_get_output_embd(mbatch.get(), ch);
+            if (rows != nullptr && server_embd_enabled() && ckey != server_media_key{}) {
+                const char * iid = mtmd_input_chunk_get_id(ch);
+                server_embd_put(server_embd_key_of(ckey), rows, mtmd_input_chunk_get_n_tokens(ch), n_embd,
+                                iid != nullptr ? iid : "");
+            }
+        }
     }
 
     cache = { std::shared_ptr<mtmd_batch>(mbatch.release(), [keep = std::move(keep)](mtmd_batch * b) { mtmd_batch_free(b); }),
@@ -2920,6 +2998,13 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
     }
 
     const llama_pos pos = slot.prompt.tokens.pos_next();
+    n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+    if (mbatch.embd_ready) {
+        // [media-embd] the rows the tower made before, decoded as this chunk's rows: no encode, no bytes
+        llama_pos new_n_past = pos;
+        return mtmd_helper_decode_image_chunk(mctx, slot.ctx_tgt, chunk.get(), mbatch.embd.data(), pos, slot.seq_id,
+                llama_n_batch(slot.ctx_tgt), &new_n_past, nullptr, nullptr);
+    }
     struct cb_data_t {
         const server_slot & slot;
         server_media media;
@@ -4927,6 +5012,43 @@ private:
 
             prompt_cache->disk_dirs = std::move(pool_dirs);
             prompt_cache->model_key      = build_prompt_cache_model_key();
+
+            // [media-embd] the vision tower's rows, kept on disk beside the records by the image they were made from
+            // and the projector that made them: an image is encoded once, and a later prompt that needs it without
+            // its bytes (a parked prefill resumed below it, a delta record's placeholder) decodes these instead
+            if (mctx != nullptr && params_base.media_embd_mib > 0 && !prompt_cache->disk_dir.empty()) {
+                // the projector's identity: its file, its size and its stamp, and the width the target reads them at
+                std::string id = "mmproj|" + params_base.mmproj.path;
+                {
+                    std::error_code ec;
+                    const auto sz = std::filesystem::file_size(params_base.mmproj.path, ec);
+                    id += "|" + std::to_string((long long) (ec ? 0 : sz));
+                    const auto mt = ec ? std::filesystem::file_time_type() : std::filesystem::last_write_time(params_base.mmproj.path, ec);
+                    id += "|" + std::to_string((long long) (ec ? 0 : mt.time_since_epoch().count()));
+                }
+                const int32_t n_embd_inp = llama_model_n_embd_inp(model_tgt);
+                id += "|n_embd_inp=" + std::to_string(n_embd_inp);
+                // another build's tower kernels may make other floats of the same pixels: they are another key when
+                // the fleet keys by build at all (LLAMA_CACHE_KEY_BUILD)
+                id += "|build=" + prompt_cache_build_identity();
+                uint64_t h = 0xcbf29ce484222325ull;
+                for (char c : id) {
+                    h = (h ^ (uint8_t) c) * 0x100000001b3ull;
+                }
+                char nsbuf[17];
+                snprintf(nsbuf, sizeof(nsbuf), "%016llx", (unsigned long long) h);
+                const std::string embd_dir = prompt_cache->disk_dir;
+                const std::string embd_key = prompt_cache->model_key;
+                server_embd_init(embd_dir, nsbuf,
+                                 (size_t) params_base.media_embd_mib << 20,
+                                 (size_t) params_base.media_embd_hot_mib << 20);
+                server_embd_set_evict_cb([embd_dir, embd_key](const server_embd_key &, const std::string & image_id) {
+                    server_embd_note_evicted_records((uint64_t) server_delta_stub_evict_image(embd_dir, embd_key, image_id));
+                });
+                SRV_INF("[media-embd] %.1f MiB on disk in %s for the vision tower's rows (%d floats a row), %.1f MiB hot "
+                        "in RAM, projector %s\n", (double) params_base.media_embd_mib,
+                        prompt_cache->disk_dir.c_str(), n_embd_inp, (double) params_base.media_embd_hot_mib, nsbuf);
+            }
             prompt_cache->disk_lora      = lora_startup;
             if (const std::string build = prompt_cache_build_identity(); !build.empty()) {
                 SRV_INF(" - L2: model key %s carries build %s\n", prompt_cache->model_key.c_str(), build.c_str());
@@ -10689,6 +10811,20 @@ private:
     // [media-store] set while a seated prompt waits for room in the media store: a reference that drops wakes the loop
     std::atomic<bool> media_waiting{false};
 
+    // [media-embd] the rows the vision tower made for the chunk at idx are in the store: the chunk can be decoded
+    // from them, whatever happened to its bytes
+    bool media_embd_ready(const server_slot & slot, size_t idx) const {
+        if (!server_embd_enabled() || slot.spec != nullptr) {
+            return false;
+        }
+        const server_tokens & tokens = slot.task->tokens;
+        const server_media_ref & ref = tokens.find_chunk(idx);
+        if (ref.key_empty() || mtmd_input_chunk_get_type(ref.get()) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            return false;
+        }
+        return server_embd_has(server_embd_key_of(ref.key));
+    }
+
     // [media-store] the data of the chunk at idx of the slot's prompt: 1 ready, 0 not now (the slot waits for
     // references to drop), -1 failed (the slot was released with an error)
     int media_ensure(server_slot & slot, size_t idx) {
@@ -10696,11 +10832,22 @@ private:
         if (tokens.find_chunk(idx).has_data()) {
             return 1;
         }
+        // [media-embd] the rows the vision tower made for this image are on this box: the chunk needs no bytes and
+        // no encode, so the prefill goes on to decode them
+        if (media_embd_ready(slot, idx)) {
+            return 1;
+        }
         server_media_status st = SERVER_MEDIA_OK;
         std::string err;
+        bool lost = false;
         const auto run = [&]() {
             try {
                 st = tokens.ensure_data(mctx, idx);
+            } catch (const server_media_lost & e) {
+                // [delta-media] the state the prompt was built on went below the chunk between the lookup and the
+                // prefill: the bytes are nowhere on this box, so the conversation has to be sent whole again
+                err  = e.what();
+                lost = true;
             } catch (const std::exception & e) {
                 err = e.what();
             }
@@ -10713,7 +10860,8 @@ private:
         }
         if (!err.empty()) {
             SLT_ERR(slot, "[media-store] %s\n", err.c_str());
-            send_error(slot, "failed to process mtmd chunk: " + err, ERROR_TYPE_SERVER);
+            send_error(slot, lost ? string_format("failed to process mtmd chunk: %s: send the whole conversation", err.c_str())
+                                  : "failed to process mtmd chunk: " + err, ERROR_TYPE_SERVER);
             slot.release();
             return -1;
         }
@@ -27481,6 +27629,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (tier == "gone") {
             return miss("gone", string_format("the state of %s is gone from every tier (deepest %d of %d tokens, %d needed)",
                                               prev_id.c_str(), depth, prev->n_stable, need));
+        }
+        // [delta-media] the kept prefix's media is in the record as metadata only. Below the depth the state covers
+        // the chunk is in the KV and is never encoded again; past it the gap is prefilled and the rows the vision
+        // tower made are in the embd store, so no bytes are needed. A chunk with neither is the record's own
+        // failure to answer, and the state it names is treated as gone rather than as a 500 out of the prefill
+        if (dtoks.has_media()) {
+            const server_media_ref * lost = nullptr;
+            if (!dtoks.media_from_ok((size_t) std::max(depth, 0), &lost)) {
+                const char * id = lost != nullptr ? mtmd_input_chunk_get_id(lost->get()) : nullptr;
+                return miss("gone", string_format("the media of %s (chunk %s) is past the %d restored tokens and neither "
+                            "its bytes nor the rows the tower made are on this server: send the whole conversation",
+                            prev_id.c_str(), id != nullptr ? id : "?", depth));
+            }
         }
         hit = tier;
         dreq.depth = depth;

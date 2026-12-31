@@ -12,6 +12,7 @@
 
 #include "hash/hash.h"
 #include "hash/xxhash/xxhash.h"
+#include "cache-vfs.h"
 #include "log.h"
 
 #include <algorithm>
@@ -537,6 +538,47 @@ bool server_delta_stub_write(const std::string & dir, const std::string & key, c
     return true;
 }
 
+// [media-embd] the rows an image was encoded into are kept by the image's own SHA-256, and a stub names the image
+// by it: the stubs that name a row set which was evicted cannot be continued, so they go with it
+int server_delta_stub_evict_image(const std::string & dir, const std::string & key, const std::string & image_id) {
+    if (dir.empty() || image_id.empty()) {
+        return 0;
+    }
+    const std::string lead = "dls-" + key + "-";
+    int removed = 0;
+    std::error_code ec;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind(lead, 0) != 0 || fn.size() < 4 || fn.compare(fn.size() - 4, 4, ".bin") != 0) {
+            continue;
+        }
+        std::string bytes;
+        {
+            uint64_t size = 0;
+            std::string err;
+            if (!cache_vfs_stat(e.path().string(), size) || size == 0 || size > (256u << 20)) {
+                continue;
+            }
+            bytes.resize(size);
+            if (!cache_vfs_pread(e.path().string(), 0, size, bytes.data(), err)) {
+                continue;
+            }
+        }
+        if (bytes.find(image_id) == std::string::npos) {
+            continue;
+        }
+        std::error_code ec2;
+        if (std::filesystem::remove(e.path(), ec2)) {
+            removed++;
+        }
+    }
+    if (removed > 0) {
+        LOG_INF("srv  %12.*s: [media-embd] %s: %d stub(s) evicted with the rows of the image they name\n", 12, __func__,
+                dir.c_str(), removed);
+    }
+    return removed;
+}
+
 std::string server_delta_stub_window_hash(const std::string & bytes) {
     if (bytes.size() < 4 + 32 + 1 || memcmp(bytes.data(), DELTA_STUB_MAGIC, 4) != 0 ||
             bytes.size() < 37 + (uint8_t) bytes[36]) {
@@ -605,9 +647,9 @@ server_delta_record_ptr server_delta_stub_decode(const std::string & bytes, cons
                     return nullptr;
                 }
                 const size_t n_tok = mtmd_input_chunk_get_n_tokens(ch);
-                server_media_ref ref;
-                ref.meta = server_media_chunk(ch, mtmd_input_chunk_free);
-                prompt->push_back(ref);
+                // [delta-media] the chunk is named to the store as the tokenizer names its own: the data another
+                // prompt of this box still holds is then found by key instead of read as lost
+                prompt->push_back_chunk(server_media_chunk(ch, mtmd_input_chunk_free));
                 at_tok += n_tok;
             }
             for (; at_tok < rec->extra.size(); at_tok++) {
