@@ -12136,6 +12136,72 @@ void ggml_compute_forward_lim_mask(
     }
 }
 
+// ggml_compute_forward_spec_accept
+
+// The greedy accept of one verify round, the same arithmetic as spec-accept.cu: thread 0 decides the
+// accepted prefix and writes the state slot, then every thread copies the accepted token's h row.
+void ggml_compute_forward_spec_accept(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * picks   = dst->src[0];
+    const ggml_tensor * tokens  = dst->src[1];
+    const ggml_tensor * eog     = dst->src[2];
+    const ggml_tensor * pos     = dst->src[3];
+    const ggml_tensor * h_nextn = dst->src[4];
+    const ggml_tensor * state   = dst->src[5];
+
+    const int32_t * p = (const int32_t *) dst->op_params;
+    const int64_t W         = p[0];
+    const int64_t row0      = p[1];
+    const int64_t dst_row   = p[2];
+    const int64_t n_embd    = p[3];
+    const int64_t state_off = p[4];
+    const int64_t n_vocab   = p[5];
+
+    const int32_t * pk = (const int32_t *) picks->data;
+    const int32_t * tk = (const int32_t *) tokens->data;
+    const int8_t  * eg = (const int8_t  *) eog->data;
+    const int32_t * ps = (const int32_t *) pos->data;
+    int32_t       * st = (int32_t *) state->data + state_off;
+
+    if (params->ith == 0) {
+        int64_t k = W - 1;
+        for (int64_t i = 0; i < W - 1; ++i) {
+            const int32_t q = pk[i];
+            // a pick that differs from the drafted token ends the round, and so does an EOG before the last draft row
+            if (q < 0 || q >= n_vocab || q != tk[row0 + i + 1] || (eg[q] != 0 && i + 1 < W - 1)) {
+                k = i;
+                break;
+            }
+        }
+
+        st[0] = (int32_t) k;
+        st[1] = (int32_t) W;
+        st[2] = (int32_t) (W - 1 - k);
+        st[3] = pk[k];
+        st[4] = ps[row0 + k] + 1;
+        st[5] = (int32_t) (row0 + k);
+        st[6] = (int32_t) dst_row;
+        st[7] = pk[k] >= 0 && pk[k] < n_vocab && eg[pk[k]] != 0 ? 1 : 0;
+        for (int64_t i = 0; i <= k; ++i) {
+            st[8 + i] = pk[i];
+        }
+    }
+
+    if (h_nextn == nullptr) {
+        return;
+    }
+
+    ggml_barrier(params->threadpool);
+
+    const int64_t k = st[0];
+    const float * src = (const float *) ((const char *) h_nextn->data + (row0 + k)*h_nextn->nb[1]);
+    float       * d   = (float *)       ((char *) h_nextn->data + dst_row*h_nextn->nb[1]);
+    for (int64_t i = params->ith; i < n_embd; i += params->nth) {
+        d[i] = src[i];
+    }
+}
+
 // ggml_compute_forward_top_k_mask
 
 void ggml_compute_forward_top_k_mask(

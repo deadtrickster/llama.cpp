@@ -420,6 +420,7 @@ extern "C" {
         GGML_OP_TOP_K_MASK,
         GGML_OP_MOE_ROUTE,
         GGML_OP_LIM_MASK,
+        GGML_OP_SPEC_ACCEPT,
 
         GGML_OP_UNARY,
 
@@ -2656,6 +2657,26 @@ extern "C" {
             struct ggml_tensor  * lim,
             int64_t               n,
             enum ggml_type        type);
+
+    // [spec-accept] greedy accept/advance of one sequence's speculative verify batch, written in place
+    //   picks:  [n_rows] i32, the target's sampled token of each verify row
+    //   tokens: [n_tokens] i32, the verify batch's input tokens (row0 is the sequence's first row)
+    //   eog:    [n_vocab] i8, non-zero for a token that ends the sequence
+    //   pos:    [n_tokens] i32, the batch positions
+    //   h_nextn: [n_embd, n_rows_h] f32, the target's h_nextn rows, can be NULL
+    //   state:  [16] i32, the sequence's slot in the state tensor, written in place
+    // params: [n_rows, row0, dst_row, n_embd, state_off, n_pos_per_embd]
+    // state: [0] n_acc, [1] k (accepted row), [2] rollback (n_rows-1-k), [3] next token, [4] next pos,
+    //        [5] next h row (row0+k), [6] dst row, [7] eog stop, [8..13] accepted tokens
+    GGML_API struct ggml_tensor * ggml_spec_accept(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * picks,
+            struct ggml_tensor  * tokens,
+            struct ggml_tensor  * eog,
+            struct ggml_tensor  * pos,
+            struct ggml_tensor  * h_nextn,
+            struct ggml_tensor  * state,
+            const int32_t       * params);
 
     // top_k_mask with the cells of pre in front: res[0:n_pre, i] = pre[:, i], res[n_pre:, i] = ggml_top_k_mask(mask, top_k)
     // pre: [n_pre, ne1, ne2, ne3] same type as mask; one write instead of a concat behind the selection

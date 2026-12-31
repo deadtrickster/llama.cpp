@@ -1341,6 +1341,23 @@ extern "C" {
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
+    // Decide the greedy speculative accept of each verify round on the device: the decode graph writes the
+    // round's state (see llama_get_spec_accept_state) and copies the accepted token's h_nextn row to the scratch
+    // row n_batch + seq_id, so neither the picks nor the h row come to the host. Requires the h_nextn device
+    // buffer (llama_set_embeddings_nextn_dev) and a backend sampler bound to the context.
+    LLAMA_API bool llama_set_spec_accept_dev(struct llama_context * ctx, bool value);
+
+    // Read the state the last decode's spec accept wrote for seq_id: 16 int32, [0] accepted draft tokens k,
+    // [1] the round's verify width, [2] rows the verify drops, [3] the round's last token, [4] its next
+    // position, [5] its h_nextn row, [6] the scratch row it was copied to, [7] the last token ends the
+    // sequence, [8..8+k] the accepted tokens. False when the last decode wrote no state for this context.
+    LLAMA_API bool llama_get_spec_accept_state(struct llama_context * ctx, llama_seq_id seq_id, int32_t * out);
+
+    // Whether the last decode's graph decided the speculative accept on the device. False for a batch the node
+    // does not take (a mixed batch, a sequence with no backend sampler, no h_nextn device buffer): the caller
+    // then keeps the host path, and the scratch row must be filled by the caller as before.
+    LLAMA_API bool llama_spec_accept_ran(struct llama_context * ctx);
+
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);

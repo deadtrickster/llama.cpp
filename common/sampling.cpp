@@ -808,7 +808,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct commo
     return result;
 }
 
-void common_sampler_sample_and_accept_n_backend_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, std::vector<llama_token> & result, bool lazy_masks, enum common_sampler_backend_fallback * fallback) {
+void common_sampler_sample_and_accept_n_backend_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, std::vector<llama_token> & result, bool lazy_masks, enum common_sampler_backend_fallback * fallback, llama_seq_id seq_id) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     result.clear();
@@ -834,6 +834,24 @@ void common_sampler_sample_and_accept_n_backend_into(struct common_sampler * gsm
         }
 
         return;
+    }
+
+    // the verify graph decided the round on the card (llama_set_spec_accept_dev): the accepted prefix is already
+    // in the state slot, so the picks are not read at all. A mask the chain turns on still ends the round where
+    // the host chain would have ended it, the picks past that row were made without the mask
+    if (seq_id >= 0) {
+        int32_t st[16];
+        if (llama_get_spec_accept_state(ctx, seq_id, st) && st[1] == (int32_t) idxs.size() && st[0] >= 0 && st[0] < st[1]) {
+            const size_t k = (size_t) st[0];
+            for (size_t i = 0; i <= k; ++i) {
+                common_sampler_accept(gsmpl, st[8 + i], true);
+                result.push_back(st[8 + i]);
+                if (lazy_masks && common_sampler_masks_now(gsmpl)) {
+                    break;
+                }
+            }
+            return;
+        }
     }
 
     // every row's pick is read before any accept; result holds them and is cut to the accepted prefix below

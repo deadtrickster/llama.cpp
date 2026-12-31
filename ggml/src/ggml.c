@@ -1113,6 +1113,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "TOP_K_MASK",
     "MOE_ROUTE",
     "LIM_MASK",
+    "SPEC_ACCEPT",
 
     "UNARY",
 
@@ -1134,7 +1135,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1232,6 +1233,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "moe_route(cand, probs)",
     "lim_mask(lim)",
+    "spec_accept(picks, tokens, eog, pos, h_nextn, state)",
 
     "unary(x)",
 
@@ -1253,7 +1255,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6980,6 +6982,41 @@ struct ggml_tensor * ggml_lim_mask(
 
     result->op     = GGML_OP_LIM_MASK;
     result->src[0] = lim;
+
+    return result;
+}
+
+// ggml_spec_accept
+
+struct ggml_tensor * ggml_spec_accept(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * picks,
+        struct ggml_tensor  * tokens,
+        struct ggml_tensor  * eog,
+        struct ggml_tensor  * pos,
+        struct ggml_tensor  * h_nextn,
+        struct ggml_tensor  * state,
+        const int32_t       * params) {
+    GGML_ASSERT(picks->type == GGML_TYPE_I32 && picks->ne[0] >= 2 && picks->ne[0] <= 6);
+    GGML_ASSERT(tokens->type == GGML_TYPE_I32);
+    GGML_ASSERT(eog->type == GGML_TYPE_I8);
+    GGML_ASSERT(pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(h_nextn == NULL || (h_nextn->type == GGML_TYPE_F32 && h_nextn->ne[1] > 0));
+    GGML_ASSERT(state->type == GGML_TYPE_I32 && state->ne[0] == 16 && state->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(params[0] == picks->ne[0] && params[0] <= tokens->ne[0]);
+    GGML_ASSERT(params[4] >= 0 && params[4] + 16 <= ggml_nelements(state));
+    GGML_ASSERT(state->nb[0] == sizeof(int32_t));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, state);
+    ggml_set_op_params(result, params, 6*sizeof(int32_t));
+
+    result->op     = GGML_OP_SPEC_ACCEPT;
+    result->src[0] = picks;
+    result->src[1] = tokens;
+    result->src[2] = eog;
+    result->src[3] = pos;
+    result->src[4] = h_nextn;
+    result->src[5] = state;
 
     return result;
 }

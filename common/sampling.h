@@ -112,7 +112,9 @@ enum common_sampler_backend_fallback {
 };
 
 std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool lazy_masks = false, enum common_sampler_backend_fallback * fallback = nullptr);
-void common_sampler_sample_and_accept_n_backend_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, std::vector<llama_token> & result, bool lazy_masks = false, enum common_sampler_backend_fallback * fallback = nullptr);
+// seq_id >= 0: the round's verdict is read from the state slot the verify graph's device accept wrote
+// (llama_get_spec_accept_state), so no pick and no logits row comes to the host; the picks path is the fallback
+void common_sampler_sample_and_accept_n_backend_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, std::vector<llama_token> & result, bool lazy_masks = false, enum common_sampler_backend_fallback * fallback = nullptr, llama_seq_id seq_id = -1);
 
 // Whether the chain survived the checks that rule backend sampling out (a grammar, a reasoning budget). Binding a
 // chain the device cannot run would have it pick a token the host's mask never saw, so callers ask the sampler.

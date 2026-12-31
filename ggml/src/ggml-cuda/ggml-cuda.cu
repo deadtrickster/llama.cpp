@@ -79,6 +79,7 @@
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/lim-mask.cuh"
 #include "ggml-cuda/moe-route.cuh"
+#include "ggml-cuda/spec-accept.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -2936,6 +2937,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_LIM_MASK:
             ggml_cuda_op_lim_mask(ctx, dst);
             break;
+        case GGML_OP_SPEC_ACCEPT:
+            ggml_cuda_op_spec_accept(ctx, dst);
+            break;
         case GGML_OP_TOP_K_MASK:
             // GGML_CUDA_QSA_SPARSE_IDS: the consumer builds its sparse list from this selection's ids,
             // so the rows are dead bytes. The debug mode compares against the scan and needs them.
@@ -5790,6 +5794,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_LIM_MASK:
             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && op->src[0]->type == GGML_TYPE_I32;
+        case GGML_OP_SPEC_ACCEPT:
+            return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32 &&
+                op->src[2]->type == GGML_TYPE_I8 && op->src[3]->type == GGML_TYPE_I32 &&
+                op->src[5]->type == GGML_TYPE_I32 &&
+                (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32) &&
+                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[3]);
         case GGML_OP_MOE_ROUTE:
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
                 op->src[1]->ne[0] <= 32*1024;

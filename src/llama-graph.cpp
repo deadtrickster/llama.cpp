@@ -1770,6 +1770,8 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_spec_accept = nullptr;
+    t_inp_pos     = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -2055,6 +2057,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    spec_state       (params.spec_state),
+    spec_eog         (params.spec_eog),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -3572,6 +3576,7 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
     cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens*hparams.n_pos_per_embd());
     ggml_set_input(cur);
     cb(cur, "inp_pos", -1);
+    res->t_inp_pos = cur;
 
     res->add_input(std::move(inp));
 
@@ -5614,6 +5619,64 @@ void llm_graph_context::build_h_nextn_dev() const {
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
 
     res->add_input(std::move(inp));
+}
+
+// The greedy accept of each verify round, one node per sequence: it compares the device's picks with the
+// drafted tokens, writes the round's state slot and copies the accepted token's h_nextn row to the scratch
+// row n_batch + seq_id, so neither the picks nor the h row come to the host. Only an equal-length batch of
+// outputs has a width and a row per sequence the node can carry, and a mixed batch falls back to the host.
+void llm_graph_context::build_spec_accept() const {
+    if (spec_state == nullptr || spec_eog == nullptr || h_nextn_dev == nullptr || res->t_sampled.empty()) {
+        return;
+    }
+
+    if (!ubatch.equal_seqs() || ubatch.token == nullptr) {
+        return;
+    }
+
+    const int64_t W = (int64_t) ubatch.n_seq_tokens;
+    if (W < 2 || W > 6 || (int64_t) ubatch.n_seqs*W != n_tokens || n_outputs != n_tokens ||
+            res->t_inp_tokens == nullptr || res->t_inp_pos == nullptr ||
+            (int64_t) res->t_sampled.size() != n_tokens) {
+        return;
+    }
+
+    const int64_t n_embd  = h_nextn_dev->ne[0];
+    const int64_t n_vocab = spec_eog->ne[0];
+
+    // a sequence with no backend sampler leaves its rows unsampled: the round stays on the host
+    for (int64_t r = 0; r < n_tokens; ++r) {
+        if (res->t_sampled[r] == nullptr) {
+            return;
+        }
+    }
+
+    ggml_tensor * last = nullptr;
+    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+        const int64_t row0   = (int64_t) s*W;
+        const int32_t seq_id = ubatch.seq_id[row0][0];
+        if (seq_id < 0 || seq_id >= spec_state->ne[1]) {
+            return;
+        }
+
+        // the picks are one tensor per output row: the round's width is at most 6 of them
+        ggml_tensor * picks = res->t_sampled[row0];
+        for (int64_t i = 1; i < W; ++i) {
+            picks = ggml_concat(ctx0, picks, res->t_sampled[row0 + i], 0);
+        }
+        ggml_format_name(picks, "spec_picks_%d", seq_id);
+
+        const int32_t params[6] = {
+            (int32_t) W, (int32_t) row0, (int32_t) (cparams.n_batch + seq_id),
+            (int32_t) n_embd, (int32_t) (seq_id*16), (int32_t) n_vocab,
+        };
+        last = ggml_spec_accept(ctx0, picks, res->t_inp_tokens, spec_eog, res->t_inp_pos, h_nextn_dev, spec_state, params);
+        ggml_format_name(last, "spec_accept_%d", seq_id);
+
+        ggml_build_forward_expand(gf, last);
+    }
+
+    res->t_spec_accept = last;
 }
 
 void llm_graph_context::build_sampling() const {

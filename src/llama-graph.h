@@ -934,6 +934,8 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    ggml_tensor * spec_state    = nullptr; // the device accept's state slots, I32 [16, n_seq_max]
+    ggml_tensor * spec_eog      = nullptr; // the EOG bitmap, I8 [n_vocab]
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1043,6 +1045,8 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            spec_state    == other.spec_state    &&
+            spec_eog      == other.spec_eog      &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1069,6 +1073,7 @@ public:
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_spec_accept() const { return t_spec_accept; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1116,6 +1121,8 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_spec_accept = nullptr; // the device accept's node, nullptr when the round decided on the host
+    ggml_tensor * t_inp_pos     = nullptr; // the batch positions, read by the device accept
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1232,6 +1239,8 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    ggml_tensor * spec_state;
+    ggml_tensor * spec_eog;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1712,6 +1721,9 @@ struct llm_graph_context {
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
+
+    // decide the greedy speculative accept on the device: state slot and h row copy per sequence
+    void build_spec_accept() const;
 
     //
     // dense (out)

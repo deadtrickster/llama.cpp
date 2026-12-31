@@ -22703,7 +22703,7 @@ private:
                     if (slot.spec_device_round) {
                         enum common_sampler_backend_fallback fb = COMMON_SAMPLER_BACKEND_FALLBACK_NONE;
 
-                        common_sampler_sample_and_accept_n_backend_into(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, accepted, slot.spec_device_round_lazy, &fb);
+                        common_sampler_sample_and_accept_n_backend_into(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, accepted, slot.spec_device_round_lazy, &fb, slot.seq_id);
 
                         // counted per round, not per token: the flag being on is not the same as it deciding anything
                         metrics.add_spec_round(!accepted.empty(), (int) fb);

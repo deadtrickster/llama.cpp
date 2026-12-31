@@ -2616,8 +2616,11 @@ bool llama_context::h_nextn_dev_alloc() {
     }
 
     auto reset = [&]() {
-        h_nextn_dev     = nullptr;
-        h_nextn_dev_dev = nullptr;
+        h_nextn_dev      = nullptr;
+        spec_state       = nullptr;
+        spec_eog         = nullptr;
+        spec_accept_last = false;
+        h_nextn_dev_dev  = nullptr;
         h_nextn_backend = nullptr;
         buf_h_nextn_dev.reset();
         ctx_h_nextn_dev.reset();
@@ -2647,7 +2650,7 @@ bool llama_context::h_nextn_dev_alloc() {
     }
 
     ggml_init_params params = {
-        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_size   =*/ ggml_tensor_overhead()*(cparams.spec_accept_dev ? 3 : 1),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -2656,9 +2659,25 @@ bool llama_context::h_nextn_dev_alloc() {
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
+    // the accept kernel writes the state and copies the h_nextn row in one pass, so both are in this buffer
+    if (cparams.spec_accept_dev) {
+        spec_state = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_I32, 16, cparams.n_seq_max);
+        ggml_set_name(spec_state, "spec_state");
+        spec_eog = ggml_new_tensor_1d(ctx_h_nextn_dev.get(), GGML_TYPE_I8, model.vocab.n_tokens());
+        ggml_set_name(spec_eog, "spec_eog");
+    }
+
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
+    }
+
+    if (spec_eog != nullptr) {
+        std::vector<int8_t> eog(model.vocab.n_tokens());
+        for (size_t i = 0; i < eog.size(); ++i) {
+            eog[i] = model.vocab.is_eog((llama_token) i) ? 1 : 0;
+        }
+        ggml_backend_tensor_set(spec_eog, eog.data(), 0, eog.size());
     }
 
     if (!ev_h_nextn_written) {
@@ -2714,6 +2733,42 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    return true;
+}
+
+bool llama_context::set_spec_accept_dev(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    // the accept reads the h_nextn rows of the verify batch and copies one to a scratch row
+    if (value && !cparams.embeddings_nextn_dev) {
+        return false;
+    }
+
+    if (cparams.spec_accept_dev != value) {
+        sched_need_reserve = true;
+    }
+
+    cparams.spec_accept_dev = value;
+
+    if (!h_nextn_dev_alloc()) {
+        cparams.spec_accept_dev = false;
+        return false;
+    }
+
+    return cparams.spec_accept_dev == value && (spec_state != nullptr) == value;
+}
+
+bool llama_context::get_spec_accept_state(llama_seq_id seq_id, int32_t * out) {
+    if (spec_state == nullptr || !spec_accept_last || seq_id < 0 || seq_id >= spec_state->ne[1]) {
+        return false;
+    }
+    // the state is written by the decode graph, so it is ready when the decode's rows are
+    if (ev_h_nextn_written_recorded) {
+        ggml_backend_event_synchronize(ev_h_nextn_written.get());
+    } else {
+        synchronize();
+    }
+    ggml_backend_tensor_get(spec_state, out, seq_id*spec_state->nb[1], 16*sizeof(int32_t));
     return true;
 }
 
@@ -3319,6 +3374,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
     hp_lap(5);
+    // whether this graph decided the speculative accept on the device, see build_spec_accept()
+    spec_accept_last = res->get_spec_accept() != nullptr;
     if (keep) {
         // the graph result or its child scheduler may have grown while building: recount, then hold the byte cap
         // by evicting the least recently used kept graphs, never the one being used
@@ -4936,6 +4993,8 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.spec_state    =*/ spec_state,
+        /*.spec_eog      =*/ spec_eog,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
@@ -4970,6 +5029,8 @@ void llama_context::graph_params_fill(
     out.layer_inp_src = supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
     out.h_nextn_dev   = cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr;
     out.h_nextn_src   = supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
+    out.spec_state    = spec_state;
+    out.spec_eog      = spec_eog;
     out.w_scales      = &model.w_scales;
     out.samplers      = sampling.samplers;
     out.n_outputs     = n_outputs;
@@ -7648,6 +7709,18 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
+}
+
+bool llama_set_spec_accept_dev(llama_context * ctx, bool value) {
+    return ctx->set_spec_accept_dev(value);
+}
+
+bool llama_get_spec_accept_state(llama_context * ctx, llama_seq_id seq_id, int32_t * out) {
+    return ctx->get_spec_accept_state(seq_id, out);
+}
+
+bool llama_spec_accept_ran(llama_context * ctx) {
+    return ctx->get_spec_accept_last();
 }
 
 bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {

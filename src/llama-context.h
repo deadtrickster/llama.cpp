@@ -171,6 +171,13 @@ struct llama_context {
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
+    // device speculative accept, see llama_set_spec_accept_dev()
+    bool set_spec_accept_dev(bool value);
+    bool get_spec_accept_state(llama_seq_id seq_id, int32_t * out);
+    ggml_tensor * get_spec_state() const { return spec_state; }
+    ggml_tensor * get_spec_eog()   const { return spec_eog; }
+    bool get_spec_accept_last()    const { return spec_accept_last; }
+
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
@@ -703,6 +710,11 @@ private:
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
+    // the speculative accept's state slots, I32 [16, n_seq_max], and the EOG bitmap, I8 [n_vocab], in the same buffer
+    ggml_tensor *           spec_state = nullptr;
+    ggml_tensor *           spec_eog   = nullptr;
+    // whether the last decode's graph decided the accept on the device (build_spec_accept())
+    bool                    spec_accept_last = false;
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
     ggml_backend_t          h_nextn_backend = nullptr;
     ggml_backend_event_ptr  ev_h_nextn_written;
