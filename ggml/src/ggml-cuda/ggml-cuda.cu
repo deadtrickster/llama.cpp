@@ -3075,8 +3075,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                     CUDA_CHECK(cudaHostAlloc(&sc->stage_buf[k], nbytes, 0));
                     sc->stage_cap[k] = nbytes;
                 }
-                if (sc->stage_ev[k] == nullptr) {
-                    CUDA_CHECK(cudaEventCreateWithFlags(&sc->stage_ev[k], cudaEventDisableTiming));
+                if (cuda_ctx_dst->stage_ev[k] == nullptr) {
+                    ggml_cuda_set_device(cuda_ctx_dst->device);
+                    CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->stage_ev[k], cudaEventDisableTiming));
+                    ggml_cuda_set_device(cuda_ctx_src->device);
                 }
                 if (!cuda_ctx_dst->copy_event) {
                     ggml_cuda_set_device(cuda_ctx_dst->device);
@@ -3092,13 +3094,13 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                 ggml_cuda_set_device(cuda_ctx_src->device);
                 CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
                 // the slot's previous H2D must be done before this D2H overwrites it
-                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), sc->stage_ev[k], 0));
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->stage_ev[k], 0));
                 CUDA_CHECK(cudaMemcpyAsync(sc->stage_buf[k], src->data, nbytes, cudaMemcpyDeviceToHost, cuda_ctx_src->stream()));
                 CUDA_CHECK(cudaEventRecord(cuda_ctx_src->copy_event, cuda_ctx_src->stream()));
                 ggml_cuda_set_device(cuda_ctx_dst->device);
                 CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
                 CUDA_CHECK(cudaMemcpyAsync(dst->data, sc->stage_buf[k], nbytes, cudaMemcpyHostToDevice, cuda_ctx_dst->stream()));
-                CUDA_CHECK(cudaEventRecord(sc->stage_ev[k], cuda_ctx_dst->stream()));
+                CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->stage_ev[k], cuda_ctx_dst->stream()));
                 return true;
             }
         }
