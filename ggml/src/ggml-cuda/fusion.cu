@@ -5100,8 +5100,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
-        int norm; // the RMS_NORM, the MUL is norm + 1
-        int last; // the last node that may read the converted rows, -1 if none
+        int     norm; // the RMS_NORM, the MUL is norm + 1
+        int     last; // the last node that may read the converted rows, -1 if none
+        int64_t wide; // the widest src1 row a reader reads (the flattened hc row is hc times the producer's)
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -5119,7 +5120,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        producers[mul] = { i, -1, mul->ne[0] };
     }
 
     if (producers.empty()) {
@@ -5140,6 +5141,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (it != producers.end() && j > it->second.norm + 1 && ggml_cuda_convert_shape_ok(it->first, src1) &&
                 ggml_nelements(it->first) == ggml_nelements(src1)) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+            it->second.wide = std::max(it->second.wide, src1->ne[0]);
         }
     }
 
@@ -5151,7 +5153,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         // the widest skinny matmul
         const int64_t max_rows   = (ggml_cuda_fn_fuse_mask() & 1) ? std::max<int64_t>(MMVQ_MAX_BATCH_SIZE, ggml_cuda_skinny_q8_max_cols())
                                                                   : MMVQ_MAX_BATCH_SIZE;
-        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+        const int64_t ne0_padded = GGML_PAD(info.wide, MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) max_rows * ne0_padded/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
