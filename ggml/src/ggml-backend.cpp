@@ -2765,9 +2765,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     }
 
     if (split_prof_ms >= 0 && ggml_time_us() - sp_t0 >= split_prof_ms*1000LL) {
-        GGML_LOG_WARN("sched-split-prof: %d splits, host %.1f ms | so far split_graph %" PRId64 " alloc_splits %" PRId64 " reset %" PRId64 "%s\n",
-                sched->n_splits, (ggml_time_us() - sp_t0)/1e3, ggml_backend_sched_n_split_graph,
-                ggml_backend_sched_n_alloc_splits, ggml_backend_sched_n_reset, sp_line.c_str());
+        GGML_LOG_WARN("sched-split-prof: %d splits, host %.1f ms | so far split_graph %lld alloc_splits %lld reset %lld%s\n",
+                sched->n_splits, (ggml_time_us() - sp_t0)/1e3, (long long) ggml_backend_sched_n_split_graph,
+                (long long) ggml_backend_sched_n_alloc_splits, (long long) ggml_backend_sched_n_reset, sp_line.c_str());
     }
 
     if (prof && prof_n > 0) {
