@@ -454,13 +454,15 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         }
     }
 
-    // [TAG_Q8_1_HC] GGML_CUDA_FUSE_Q8_1_HC=0 turns this off; default on. The kernel also emits the q8_1 rows of its
-    // output into a pool buffer, registered in the q8_1 cache so the mat-vecs that read this row skip quantize_q8_1
-    // (one kernel fewer a mat-vec: 270 of the 515 MUL_MAT inputs of a qwen4 decode graph). Exact: the blocks are the
-    // arithmetic of quantize_q8_1 (see the kernel).
+    // [TAG_Q8_1_HC] GGML_CUDA_FUSE_Q8_1_HC=1 turns this on; default OFF. The kernel also emits the q8_1 rows of its
+    // output into a pool buffer registered in the q8_1 cache, so the mat-vecs reading this row skip quantize_q8_1.
+    // Exact on the prefill path (KL 0 at 2k against the standalone quantise), but the produced buffer's lifetime is
+    // tied to the shared q8_1 cache: a sibling context's compute (the MTP draft shares the backend) clears it and
+    // frees the pooled buffer under the target's captured graph, so decode diverges. The fix is a gallocr-allocated
+    // q8_1 tensor per hc_pre dst instead of a pool buffer in the shared cache.
     static const bool fuse_q8_1 = [] {
         const char * e = getenv("GGML_CUDA_FUSE_Q8_1_HC");
-        return e == nullptr || atoi(e) != 0;
+        return e != nullptr && atoi(e) != 0;
     }();
     block_q8_1 * y = nullptr;
     if constexpr (std::is_same_v<T, float>) {
