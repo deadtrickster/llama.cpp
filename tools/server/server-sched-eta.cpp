@@ -108,19 +108,143 @@ double eta_turns::expected_left(double n_gen, double budget_left) const {
     return budget_left >= 0.0 ? std::min(left, budget_left) : left;
 }
 
-void eta_state::reset(int seats_, size_t pool_cells_, size_t cells_free_) {
-    seats      = std::max(1, seats_);
-    pool_cells = pool_cells_;
-    cells_free = (int64_t) cells_free_;
-    t_floor    = 0.0;
-    placed     = 0;
-    seats_now  = seats;
-    spare_now  = cells_free;
-    head_s     = ETA_INF;
-    head_cells = 0;
-    head       = false;
+double eta_turns::mass() const {
+    double s = 0.0;
+    for (const double x : w) {
+        s += x;
+    }
+    return s;
+}
+
+double eta_turns::cdf(double tokens) const {
+    const double m = mass();
+    if (m <= 0.0 || tokens <= 0.0) {
+        return 0.0;
+    }
+    double s = 0.0;
+    for (int i = 0; i < N_BINS; ++i) {
+        if (w[i] <= 0.0) {
+            continue;
+        }
+        const double lo = std::ldexp(1.0, i), hi = std::ldexp(1.0, i + 1);
+        if (tokens >= hi) {
+            s += w[i];
+            continue;
+        }
+        if (tokens > lo) {
+            s += w[i] * (tokens - lo) / (hi - lo);
+        }
+        break;
+    }
+    return std::clamp(s / m, 0.0, 1.0);
+}
+
+double eta_turns::quantile(double q) const {
+    const double m = mass();
+    if (m <= 0.0) {
+        return -1.0;
+    }
+    const double at = std::clamp(q, 0.0, 1.0) * m;
+    double acc = 0.0;
+    for (int i = 0; i < N_BINS; ++i) {
+        if (w[i] <= 0.0) {
+            continue;
+        }
+        const double lo = std::ldexp(1.0, i), hi = std::ldexp(1.0, i + 1);
+        if (at <= acc + w[i]) {
+            return lo + (hi - lo) * std::clamp((at - acc) / w[i], 0.0, 1.0);
+        }
+        acc += w[i];
+    }
+    for (int i = N_BINS - 1; i >= 0; --i) {
+        if (w[i] > 0.0) {
+            return std::ldexp(1.0, i + 1);
+        }
+    }
+    return -1.0;
+}
+
+double eta_turns::left_quantile(double n_gen, double budget_left, double q) const {
+    if (mass() <= 0.0) {
+        return -1.0;
+    }
+    const double f = cdf(n_gen);
+    if (f >= 1.0 - 1e-9) {
+        return -1.0;   // no finished turn ran past n
+    }
+    const double v = quantile(f + std::clamp(q, 0.0, 1.0) * (1.0 - f));
+    if (v < 0.0) {
+        return -1.0;
+    }
+    const double left = std::max(0.0, v - n_gen);
+    return budget_left >= 0.0 ? std::min(left, budget_left) : left;
+}
+
+// P(Binom(n, p) >= j), summed out from the mode so the terms neither overflow nor underflow
+static double eta_binom_tail(int n, double p, int j) {
+    if (j <= 0) {
+        return 1.0;
+    }
+    if (j > n) {
+        return 0.0;
+    }
+    p = std::clamp(p, 1e-12, 1.0 - 1e-12);
+    const int k0 = std::clamp((int) std::floor((n + 1) * p), 0, n);
+    const double peak = std::exp(std::lgamma(n + 1.0) - std::lgamma(k0 + 1.0) - std::lgamma(n - k0 + 1.0) +
+                                 k0 * std::log(p) + (n - k0) * std::log(1.0 - p));
+    double s    = k0 >= j ? peak : 0.0;
+    double term = peak;
+    for (int k = k0 + 1; k <= n; ++k) {
+        term *= (double) (n - k + 1) / k * p / (1.0 - p);
+        if (k >= j) {
+            s += term;
+        }
+    }
+    term = peak;
+    for (int k = k0 - 1; k >= 0; --k) {
+        term *= (double) (k + 1) / (n - k) * (1.0 - p) / p;
+        if (k >= j) {
+            s += term;
+        }
+    }
+    return std::clamp(s, 0.0, 1.0);
+}
+
+double eta_turns::order_p(int n, int j) {
+    if (n <= 0 || j <= 0) {
+        return 0.0;
+    }
+    if (j > n) {
+        j = n;
+    }
+    double lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 32; ++it) {
+        const double p = 0.5 * (lo + hi);
+        if (eta_binom_tail(n, p, j) < 0.5) {
+            lo = p;
+        } else {
+            hi = p;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
+void eta_state::reset(int seats_, size_t pool_cells_, size_t cells_free_, const eta_turns * hist, double turn_tps_) {
+    seats       = std::max(1, seats_);
+    pool_cells  = pool_cells_;
+    cells_free  = (int64_t) cells_free_;
+    t_floor     = 0.0;
+    placed      = 0;
+    seats_now   = seats;
+    spare_now   = cells_free;
+    head_s      = ETA_INF;
+    head_cells  = 0;
+    head        = false;
     no_backfill = false;
-    n_jobs     = 0;
+    n_jobs      = 0;
+    turns       = hist != nullptr ? *hist : eta_turns{};
+    turn_tps    = turn_tps_;
+    n_random    = 0;
 }
 
 bool eta_state::hold(double end_s, size_t cells) {
@@ -128,20 +252,63 @@ bool eta_state::hold(double end_s, size_t cells) {
     return insert(end_s, cells);
 }
 
-bool eta_state::insert(double end_s, size_t cells) {
+bool eta_state::hold_seat(double n_gen, double gen, double budget, double end_s, size_t cells) {
+    eta_job j;
+    j.end_s = end_s;
+    j.cells = cells;
+    j.kind  = (gen > 0.0 && std::isfinite(end_s)) ? 1 : 0;
+    j.a     = n_gen;
+    j.b     = gen;
+    j.c     = budget;
+    if (j.kind != 0) {
+        n_random++;
+    }
+    seats_now--;
+    return insert(j);
+}
+
+bool eta_state::insert(const eta_job & j) {
     if (n_jobs >= ETA_MAX_JOBS) {
         return false;
     }
     int i = n_jobs++;
-    while (i > 0 && jobs[i - 1].end_s > end_s) {
+    while (i > 0 && jobs[i - 1].end_s > j.end_s) {
         jobs[i] = jobs[i - 1];
         --i;
     }
-    jobs[i] = { end_s, cells };
+    jobs[i] = j;
     return true;
 }
 
-// the earliest time from t_floor at which a seat is free and `need` cells are; a seat alone into *seat_s
+bool eta_state::insert(double end_s, size_t cells) {
+    eta_job j;
+    j.end_s = end_s;
+    j.cells = cells;
+    return insert(j);
+}
+
+// [eta-order] when a job gives its seat back at level p of the finished turns' distribution
+static double eta_job_end(const eta_state & st, const eta_job & j, double p) {
+    if (j.kind == 1) {
+        if (j.b <= 0.0) {
+            return j.end_s;
+        }
+        const double left = st.turns.left_quantile(j.a, j.c, p);
+        return left >= 0.0 ? left / j.b : j.end_s;
+    }
+    if (j.kind == 2) {
+        if (st.turn_tps <= 0.0) {
+            return j.end_s;
+        }
+        const double tok = st.turns.quantile(p);
+        return tok >= 0.0 ? j.a + j.b + tok / st.turn_tps : j.end_s;
+    }
+    return j.end_s;
+}
+
+// the earliest time from t_floor at which a seat is free and `need` cells are; a seat alone into *seat_s.
+// [eta-order] the ends are read at the level of the rank the schedule needs: a seat frees at the j-th smallest of
+// the jobs' ends, whose median for a heavy-tailed turn length is well under the mean of every draw
 static double eta_start(const eta_state & st, size_t need, double * seat_s) {
     if (!std::isfinite(st.t_floor)) {
         *seat_s = ETA_INF;
@@ -150,31 +317,68 @@ static double eta_start(const eta_state & st, size_t need, double * seat_s) {
     if (st.pool_cells > 0) {
         need = std::min(need, st.pool_cells);
     }
-    double  t        = st.t_floor;
-    int     k        = 0;
-    int64_t released = 0;
-    while (k < st.n_jobs && st.jobs[k].end_s <= t) {
-        released += (int64_t) st.jobs[k].cells;
-        k++;
-    }
-    *seat_s = ETA_INF;
-    for (;;) {
-        const bool seat = st.n_jobs - k < st.seats;
-        if (seat && !std::isfinite(*seat_s)) {
-            *seat_s = t;
+    struct eta_end_t {
+        double t;
+        size_t cells;
+        bool   point;
+    };
+    eta_end_t ends[ETA_MAX_JOBS];
+    double p       = 0.5;
+    double done    = ETA_INF;
+    double seat_at = ETA_INF;
+    for (int it = 0; it < 4; ++it) {
+        for (int i = 0; i < st.n_jobs; ++i) {
+            ends[i] = { eta_job_end(st, st.jobs[i], p), st.jobs[i].cells, st.jobs[i].kind == 0 };
         }
-        if (seat && st.cells_free + released >= (int64_t) need) {
-            return t;
-        }
-        if (k >= st.n_jobs || !std::isfinite(st.jobs[k].end_s)) {
-            return ETA_INF;
-        }
-        t = st.jobs[k].end_s;
-        while (k < st.n_jobs && st.jobs[k].end_s <= t) {
-            released += (int64_t) st.jobs[k].cells;
+        std::sort(ends, ends + st.n_jobs, [](const eta_end_t & a, const eta_end_t & b) { return a.t < b.t; });
+        double  t        = st.t_floor;
+        int     k        = 0;
+        int     rank     = 0;
+        int64_t released = 0;
+        while (k < st.n_jobs && ends[k].t <= t) {
+            released += (int64_t) ends[k].cells;
             k++;
         }
+        done    = ETA_INF;
+        seat_at = ETA_INF;
+        for (;;) {
+            const bool seat = st.n_jobs - k < st.seats;
+            if (seat && !std::isfinite(seat_at)) {
+                seat_at = t;
+            }
+            if (seat && st.cells_free + released >= (int64_t) need) {
+                done = t;
+                break;
+            }
+            if (k >= st.n_jobs || !std::isfinite(ends[k].t)) {
+                break;
+            }
+            t = ends[k].t;
+            while (k < st.n_jobs && ends[k].t <= t) {
+                released += (int64_t) ends[k].cells;
+                k++;
+            }
+            rank = k;
+        }
+        if (!std::isfinite(done) || rank <= 0 || st.n_random <= 0) {
+            break;
+        }
+        int n_point = 0;
+        for (int i = 0; i < rank && i < st.n_jobs; ++i) {
+            n_point += ends[i].point ? 1 : 0;
+        }
+        const int j = rank - n_point;
+        if (j <= 0) {
+            break;
+        }
+        const double pn = eta_turns::order_p(st.n_random, std::min(j, st.n_random));
+        if (std::fabs(pn - p) < 0.01) {
+            break;
+        }
+        p = pn;
     }
+    *seat_s = seat_at;
+    return done;
 }
 
 eta_parts eta_place_fill(const eta_state & st, size_t cells, double fill_s, bool rates_known, double turn_s) {
@@ -209,6 +413,11 @@ eta_parts eta_place(const eta_state & st, const eta_rates & r, size_t n_tokens, 
     p.restore_s = restore;
     p.prefill_s = prefill;
     p.fixed_s   = r.fixed_s;
+    // [eta-order] the saved state of a queued request is read into the prefetch arena while the request waits for
+    // its seat, so that read overlaps the wait instead of following it
+    if (std::isfinite(p.start_s) && std::isfinite(restore)) {
+        p.total_s = std::max(p.start_s, restore) + r.fixed_s + prefill;
+    }
     return p;
 }
 
@@ -248,8 +457,18 @@ void eta_commit(eta_state & st, const eta_parts & p, double turn_s) {
         std::memmove(st.jobs, st.jobs + k, (size_t) (st.n_jobs - k) * sizeof(eta_job));
         st.n_jobs -= k;
     }
-    if (!st.insert(p.total_s + std::max(0.0, turn_s), p.cells)) {
+    eta_job j;
+    j.end_s = p.total_s + std::max(0.0, turn_s);
+    j.cells = p.cells;
+    // [eta-order] a queued seat: its end is a finished turn past its start and fill, not that turn's mean
+    j.kind  = 2;
+    j.a     = p.start_s;
+    j.b     = std::max(0.0, p.total_s - p.start_s);
+    j.c     = 0.0;
+    if (!st.insert(j)) {
         st.t_floor = ETA_INF;   // past the table: not modelled
+    } else {
+        st.n_random++;
     }
 }
 
@@ -309,7 +528,7 @@ eta_parts eta_board::probe(size_t n_tokens, size_t cached, eta_src src, int64_t 
     const double age = std::max<int64_t>(0, now_ms - snap_.t_ms) / 1000.0;
     if (std::isfinite(p.start_s)) {
         p.start_s = std::max(0.0, p.start_s - age);
-        p.total_s = p.start_s + p.fixed_s + p.restore_s + p.prefill_s;
+        p.total_s = std::max(p.start_s, p.restore_s) + p.fixed_s + p.prefill_s;
     }
     if (std::isfinite(p.seat_s)) {
         p.seat_s = std::max(0.0, p.seat_s - age);
