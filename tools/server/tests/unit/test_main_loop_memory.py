@@ -239,12 +239,17 @@ def test_the_sequence_registry_is_bounded_by_bytes_and_evicts():
         f"no registry eviction happened while the records passed the budget: registry max {worst}, "
         f"sequences over time {capped['seqs'][-5:]}")
     assert capped_tokens == ref_tokens, "a conversation evicted and re-prefilled answered differently"
-    # the MiB tail carries the same registry in MiB and the configured budget, not shifted columns
+    # the MiB tail carries the same registry in MiB and the configured budget, not shifted columns. The trim runs
+    # before the [mem] line in the pass, so the capped arm settles under its cap: the budget column is its check;
+    # the uncapped arm (64 MiB) carries the registry MiB against its heap bytes
     assert len(capped["tails"]) == len(capped["heaps"]), "a [mem] line lost its MiB tail"
-    assert any(h["registry"] >= cap for h in capped["heaps"]), "precondition: the heap crossed the budget"
-    assert all(t["seq_registry"] == h["registry"] >> 20 and t["registry_budget"] == 1
-               for h, t in zip(capped["heaps"], capped["tails"])), (
-        "the [mem] MiB tail does not carry the registry bytes and the 1 MiB budget")
+    assert all(t["registry_budget"] == 1 for t in capped["tails"]), (
+        "the [mem] MiB tail does not carry the configured 1 MiB registry budget")
+    assert len(ref["tails"]) == len(ref["heaps"]), "a [mem] line lost its MiB tail"
+    assert any(h["registry"] >= cap for h in ref["heaps"]), "precondition: the uncapped heap did not cross 1 MiB"
+    assert all(t["seq_registry"] == h["registry"] >> 20 and t["registry_budget"] == 64
+               for h, t in zip(ref["heaps"], ref["tails"])), (
+        "the [mem] MiB tail does not carry the registry bytes and the 64 MiB budget")
 
 
 CHECKPOINT_MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
