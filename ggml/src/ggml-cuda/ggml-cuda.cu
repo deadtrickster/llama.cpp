@@ -2995,6 +2995,8 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     if (ggml_cuda_pinned_host_input()) {
         // a cudaMemcpyAsync out of pageable memory is staged by the driver from the host, so it blocks the caller
         // until the stream reaches it; a stream that first waits on the other card makes that a whole card's work
+        // the ring's events and its pinned memory belong to this device, not to whichever is current
+        ggml_cuda_set_device(cuda_ctx->device);
         constexpr int N = ggml_backend_cuda_context::PIN_IN_SLOTS;
         cudaStream_t stream = cuda_ctx->stream();
         int k = -1;
