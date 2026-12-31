@@ -151,6 +151,8 @@ int main() {
             std::vector<float> x(ggml_nelements(b.x), 0.25f);
             ggml_backend_tensor_set(b.x, x.data(), 0, ggml_nbytes(b.x));
             GGML_ASSERT(ggml_backend_sched_graph_compute(sched[1], b.gf) == GGML_STATUS_SUCCESS);
+            // the scheduler holds the graph's tensors: reset it before the context goes
+            ggml_backend_sched_reset(sched[1]);
             ggml_free(b.ctx);
         }
         // A: the kept graph, its tensors unchanged; its key must not have moved
