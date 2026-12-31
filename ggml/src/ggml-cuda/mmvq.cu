@@ -514,6 +514,18 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type)) {
         return false;
     }
+    // GGML_CUDA_MMVQ_MAX_BATCH=N: override the batch cap for every arch and type (0 = force the MMQ tile kernel
+    // for dense matmuls). The MVQ kernel decodes the weights per column; qwen4's Q8_0 trunk GEMV at ncols 3
+    // runs at ~156 GB/s effective against 640, so whether MMQ beats it here is an A/B.
+    {
+        static const int cap = [] {
+            const char * e = getenv("GGML_CUDA_MMVQ_MAX_BATCH");
+            return e != nullptr ? atoi(e) : -1;
+        }();
+        if (cap >= 0) {
+            return ne11 <= cap;
+        }
+    }
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
