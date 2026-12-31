@@ -2842,6 +2842,15 @@ bool ggml_cuda_mul_mat_vec_q_group_keeps_split_k(const ggml_tensor * node, const
 void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
     GGML_ASSERT(n >= 1 && n <= MMVQ_MAX_GROUP_SIZE);
 
+    // how many mat-vecs the groups actually take, and how wide: every 512 groups one line
+    static int64_t grp_n = 0, grp_members = 0;
+    grp_n++;
+    grp_members += n;
+    if (grp_n % 512 == 0) {
+        GGML_LOG_WARN("mmvq-group: %lld groups, %.2f mat-vecs a group, last n %d rows %lld\n",
+                (long long) grp_n, (double) grp_members / (double) grp_n, n, (long long) dsts[0]->src[1]->ne[1]);
+    }
+
     const ggml_tensor * src1 = dsts[0]->src[1];
     const int64_t       ne10 = src1->ne[0];
     const int64_t       ne11 = src1->ne[1];
