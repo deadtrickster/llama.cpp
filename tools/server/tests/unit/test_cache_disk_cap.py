@@ -13,7 +13,7 @@ import urllib.request
 # without the test venv: python3 test_cache_disk_cap.py
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".."))
-SERVER = os.environ.get("LLAMA_SERVER_BIN") or os.path.join(ROOT, "build", "bin", "llama-server")
+SERVER = os.environ.get("LLAMA_SERVER_BIN") or os.environ.get("LLAMA_SERVER_BIN_PATH") or os.path.join(ROOT, "build", "bin", "llama-server")
 MODEL = os.environ.get("CACHE_CAP_MODEL") or os.path.join(ROOT, ".test-models", "stories15M_MOE-F16.gguf")
 
 CAP_MIB = 16
