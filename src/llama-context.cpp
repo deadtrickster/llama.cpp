@@ -4111,7 +4111,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         if (ubs_on) {
             ub_proc = ggml_time_us() - ub_t0;
-            ubs[0].us_proc += ub_proc;
+            ubs[cparams.embeddings_nextn_dev ? 1 : 0].us_proc += ub_proc;
         }
         yield_first_ubatch = false;
         if (res) {
@@ -4291,7 +4291,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
         if (ubs_on) {
-            ubs[0].us_rest += ggml_time_us() - ub_l0 - ub_proc;
+            ubs[cparams.embeddings_nextn_dev ? 1 : 0].us_rest += ggml_time_us() - ub_l0 - ub_proc;
         }
     } while (mctx->next());
     dtime.mark(3);
