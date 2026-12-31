@@ -3867,11 +3867,19 @@ static int ggml_cuda_try_fuse_inproj_conv(ggml_backend_cuda_context * cuda_ctx, 
     return k + 1 - i;
 }
 
-// NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
+// NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); GGML_HIP_MMVQ_GROUP=1
+// also allows RDNA4, whose MMVQ decode is launch and ramp bound at the small widths the groups batch
 // GGML_CUDA_DISABLE_MMVQ_GROUP=1 turns the groups and their reorder off
 static bool ggml_cuda_mul_mat_vec_q_group_supported(const int cc) {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_MMVQ_GROUP") != nullptr;
-    return !disabled && GGML_CUDA_CC_IS_NVIDIA(cc) && cc != GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10 &&
+    static const bool hip_group = getenv("GGML_HIP_MMVQ_GROUP") != nullptr && atoi(getenv("GGML_HIP_MMVQ_GROUP")) != 0;
+    if (disabled) {
+        return false;
+    }
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+        return hip_group;
+    }
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc != GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10 &&
         ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA;
 }
 

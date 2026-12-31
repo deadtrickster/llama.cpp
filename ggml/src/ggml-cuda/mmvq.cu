@@ -2711,8 +2711,9 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
     return q8_1_dst;
 }
 
-// Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Grouped MMVQ is used on NVIDIA GPUs and, behind GGML_HIP_MMVQ_GROUP=1, on RDNA4
+// (see ggml_cuda_mul_mat_vec_q_group_supported); MUSA does not build it
+#if !defined(GGML_USE_MUSA)
 
 template <ggml_type type, int c_ncols_dst, bool small_k = false>
 static void mul_mat_vec_q_group_launch(
@@ -2890,11 +2891,11 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
 }
 
-#else // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#else // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
     GGML_UNUSED_VARS(ctx, dsts, n);
-    GGML_ABORT("MMVQ groups are not supported on HIP and MUSA");
+    GGML_ABORT("MMVQ groups are not supported on MUSA");
 }
 
 bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
@@ -2907,7 +2908,7 @@ bool ggml_cuda_mul_mat_vec_q_group_keeps_split_k(const ggml_tensor * node, const
     return false;
 }
 
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
