@@ -3324,7 +3324,13 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
 
 
     const size_t n_subgraphs = entry->cgraphs[0].size();
+    // GGML_META_TIME=1: host time of a meta graph compute split into subgraph dispatch and the collectives,
+    // printed every 64 computes. Tensor split pays both per subgraph (81 of them a pass on qwen4).
+    static const int meta_time = getenv("GGML_META_TIME") != nullptr ? atoi(getenv("GGML_META_TIME")) : 0;
+    static int64_t mt_n = 0, mt_compute = 0, mt_ar = 0;
+    const int64_t mt_t0 = meta_time ? ggml_time_us() : 0;
     for (size_t i = 0; i < n_subgraphs; i++) {
+        const int64_t mt_tc = meta_time ? ggml_time_us() : 0;
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, entry->cgraphs[j][i]);
@@ -3332,8 +3338,12 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 return status;
             }
         }
+        if (meta_time) {
+            mt_compute += ggml_time_us() - mt_tc;
+        }
 
         if (n_backends > 1 && (i < n_subgraphs - 1 || entry->reduce_last)) {
+            const int64_t mt_ta = meta_time ? ggml_time_us() : 0;
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
                 std::vector<ggml_tensor *> nodes;
@@ -3342,6 +3352,9 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     nodes.push_back(last_node(j, i));
                 }
                 backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+            }
+            if (meta_time) {
+                mt_ar += ggml_time_us() - mt_ta;
             }
 
             if (ggml_backend_meta_stats_on()) {
@@ -3354,6 +3367,17 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 }
             }
         }
+    }
+    if (meta_time) {
+        mt_n++;
+        if (mt_n % 64 == 0) {
+            GGML_LOG_WARN("meta-time: %lld computes, %zu subgraphs | host ms per compute: subgraph dispatch %.2f, collectives %.2f (%.1f us a collective)\n",
+                    (long long) mt_n, n_subgraphs, mt_compute / (64.0 * 1e3), mt_ar / (64.0 * 1e3),
+                    n_subgraphs > 1 ? mt_ar / (64.0 * (double) (n_subgraphs - 1)) : 0.0);
+            mt_compute = 0;
+            mt_ar = 0;
+        }
+        (void) mt_t0;
     }
     return GGML_STATUS_SUCCESS;
 }
