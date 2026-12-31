@@ -68,8 +68,15 @@ def records(d: str) -> list[str]:
     return sorted(glob.glob(os.path.join(d, "l2p-*.spill")))
 
 
+def cache_files(d: str) -> dict:
+    """the cache's own files in `d`: records and pack stores. Every server also writes its metadata into
+    --slot-save-path (lock-<key>, eta-dataset/, mem-plan-measured.txt) whatever conversation it serves, and those
+    say nothing about what of a conversation reached this disk"""
+    return {n: s for n, s in payload_files(d).items() if n.startswith(("l2p-", "pkp-", "pkc-"))}
+
+
 def disk_bytes(d: str) -> int:
-    return sum(payload_files(d).values())
+    return sum(cache_files(d).values())
 
 
 def write_record(cache_dir: str, log: str, extra: list[str] | None = None, model: str = MODEL,
@@ -133,7 +140,7 @@ def test_reader_restores_from_owner_and_writes_nothing(tmp_path):
 
     # nothing of the owner's conversation reached the reader's disk: the restore streamed into RAM, and without an
     # ingesting owner the shutdown flush had nowhere to go but was not written here either
-    assert disk_bytes(reader_dir) == 0, f"the reader wrote {payload_files(reader_dir)}"
+    assert disk_bytes(reader_dir) == 0, f"the reader wrote {cache_files(reader_dir)}"
     # and the owner's files are the owner's: a reader only reads them
     assert set(before) <= set(payload_files(owner_dir))
 
@@ -171,7 +178,7 @@ def test_reader_forwards_its_records_to_the_owner(tmp_path):
 
     assert first["timings"]["cache_n"] > 0
     assert n_after > n_before, f"no longer record reached the owner: {records(owner_dir)}"
-    assert disk_bytes(reader_dir) == 0, f"the reader wrote {payload_files(reader_dir)}"
+    assert disk_bytes(reader_dir) == 0, f"the reader wrote {cache_files(reader_dir)}"
     assert "took a forwarded record" in log_text(str(tmp_path / "owner.log"))
 
     # and the owner restores what the reader forwarded
@@ -221,7 +228,7 @@ def test_reader_forwards_under_mem_static(tmp_path):
     assert "[mem-static] state arena 64 MiB" in reader_log
     assert " - L2: forwarded " in reader_log, "the reader forwarded nothing"
     assert n_after > n_before, f"no longer record reached the owner: {records(owner_dir)}"
-    assert disk_bytes(reader_dir) == 0, f"the reader wrote {payload_files(reader_dir)}"
+    assert disk_bytes(reader_dir) == 0, f"the reader wrote {cache_files(reader_dir)}"
 
     owner = make_server(owner_dir, str(tmp_path / "owner2.log"), geo)
     owner.start()
