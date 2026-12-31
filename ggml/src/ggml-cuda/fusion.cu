@@ -5015,6 +5015,18 @@ static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) 
     return src1;
 }
 
+// the q8_1 rows of the producer serve src1 when src1 has the producer's shape, or when src1 is the one row that
+// flattens the producer's rows (qwen4 hc_norm: 4 rows of n_embd read as one row of hc*n_embd): the blocks are the
+// same only while the rows are unpadded, i.e. n_embd is a multiple of MATRIX_ROW_PADDING
+static bool ggml_cuda_convert_shape_ok(const ggml_tensor * producer, const ggml_tensor * src1) {
+    if (producer->ne[0] == src1->ne[0]) {
+        return true;
+    }
+    return ggml_nrows(src1) == 1 && ggml_nrows(producer) > 1 &&
+           src1->ne[0] == producer->ne[0] * ggml_nrows(producer) &&
+           GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING) == producer->ne[0];
+}
+
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;
@@ -5023,12 +5035,13 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
     const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
     if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
-            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
+            ggml_nelements(producer) != ggml_nelements(src1) || !ggml_cuda_convert_shape_ok(producer, src1)) {
         return nullptr;
     }
 
-    // written in the current graph_compute call, for all rows of src1
-    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
+    // written in the current graph_compute call, for all the producer's rows
+    const int64_t want_rows = ggml_nrows(src1) == 1 && ggml_nrows(producer) > 1 ? ggml_nrows(producer) : ggml_nrows(src1);
+    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != want_rows ||
             ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
         return nullptr;
     }
@@ -5107,7 +5120,8 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+        if (it != producers.end() && j > it->second.norm + 1 && ggml_cuda_convert_shape_ok(it->first, src1) &&
+                ggml_nelements(it->first) == ggml_nelements(src1)) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
         }
     }
