@@ -2677,7 +2677,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 const int64_t in_t0 = split_prof_ms >= 0 ? ggml_time_us() : 0;
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
                 if (split_prof_ms >= 0 && ggml_time_us() - in_t0 >= 200) {
-                    sp_in += string_format(" | in %s %.0fKB %.1fms", input->name, ggml_nbytes(input)/1024.0, (ggml_time_us() - in_t0)/1e3);
+                    char b[128];
+                    snprintf(b, sizeof(b), " | in %s %.0fKB %.1fms", input->name, ggml_nbytes(input)/1024.0, (ggml_time_us() - in_t0)/1e3);
+                    sp_in += b;
                 }
             }
         }
