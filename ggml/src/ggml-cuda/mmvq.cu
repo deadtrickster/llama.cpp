@@ -2692,6 +2692,11 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
                                   src1->nb[2] == (size_t) ne11*ne10*ts_src1 && src1->nb[3] == (size_t) ne12*ne11*ne10*ts_src1;
 
     if (src1_rowmajor) {
+        // [TAG_Q8_1_HC] a producer kernel (dsv4_hc_pre) already wrote these rows; its buffer is owned by the context
+        // and outlives the per-compute cache, so a captured graph keeps reading the address it recorded
+        if (const char * owned = ctx.q8_1_owned_get(src1_root, src1->data, ne10, nrows_src1, ctx.curr_stream_no)) {
+            return owned;
+        }
         for (const auto & e : ctx.q8_1_cache) {
             if (e.tensor == src1_root && e.data == src1->data && e.ne10 == ne10 && e.nrows == nrows_src1 && e.stream_no == ctx.curr_stream_no) {
                 // [TAG_Q8_1_HC_CHK] GGML_CUDA_FUSE_Q8_1_HC_CHECK=1: diff a cache hit against the standalone quantise
