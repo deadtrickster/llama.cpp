@@ -184,9 +184,12 @@ it at compaction with a short tail.
   carries a new `id` and `delta_state` as any other turn (`completion_tokens: 0`). Without
   `add_generation_prompt: false` the state ends in a generation prompt the next extension does not continue,
   and a recurrent model then resumes from an earlier checkpoint.
-- Do not end an extension with an assistant message: the server reads a trailing assistant message as a reply
-  to continue (`continue_final_message`), and on the darwin template that request fails today. End it with the
-  chunk's user (or system) message.
+- A tail that ends with an assistant message is a prefill continuation: the server continues that message, so the
+  prompt ends inside it. The turn still names its id as any other turn does (`delta_state.response_id`, a stub at
+  the turn start): the record's stable part is the prompt up to that message, its seam is the message rendered as
+  history renders it, and the next turn resumes there. Send an extension with the chunk's user (or system) message
+  unless that continuation is what you want; a full body ending with an assistant message answers `500` today from
+  the message-span renders (`common/chat.cpp` renders the history prefixes with the continuation still set).
 - Templates that write something after the last message (darwin's effort line follows the last non-assistant
   message) re-render the end of the previous extension. With `--chat-input-special` (the default) the server
   resumes at the special token before that point; with `--no-chat-input-special` such an extension is a

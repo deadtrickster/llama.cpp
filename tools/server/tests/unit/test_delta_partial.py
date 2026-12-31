@@ -5,7 +5,7 @@ import time
 from utils import *
 
 from test_delta_peer import HOLD_TIP, Pool
-from test_delta_turns import SYSTEM, error_of, state_of
+from test_delta_turns import SYSTEM, error_of, reply_of, state_of
 from test_delta_zero import plain_body, post_body
 
 # [delta-partial] a resolved record names every token of the previous prompt, so a delta never answers 409 gone: the
@@ -111,6 +111,46 @@ def test_the_window_is_written_once_for_turns_that_share_it(tmp_path):
         windows = glob.glob(os.path.join(pool.boxes["x"]["dir"], "dlw-*.json"))
         # the window keeps the system message and the last user turn: a new user turn is a new window
         assert 1 <= len(windows) <= 2, windows
+    finally:
+        pool.stop()
+
+
+def test_a_continued_turn_names_its_id_and_the_next_turn_hits_on_a_peer(tmp_path):
+    """[delta-partial] a body whose tail ends with an assistant message is a prefill continuation: the server
+    continues that message, so the prompt ends inside it. The turn must name its id as any other hit does (stub at
+    the turn start, record on the seat), so the next turn, naming that id on another box, hits instead of 409
+    unknown_id"""
+    pool = Pool(tmp_path, ["x", "y", "z"], extra={n: HOLD_TIP + GROUPS for n in ("x", "y", "z")}, env={**PROD})
+    try:
+        history = [SYSTEM, {"role": "user", "content": "Tell me about a box that dies. " + "Some context here. " * 60}]
+        b1, h1 = plain_body(history)
+        r1 = post_body(pool.srv("x"), b1)
+        id1 = state_of(r1)["response_id"]
+        assert id1
+        reply1 = reply_of(r1.json())
+        time.sleep(1.0)
+        assert stubs(pool, "x"), "precondition: no stub was written at the turn's end"
+        kill(pool.srv("x"))
+
+        # the tail ends with an assistant message: the server continues it, on a partial hit from x's stub
+        tail = [reply1, {"role": "user", "content": "Go on."}, {"role": "assistant", "content": "It was a dark"}]
+        b2, h2 = plain_body(tail, previous_response_id=id1, conversation_hash=h1)
+        r2 = post_body(pool.srv("y"), b2)
+        st2 = state_of(r2)
+        assert st2["hit"] == "partial", st2
+        id2 = st2["response_id"]
+        assert id2, f"the continued turn named no id: {st2}"
+        assert f"[delta-stub] {id2}:" in pool.log("y"), "the continued turn wrote no stub"
+        time.sleep(1.0)
+        kill(pool.srv("y"))
+
+        # the next turn names the new id on the third box, which reads y's stub
+        tail3 = [{"role": "assistant", "content": "It was a dark night."}, {"role": "user", "content": "And after?"}]
+        b3, _ = plain_body(tail3, previous_response_id=id2, conversation_hash=h2)
+        r3 = post_body(pool.srv("z"), b3)
+        st3 = state_of(r3)
+        assert st3["response_id"], st3
+        assert st3["hit"] in ("partial", "seat", "ram", "disk", "peer"), st3
     finally:
         pool.stop()
 

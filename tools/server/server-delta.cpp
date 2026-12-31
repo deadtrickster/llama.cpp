@@ -1252,6 +1252,9 @@ server_delta_compose server_delta_compose_prompt(
     common_chat_prompt tail_p;
     std::string        hist_s;
     std::string        gen_suffix;
+    std::string        close_text; // the last message the server continues: its render as a message of history
+    size_t             close_at   = 0; // where that render starts in the prompt the request tokenized
+    bool               cont_rec   = false;
     bool               can_record = false;
     // where the new text starts in the window render, and what of the previous prompt goes before it
     size_t      tail_start = 0;
@@ -1324,6 +1327,23 @@ server_delta_compose server_delta_compose_prompt(
             const std::string nogen = delta_apply(tmpls, n_in).str();
             if (starts_with(full_s, nogen) && nogen.size() >= tail_start) {
                 gen_suffix = full_s.substr(nogen.size());
+                can_record = true;
+            }
+        } else if (prev.single) {
+            // a trailing assistant message the server continues: the prompt ends inside that message, and the
+            // render that reads it whole starts where the prompt left it and writes it as history would. That
+            // render is the seam, so the record names the prompt up to it and the next turn resumes there
+            common_chat_templates_inputs n_in = in;
+            n_in.add_generation_prompt  = false;
+            n_in.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
+            n_in.messages.pop_back();
+            const std::string head = delta_apply(tmpls, n_in).str();
+            n_in.messages = in.messages;
+            const std::string whole = delta_apply(tmpls, n_in).str();
+            if (starts_with(full_s, head) && starts_with(whole, head)) {
+                close_at   = head.size();
+                close_text = whole.substr(close_at);
+                cont_rec   = true;
                 can_record = true;
             }
         }
@@ -1470,7 +1490,28 @@ server_delta_compose server_delta_compose_prompt(
     }
 
     auto rec = std::make_shared<server_delta_record>();
-    if (!delta_cut_seam(vocab, prev.single, q, &qn, seam_base, gen_suffix, *rec, /* start_clean */ prev.single)) {
+    if (cont_rec) {
+        // the seam is the last message rendered whole, so the tokens before it are the record's stable part
+        size_t  c        = seam_text.size() + (close_at > tail_start ? close_at - tail_start : 0);
+        int32_t n_before = seam_base;
+        for (size_t j = 0; j < q.size(); j++) {
+            if (c <= q[j].text.size()) {
+                n_before += c == q[j].text.size() ? (int32_t) qn[j]
+                                                  : (int32_t) tokenize_part_cached(vocab, q[j].text.substr(0, c),
+                                                                                   !q[j].is_input()).size();
+                break;
+            }
+            c        -= q[j].text.size();
+            n_before += (int32_t) qn[j];
+        }
+        rec->seam      = close_text;
+        rec->seam_mark = 0;
+        rec->n_seam    = -1;
+        rec->single    = prev.single;
+        rec->cuts.clear();
+        rec->cuts.emplace_back(0, n_before);
+        rec->n_stable  = n_before;
+    } else if (!delta_cut_seam(vocab, prev.single, q, &qn, seam_base, gen_suffix, *rec, /* start_clean */ prev.single)) {
         return out;
     }
     json hist = prev.window;
