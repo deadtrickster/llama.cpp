@@ -563,9 +563,23 @@ struct ggml_backend_meta_buffer_context {
         }
         arena_switch = false;
         ggml_backend_meta_compute_arena * pick = nullptr;
+        // GGML_META_REUSE_ARENA=1: a graph rebuilt with the same shapes reuses the arena it used last, reset, so
+        // its simple tensors are allocated again in the same order at the same addresses and the per-device
+        // CUDA graphs stay captured (a tensor-parallel decode rebuilds its llama graph often). Only an arena no
+        // meta graph entry shares (use_count 1) is reset: a kept graph's entry holds its share.
+        static const bool reuse_arena = getenv("GGML_META_REUSE_ARENA") != nullptr &&
+            atoi(getenv("GGML_META_REUSE_ARENA")) != 0;
+        if (reuse_arena && arena_cur != nullptr) {
+            for (auto & a : arenas) {
+                if (a.get() == arena_cur && a.use_count() == 1) {
+                    pick = arena_cur;
+                    break;
+                }
+            }
+        }
         // an arena nobody points to costs nothing to reset
         for (auto & a : arenas) {
-            if (a.get() != arena_cur && a.use_count() == 1 && a->live == 0) {
+            if (pick == nullptr && a.get() != arena_cur && a.use_count() == 1 && a->live == 0) {
                 pick = a.get();
                 break;
             }

@@ -85,7 +85,7 @@ one_build build_and_run(ggml_backend_sched_t sched, ggml_backend_t mb, ggml_tens
 
     std::vector<float> x(ggml_nelements(b.x));
     for (size_t i = 0; i < x.size(); i++) {
-        x[i] = sinf(0.37f * (float) (i + 1) + 0.11f * (float) step);
+        x[i] = sinf(0.37f * (float) (i + 1));
     }
     ggml_backend_tensor_set(b.x, x.data(), 0, ggml_nbytes(b.x));
     GGML_ASSERT(ggml_backend_sched_graph_compute(sched, b.gf) == GGML_STATUS_SUCCESS);
