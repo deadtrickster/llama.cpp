@@ -490,6 +490,7 @@ struct ggml_backend_meta_buffer_context {
     size_t   arena_max    = 0;
     ggml_init_params arena_params;
     std::unordered_map<const ggml_tensor *, std::pair<ggml_backend_meta_compute_arena *, std::vector<ggml_tensor *>>> compute_tensors;
+    std::unordered_map<const ggml_tensor *, uint64_t> compute_sig; // the tensor each mapping was made for
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     // FIXME
@@ -520,10 +521,38 @@ struct ggml_backend_meta_buffer_context {
         return stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end();
     }
 
-    const std::vector<ggml_tensor *> * find(const ggml_tensor * tensor) const {
+    // A mapping is only valid for the tensor that made it: a freed graph's address is taken by another tensor
+    // (the same shapes at the same address are not the same tensor -- the scheduler may have re-allocated its
+    // buffers underneath), and the simple tensors then point at data the new tensor does not own.
+    static uint64_t compute_tensor_sig(const ggml_tensor * t) {
+        uint64_t h = 1469598103934665603ull;
+        const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix((uint64_t) (uintptr_t) t->data);
+        mix((uint64_t) t->op);
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            mix((uint64_t) t->ne[i]);
+            mix((uint64_t) t->nb[i]);
+        }
+        mix((uint64_t) (uintptr_t) t->view_src);
+        mix((uint64_t) t->view_offs);
+        return h;
+    }
+
+    const std::vector<ggml_tensor *> * find(const ggml_tensor * tensor) {
         auto it = compute_tensors.find(tensor);
         if (it != compute_tensors.end()) {
-            return &it->second.second;
+            const uint64_t sig = compute_tensor_sig(tensor);
+            auto sit = compute_sig.find(tensor);
+            if (sit != compute_sig.end() && sit->second == sig) {
+                return &it->second.second;
+            }
+            // the pointer now names another tensor: drop the stale mapping, its simple tensors are not this tensor's
+            if (it->second.first != nullptr) {
+                it->second.first->live--;
+            }
+            compute_tensors.erase(it);
+            compute_sig.erase(tensor);
+            return nullptr;
         }
         auto it_static = stc_static.simple_tensors.find(tensor);
         return it_static == stc_static.simple_tensors.end() ? nullptr : &it_static->second;
@@ -548,6 +577,7 @@ struct ggml_backend_meta_buffer_context {
             auto it = compute_tensors.find(key);
             if (it != compute_tensors.end() && it->second.first == &a) {
                 compute_tensors.erase(it);
+                compute_sig.erase(key);
             }
         }
         a.keys.clear();
@@ -585,9 +615,21 @@ struct ggml_backend_meta_buffer_context {
             }
         }
         // past the cap, the oldest unreferenced arena goes; its tensors are initialized again on use
+        // GGML_META_PIN_ARENAS=1: an arena a graph still maps (live > 0) is never reset. Its tensors are the
+        // simple tensors of a cached graph's subgraphs: resetting it moves their addresses and every per-device
+        // CUDA graph key with them. Instead the pool may grow to eight times the cap before anything mapped goes.
+        static const bool pin_arenas = getenv("GGML_META_PIN_ARENAS") != nullptr &&
+            atoi(getenv("GGML_META_PIN_ARENAS")) != 0;
+        const size_t grow_cap = pin_arenas ? arena_max * 8 : arena_max;
         if (pick == nullptr && arenas.size() >= arena_max) {
             for (auto & a : arenas) {
-                if (a.get() != arena_cur && a.use_count() == 1 && (pick == nullptr || a->stamp < pick->stamp)) {
+                if (a.get() == arena_cur || a.use_count() != 1) {
+                    continue;
+                }
+                if (pin_arenas && a->live > 0 && arenas.size() < grow_cap) {
+                    continue;
+                }
+                if (pick == nullptr || a->stamp < pick->stamp) {
                     pick = a.get();
                 }
             }
@@ -613,6 +655,7 @@ struct ggml_backend_meta_buffer_context {
         }
         entry.first  = a;
         entry.second = std::move(simple_tensors);
+        compute_sig[tensor] = compute_tensor_sig(tensor);
         a->live++;
         a->keys.push_back(tensor);
     }
