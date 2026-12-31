@@ -3474,6 +3474,33 @@ void ggml_backend_meta_graph_cache_stats(ggml_backend_t meta_backend, int64_t * 
     *evicted = backend_ctx->n_evicted;
 }
 
+// Test hook: a hash of the subgraph node addresses and their data pointers of the entry the last compute used -- the
+// two things a per-device CUDA graph key and its captured arguments follow. Two computes of a graph rebuilt with the
+// same shapes must give the same value for the device graphs to stay captured.
+uint64_t ggml_backend_meta_graph_node_key(ggml_backend_t meta_backend) {
+    GGML_ASSERT(ggml_backend_is_meta(meta_backend));
+    const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
+    if (backend_ctx->cur == nullptr) {
+        return 0;
+    }
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    for (const auto & cgraphs : backend_ctx->cur->cgraphs) {
+        for (const ggml_cgraph * g : cgraphs) {
+            if (g == nullptr || g->n_nodes == 0) {
+                continue;
+            }
+            mix((uint64_t) (uintptr_t) g->nodes[0]);
+            mix((uint64_t) (uintptr_t) g->nodes[g->n_nodes - 1]);
+            mix((uint64_t) g->n_nodes);
+            for (int i = 0; i < g->n_nodes; i++) {
+                mix((uint64_t) (uintptr_t) g->nodes[i]->data);
+            }
+        }
+    }
+    return h;
+}
+
 size_t ggml_backend_meta_n_backends(ggml_backend_t meta_backend) {
     GGML_ASSERT(ggml_backend_is_meta(meta_backend));
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;

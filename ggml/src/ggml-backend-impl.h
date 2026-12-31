@@ -127,6 +127,9 @@ extern "C" {
 
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API void           ggml_backend_meta_graph_cache_stats(ggml_backend_t meta_backend, int64_t * hits, int64_t * misses, int64_t * evicted);
+    // test hook: hash of the current entry's subgraph node addresses and their data pointers (what a per-device
+    // CUDA graph key and its captured arguments follow)
+    GGML_API uint64_t       ggml_backend_meta_graph_node_key(ggml_backend_t meta_backend);
     // false when the reset of a meta buffer leaves the simple tensors of its graphs in place
     GGML_API bool           ggml_backend_meta_buffer_reset_frees_state(ggml_backend_buffer_t buf);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
