@@ -3004,7 +3004,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
                 k = i;
                 break;
             }
-            const cudaError_t q = cudaEventQuery(cuda_ctx->pin_in_ev[i]);
+            const cudaError_t q = hipEventQuery(cuda_ctx->pin_in_ev[i]);
             if (q == cudaSuccess) {
                 k = i;
                 break;
@@ -3023,7 +3023,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
                 cuda_ctx->pin_in_buf[k] = nullptr;
                 cuda_ctx->pin_in_cap[k] = 0;
             }
-            CUDA_CHECK(cudaHostAlloc(&cuda_ctx->pin_in_buf[k], size, cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&cuda_ctx->pin_in_buf[k], size, 0));
             cuda_ctx->pin_in_cap[k] = size;
         }
         if (cuda_ctx->pin_in_ev[k] == nullptr) {
