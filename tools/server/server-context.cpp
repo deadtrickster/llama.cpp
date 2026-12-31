@@ -18235,7 +18235,7 @@ private:
                         }
                         fprintf(stderr, "round-laps: ms/round by section end line:%s\n", laps.c_str());
                         std::string ws;
-                        for (int w = 1; w <= ROUND_WIDTH_MAX; ++w) {
+                        for (int w = 1; w <= (int) spec_round_prof_t::ROUND_WIDTH_MAX; ++w) {
                             if (p.w_n[w] > 0) {
                                 ws += string_format(" %d:%.2f(%" PRId64 ")", w, p.w_us[w] / (1e3 * p.w_n[w]), p.w_n[w]);
                             }
@@ -22317,7 +22317,7 @@ private:
             rp.cur_tgt_launch += t_l1 - t_l0;
             rp.cur_tgt_sync   += t_l2 - t_l1;
             const size_t w = batch.view.size();
-            if (rp.on && has_output && w >= 1 && w <= (size_t) ROUND_WIDTH_MAX) {
+            if (rp.on && has_output && w >= 1 && w <= (size_t) spec_round_prof_t::ROUND_WIDTH_MAX) {
                 rp.w_us[w] += t_l2 - t_l0;
                 rp.w_n[w]++;
             }
