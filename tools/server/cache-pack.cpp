@@ -3814,8 +3814,10 @@ bool cache_pack_store::stream::read_run(size_t run, int fd, bool direct) {
         buf.commit(R.bytes);
 
         // one read serves every group of the run; a run whose read failed is retried a group at a time, so the
-        // group that is actually gone, and only it, leaves the index
+        // group that is actually gone, and only it, leaves the index. a group whose copy could not be read keeps
+        // its failure: the copies pass below tries its alternatives before the window counts as missing
         std::string run_why;
+        std::vector<std::string> read_why(R.n);
 
         if (read_gated(fd, direct, R.path, want_[R.first].offset, R.bytes, l2_group_dst{ base, cap }, run_why)) {
             read_dev.emplace_back(R.dir_name, R.bytes);
@@ -3827,15 +3829,14 @@ bool cache_pack_store::stream::read_run(size_t run, int fd, bool direct) {
                 const size_t          off = (size_t) (g.offset - want_[R.first].offset);
                 std::string gwhy;
 
-                if (!read_gated(fd, direct, g.path, g.offset, g.size, l2_group_dst{ base + off, cap - off }, gwhy)) {
+                if (read_gated(fd, direct, g.path, g.offset, g.size, l2_group_dst{ base + off, cap - off }, gwhy)) {
+                    read_dev.emplace_back(R.dir_name, (size_t) cache_pack_store::align_up(g.size));
+                } else {
                     if (stopped) {
                         return false;
                     }
-                    gi_fail  = R.first + k;
-                    why_fail = gwhy;
-                    break;
+                    read_why[k] = gwhy;
                 }
-                read_dev.emplace_back(R.dir_name, (size_t) cache_pack_store::align_up(g.size));
             }
         }
 
@@ -3849,28 +3850,30 @@ bool cache_pack_store::stream::read_run(size_t run, int fd, bool direct) {
 
         for (size_t k = 0; k < R.n; ++k) {
             const size_t gi = R.first + k;
-
-            if (gi_fail != SIZE_MAX && gi >= gi_fail) {
-                break; // the run stopped at a group that could not be read
-            }
             const located_group & g   = want_[gi];
             const size_t          off = (size_t) (g.offset - want_[R.first].offset);
             uint8_t *             p   = base + off;
 
-            uint64_t      hi   = 0;
-            uint64_t      lo   = 0;
-            const int64_t t_h0 = cache_pack_store::now_us();
+            std::string primary;
 
-            hash128(p, g.size, hi, lo);
+            if (read_why[k].empty()) {
+                uint64_t      hi   = 0;
+                uint64_t      lo   = 0;
+                const int64_t t_h0 = cache_pack_store::now_us();
 
-            verify_us_ += cache_pack_store::now_us() - t_h0;
+                hash128(p, g.size, hi, lo);
 
-            if (hi == g.id.hash_hi && lo == g.id.hash_lo) {
-                continue;
+                verify_us_ += cache_pack_store::now_us() - t_h0;
+
+                if (hi == g.id.hash_hi && lo == g.id.hash_lo) {
+                    continue;
+                }
+
+                primary = "group " + g.id.key.to_string()
+                    + " does not hash to what the journal says - it is not this conversation's rows";
+            } else {
+                primary = read_why[k];
             }
-
-            std::string primary = "group " + g.id.key.to_string()
-                + " does not hash to what the journal says - it is not this conversation's rows";
 
             if (store_ != nullptr && is_gone(primary)) {
                 LOG_WRN("cache pack: group %s is gone from %s (%s): that copy leaves the index\n",
@@ -3953,6 +3956,7 @@ bool cache_pack_store::stream::read_run(size_t run, int fd, bool direct) {
             if (!fixed_alt) {
                 gi_fail  = gi;
                 why_fail = all_why;
+                break;
             }
         }
     } else if (pool_.load()->max_out_bytes() > 0 && !pool_.load()->fixed() &&
