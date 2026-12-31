@@ -276,45 +276,60 @@ def test_wt_delay_coalesces_a_turning_conversation(tmp_path):
 
 
 def test_ckpt_tokens_zero_keeps_states_off_the_write_through_records(tmp_path):
-    """--cache-tier-ckpt-tokens 0 keeps checkpoint states off the write-through records: each one names no state at all
-    (`checkpoints 0.0 in 0` on its landing line). The trace run showed a continuing conversation resuming from the
-    newest checkpoint only, so a state per turn is state nothing reads - and a state the store already holds is
-    named rather than rewritten, so what remains is one per position, not one per turn.
+    """--cache-tier-ckpt-tokens 0 keeps the interval's trail of checkpoint states off the write-through records: no
+    record carries more than the one resume point every tip record keeps below its tip (74a238046a: a request that
+    ends at the tip resumes there instead of prefilling from zero). The trace run showed a continuing conversation
+    resuming from the newest checkpoint only, so a state per turn is state nothing reads - and a state the store
+    already holds is named rather than rewritten.
 
-    What it does not do is stop the eviction writing one: 0 means "no record carries a state", not "the
-    conversation goes to the disk without a resume point". At this model's size one state is most of the bytes, so
-    the totals of two such sessions are the same - which is why this asserts on the records, not on the total."""
+    What it does not do is stop the eviction writing one: 0 means "no record carries a trail of states", not "the
+    conversation goes to the disk without a resume point". --no-cache-tier-tip-resume is the switch that leaves
+    every record with no state at all, and the second half asserts that."""
     import re
 
-    cache_dir = str(tmp_path / "ckpt0")
-    os.makedirs(cache_dir)
-    log = str(tmp_path / "ckpt0.log")
+    def run(label: str, extra_args: list[str]) -> tuple[list[int], str]:
+        cache_dir = str(tmp_path / label)
+        os.makedirs(cache_dir)
+        log = str(tmp_path / f"{label}.log")
 
-    server = make_server(cache_dir, log, cache_ram=64, wt_tokens=32)
-    server.cache_ckpt_tokens = 0
-    # the release record still carries the trail (that is what makes a restored conversation resume below its
-    # tip), so this measures the knob's own records with the trail off
-    server.cache_carry_ckpt_trail = False
-    server.start()
-    try:
-        prompt = PROMPT
-        for turn in ["Then it slept.", "The river went on.", "A boat passed by.", "The sun came up."]:
-            prompt = prompt + " " + turn
-            complete(server, prompt)
-        time.sleep(0.5)  # the landing lines are written by the worker thread
-    finally:
-        server.stop()
+        server = make_server(cache_dir, log, cache_ram=64, wt_tokens=32)
+        server.cache_ckpt_tokens = 0
+        # the release record still carries the trail (that is what makes a restored conversation resume below its
+        # tip), so this measures the knob's own records with the trail off
+        server.cache_carry_ckpt_trail = False
+        server.extra_args = list(extra_args)
+        server.start()
+        try:
+            prompt = PROMPT
+            for turn in ["Then it slept.", "The river went on.", "A boat passed by.", "The sun came up."]:
+                prompt = prompt + " " + turn
+                complete(server, prompt)
+            time.sleep(0.5)  # the landing lines are written by the worker thread
+        finally:
+            server.stop()
 
-    with open(log, errors="replace") as f:
-        text = f.read()
+        with open(log, errors="replace") as f:
+            text = f.read()
 
-    packed = re.findall(r"wrote through .*? checkpoints [0-9.]+ in (\d+),", text)
-    assert packed, f"no write-through record landed, so nothing was measured:\n{text[-3000:]}"
-    # at most the one record the release writes carries a state; the turn's own records carry none. The release is
-    # the eviction edge by another name, and 0 means "no record carries a state", not "the conversation goes to
-    # the disk without a resume point"
-    assert sum(int(n) for n in packed) <= 1, \
-        f"write-through records carried {sum(int(n) for n in packed)} checkpoint states: {packed}"
+        packed = [int(n) for n in re.findall(r"wrote through .*? checkpoints [0-9.]+ in (\d+),", text)]
+        assert packed, f"no write-through record landed, so nothing was measured:\n{text[-3000:]}"
+        return packed, text
+
+    packed, text = run("ckpt0", [])
+    # every record carries at most the one state a tip record keeps below its tip, never the interval's trail
+    assert all(n <= 1 for n in packed), \
+        f"a write-through record carried more than its one tip resume point: {packed}"
+    assert any(n == 1 for n in packed), \
+        f"no record kept the resume point below its tip: {packed}"
+    # the states are the store's: named from it, not written again per turn
+    assert re.search(r"\d+ checkpoint state\(s\) named, 0 new", text), (
+        "a tip state was written again instead of named from the store:\n"
+        + "\n".join([l for l in text.splitlines() if "checkpoint state" in l][-4:]))
+
+    # --no-cache-tier-tip-resume: the knob alone leaves no record with a state at all
+    off, _ = run("ckpt0-notip", ["--no-cache-tier-tip-resume"])
+    assert all(n == 0 for n in off), \
+        f"records carried states with the tip resume point off: {off}"
 
 
 def test_ckpt_tokens_default_still_writes_them(tmp_path):

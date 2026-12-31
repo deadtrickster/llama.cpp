@@ -72,7 +72,10 @@ def restore_through_a_restart(tmp_path, wait_ms: int, down_s: float) -> tuple[di
     # an install slow enough to stop the serve under it, and a read that stays one group ahead of the install
     reader.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_TEST_INSTALL_DELAY_US": "300000",
                   "LLAMA_SERVER_L2_RING": "2", "LLAMA_SERVER_L2_READ_DEPTH": "1",
-                  # the stop has to land inside the read: an arena would hold the whole tiny record before it
+                  # the stop has to land inside the read: the read runs a group at a time (7f12db1e1e coalesces
+                  # a run of contiguous groups into one request, which fetches this record whole before the
+                  # install starts), and an arena would hold the whole tiny record before it
+                  "LLAMA_SERVER_L2_READ_COALESCE_MIB": "0",
                   "LLAMA_ARG_RESTORE_PREFETCH_MIB": "0"}
     reader.start()
 

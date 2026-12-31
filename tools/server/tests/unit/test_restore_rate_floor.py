@@ -16,7 +16,10 @@ from test_restore_prefetch import SENT_A, SENT_B, gen, mk
 def test_a_tiny_first_prefill_does_not_price_a_restore_wait_at_seconds(tmp_path):
     cache = str(tmp_path / "cache")
     os.makedirs(cache, exist_ok=True)
-    text_b = SENT_B * 40
+    # ~3000 tokens: more than the pool of 4096 can have free while the long answer runs and its restore margin is
+    # held. At ~1200 tokens a box slow enough to decode the answer at ~9 ms/token or more had generated few enough
+    # cells that the restore fit without waiting on its arrival, and the precondition failed under load
+    text_b = SENT_B * 86
 
     w = mk(cache, str(tmp_path / "write.log"), [])
     w.start()

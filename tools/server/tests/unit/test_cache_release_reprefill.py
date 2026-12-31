@@ -339,8 +339,12 @@ def test_a_restore_without_arena_room_prefills_when_the_wait_runs_out(tmp_path):
 def test_an_arena_wait_is_priced_by_the_prefill_it_replaces(tmp_path):
     """[restore-priced-exit] The arena wait is priced too: the flat bound is the ceiling, and the price is the
     prefill of the same tokens. Here the write holding the arena lands after 8 s: a ten-minute bound would have
-    the turn restore when it lands, and a bound of its own prefill has it compute the prompt instead."""
+    the turn restore when it lands, and a bound of its own prefill has it compute the prompt instead.
+    LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS=0: the price comes from a prefill this test's size, below the
+    32768-token floor a measured rate must pass before it prices a wait (397b97cfa2); the other priced tests set
+    it the same way."""
     out, _, text = arena_held_turn(tmp_path, extra_env={"LLAMA_SERVER_RESTORE_PRICED_EXIT": "1",
+                                                       "LLAMA_SERVER_RESTORE_RATE_MIN_TOKENS": "0",
                                                        "LLAMA_SERVER_L2_WRITE_DELAY_MS": "8000"},
                                    pool_restore_wait_ms=600000)
     m = re.search(r"the task waits for it up to (\d+) ms - the price of the prefill it replaces", text)
