@@ -438,6 +438,14 @@ static size_t llama_pread_job_bytes(const std::vector<int32_t> & ids, const std:
     return ids.capacity() * sizeof(int32_t) + rows.capacity() * sizeof(float);
 }
 
+void llama_pread_prefetch::note_bytes() {
+    const size_t now = jobs_bytes + spare_bytes;
+    pub_bytes.store(now, std::memory_order_relaxed);
+    if (now > pub_peak.load(std::memory_order_relaxed)) {
+        pub_peak.store(now, std::memory_order_relaxed);
+    }
+}
+
 std::unique_ptr<llama_pread_prefetch::job> llama_pread_prefetch::new_job(size_t n_ids) {
     const size_t n_rows = n_ids * (size_t) ne0;
     size_t best = spare.size();
@@ -454,6 +462,7 @@ std::unique_ptr<llama_pread_prefetch::job> llama_pread_prefetch::new_job(size_t 
     spare_bytes -= llama_pread_job_bytes(j->ids, j->rows);
     spare[best] = std::move(spare.back());
     spare.pop_back();
+    note_bytes();
     return j;
 }
 
@@ -466,6 +475,7 @@ void llama_pread_prefetch::retire(size_t i) {
     j->rows.clear();
     jobs_bytes -= j->bytes;
     j->bytes = 0;
+    note_bytes();
 
     const size_t b = llama_pread_job_bytes(j->ids, j->rows);
     // retained spares are bounded in bytes, not by a high-water mark of the largest job ever seen: a
@@ -483,17 +493,20 @@ void llama_pread_prefetch::retire(size_t i) {
             }
         }
         if (spare[smallest]->rows.capacity() >= j->rows.capacity()) {
+            note_bytes();
             return;
         }
         spare_bytes -= llama_pread_job_bytes(spare[smallest]->ids, spare[smallest]->rows);
         spare[smallest] = std::move(spare.back());
         spare.pop_back();
+        note_bytes();
     }
     if (spare.capacity() == 0) {
         spare.reserve(8);
     }
     spare_bytes += b;
     spare.push_back(std::move(j));
+    note_bytes();
 }
 
 void llama_pread_prefetch::announce(int32_t seq, int32_t p0, const std::vector<int32_t> & ids, int64_t n) {
@@ -561,6 +574,7 @@ void llama_pread_prefetch::announce(int32_t seq, int32_t p0, const std::vector<i
     j->bytes = j->ids.capacity() * sizeof(int32_t) + std::max(j->rows.capacity(), need_rows) * sizeof(float);
     jobs_bytes += j->bytes;
     jobs.push_back(std::move(j));
+    note_bytes();
 }
 
 void llama_pread_prefetch::launch() {
@@ -580,6 +594,7 @@ void llama_pread_prefetch::launch() {
         }
         j.th = std::thread([this, &j] { src.gather_f32(j.ids.data(), j.ids.size(), j.rows.data()); });
     }
+    note_bytes();
 }
 
 void llama_pread_prefetch::take(int32_t seq, const int32_t * pos, int64_t n, const int32_t * ids,

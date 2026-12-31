@@ -48,6 +48,7 @@ struct em_store {
     };
     std::list<hot_entry> hot;
     size_t hot_bytes = 0;
+    size_t hot_peak  = 0;
 
     std::function<void(const server_embd_key &, const std::string &)> on_evict;
     server_embd_counters st;
@@ -272,6 +273,9 @@ void hot_add_locked(em_store & s, const server_embd_key & key, std::shared_ptr<c
         s.hot_bytes -= s.hot.back().data->size() * sizeof(float);
         s.hot.pop_back();
     }
+    if (s.hot_bytes > s.hot_peak) {
+        s.hot_peak = s.hot_bytes;
+    }
 }
 
 } // namespace
@@ -293,6 +297,7 @@ void server_embd_init(const std::string & dir, const std::string & ns, size_t di
     s.st.hot_cap = s.on ? hot_bytes : 0;
     s.hot.clear();
     s.hot_bytes = 0;
+    s.hot_peak  = 0;
     if (!s.on) {
         return;
     }
@@ -456,6 +461,7 @@ server_embd_counters server_embd_get_counters() {
     std::lock_guard<std::mutex> lk(s.mtx);
     server_embd_counters st = s.st;
     st.hot_bytes   = s.hot_bytes;
+    st.hot_peak    = s.hot_peak;
     st.hot_entries = s.hot.size();
     return st;
 }

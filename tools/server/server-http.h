@@ -105,6 +105,9 @@ struct server_http_req {
 
 // [admit] requests whose bodies are resident past the gate, and those waiting with only their raw body
 void server_http_admit_stats(int & n_in, size_t & bytes_in, int & n_wait, size_t & bytes_wait);
+// [pool-gauges] the gate's high-water marks, largest body and caps, read without its mutex
+void server_http_admit_peaks(size_t & admit_peak_bytes, size_t & wait_peak_bytes, size_t & max_body_bytes,
+                             size_t & admit_cap_bytes, size_t & wait_cap_bytes);
 // [queue-pos] how many requests wait for a seat inside the server, ahead of those at the gate
 void server_http_set_queue_waiting(std::function<int()> fn);
 

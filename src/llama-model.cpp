@@ -4083,6 +4083,16 @@ size_t llama_model_ple_prefetch_bytes_max(const struct llama_model * model, int3
     return model->ple_prefetch ? model->ple_prefetch->bytes_max(n_tokens) : 0;
 }
 
+llama_ple_prefetch_stats llama_model_ple_prefetch_stats(const struct llama_model * model) {
+    llama_ple_prefetch_stats s;
+    if (model->ple_prefetch) {
+        s.cap_bytes  = llama_pread_prefetch_jobs_cap_bytes() + llama_pread_prefetch_spare_cap_bytes();
+        s.bytes      = model->ple_prefetch->bytes_now();
+        s.peak_bytes = model->ple_prefetch->peak_bytes_now();
+    }
+    return s;
+}
+
 int32_t llama_model_n_devices(const struct llama_model * model) {
     return (int32_t)model->devices.size();
 }

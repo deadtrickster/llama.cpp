@@ -667,7 +667,17 @@ private:
     // (default 64); an entry is kept until the next one evicts it, so the total is the cap plus the one in use
     size_t   gf_res_width_bytes_max = 0;
     size_t   gf_res_width_bytes     = 0; // sum of the kept graphs' bytes
+    size_t   gf_res_width_bytes_peak = 0; // high-water mark of gf_res_width_bytes since the context was made
+    uint32_t gf_res_width_n_peak     = 0; // high-water mark of gf_res_width.size()
     uint64_t gf_res_width_tick = 0;
+    void graph_width_note_peak() {
+        if (gf_res_width_bytes > gf_res_width_bytes_peak) {
+            gf_res_width_bytes_peak = gf_res_width_bytes;
+        }
+        if ((uint32_t) gf_res_width.size() > gf_res_width_n_peak) {
+            gf_res_width_n_peak = (uint32_t) gf_res_width.size();
+        }
+    }
     void graph_width_evict_lru(uint64_t keep_key = 0);
     size_t graph_kept_bytes(const llama_graph_kept & kept) const;
 

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <string>
 
 // Row source for lazy tensors when the model file is not mmapped: a gather reads only the rows a
@@ -91,6 +92,9 @@ struct llama_pread_prefetch {
     // observation for the cap test
     size_t spare_bytes_now() const { return spare_bytes; }
     size_t jobs_bytes_now()  const { return jobs_bytes; }
+    // [pool-gauges] bytes held now and the high-water mark, read from another thread
+    size_t bytes_now()      const { return pub_bytes.load(std::memory_order_relaxed); }
+    size_t peak_bytes_now() const { return pub_peak.load(std::memory_order_relaxed); }
 
 private:
     struct job {
@@ -103,6 +107,7 @@ private:
     };
 
     void finish(job & j); // waits for a started gather
+    void note_bytes();
 
     // a job for n_ids ids: a finished one whose buffers hold them if there is one
     std::unique_ptr<job> new_job(size_t n_ids);
@@ -118,4 +123,6 @@ private:
     std::vector<std::unique_ptr<job>> spare;
     size_t spare_bytes = 0;
     size_t jobs_bytes  = 0;
+    std::atomic<size_t> pub_bytes{0};
+    std::atomic<size_t> pub_peak{0};
 };

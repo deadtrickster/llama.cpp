@@ -1890,6 +1890,8 @@ void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
 // the arena's requested bytes now, and the peaks of its blocks and of its requests since start
 void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & peak_need);
+// [pool-gauges] the arena's cap, bytes in use and high-water marks, read without the pool's mutex
+void common_state_buf_arena_gauges(size_t & cap, size_t & used, size_t & peak_used, size_t & peak_need);
 // [mem-plan] MemAvailable less CmaFree, and CmaFree alone, in bytes
 size_t common_mem_available();
 size_t common_mem_cma_free();
@@ -1899,6 +1901,17 @@ int64_t common_mem_device_used();
 // 0 when the build has no GPU backend
 int64_t common_mem_device_runtime_bytes();
 int64_t common_mem_device_pool_bytes();
+// [pool-gauges] the CUDA graph map's entries and node property bytes, their high-water marks and caps
+struct common_graph_map_stats {
+    int64_t entries      = 0;
+    int64_t entries_peak = 0;
+    int64_t cap_entries  = 0;
+    int64_t bytes        = 0;
+    int64_t bytes_peak   = 0;
+    int64_t cap_bytes    = 0;
+};
+// false when the build has no CUDA graph map (CPU only), leaving out zero
+bool common_mem_graph_map_stats(common_graph_map_stats & out);
 
 // [mem-plan] what the last warm-up of the same shape measured, under --slot-save-path or --mem-plan-measured; -1 = not measured
 struct common_mem_plan_measured {

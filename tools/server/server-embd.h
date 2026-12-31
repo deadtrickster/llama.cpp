@@ -49,6 +49,7 @@ struct server_embd_counters {
     uint64_t n_entries      = 0;
     uint64_t cap            = 0;
     uint64_t hot_bytes      = 0;
+    uint64_t hot_peak       = 0;
     uint64_t hot_entries    = 0;
     uint64_t hot_cap        = 0;
 };

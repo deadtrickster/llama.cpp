@@ -58,6 +58,12 @@ struct server_http_admit_gate {
     int      n_wait     = 0;
     size_t   bytes_wait = 0;
     uint64_t next       = 0;
+    // [pool-gauges] high-water marks and caps read by /metrics without the gate's mutex
+    std::atomic<size_t> pub_peak_bytes_in{0};
+    std::atomic<size_t> pub_peak_bytes_wait{0};
+    std::atomic<size_t> pub_max_body{0};
+    std::atomic<size_t> pub_cap_bytes{0};
+    std::atomic<size_t> pub_wait_cap{0};
 
     // [queue-pos] a place in line that its holder waits on in steps, so a stream can talk while it waits
     struct ticket {
@@ -105,6 +111,9 @@ struct server_http_admit_gate {
         t.queued = true;
         n_wait++;
         bytes_wait += t.n;
+        if (bytes_wait > pub_peak_bytes_wait.load(std::memory_order_relaxed)) {
+            pub_peak_bytes_wait.store(bytes_wait, std::memory_order_relaxed);
+        }
     }
 
     void unlink_locked(ticket & t) {
@@ -120,6 +129,12 @@ struct server_http_admit_gate {
     server_http_admit admit_locked(size_t n) {
         n_in++;
         bytes_in += n;
+        if (bytes_in > pub_peak_bytes_in.load(std::memory_order_relaxed)) {
+            pub_peak_bytes_in.store(bytes_in, std::memory_order_relaxed);
+        }
+        if (n > pub_max_body.load(std::memory_order_relaxed)) {
+            pub_max_body.store(n, std::memory_order_relaxed);
+        }
         return server_http_admit(n, ggml_time_us());
     }
 
@@ -134,6 +149,9 @@ struct server_http_admit_gate {
     // the request never waited
     bool enqueue(int cls, size_t n, ticket & t, server_http_admit & token, int & status) {
         std::unique_lock<std::mutex> lk(mtx);
+        if (n > pub_max_body.load(std::memory_order_relaxed)) {
+            pub_max_body.store(n, std::memory_order_relaxed);
+        }
         if (wait_cap > 0 && n_wait > 0 && bytes_wait + n > wait_cap) {
             status = 503;
             return false;
@@ -233,6 +251,15 @@ void server_http_admit_stats(int & n_in, size_t & bytes_in, int & n_wait, size_t
     bytes_in   = g_admit.bytes_in;
     n_wait     = g_admit.n_wait;
     bytes_wait = g_admit.bytes_wait;
+}
+
+void server_http_admit_peaks(size_t & admit_peak_bytes, size_t & wait_peak_bytes, size_t & max_body_bytes,
+                             size_t & admit_cap_bytes, size_t & wait_cap_bytes) {
+    admit_peak_bytes = g_admit.pub_peak_bytes_in.load(std::memory_order_relaxed);
+    wait_peak_bytes  = g_admit.pub_peak_bytes_wait.load(std::memory_order_relaxed);
+    max_body_bytes   = g_admit.pub_max_body.load(std::memory_order_relaxed);
+    admit_cap_bytes  = g_admit.pub_cap_bytes.load(std::memory_order_relaxed);
+    wait_cap_bytes   = g_admit.pub_wait_cap.load(std::memory_order_relaxed);
 }
 
 class server_http_context::Impl {
@@ -461,6 +488,8 @@ bool server_http_context::init(const common_params & params) {
         g_admit.cap       = std::max(0, params.http_admit);
         g_admit.cap_bytes = (size_t) std::max(0, params.http_admit_mib) << 20;
         g_admit.wait_cap  = (size_t) std::max(0, params.http_wait_mib) << 20;
+        g_admit.pub_cap_bytes.store(g_admit.cap_bytes, std::memory_order_relaxed);
+        g_admit.pub_wait_cap.store(g_admit.wait_cap, std::memory_order_relaxed);
     }
     if (g_admit.on) {
         SRV_INF("[admit] %d MiB of request bodies resident at once%s, waiting bodies capped at %d MiB\n",

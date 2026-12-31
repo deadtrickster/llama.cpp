@@ -1898,6 +1898,25 @@ struct server_prompt_cache {
     // the pool is declared first so it outlives the streams that give their buffers back to it
     std::unique_ptr<cache_buf_pool> prefetch_pool;
     std::vector<row_prefetch>       row_prefetches;
+    // [pool-gauges] restore read-ahead and staged read concurrency, published where the lists change
+    std::atomic<size_t> row_prefetch_in_flight{0};
+    std::atomic<size_t> row_prefetch_peak{0};
+    std::atomic<size_t> mover_live_now{0};
+    std::atomic<size_t> mover_live_peak{0};
+    void note_row_prefetches() {
+        const size_t n = row_prefetches.size();
+        row_prefetch_in_flight.store(n, std::memory_order_relaxed);
+        if (n > row_prefetch_peak.load(std::memory_order_relaxed)) {
+            row_prefetch_peak.store(n, std::memory_order_relaxed);
+        }
+    }
+    void note_mover_live() {
+        const size_t n = mover_live.size();
+        mover_live_now.store(n, std::memory_order_relaxed);
+        if (n > mover_live_peak.load(std::memory_order_relaxed)) {
+            mover_live_peak.store(n, std::memory_order_relaxed);
+        }
+    }
     std::atomic<uint64_t>           n_row_prefetch_started{0};
     std::atomic<uint64_t>           n_row_prefetch_used{0};
     bool prefetch_rows(const server_prompt_cache_state & st);

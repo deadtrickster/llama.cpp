@@ -128,6 +128,8 @@ struct llama_graph_keep_info {
     uint32_t width_max  = 0; // batches of up to this many tokens keep their graph
     uint32_t n_kept     = 0; // kept now
     size_t   kept_bytes = 0; // host bytes of the kept graphs now (meta buffers + child schedulers)
+    size_t   kept_bytes_peak = 0; // high-water mark of kept_bytes since the context was made
+    uint32_t n_kept_peak = 0; // high-water mark of n_kept since the context was made
     size_t   bytes_cap  = 0; // most bytes the kept graphs may hold, 0 = no byte cap (LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB)
     size_t   meta_bytes = 0; // the host meta buffer of one graph result, see llm_graph_result::reset
     uint32_t n_nodes    = 0; // nodes of the largest graph reserved so far
@@ -166,6 +168,13 @@ LLAMA_API size_t llama_memory_host_bytes(llama_memory_t mem);
 // [mem-plan] host bytes the PLE row prefetch (LLAMA_PLE_PREFETCH_NEXT) holds at most when one announce covers up to
 // n_tokens positions, 0 when the model has none
 LLAMA_API size_t llama_model_ple_prefetch_bytes_max(const struct llama_model * model, int32_t n_tokens);
+// [pool-gauges] the PLE row prefetch's byte cap, bytes held now and high-water mark
+struct llama_ple_prefetch_stats {
+    size_t cap_bytes  = 0;
+    size_t bytes      = 0;
+    size_t peak_bytes = 0;
+};
+LLAMA_API llama_ple_prefetch_stats llama_model_ple_prefetch_stats(const struct llama_model * model);
 
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;

@@ -138,6 +138,7 @@ cache_buf_pool::cache_buf_pool(size_t n, size_t cap) : max_idle_(n * size_class(
     // nothing past what was made: a fresh allocation is always "not now"
     max_out_ = 1;
     fixed_   = true;
+    publish_counters();
 }
 
 cache_buf_pool::cache_buf_pool(region_t, size_t bytes) : max_idle_(0) {
@@ -164,6 +165,7 @@ cache_buf_pool::cache_buf_pool(region_t, size_t bytes) : max_idle_(0) {
     max_idle_     = region_bytes_;
     max_out_      = region_bytes_;
     c_.bytes_idle = region_bytes_;
+    publish_counters();
 }
 
 cache_buf_pool::~cache_buf_pool() {
@@ -264,6 +266,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
         c_.bytes_out  += want;
         c_.bytes_idle -= want;
         c_.peak_out    = std::max(c_.peak_out, c_.bytes_out);
+        publish_counters();
         got = want;
         return region_base_ + (size_t) i * cache_pack_store::ALIGN;
     }
@@ -290,6 +293,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
             c_.bytes_out  += it.cap;
             c_.peak_out    = std::max(c_.peak_out, c_.bytes_out);
             c_.n_reuse++;
+            publish_counters();
 
             got = it.cap;
 
@@ -315,6 +319,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
         }
         // claimed under the lock, so two readers cannot both pass the cap
         c_.bytes_out += want;
+        publish_counters();
     }
 
     uint8_t * p = l2_aligned_alloc(want);
@@ -322,6 +327,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
     if (p == nullptr && max_out_ > 0) {
         std::lock_guard<std::mutex> lk(mtx_);
         c_.bytes_out -= std::min(c_.bytes_out, want);
+        publish_counters();
     }
 
     if (p == nullptr) {
@@ -336,6 +342,7 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
             c_.bytes_out += want;
         }
         c_.peak_out = std::max(c_.peak_out, c_.bytes_out);
+        publish_counters();
     }
 
     got = want;
@@ -355,6 +362,7 @@ void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
                              * cache_pack_store::ALIGN;
             c_.bytes_out  -= std::min(c_.bytes_out, len);
             c_.bytes_idle += len;
+            publish_counters();
             (void) cap;
         }
         cv_out_.notify_all();
@@ -365,6 +373,7 @@ void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
         std::lock_guard<std::mutex> lk(mtx_);
 
         c_.bytes_out -= std::min(c_.bytes_out, cap);
+        publish_counters();
     }
     cv_out_.notify_all();
 
@@ -395,6 +404,7 @@ void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
             if (victim != nullptr) {
                 c_.n_free++;
             }
+            publish_counters();
         }
 
         l2_aligned_free(victim);
@@ -541,6 +551,8 @@ public:
             if (in_flight_ < depth_) {
                 in_flight_++;
                 peak_ = std::max<uint64_t>(peak_, in_flight_);
+                pub_in_flight_.store(in_flight_, std::memory_order_relaxed);
+                pub_peak_.store(peak_, std::memory_order_relaxed);
                 return true;
             }
             cv_.wait_for(lk, std::chrono::milliseconds(5));
@@ -551,6 +563,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             in_flight_--;
+            pub_in_flight_.store(in_flight_, std::memory_order_relaxed);
         }
         cv_.notify_one();
     }
@@ -561,9 +574,17 @@ public:
         depth_out = (uint64_t) depth_;
     }
 
+    // [pool-gauges] the queue's figures read without its mutex
+    void gauges(uint64_t & in_flight, uint64_t & peak, uint64_t & depth_out) const {
+        in_flight = pub_in_flight_.load(std::memory_order_relaxed);
+        peak      = pub_peak_.load(std::memory_order_relaxed);
+        depth_out = (uint64_t) depth_;
+    }
+
     void reset_stats() {
         std::lock_guard<std::mutex> lk(mtx_);
         peak_ = in_flight_;
+        pub_peak_.store(peak_, std::memory_order_relaxed);
     }
 
 private:
@@ -574,6 +595,8 @@ private:
     size_t                  depth_;
     size_t                  in_flight_ = 0;
     uint64_t                peak_      = 0;
+    std::atomic<uint64_t>   pub_in_flight_{0};
+    std::atomic<uint64_t>   pub_peak_{0};
 };
 
 // [read-size] what the group reads asked the device for
@@ -588,7 +611,7 @@ cache_pack_store::read_stats cache_pack_store::read_stats_get() {
     st.bytes     = g_l2_read_bytes.load(std::memory_order_relaxed);
     st.max_bytes = g_l2_read_max.load(std::memory_order_relaxed);
 
-    l2_read_queue::shared().stats(st.peak_in_flight, st.queue_depth);
+    l2_read_queue::shared().gauges(st.in_flight, st.peak_in_flight, st.queue_depth);
 
     return st;
 }

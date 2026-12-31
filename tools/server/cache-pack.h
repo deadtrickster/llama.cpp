@@ -156,6 +156,10 @@ public:
     };
 
     counters stats() const;
+    // [pool-gauges] the pool's figures read without its mutex, published where it accounts
+    size_t   bytes_out_now() const { return pub_bytes_out_.load(std::memory_order_relaxed); }
+    size_t   peak_out_now()  const { return pub_peak_out_.load(std::memory_order_relaxed); }
+    size_t   bytes_idle_now() const { return pub_bytes_idle_.load(std::memory_order_relaxed); }
     size_t   max_idle_bytes() const { return max_idle_; }
     size_t   max_out_bytes() const { return max_out_; }
     bool     fixed() const { return fixed_; }
@@ -187,6 +191,14 @@ private:
     size_t                  max_out_ = 0; // 0 = no cap
     bool                    fixed_   = false; // [l2-reserve] the buffers made at construction are all there is
     counters                c_;
+    std::atomic<size_t>     pub_bytes_out_{0};
+    std::atomic<size_t>     pub_peak_out_{0};
+    std::atomic<size_t>     pub_bytes_idle_{0};
+    void publish_counters() {
+        pub_bytes_out_.store(c_.bytes_out, std::memory_order_relaxed);
+        pub_peak_out_.store(c_.peak_out, std::memory_order_relaxed);
+        pub_bytes_idle_.store(c_.bytes_idle, std::memory_order_relaxed);
+    }
 };
 
 // [direct] CACHE_DIRECT_BUF_CAP bytes, cache_pack_store::ALIGN aligned, shared by every direct writer: one is made
@@ -442,6 +454,7 @@ public:
         uint64_t calls          = 0;
         uint64_t bytes          = 0;
         uint64_t max_bytes      = 0;
+        uint64_t in_flight      = 0;
         uint64_t peak_in_flight = 0;
         uint64_t queue_depth    = 0;
     };

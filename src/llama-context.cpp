@@ -3044,6 +3044,7 @@ void llama_context::graph_width_evict_lru(uint64_t keep_key) {
     }
     gf_res_width_bytes -= kept.bytes;
     gf_res_width.erase(victim);
+    graph_width_note_peak();
 }
 
 size_t llama_context::graph_kept_bytes(const llama_graph_kept & kept) const {
@@ -3145,6 +3146,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // counted from the start, so a build that throws out of process_ubatch leaves no uncounted entry
             kept.bytes = graph_kept_bytes(kept);
             gf_res_width_bytes += kept.bytes;
+            graph_width_note_peak();
         }
         res       = kept.res.get();
         sched_use = kept.sched.get();
@@ -3324,6 +3326,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 gf_res_width_bytes -= it->second.bytes - bytes;
             }
             it->second.bytes = bytes;
+            graph_width_note_peak();
             while (gf_res_width_bytes_max > 0 && gf_res_width_bytes > gf_res_width_bytes_max && gf_res_width.size() > 1) {
                 const size_t before = gf_res_width.size();
                 graph_width_evict_lru(keep_key);
@@ -4670,6 +4673,8 @@ llama_graph_keep_info llama_context::graph_keep_info() const {
     }
     info.n_kept     = (uint32_t) gf_res_width.size();
     info.kept_bytes = gf_res_width_bytes;
+    info.kept_bytes_peak = gf_res_width_bytes_peak;
+    info.n_kept_peak     = gf_res_width_n_peak;
     return info;
 }
 

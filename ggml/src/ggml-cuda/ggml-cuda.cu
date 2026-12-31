@@ -716,6 +716,7 @@ extern "C" int64_t ggml_cuda_pool_bytes() {
 // buffer pool for cuda (legacy): the policy is plain C++ (pool-leg.h) so the CPU tests can hold it to
 // the bound; the runtime hookups are here
 #ifdef USE_CUDA_GRAPH
+static void ggml_cuda_graph_map_note(ggml_backend_cuda_context & ctx);
 // captured graphs can still use a freed buffer, so only a graph whose capture named ptr goes before the free
 static void ggml_cuda_drop_graphs_with_pool_ref(ggml_backend_cuda_context & ctx, void * ptr) {
     if (ctx.cuda_graphs.empty()) {
@@ -745,6 +746,7 @@ static void ggml_cuda_drop_graphs_with_pool_ref(ggml_backend_cuda_context & ctx,
     }
     if (n_dropped > 0) {
         GGML_LOG_DEBUG(GGML_CUDA_NAME ": pool buffer freed, %d captured CUDA graphs naming it must be captured again\n", n_dropped);
+        ggml_cuda_graph_map_note(ctx);
     }
 }
 #else
@@ -1097,6 +1099,33 @@ static thread_local int ggml_cuda_capture_depth = 0;
 // the live backend contexts of each device, guarded by ggml_cuda_lock: a captured graph bakes the device addresses
 // of its tensors, and memory returned to the driver may be behind a graph of any context of the device
 static std::vector<ggml_backend_cuda_context *> ggml_cuda_ctx_live[GGML_CUDA_MAX_DEVICES];
+
+// [pool-gauges] the graph map over every context, published where entries change
+static std::atomic<int64_t> g_graph_map_entries{0};
+static std::atomic<int64_t> g_graph_map_bytes{0};
+static std::atomic<int64_t> g_graph_map_entries_peak{0};
+static std::atomic<int64_t> g_graph_map_bytes_peak{0};
+
+static void ggml_cuda_graph_map_note(ggml_backend_cuda_context & ctx) {
+    const int64_t entries = (int64_t) ctx.cuda_graphs.size();
+    const int64_t bytes   = (int64_t) ggml_graph_cache_bytes(ctx.cuda_graphs);
+    const int64_t d_e     = entries - (int64_t) ctx.graph_map_entries;
+    const int64_t d_b     = bytes - (int64_t) ctx.graph_map_bytes;
+    ctx.graph_map_entries = (size_t) entries;
+    ctx.graph_map_bytes   = (size_t) bytes;
+    if (d_e != 0) {
+        const int64_t now = g_graph_map_entries.fetch_add(d_e, std::memory_order_relaxed) + d_e;
+        int64_t peak = g_graph_map_entries_peak.load(std::memory_order_relaxed);
+        while (now > peak && !g_graph_map_entries_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+        }
+    }
+    if (d_b != 0) {
+        const int64_t now = g_graph_map_bytes.fetch_add(d_b, std::memory_order_relaxed) + d_b;
+        int64_t peak = g_graph_map_bytes_peak.load(std::memory_order_relaxed);
+        while (now > peak && !g_graph_map_bytes_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+        }
+    }
+}
 #endif
 
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
@@ -1121,6 +1150,11 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(ggml_cuda_graph_key key,
     ggml_graph_cache_spares<decltype(cuda_graphs)> * spares = cuda_graph_spares.get();
     ggml_cuda_graph * graph = ggml_graph_cache_get(cuda_graphs, key, time_now, next_graph_eviction_time, last_graph_use_time, lim, spares);
     ggml_cuda_graph_spares & sp = *cuda_graph_spares;
+    if (sp.n_created != graph_map_created_seen || sp.n_evicted != graph_map_evicted_seen) {
+        graph_map_created_seen = sp.n_created;
+        graph_map_evicted_seen = sp.n_evicted;
+        ggml_cuda_graph_map_note(*this);
+    }
     if (map_stats > 0 && sp.n_created >= sp.n_logged + (size_t) map_stats) {
         sp.n_logged = sp.n_created;
         size_t n_unc = 0;
@@ -1132,6 +1166,30 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(ggml_cuda_graph_key key,
                 sp.n_allocated, sp.bufs.size(), sp.bytes / 1048576.0);
     }
     return graph;
+}
+
+// [pool-gauges] the graph map's entries, node property bytes and caps, over all live contexts
+extern "C" void ggml_cuda_graph_map_stats(int64_t * entries, int64_t * entries_peak, int64_t * cap_entries,
+                                          int64_t * bytes, int64_t * bytes_peak, int64_t * cap_bytes) {
+    static const ggml_graph_cache_limits lim = ggml_graph_cache_limits_env();
+    if (entries != nullptr) {
+        *entries = g_graph_map_entries.load(std::memory_order_relaxed);
+    }
+    if (entries_peak != nullptr) {
+        *entries_peak = g_graph_map_entries_peak.load(std::memory_order_relaxed);
+    }
+    if (cap_entries != nullptr) {
+        *cap_entries = (int64_t) lim.max_entries;
+    }
+    if (bytes != nullptr) {
+        *bytes = g_graph_map_bytes.load(std::memory_order_relaxed);
+    }
+    if (bytes_peak != nullptr) {
+        *bytes_peak = g_graph_map_bytes_peak.load(std::memory_order_relaxed);
+    }
+    if (cap_bytes != nullptr) {
+        *cap_bytes = (int64_t) lim.max_bytes;
+    }
 }
 
 bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
@@ -1226,6 +1284,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     {
         auto & live = ggml_cuda_ctx_live[device];
         live.erase(std::remove(live.begin(), live.end(), this), live.end());
+    }
+    if (graph_map_entries != 0) {
+        g_graph_map_entries.fetch_sub((int64_t) graph_map_entries, std::memory_order_relaxed);
+        graph_map_entries = 0;
+    }
+    if (graph_map_bytes != 0) {
+        g_graph_map_bytes.fetch_sub((int64_t) graph_map_bytes, std::memory_order_relaxed);
+        graph_map_bytes = 0;
     }
 #endif
 
@@ -3140,6 +3206,7 @@ static void ggml_cuda_invalidate_graphs(int device, const char * why) {
     for (ggml_backend_cuda_context * ctx : ggml_cuda_ctx_live[device]) {
         ctx->cuda_graphs.clear();
         ctx->cuda_graphs_stale = false;
+        ggml_cuda_graph_map_note(*ctx);
     }
 
     if (ggml_cuda_graph_debug_enabled()) {
@@ -3287,6 +3354,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
         res = true;
         cuda_ctx->cuda_graph_spares->resize(graph->node_props, cgraph->n_nodes);
+        ggml_cuda_graph_map_note(*cuda_ctx);
     }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -4148,6 +4216,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
         CUDA_CHECK(cudaDeviceSynchronize());
         cuda_ctx->cuda_graphs.clear();
         cuda_ctx->cuda_graphs_stale = false;
+        ggml_cuda_graph_map_note(*cuda_ctx);
     }
 #endif
 
@@ -5913,6 +5982,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_runtime_bytes") == 0) {
         return (void *)ggml_cuda_runtime_bytes;
     }
+#ifdef USE_CUDA_GRAPH
+    if (strcmp(name, "ggml_cuda_graph_map_stats") == 0) {
+        return (void *)ggml_cuda_graph_map_stats;
+    }
+#endif
     return nullptr;
 }
 

@@ -599,6 +599,13 @@ static size_t server_rss_bytes() {
     return server_proc_field_kib("/proc/self/status", "VmRSS:") << 10;
 }
 
+// [pool-gauges] glibc heap and process memory, sampled at the [mem] cadence and read by /metrics
+static std::atomic<size_t> g_heap_in_use_bytes{0};
+static std::atomic<size_t> g_heap_free_bytes{0};
+static std::atomic<size_t> g_heap_mmapped_bytes{0};
+static std::atomic<size_t> g_proc_rss_bytes{0};
+static std::atomic<size_t> g_proc_anon_bytes{0};
+
 // [stall] progress age for /health and /metrics: the last decode or slot launch. Waiting work with no progress
 // for the bound means the server cannot serve, whatever the process looks like
 static std::atomic<int64_t> g_progress_ms{0};
@@ -771,6 +778,7 @@ static std::string server_stall_metrics(server_queue & queue_tasks, server_respo
             { "media_embd_entries",            "Entries on disk",                                        "gauge",   es.n_entries },
             { "media_embd_hot_cap_bytes",      "Byte cap of their RAM copies",                           "gauge",   es.hot_cap },
             { "media_embd_hot_bytes",          "Bytes of their RAM copies held",                         "gauge",   es.hot_bytes },
+            { "media_embd_hot_peak_bytes",     "High-water mark of their RAM copies since start",        "gauge",   es.hot_peak },
             { "media_embd_hot_entries",        "Entries held in RAM",                                    "gauge",   es.hot_entries },
             { "media_embd_puts_total",         "Tower outputs written",                                  "counter", es.puts },
             { "media_embd_gets_total",         "Tower outputs asked for",                                "counter", es.gets },
@@ -3554,6 +3562,225 @@ public:
     // prefill sees the queue the batch is starving instead of zero
     std::atomic<int64_t> prefill_queued_inter_pub{0};
     std::atomic<int64_t> prefill_queued_batch_pub{0};
+
+    // [pool-gauges] fixed pools: cap, bytes in use now and high-water marks, published by the loop and read
+    // lock-free on the HTTP thread
+    struct graph_pool_gauge {
+        std::atomic<size_t>   cap_bytes{0};
+        std::atomic<size_t>   bytes{0};
+        std::atomic<size_t>   peak_bytes{0};
+        std::atomic<uint32_t> cap_count{0};
+        std::atomic<uint32_t> count{0};
+        std::atomic<uint32_t> peak_count{0};
+    };
+    graph_pool_gauge gauge_graphs[2]; // target, draft
+    std::atomic<size_t> gauge_row_prefetch_cap{0};
+    std::atomic<size_t> gauge_row_prefetch_bytes{0};
+    std::atomic<size_t> gauge_row_prefetch_peak{0};
+    std::atomic<size_t> gauge_row_prefetch_in_flight{0};
+    std::atomic<size_t> gauge_row_prefetch_peak_in_flight{0};
+    std::atomic<size_t> gauge_l2_reserve_cap{0};
+    std::atomic<size_t> gauge_l2_reserve_bytes{0};
+    std::atomic<size_t> gauge_l2_reserve_peak{0};
+    std::atomic<size_t> gauge_mover_live{0};
+    std::atomic<size_t> gauge_mover_live_peak{0};
+    std::atomic<size_t> gauge_ple_cap{0};
+    std::atomic<size_t> gauge_ple_bytes{0};
+    std::atomic<size_t> gauge_ple_peak{0};
+    std::atomic<size_t> gauge_restore_concurrency_peak{0};
+
+    void publish_pool_gauges() {
+        for (int i = 0; i < 2; ++i) {
+            llama_graph_keep_info info;
+            llama_context * c = i == 0 ? ctx_tgt : ctx_dft;
+            if (c != nullptr) {
+                info = llama_get_graph_keep_info(c);
+            }
+            graph_pool_gauge & g = gauge_graphs[i];
+            g.cap_bytes.store(info.bytes_cap, std::memory_order_relaxed);
+            g.bytes.store(info.kept_bytes, std::memory_order_relaxed);
+            g.peak_bytes.store(info.kept_bytes_peak, std::memory_order_relaxed);
+            g.cap_count.store(info.n_keep_max, std::memory_order_relaxed);
+            g.count.store(info.n_kept, std::memory_order_relaxed);
+            g.peak_count.store(info.n_kept_peak, std::memory_order_relaxed);
+        }
+        size_t pf_cap = 0, pf_bytes = 0, pf_peak = 0;
+        size_t pf_now = 0, pf_peak_now = 0;
+        size_t rp_cap = 0, rp_bytes = 0, rp_peak = 0;
+        size_t mv_now = 0, mv_peak = 0;
+        if (prompt_cache) {
+            pf_cap = prompt_cache->restore_prefetch_bytes;
+            if (prompt_cache->prefetch_pool) {
+                cache_buf_pool & p = *prompt_cache->prefetch_pool;
+                pf_cap   = p.region_bytes() > 0 ? p.region_bytes() : p.max_idle_bytes();
+                pf_bytes = p.bytes_out_now();
+                pf_peak  = p.peak_out_now();
+            }
+            pf_now      = prompt_cache->row_prefetch_in_flight.load(std::memory_order_relaxed);
+            pf_peak_now = prompt_cache->row_prefetch_peak.load(std::memory_order_relaxed);
+            if (prompt_cache->reserve_pool) {
+                cache_buf_pool & p = *prompt_cache->reserve_pool;
+                rp_cap   = p.region_bytes() > 0 ? p.region_bytes() : p.max_idle_bytes();
+                rp_bytes = p.bytes_out_now();
+                rp_peak  = p.peak_out_now();
+            }
+            mv_now  = prompt_cache->mover_live_now.load(std::memory_order_relaxed);
+            mv_peak = prompt_cache->mover_live_peak.load(std::memory_order_relaxed);
+        }
+        gauge_row_prefetch_cap.store(pf_cap, std::memory_order_relaxed);
+        gauge_row_prefetch_bytes.store(pf_bytes, std::memory_order_relaxed);
+        gauge_row_prefetch_peak.store(pf_peak, std::memory_order_relaxed);
+        gauge_row_prefetch_in_flight.store(pf_now, std::memory_order_relaxed);
+        gauge_row_prefetch_peak_in_flight.store(pf_peak_now, std::memory_order_relaxed);
+        gauge_l2_reserve_cap.store(rp_cap, std::memory_order_relaxed);
+        gauge_l2_reserve_bytes.store(rp_bytes, std::memory_order_relaxed);
+        gauge_l2_reserve_peak.store(rp_peak, std::memory_order_relaxed);
+        gauge_mover_live.store(mv_now, std::memory_order_relaxed);
+        gauge_mover_live_peak.store(mv_peak, std::memory_order_relaxed);
+        if (model_tgt != nullptr) {
+            const llama_ple_prefetch_stats ps = llama_model_ple_prefetch_stats(model_tgt);
+            gauge_ple_cap.store(ps.cap_bytes, std::memory_order_relaxed);
+            gauge_ple_bytes.store(ps.bytes, std::memory_order_relaxed);
+            gauge_ple_peak.store(ps.peak_bytes, std::memory_order_relaxed);
+        } else {
+            gauge_ple_cap.store(0, std::memory_order_relaxed);
+            gauge_ple_bytes.store(0, std::memory_order_relaxed);
+            gauge_ple_peak.store(0, std::memory_order_relaxed);
+        }
+        const size_t conc = (size_t) std::max<int64_t>(0, server_req_metrics_count(SERVER_REQ_RESTORING))
+                          + (size_t) cache_pack_store::read_stats_get().in_flight + pf_now + mv_now;
+        size_t peak = gauge_restore_concurrency_peak.load(std::memory_order_relaxed);
+        while (conc > peak && !gauge_restore_concurrency_peak.compare_exchange_weak(peak, conc, std::memory_order_relaxed)) {
+        }
+    }
+
+    std::string pool_metrics_text() const {
+        std::string out;
+        auto row = [&out](const char * name, const char * help, const char * type, unsigned long long v) {
+            out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\nllamacpp:%s %llu\n",
+                                 name, help, name, type, name, v);
+        };
+        {
+            size_t cap = 0, used = 0, peak = 0, peak_need = 0;
+            common_state_buf_arena_gauges(cap, used, peak, peak_need);
+            row("state_arena_cap_bytes", "Bytes of the fixed state arena mapping (0 = no arena)", "gauge", cap);
+            row("state_arena_bytes", "Bytes of the state arena in use now", "gauge", used);
+            row("state_arena_peak_bytes", "High-water mark of state arena bytes in use since start", "gauge", peak);
+            row("state_arena_peak_asked_bytes", "High-water mark of state arena bytes asked for since start", "gauge", peak_need);
+        }
+        row("row_prefetch_cap_bytes", "Byte cap of the restore row prefetch arena (--restore-prefetch-mib)", "gauge",
+            gauge_row_prefetch_cap.load(std::memory_order_relaxed));
+        row("row_prefetch_bytes", "Bytes of the row prefetch arena in use now", "gauge",
+            gauge_row_prefetch_bytes.load(std::memory_order_relaxed));
+        row("row_prefetch_peak_bytes", "High-water mark of row prefetch arena bytes in use since start", "gauge",
+            gauge_row_prefetch_peak.load(std::memory_order_relaxed));
+        row("row_prefetch_in_flight", "Deferred restores reading their rows ahead now", "gauge",
+            gauge_row_prefetch_in_flight.load(std::memory_order_relaxed));
+        row("row_prefetch_in_flight_peak", "High-water mark of deferred restores reading rows ahead since start", "gauge",
+            gauge_row_prefetch_peak_in_flight.load(std::memory_order_relaxed));
+        {
+            cache_buf_pool & pool = cache_buf_pool::shared();
+            const size_t ring = cache_buf_pool::ring_bytes();
+            const size_t cap  = pool.max_out_bytes();
+            row("l2_read_ring_cap_bytes", "Byte cap of the disk-tier group-read buffers (LLAMA_SERVER_L2_RINGS x LLAMA_SERVER_L2_RING_MIB or --read-buf-mib)", "gauge", cap);
+            row("l2_read_ring_bytes", "Bytes of the group-read buffers in use now", "gauge", pool.bytes_out_now());
+            row("l2_read_ring_peak_bytes", "High-water mark of group-read buffer bytes in use since start", "gauge", pool.peak_out_now());
+            row("l2_read_ring_idle_bytes", "Idle group-read buffer bytes kept for reuse", "gauge", pool.bytes_idle_now());
+            row("l2_read_ring_idle_cap_bytes", "Byte cap of idle group-read buffers kept for reuse", "gauge", pool.max_idle_bytes());
+            row("l2_read_ring_size_bytes", "Bytes one restore ring may hold in flight (LLAMA_SERVER_L2_RING_MIB)", "gauge", ring);
+            row("l2_read_rings", "Number of rings the group-read cap is (LLAMA_SERVER_L2_RINGS)", "gauge", ring > 0 ? cap / ring : 0);
+            const cache_pack_store::read_stats rs = cache_pack_store::read_stats_get();
+            row("l2_reads_in_flight", "Disk-tier group reads between the store and the device now", "gauge", rs.in_flight);
+            row("l2_reads_in_flight_peak", "High-water mark of disk-tier group reads in flight since start", "gauge", rs.peak_in_flight);
+            row("l2_read_queue_depth", "How many disk-tier group reads may be in flight at once (LLAMA_SERVER_L2_READ_QUEUE)", "gauge", rs.queue_depth);
+            row("l2_read_max_bytes", "Largest single disk-tier group read asked for since start", "gauge", rs.max_bytes);
+        }
+        row("l2_reserve_cap_bytes", "Byte cap of the disk-tier reserve buffer for blocking installs", "gauge",
+            gauge_l2_reserve_cap.load(std::memory_order_relaxed));
+        row("l2_reserve_bytes", "Bytes of the disk-tier reserve buffer in use now", "gauge",
+            gauge_l2_reserve_bytes.load(std::memory_order_relaxed));
+        row("l2_reserve_peak_bytes", "High-water mark of the disk-tier reserve buffer in use since start", "gauge",
+            gauge_l2_reserve_peak.load(std::memory_order_relaxed));
+        {
+            size_t ap = 0, wp = 0, mb = 0, ac = 0, wc = 0;
+            server_http_admit_peaks(ap, wp, mb, ac, wc);
+            row("http_admitted_bytes_peak", "High-water mark of admitted request body bytes since start", "gauge", ap);
+            row("http_gate_waiting_bytes_peak", "High-water mark of waiting request body bytes since start", "gauge", wp);
+            row("http_body_max_bytes", "Largest single request body seen at the HTTP admission gate", "gauge", mb);
+            row("http_admit_cap_bytes", "Byte cap of admitted request bodies (--http-admit-mib)", "gauge", ac);
+            row("http_wait_cap_bytes", "Byte cap of waiting request bodies (--http-wait-mib)", "gauge", wc);
+        }
+        row("ple_prefetch_cap_bytes", "Byte cap of the PLE row prefetch jobs and spares (LLAMA_PLE_PREFETCH_JOBS_MIB + LLAMA_PLE_PREFETCH_SPARE_MIB)", "gauge",
+            gauge_ple_cap.load(std::memory_order_relaxed));
+        row("ple_prefetch_bytes", "Bytes held by the PLE row prefetch now", "gauge",
+            gauge_ple_bytes.load(std::memory_order_relaxed));
+        row("ple_prefetch_peak_bytes", "High-water mark of PLE row prefetch bytes since start", "gauge",
+            gauge_ple_peak.load(std::memory_order_relaxed));
+        out += "# HELP llamacpp:graph_kept_cap_bytes Byte cap of the host kept graphs (LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB, 0 = no byte cap)\n"
+               "# TYPE llamacpp:graph_kept_cap_bytes gauge\n";
+        for (int i = 0; i < 2; ++i) {
+            out += string_format("llamacpp:graph_kept_cap_bytes{context=\"%s\"} %zu\n", i == 0 ? "target" : "draft",
+                                 gauge_graphs[i].cap_bytes.load(std::memory_order_relaxed));
+        }
+        out += "# HELP llamacpp:graph_kept_bytes Host bytes of the kept graphs now\n"
+               "# TYPE llamacpp:graph_kept_bytes gauge\n";
+        for (int i = 0; i < 2; ++i) {
+            out += string_format("llamacpp:graph_kept_bytes{context=\"%s\"} %zu\n", i == 0 ? "target" : "draft",
+                                 gauge_graphs[i].bytes.load(std::memory_order_relaxed));
+        }
+        out += "# HELP llamacpp:graph_kept_peak_bytes High-water mark of host bytes of the kept graphs since start\n"
+               "# TYPE llamacpp:graph_kept_peak_bytes gauge\n";
+        for (int i = 0; i < 2; ++i) {
+            out += string_format("llamacpp:graph_kept_peak_bytes{context=\"%s\"} %zu\n", i == 0 ? "target" : "draft",
+                                 gauge_graphs[i].peak_bytes.load(std::memory_order_relaxed));
+        }
+        out += "# HELP llamacpp:graph_kept_cap_count Kept graphs at most per context (LLAMA_GRAPH_WIDTH_CACHE_MAX)\n"
+               "# TYPE llamacpp:graph_kept_cap_count gauge\n";
+        for (int i = 0; i < 2; ++i) {
+            out += string_format("llamacpp:graph_kept_cap_count{context=\"%s\"} %u\n", i == 0 ? "target" : "draft",
+                                 gauge_graphs[i].cap_count.load(std::memory_order_relaxed));
+        }
+        out += "# HELP llamacpp:graph_kept_count Kept graphs now per context\n"
+               "# TYPE llamacpp:graph_kept_count gauge\n";
+        for (int i = 0; i < 2; ++i) {
+            out += string_format("llamacpp:graph_kept_count{context=\"%s\"} %u\n", i == 0 ? "target" : "draft",
+                                 gauge_graphs[i].count.load(std::memory_order_relaxed));
+        }
+        out += "# HELP llamacpp:graph_kept_peak_count High-water mark of kept graphs per context since start\n"
+               "# TYPE llamacpp:graph_kept_peak_count gauge\n";
+        for (int i = 0; i < 2; ++i) {
+            out += string_format("llamacpp:graph_kept_peak_count{context=\"%s\"} %u\n", i == 0 ? "target" : "draft",
+                                 gauge_graphs[i].peak_count.load(std::memory_order_relaxed));
+        }
+        {
+            common_graph_map_stats gm;
+            common_mem_graph_map_stats(gm);
+            row("graph_map_entries", "CUDA graph map entries now, over all devices", "gauge", gm.entries);
+            row("graph_map_entries_peak", "High-water mark of CUDA graph map entries since start", "gauge", gm.entries_peak);
+            row("graph_map_cap_entries", "Entry cap of the CUDA graph map (GGML_CUDA_GRAPH_MAX, 0 = uncapped)", "gauge", gm.cap_entries);
+            row("graph_map_bytes", "Node property bytes held by the CUDA graph map entries now", "gauge", gm.bytes);
+            row("graph_map_peak_bytes", "High-water mark of CUDA graph map node property bytes since start", "gauge", gm.bytes_peak);
+            row("graph_map_cap_bytes", "Byte cap of the CUDA graph map node properties (GGML_CUDA_GRAPH_MAX_MB, 0 = uncapped)", "gauge", gm.cap_bytes);
+        }
+        row("glibc_heap_in_use_bytes", "glibc heap bytes in use (mallinfo2 uordblks), sampled at the [mem] cadence", "gauge", g_heap_in_use_bytes.load(std::memory_order_relaxed));
+        row("glibc_heap_free_bytes", "glibc heap bytes free but held (mallinfo2 fordblks), sampled at the [mem] cadence", "gauge", g_heap_free_bytes.load(std::memory_order_relaxed));
+        row("glibc_heap_mmapped_bytes", "glibc heap bytes in mmapped regions (mallinfo2 hblkhd), sampled at the [mem] cadence", "gauge", g_heap_mmapped_bytes.load(std::memory_order_relaxed));
+        row("process_rss_bytes", "Process resident set size from /proc/self/smaps_rollup, sampled at the [mem] cadence", "gauge", g_proc_rss_bytes.load(std::memory_order_relaxed));
+        row("process_anon_bytes", "Process anonymous resident bytes from /proc/self/smaps_rollup, sampled at the [mem] cadence", "gauge", g_proc_anon_bytes.load(std::memory_order_relaxed));
+        {
+            int64_t restoring = 0, restoring_peak = 0;
+            server_req_metrics_restore_concurrency(restoring, restoring_peak);
+            row("restores_in_flight", "Requests restoring or installing a prompt state now", "gauge", (unsigned long long) std::max<int64_t>(0, restoring));
+            row("restores_in_flight_peak", "High-water mark of requests restoring or installing a prompt state since start", "gauge", (unsigned long long) std::max<int64_t>(0, restoring_peak));
+        }
+        row("l2_staged_reads_in_flight", "Records read on the mover thread for a restore now", "gauge",
+            gauge_mover_live.load(std::memory_order_relaxed));
+        row("l2_staged_reads_in_flight_peak", "High-water mark of records read on the mover thread since start", "gauge",
+            gauge_mover_live_peak.load(std::memory_order_relaxed));
+        row("restore_concurrency_peak", "High-water mark of simultaneous restores plus their reads in flight (staged, group, row prefetch)", "gauge",
+            gauge_restore_concurrency_peak.load(std::memory_order_relaxed));
+        return out;
+    }
 
     // [fast-read] the rest of what those two endpoints carry, as of the last iteration. Copied under live_mtx, and
     // read by an HTTP thread that could not reach the loop within its deadline
@@ -18120,6 +18347,9 @@ private:
         prefill_queued_by_class(prefill_queued);
         prefill_queued_inter_pub.store(prefill_queued[0]);
         prefill_queued_batch_pub.store(prefill_queued[1]);
+        if (params_base.endpoint_metrics) {
+            publish_pool_gauges();
+        }
 
         if (!params_base.endpoint_metrics && !params_base.endpoint_slots) {
             return;
@@ -18832,6 +19062,11 @@ private:
                     }
                     fclose(f);
                 }
+                g_heap_in_use_bytes.store(mi.uordblks, std::memory_order_relaxed);
+                g_heap_free_bytes.store(mi.fordblks, std::memory_order_relaxed);
+                g_heap_mmapped_bytes.store(mi.hblkhd, std::memory_order_relaxed);
+                g_proc_rss_bytes.store(server_proc_field_kib("/proc/self/smaps_rollup", "Rss:") << 10, std::memory_order_relaxed);
+                g_proc_anon_bytes.store(server_proc_field_kib("/proc/self/smaps_rollup", "Anonymous:") << 10, std::memory_order_relaxed);
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
                 const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
@@ -24942,7 +25177,7 @@ void server_routes::init_routes() {
             tmp.metrics = cached_metrics;
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks, queue_results);
+            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks, queue_results) + ctx_server.pool_metrics_text();
             // the gauges are averaged over the window between two scrapes
             cached_metrics.reset_bucket();
             should_reset_buckets = true;
@@ -24965,7 +25200,7 @@ void server_routes::init_routes() {
             res->headers["Process-Start-Time-Unix"] = std::to_string(tmp.metrics.t_start);
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks, queue_results);
+            res->data = tmp.to_metrics() + server_stall_metrics(queue_tasks, queue_results) + ctx_server.pool_metrics_text();
         };
 
         if (queue_tasks.is_sleeping()) {
@@ -25013,7 +25248,7 @@ void server_routes::init_routes() {
             res->headers["Process-Start-Time-Unix"] = std::to_string(res_task->metrics.t_start);
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
-            res->data = res_task->to_metrics() + server_stall_metrics(queue_tasks, queue_results);
+            res->data = res_task->to_metrics() + server_stall_metrics(queue_tasks, queue_results) + ctx_server.pool_metrics_text();
         }
 
         return res;

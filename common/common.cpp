@@ -16,6 +16,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -1845,6 +1846,7 @@ int64_t common_mem_device_used() {
 #include <dlfcn.h>
 extern "C" int64_t ggml_cuda_runtime_bytes(void) __attribute__((weak));
 extern "C" int64_t ggml_cuda_pool_bytes(void) __attribute__((weak));
+extern "C" void    ggml_cuda_graph_map_stats(int64_t *, int64_t *, int64_t *, int64_t *, int64_t *, int64_t *) __attribute__((weak));
 #endif
 
 int64_t common_mem_device_runtime_bytes() {
@@ -1869,6 +1871,23 @@ int64_t common_mem_device_pool_bytes() {
     }
 #endif
     return 0;
+}
+
+bool common_mem_graph_map_stats(common_graph_map_stats & out) {
+    out = common_graph_map_stats();
+#if defined(__GNUC__) || defined(__clang__)
+    void (*fn)(int64_t *, int64_t *, int64_t *, int64_t *, int64_t *, int64_t *) = nullptr;
+    if (ggml_cuda_graph_map_stats != nullptr) {
+        fn = ggml_cuda_graph_map_stats;
+    } else {
+        fn = (decltype(fn)) dlsym(RTLD_DEFAULT, "ggml_cuda_graph_map_stats");
+    }
+    if (fn != nullptr) {
+        fn(&out.entries, &out.entries_peak, &out.cap_entries, &out.bytes, &out.bytes_peak, &out.cap_bytes);
+        return true;
+    }
+#endif
+    return false;
 }
 
 // [mem-plan] MemAvailable less CmaFree in bytes now, 0 when it cannot be read: MemAvailable counts free CMA pages,
@@ -3820,6 +3839,18 @@ struct state_buf_pool {
     size_t            pinned_total = 0;   // bytes of slabs registered with the GPU backend, live or pooled
     size_t            pin_cap      = default_pin_cap();
 
+    // [pool-gauges] the arena figures published for /metrics without the pool's mutex
+    std::atomic<size_t> pub_arena_cap{0};
+    std::atomic<size_t> pub_arena_used{0};
+    std::atomic<size_t> pub_arena_peak_used{0};
+    std::atomic<size_t> pub_arena_peak_need{0};
+    void publish_arena() {
+        pub_arena_cap.store(arena.n_g * decltype(arena)::G, std::memory_order_relaxed);
+        pub_arena_used.store(arena.used, std::memory_order_relaxed);
+        pub_arena_peak_used.store(arena.peak_used, std::memory_order_relaxed);
+        pub_arena_peak_need.store(arena.peak_need, std::memory_order_relaxed);
+    }
+
     // Slabs asked for pinned (the write-through staging) are registered with the GPU backend, so a device
     // read lands in them by one kernel at ~100 GB/s instead of per-copy DMA at 12-30 GB/s (gfx1151). The
     // registration maps pages that are already locked: it takes no GTT and no extra RAM, ~20 ms per 256 MiB
@@ -4137,6 +4168,7 @@ struct state_buf_pool {
                     pinned_total += arena_bytes;
                     arena_pinned = true;
                 }
+                publish_arena();
             }
         });
     }
@@ -4153,6 +4185,7 @@ struct state_buf_pool {
             return false;
         }
         live_total += arena.used - before;
+        publish_arena();
         return true;
     }
 
@@ -4169,6 +4202,7 @@ struct state_buf_pool {
                 pinned_out = arena_pinned;
                 live_total += cap_out;
                 n_live++;
+                publish_arena();
                 return a;
             }
             arena.n_fallback++;
@@ -4206,6 +4240,7 @@ struct state_buf_pool {
             const size_t c = arena.give(p);
             if (live_total >= c) live_total -= c; else live_total = 0;
             if (n_live > 0) n_live--;
+            publish_arena();
             (void) cap; (void) pinned;
             return;
         }
@@ -4400,6 +4435,14 @@ void common_state_buf_arena_peaks(size_t & need, size_t & peak_used, size_t & pe
     need      = p.arena.need_total;
     peak_used = p.arena.peak_used;
     peak_need = p.arena.peak_need;
+}
+
+void common_state_buf_arena_gauges(size_t & cap, size_t & used, size_t & peak_used, size_t & peak_need) {
+    auto & p = pool();
+    cap       = p.pub_arena_cap.load(std::memory_order_relaxed);
+    used      = p.pub_arena_used.load(std::memory_order_relaxed);
+    peak_used = p.pub_arena_peak_used.load(std::memory_order_relaxed);
+    peak_need = p.pub_arena_peak_need.load(std::memory_order_relaxed);
 }
 
 bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict) {

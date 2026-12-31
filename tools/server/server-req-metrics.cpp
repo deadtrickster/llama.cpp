@@ -18,8 +18,17 @@ namespace {
 
 std::atomic<int64_t> g_req_count[SERVER_REQ_STATE_COUNT];
 std::atomic<int64_t> g_req_received{0};
+// [pool-gauges] high-water mark of the restoring state since start
+std::atomic<int64_t> g_restoring_peak{0};
 
 thread_local std::shared_ptr<server_req_account> tl_req_account;
+
+void note_restoring_peak() {
+    const int64_t now = g_req_count[SERVER_REQ_RESTORING].load(std::memory_order_relaxed);
+    int64_t peak = g_restoring_peak.load(std::memory_order_relaxed);
+    while (now > peak && !g_restoring_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+    }
+}
 
 void req_unit_apply(server_req_unit & u, int to) {
     int from = u.state.load(std::memory_order_acquire);
@@ -39,6 +48,9 @@ void req_unit_apply(server_req_unit & u, int to) {
                 g_req_count[to].fetch_add(1, std::memory_order_relaxed);
             } else {
                 g_req_received.fetch_sub(1, std::memory_order_relaxed);
+            }
+            if (from == SERVER_REQ_RESTORING || to == SERVER_REQ_RESTORING) {
+                note_restoring_peak();
             }
             return;
         }
@@ -224,6 +236,11 @@ int64_t server_req_metrics_count(server_req_state st) {
         return 0;
     }
     return g_req_count[st].load(std::memory_order_relaxed);
+}
+
+void server_req_metrics_restore_concurrency(int64_t & restoring, int64_t & restoring_peak) {
+    restoring      = g_req_count[SERVER_REQ_RESTORING].load(std::memory_order_relaxed);
+    restoring_peak = g_restoring_peak.load(std::memory_order_relaxed);
 }
 
 void server_req_metrics_render(std::string & out) {

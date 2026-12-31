@@ -41,4 +41,6 @@ void server_req_task_suspended(const server_task & task);
 void server_req_task_released(const server_task & task);
 
 int64_t server_req_metrics_count(server_req_state st);
+// [pool-gauges] restores in flight now and the high-water mark since start
+void server_req_metrics_restore_concurrency(int64_t & restoring, int64_t & restoring_peak);
 void server_req_metrics_render(std::string & out);

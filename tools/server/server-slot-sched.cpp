@@ -7052,6 +7052,7 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
         mover_queue.push_back(job);
         stage_bytes += job->bytes;
         queue_bytes += job->bytes;
+        note_mover_live();
         const size_t peak = stage_bytes_peak.load();
         if (stage_bytes.load() > peak) {
             stage_bytes_peak = stage_bytes.load();
@@ -7121,6 +7122,7 @@ void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) 
     stage_release(job);
     std::unique_lock<std::mutex> lk(mover_mtx);
     mover_live.erase(std::remove(mover_live.begin(), mover_live.end(), job), mover_live.end());
+    note_mover_live();
 }
 
 // [row-prefetch] start reading a deferred restore's rows now. The arena is made once, at the first prefetch, from
@@ -7143,6 +7145,7 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
         if (it->uid == st.uid) {
             it->s->cancel();
             row_prefetches.erase(it);
+            note_row_prefetches();
             break;
         }
     }
@@ -7190,6 +7193,7 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
     SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH__\n");
 
     row_prefetches.push_back(std::move(pf));
+    note_row_prefetches();
     return true;
 }
 
@@ -7213,6 +7217,7 @@ std::unique_ptr<cache_pack_store::stream> server_prompt_cache::take_row_prefetch
     const bool same = it->groups == st.groups;
     const int64_t age = ggml_time_ms() - it->t_ms;
     row_prefetches.erase(it);
+    note_row_prefetches();
     if (!same || s == nullptr || !s->started() || s->failed_now()) {
         if (s) {
             s->cancel();
@@ -7245,6 +7250,7 @@ void server_prompt_cache::prune_row_prefetches() {
         if (!alive || now - it->t_ms > 30 * 60 * 1000) {
             it->s->cancel();
             it = row_prefetches.erase(it);
+            note_row_prefetches();
         } else {
             ++it;
         }

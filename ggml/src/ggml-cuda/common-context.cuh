@@ -257,6 +257,11 @@ struct ggml_backend_cuda_context {
     std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
     // map nodes and node properties of evicted graphs, for the next new key
     std::unique_ptr<ggml_cuda_graph_spares> cuda_graph_spares;
+    // [pool-gauges] this context's share of the process-wide graph map gauges
+    size_t graph_map_entries      = 0;
+    size_t graph_map_bytes        = 0;
+    size_t graph_map_created_seen = 0;
+    size_t graph_map_evicted_seen = 0;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
