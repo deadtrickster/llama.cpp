@@ -754,11 +754,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (is_dsv4 && !(dsv4_head_split && ud->model->arch != LLM_ARCH_DFLASH)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
+            // a DSpark draft runs the markov head in-graph: argmax and top-k along the vocabulary need the
+            // whole row on each device, so its head stays mirrored as DeepSeek-V4's does
+            const bool dspark_head = ud->model->arch == LLM_ARCH_DFLASH &&
+                llama_model_dflash_variant(ud->model) == LLAMA_DFLASH_VARIANT_DSPARK;
+            if (dspark_head) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
         if (std::regex_match(tensor_name, pattern_output_bias)) {
             const ggml_tensor * output_weight = ud->model->get_tensor("output.weight");
             GGML_ASSERT(output_weight != nullptr);
+            if (llama_meta_device_get_split_state(output_weight, userdata).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
         }
 
