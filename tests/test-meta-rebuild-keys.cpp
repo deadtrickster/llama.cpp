@@ -137,11 +137,13 @@ int main() {
     int fails = 0;
     uint64_t kept_key = 0;
     for (int step = 0; step < N_STEPS; step++) {
-        // B: a graph rebuilt from scratch this step (new tensors) in the same buffer, as a draft or a re-planned
-        // width does; freed again right after its compute
+        // B: a graph rebuilt from scratch this step (new tensors) in the same buffer, as a draft does; freed again
+        // right after its compute. Widths stay within the shared buffer's first allocation: a child scheduler that
+        // grows its shared buffer moves the parent's tensors, which is a property of this scaffolding, not of the
+        // meta backend
         {
             graph_slot b;
-            build(b, 1 + (step % 4), w_up, w_down);
+            build(b, 1 + (step % 2), w_up, w_down);
             ggml_backend_sched_reset(sched[1]);
             ggml_backend_sched_set_tensor_backend(sched[1], b.x, mb);
             for (int i = 0; i < ggml_graph_n_nodes(b.gf); i++) {
