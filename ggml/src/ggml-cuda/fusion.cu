@@ -5163,6 +5163,17 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
                     (long long) producer->ne[0], (long long) producer->ne[1], info.last, nbytes);
         }
     }
+    if (stats) {
+        static int n_calls = 0;
+        int n_linked = 0;
+        for (const auto & [producer, info] : producers) {
+            n_linked += info.last >= 0;
+        }
+        if (n_calls++ < 24 || n_linked > 0) {
+            fprintf(stderr, "convert-scratch-graph: call %d graph %p nodes %d candidates %zu linked %d\n",
+                    n_calls, (void *) cgraph, cgraph->n_nodes, producers.size(), n_linked);
+        }
+    }
 }
 
 // the reorder looks for group members in the MMVQ_GROUP_LOOKAHEAD - 1 nodes after the head (like NUM_TO_CHECK in the Vulkan reorder); the farthest member seen so far is 65 nodes away
