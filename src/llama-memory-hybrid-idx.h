@@ -36,8 +36,6 @@ public:
                      bool   rs_replay,
                      bool   offload,
                      bool   unified,
-                            /* the largest ubatch a context of this memory hands it */
-                 uint32_t   n_ubatch,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
@@ -197,7 +195,6 @@ private:
     std::unique_ptr<kpool_layout> kpool_lay;
 
     uint32_t n_seq_cells_max = 0;
-    uint32_t n_ubatch        = 0; // the context's ubatch cap, which bounds the pools one ubatch re-pools
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);

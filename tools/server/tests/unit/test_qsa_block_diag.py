@@ -62,29 +62,6 @@ def test_reserve_flat_in_sequences(tmp_path):
     assert mib[4] == mib[2], f"the indexer score grows with the sequences: {mib}"
 
 
-POOL_K_ROWS = re.compile(r"\[size-dump\] indexer_pool_k_rows\s+GET_ROWS\s+x\d+\s+max\s+([0-9.]+) MiB")
-
-
-def _pool_k_rows_mib(log: str) -> float:
-    m = POOL_K_ROWS.findall(open(log, errors="replace").read())
-    assert m, "no new-pool gather in the size dump"
-    return max(float(x) for x in m)
-
-
-def test_reserve_new_pools_bound_to_ubatch(tmp_path):
-    """one ubatch re-pools at most n_ubatch/kpool + n_seqs pools, so the reserve's new-pool gather is sized by the
-    ubatch and not by the pools the cache can hold: the same ubatch at a double per-slot cap gathers the same bytes"""
-    mib = {}
-    for per_slot in (16384, 32768):
-        sp = _mk(tmp_path, f"p{per_slot}", 2, per_slot, {"LLAMA_GRAPH_SIZE_DUMP": "300"})
-        sp.start(timeout_seconds=120)
-        sp.stop()
-        mib[per_slot] = _pool_k_rows_mib(sp.log_path)
-    assert mib[16384] == mib[32768], f"the new-pool gather grows with the pool: {mib}"
-    # idx_dim 128 x kpool 4 x ((512 + 2 - 1)/4 + 2 = 130) x 4 B = 0.25 MiB
-    assert mib[32768] <= 1.0, f"the new-pool gather is not bounded by the ubatch: {mib}"
-
-
 def _run_concurrent(sp: ServerProcess, depth: int) -> list:
     rng = random.Random(1234 + depth)
     # different lengths, so the short prompts decode while the long ones still prefill

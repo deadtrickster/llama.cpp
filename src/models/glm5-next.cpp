@@ -223,7 +223,6 @@ llama_memory_i * llama_model_glm5_next::create_memory(const llama_memory_params 
         /* rs_replay         */ cparams.rs_replay,
         /* offload           */ cparams.offload_kqv,
         /* unified           */ cparams.kv_unified,
-        /* n_ubatch          */ cparams.n_ubatch,
         /* filter_attn       */ std::move(filter_attn),
         /* filter_recr       */ std::move(filter_recr),
         /* filter_idx        */ std::move(filter_idx),
