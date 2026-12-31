@@ -6634,12 +6634,19 @@ private:
         return true;
     }
 
-    // [registry-budget] what one sequence record keeps in RAM: its prompt tokens and lists. Checkpoint state slabs
-    // belong to the checkpoint object, which records share, and are priced once across the registry
+    // [registry-budget] what one sequence record keeps on the heap: its prompt tokens and the lists it owns.
+    // Checkpoint state slabs are common_state_buf, not vectors, and are counted as state bufs in [mem]
     size_t seq_record_bytes(const server_sequence & s) const {
-        return seq_prompt(s).tokens.capacity() * sizeof(llama_token)
+        const server_prompt & p = seq_prompt(s);
+        return p.tokens.capacity() * sizeof(llama_token)
+             + p.pinned_n_tokens.capacity() * sizeof(int64_t)
+             + p.turn_start_n_tokens.capacity() * sizeof(int64_t)
+             + server_sessions_bytes(p.sessions)
+             + p.owner.capacity()
              + s.wt_groups.capacity() * sizeof(cache_group_id)
              + s.wt_draft_groups.capacity() * sizeof(cache_group_id)
+             + s.move_groups.capacity() * sizeof(cache_group_id)
+             + s.move_draft.capacity() * sizeof(cache_group_id)
              + s.recompute.capacity() * sizeof(llama_token)
              + s.generated_tokens.capacity() * sizeof(llama_token)
              + s.generated_token_probs.capacity() * sizeof(completion_token_output)
@@ -6648,20 +6655,16 @@ private:
     }
 
     size_t seq_registry_bytes() const {
+        // only heap no other budget prices. A checkpoint's state slabs are state bufs: the fixed state arena when
+        // there is one (prefaulted, locked, paid at load) or the state-buf pool, counted there, not here
         size_t n = 0;
-        std::unordered_set<const common_prompt_checkpoint *> seen;
         for (const auto & s : seqs) {
             n += seq_record_bytes(s);
-            for (const auto & c : seq_prompt(s).checkpoints) {
-                if (seen.insert(c.get()).second) {
-                    n += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
-                }
-            }
         }
         return n;
     }
 
-    // [registry-budget] a ceiling on what the stopped records keep in RAM: a finished conversation is evicted
+    // [registry-budget] a ceiling on the heap the stopped records keep: a finished conversation is evicted
     // through the prompt cache, so its state is written or already on disk before its bytes and cells go
     void seq_registry_trim() {
         const size_t cap = (size_t) params_base.seq_registry_mib << 20;
@@ -18696,12 +18699,13 @@ private:
                         gpu_runtime / G, gpu_pool / G,
                         seat_heap, seq_heap, last_task, n_last_task, held_finals, delta_held_finals.size(), seq_registry,
                         st_anon, gpu_runtime, gpu_pool,
+                        peer_index_kib, own_index_kib, delta_recs_kib, ingest_kib,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0,
                         seq_registry >> 20, params_base.seq_registry_mib, seat_heap >> 20, seq_heap >> 20,
                         last_task >> 20, held_finals >> 20, st_anon >> 20, gpu_runtime >> 20, gpu_pool >> 20,
-                        peer_index_kib, own_index_kib, delta_recs_kib, ingest_kib, seq_copies >> 20);
+                        seq_copies >> 20);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
                         "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans, "
                         "%llu installs asked again, %llu installs waited in place for cells\n",

@@ -909,9 +909,10 @@ struct common_params {
     // checkpoints, the suspended generations' copies and the freed slabs still mapped - measured so that the number
     // is live + pooled + staging, the same figure [mem] prints. 0 = off, which is exactly today's behaviour
     int32_t host_ram_budget_mib = 0;
-    // [registry-budget] a ceiling in MiB on what the stopped sequence records keep in RAM: prompt tokens and the
-    // state slabs of their checkpoints. Over it the least valuable finished conversation is evicted through the
-    // prompt cache, as id or cell pressure would. 0 = off
+    // [registry-budget] a ceiling in MiB on the heap the stopped sequence records keep: prompt tokens and record
+    // lists. Checkpoint state slabs are common_state_buf (the state arena or the state-buf pool), priced there and
+    // not counted here. Over it the least valuable finished conversation is evicted through the prompt cache, as id
+    // or cell pressure would. 0 = off
     int32_t seq_registry_mib = 256;
     // [pool-suspend] a ceiling on the host bytes the suspended generations hold: the copies the sequence registry
     // keeps for conversations off their seat, which neither --cache-ram nor --host-ram-budget-mib counts (a copy is a
