@@ -38,6 +38,7 @@ struct eta_rates {
     int    busy        = 0;                     // seats decoding now: which of those prices a prefill
     double restore_tps[ETA_SRC_COUNT] = {};     // saved tokens per second, by source
     double turn_s      = 0.0;                   // a seat's hold from its first token to its release
+    double turn_tps    = 0.0;                   // tokens per second a finished turn decoded at: its length in s
     double turn_tokens = 0.0;                   // cells a turn adds
     double fill_s      = 0.0;                   // seat to first token of a request nothing is known about
     double fixed_s     = 0.0;                   // what every request pays beyond its wait, restore and prefill:
@@ -50,10 +51,43 @@ struct eta_rates {
     double prefill_s(size_t n) const;
 };
 
-// a seat's holder: frees its seat and `cells` at `end_s`, never when end_s is infinite
+// [eta] the lengths finished turns ran to, in log2 bins with a slow decay: what a generation that has made n tokens
+// still has ahead of it, E[L - n | L > n], instead of one typical turn for every holder.
+//
+// [eta-order] A seat frees at the j-th smallest of the ends of the jobs holding seats, not at their mean: with a
+// heavy-tailed turn length the median of that order statistic sits well under the mean of every draw. Read as
+// quantiles the same histogram gives the level: order_p takes it from the rank j of n draws, quantile and
+// left_quantile the finished turn's length and the part of it still ahead at that level
+struct eta_turns {
+    static constexpr int N_BINS = 24;   // [2^i, 2^(i+1)) tokens
+    double w[N_BINS] = {};
+    double total     = 0.0;
+
+    void add(double tokens);
+    // < 0 when nothing finished past n yet; never more than budget_left when that is >= 0
+    double expected_left(double n_gen, double budget_left) const;
+    double mass() const;                                        // sum of the bins
+    double cdf(double tokens) const;                            // share of finished turns at or below `tokens`
+    double quantile(double q) const;                            // absolute length of a finished turn at level q
+    // level q of what a generation that has made n_gen tokens still has ahead (L - n | L > n), < 0 when none ran past
+    double left_quantile(double n_gen, double budget_left, double q) const;
+    // the level whose Binomial(n, p) tail is a half: the median of the j-th smallest of n independent draws
+    static double order_p(int n, int j);
+};
+
+// a seat's holder: frees its seat and `cells` at `end_s`, never when end_s is infinite.
+// [eta-order] `end_s` is the mean end. A job whose end is a random time also carries its quantile function, so that
+// eta_start can read the end of the rank the schedule actually needs instead of the mean of every job:
+//   kind 0  a point end (a prefill, nothing known): `end_s` at every level
+//   kind 1  a running generation: `a` tokens made at `b` tokens/s with `c` tokens of budget left (c < 0 endless);
+//           its end at level q is now + left_quantile(a, c, q) / b
+//   kind 2  a queued seat: starts at `a`, fills until `a + b`, then holds a finished turn;
+//           its end at level q is a + b + turn_quantile(q) / turn_tps
 struct eta_job {
     double end_s;
     size_t cells;
+    double a = 0.0, b = 0.0, c = 0.0;
+    uint8_t kind = 0;
 };
 
 // where a request would land, all seconds from the snapshot
@@ -86,11 +120,18 @@ struct eta_state {
     bool    head       = false;
     bool    no_backfill = false;  // placing requests the scheduler already holds: they wait in line
     int     n_jobs     = 0;
-    eta_job jobs[ETA_MAX_JOBS]; // sorted by end_s
+    eta_job jobs[ETA_MAX_JOBS]; // the ends eta_start sorts at the level it reads
+    // [eta-order] the finished turns' distribution, copied with the snapshot so a reader needs no lock on the loop's
+    eta_turns turns;
+    double    turn_tps  = 0.0;
+    int       n_random  = 0;    // jobs whose end is a random time (kind 1 or 2)
 
-    void reset(int seats, size_t pool_cells, size_t cells_free);
+    void reset(int seats, size_t pool_cells, size_t cells_free, const eta_turns * hist = nullptr, double turn_tps = 0.0);
     // a running holder; false when the table is full
     bool hold(double end_s, size_t cells);
+    // [eta-order] a running generation: its end at a level q is left_quantile(a, c, q) / b, `end_s` its mean
+    bool hold_seat(double n_gen, double gen, double budget, double end_s, size_t cells);
+    bool insert(const eta_job & j);
     bool insert(double end_s, size_t cells);
 };
 
@@ -139,18 +180,6 @@ uint64_t eta_key_hash(const char * s, size_t n);
 // what a held conversation is worth to a prompt of n tokens: its cells when the prompt extends them (depth <= n),
 // else its newest checkpoint when that is inside the prompt, else nothing - the caller's restore path stands
 bool eta_held_reuse(const eta_snapshot::held_t & h, size_t n_tokens, size_t & cached);
-
-// [eta] the lengths finished turns ran to, in log2 bins with a slow decay: what a generation that has made n tokens
-// still has ahead of it, E[L - n | L > n], instead of one typical turn for every holder
-struct eta_turns {
-    static constexpr int N_BINS = 24;   // [2^i, 2^(i+1)) tokens
-    double w[N_BINS] = {};
-    double total     = 0.0;
-
-    void add(double tokens);
-    // < 0 when nothing finished past n yet; never more than budget_left when that is >= 0
-    double expected_left(double n_gen, double budget_left) const;
-};
 
 // what a probe answers beside its parts: the box as the snapshot saw it
 struct eta_meta {

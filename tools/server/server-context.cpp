@@ -17488,6 +17488,7 @@ private:
         }
         r.turn_tokens = bf_turn_tokens.set ? bf_turn_tokens.value : 0.0;
         r.turn_s     = eta_turn_s.set ? eta_turn_s.value : 0.0;
+        r.turn_tps   = bf_turn_tps.set ? bf_turn_tps.value : 0.0;
         r.fill_s     = eta_fill_s.set ? eta_fill_s.value : 0.0;
         r.typ_tokens = eta_typ_tokens.set ? eta_typ_tokens.value : 0.0;
         r.fixed_s    = eta_fixed_s.set ? eta_fixed_s.value : 0.0;
@@ -17646,10 +17647,20 @@ private:
         }
         // a unified pool grows its seats up to the cap; fixed slots are what they are
         const int seats = params_base.kv_unified ? (int) seat_cap() : (int) slots.size();
-        s.tail.reset(std::max(seats, n_run), pool, free_cells);
+        // [eta-order] the running seats' ends come from the finished turns' distribution, held in the snapshot so a
+        // reader of the published schedule needs no lock on the loop's histogram
+        s.tail.reset(std::max(seats, n_run), pool, free_cells, &eta_turn_hist, r.turn_tps);
         for (const auto & sl : slots) {
-            if (sl.is_processing() && sl.task) {
-                s.tail.hold(eta_finish_s(sl), (size_t) sl.prompt.n_tokens());
+            if (!sl.is_processing() || !sl.task) {
+                continue;
+            }
+            const size_t cells = (size_t) sl.prompt.n_tokens();
+            if (sl.state == SLOT_STATE_GENERATING) {
+                // a generating seat's end is a distribution: the estimate reads the end of the rank it needs
+                s.tail.hold_seat((double) sl.stats.n_gen, pp_seq_tps(&sl), (double) sl.n_remaining(),
+                                 eta_finish_s(sl), cells);
+            } else {
+                s.tail.hold(eta_finish_s(sl), cells);
             }
         }
 

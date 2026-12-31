@@ -608,6 +608,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+# [eta] the seat-wait term against a synthetic finished-turns distribution: no model, no context
+llama_build(test-sched-eta.cpp  ${CMAKE_SOURCE_DIR}/tools/server/server-sched-eta.cpp  LINK llama-common)
+llama_test(test-sched-eta  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-state-buf.cpp)
