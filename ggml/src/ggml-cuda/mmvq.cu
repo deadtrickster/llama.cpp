@@ -2664,6 +2664,20 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// [TAG_Q8_1_HC_STATS] GGML_CUDA_FUSE_Q8_1_HC_STATS=1: how the q8_1 rows of a mat-vec were found, every 512 calls -
+// a producer's owned buffer, the per-compute cache, or a fresh quantise
+static void q8_1_hit_stat(int kind) {
+    static const bool on = getenv("GGML_CUDA_FUSE_Q8_1_HC_STATS") != nullptr;
+    static int64_t n = 0, owned = 0, cache = 0, quan = 0;
+    owned += kind == 0;
+    cache += kind == 1;
+    quan  += kind == 2;
+    if (on && ++n % 512 == 0) {
+        fprintf(stderr, "q8_1-hits: %lld calls, owned %lld, cache %lld, quantised %lld\n",
+                (long long) n, (long long) owned, (long long) cache, (long long) quan);
+    }
+}
+
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
 static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
     if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
@@ -2734,6 +2748,7 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
                         fprintf(stderr, "q8-1-hc-check    qs hit: %s\nq8-1-hc-check    qs ref: %s\n", qa.c_str(), qb.c_str());
                     }
                 }
+                q8_1_hit_stat(1);
                 return e.buf->get();
             }
         }
