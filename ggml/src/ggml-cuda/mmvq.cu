@@ -2711,10 +2711,6 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
         if (const char * owned = ctx.q8_1_owned_get(src1_root, src1->data, ne10, nrows_src1, ctx.curr_stream_no)) {
             return owned;
         }
-        // [TAG_Q8_1_HC_SLICE] a row-slice or view of a produced tensor: its rows are those blocks of the owned buffer
-        if (const char * owned = ctx.q8_1_owned_get_slice(src1->data, ne10, nrows_src1, ctx.curr_stream_no)) {
-            return owned;
-        }
         for (const auto & e : ctx.q8_1_cache) {
             if (e.tensor == src1_root && e.data == src1->data && e.ne10 == ne10 && e.nrows == nrows_src1 && e.stream_no == ctx.curr_stream_no) {
                 // [TAG_Q8_1_HC_CHK] GGML_CUDA_FUSE_Q8_1_HC_CHECK=1: diff a cache hit against the standalone quantise

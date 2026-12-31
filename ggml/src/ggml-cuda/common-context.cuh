@@ -434,32 +434,6 @@ struct ggml_backend_cuda_context {
         }
         return nullptr;
     }
-    // [TAG_Q8_1_HC_SLICE] a mat-vec may read a row-slice or view of a produced tensor (the pooled-key reshape views):
-    // if src1 starts inside a produced row range on a row boundary and fits in it, its q8_1 rows are those blocks
-    const char * q8_1_owned_get_slice(const void * data, int64_t ne10, int64_t nrows, int stream_no) const {
-        const size_t row_bytes  = (size_t) ne10 * sizeof(float);
-        const size_t row_blocks = (size_t) GGML_PAD(ne10, MATRIX_ROW_PADDING) / QK8_1 * sizeof(block_q8_1);
-        for (const auto & e : q8_1_owned) {
-            if (e.ne10 != ne10 || e.stream_no != stream_no || e.data == nullptr || data == nullptr) {
-                continue;
-            }
-            const uintptr_t base = (uintptr_t) e.data;
-            const uintptr_t cur  = (uintptr_t) data;
-            if (cur < base) {
-                continue;
-            }
-            const size_t off = (size_t) (cur - base);
-            if (off % row_bytes != 0) {
-                continue;
-            }
-            const int64_t row = (int64_t) (off / row_bytes);
-            if (row + nrows > e.nrows) {
-                continue;
-            }
-            return e.buf->get() + (size_t) row * row_blocks;
-        }
-        return nullptr;
-    }
     void q8_1_owned_put(const ggml_tensor * tensor, const void * data, int64_t ne10, int64_t nrows, int stream_no, size_t nbytes) {
         for (auto & e : q8_1_owned) {
             if (e.tensor == tensor && e.data == data && e.ne10 == ne10 && e.nrows == nrows && e.stream_no == stream_no) {
