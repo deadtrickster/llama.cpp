@@ -3206,10 +3206,26 @@ static void ggml_cuda_invalidate_graphs(int device, const char * why) {
 }
 #endif // USE_CUDA_GRAPH
 
-// the stats block is defined below, the walks it counts are here (same forward declaration as the one before
-// ggml_cuda_graph_update_required, kept local to this function's first use)
-struct ggml_cuda_graph_stats;
-static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get();
+// GGML_CUDA_GRAPH_STATS=<n>: how graphs of <= 64 rows ran (no graph, eager after a property change, capture, replay) and
+// their host time, per widest matmul row count, printed every n such graphs. Defined here because the graph walks
+// below count into it.
+struct ggml_cuda_graph_stats {
+    int64_t every = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_STATS");
+        return e != nullptr ? (int64_t) std::max(1, atoi(e)) : (int64_t) 0;
+    }();
+    int64_t n = 0;
+    int64_t cnt[65][4] = {};
+    int64_t us[65][4]  = {};
+    int64_t n_incompatible = 0;   // no-graph runs whose graph failed the compatibility check
+    // the two per-call node walks: a uid that matches skips both, a new split uid pays them on every call
+    int64_t n_uid_fast = 0, n_uid_walk = 0, n_compat_walk = 0;
+};
+
+static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get() {
+    static ggml_cuda_graph_stats s;
+    return s;
+}
 
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     ggml_cuda_graph_stats_get().n_compat_walk++;
@@ -3298,10 +3314,6 @@ static bool ggml_cuda_graph_stats_on() {
     static const bool on = getenv("GGML_CUDA_GRAPH_STATS") != nullptr;
     return on;
 }
-
-// the stats block is defined below; the walks it counts are here
-struct ggml_cuda_graph_stats;
-static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get();
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
@@ -4135,25 +4147,7 @@ static bool ggml_cuda_graph_enabled_peek(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-// GGML_CUDA_GRAPH_STATS=<n>: how graphs of <= 64 rows ran (no graph, eager after a property change, capture, replay) and
-// their host time, per widest matmul row count, printed every n such graphs
-struct ggml_cuda_graph_stats {
-    int64_t every = [] {
-        const char * e = getenv("GGML_CUDA_GRAPH_STATS");
-        return e != nullptr ? (int64_t) std::max(1, atoi(e)) : (int64_t) 0;
-    }();
-    int64_t n = 0;
-    int64_t cnt[65][4] = {};
-    int64_t us[65][4]  = {};
-    int64_t n_incompatible = 0;   // no-graph runs whose graph failed the compatibility check
-    // the two per-call node walks: a uid that matches skips both, a new split uid pays them on every call
-    int64_t n_uid_fast = 0, n_uid_walk = 0, n_compat_walk = 0;
-};
-
-static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get() {
-    static ggml_cuda_graph_stats s;
-    return s;
-}
+// the stats block (GGML_CUDA_GRAPH_STATS) is defined above, before the graph walks that count into it
 
 static int ggml_cuda_graph_stats_rows(const ggml_cgraph * cgraph) {
     int64_t widest = 0;
