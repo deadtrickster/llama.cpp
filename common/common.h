@@ -909,9 +909,10 @@ struct common_params {
     // checkpoints, the suspended generations' copies and the freed slabs still mapped - measured so that the number
     // is live + pooled + staging, the same figure [mem] prints. 0 = off, which is exactly today's behaviour
     int32_t host_ram_budget_mib = 0;
-    // [registry-budget] a ceiling in MiB on what the stopped sequence records keep in RAM: prompt tokens and the
-    // state slabs of their checkpoints. Over it the least valuable finished conversation is evicted through the
-    // prompt cache, as id or cell pressure would. 0 = off
+    // [registry-budget] a ceiling in MiB on the heap the stopped sequence records keep: prompt tokens and record
+    // lists. Checkpoint state slabs are common_state_buf (the state arena or the state-buf pool), priced there and
+    // not counted here. Over it the least valuable finished conversation is evicted through the prompt cache, as id
+    // or cell pressure would. 0 = off
     int32_t seq_registry_mib = 256;
     // [pool-suspend] a ceiling on the host bytes the suspended generations hold: the copies the sequence registry
     // keeps for conversations off their seat, which neither --cache-ram nor --host-ram-budget-mib counts (a copy is a
@@ -1808,10 +1809,12 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
-// [state-buf] Byte buffer for KV state: mmap + MAP_POPULATE + mlock, recycled
+// [state-buf] Byte buffer for KV state: mmap, prefaulted and mlocked, recycled
 // through a free list. std::vector zero-fills pages the copy overwrites anyway,
 // and its pages fault during DMA. Locked pages let the driver DMA straight in:
-// 6.17 -> 24.94 GiB/s on gfx1201.
+// 6.17 -> 24.94 GiB/s on gfx1201. The state arena (LLAMA_STATE_BUF_ARENA_MIB)
+// is one mapping prefaulted and locked at load: the serving path never takes
+// memory from the OS. Its size is the measured peak plus a margin, not the cap.
 // thrown by common_state_buf::resize when the state arena is strict and cannot place the request: nothing was
 // allocated and the buffer is as it was. The caller's answer is "not now"
 struct common_state_buf_full : std::bad_alloc {
@@ -1904,18 +1907,31 @@ struct common_mem_plan_measured {
     int64_t dev_warm        = -1; // legacy: device bytes the load time and the graph warm-ups grew, pools and graphs together
     int64_t dev_pools       = -1; // device bytes the runtime alloc sites hold after the warm-up: pools and scratches
     int64_t dev_graph       = -1; // device bytes one captured target graph holds in the device graph map
-    int32_t dev_graphs      = 0;  // device graphs the graph warm-up captured
+    int64_t dev_graph_dft   = -1; // device bytes one captured draft or MTP graph holds in the device graph map
+    int32_t dev_graphs      = 0;  // device graphs captured in all
+    int32_t dev_graphs_tgt  = 0;  // device target graphs the graph warm-up captured
+    int32_t dev_graphs_dft  = 0;  // device draft or MTP graphs the graph warm-up captured
+    int64_t arena_peak      = -1; // state arena bytes in use at its peak since start, a high-water mark across runs
+    int64_t dev_snap        = -1; // bytes the target's in-pass checkpoint snapshot planes held, a high-water mark across runs
 };
 // read: false when there is no file or it was measured for another shape.
-// write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0) keeps the file's own value
+// write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0,
+// dev_graph_dft <= 0, dev_graphs_tgt <= 0, dev_graphs_dft <= 0, arena_peak <= 0, dev_snap < 0) keeps the file's own
+// value. arena_peak and dev_snap are high-water marks across runs: a smaller new figure keeps the stored larger one
 bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
 void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
 std::string common_mem_plan_measured_path(const common_params & params);
+// [mem-plan] what a context's device graph map costs: the measured count times the per-graph bytes, never above
+// GGML_CUDA_GRAPH_MAX; a count the warm-up did not measure falls back to the cap
+int64_t common_mem_plan_graph_map_bytes(int64_t per_graph_bytes, int32_t measured_count, int64_t map_max);
 
 // [mem-static] make the state arena now at `bytes` (2 MiB granules), not at first use from LLAMA_STATE_BUF_ARENA_MIB.
 // exact: a block is the run of granules a request needs, best fit, instead of a power-of-two block. strict: a request
 // it cannot place is refused (common_state_buf_full), never mapped on its own. False when it already exists or failed
 bool common_state_buf_arena_init(size_t bytes, bool exact, bool strict);
+// [mem-static] the arena bytes from the measured peak and a margin, rounded up to 2 MiB granules and capped: an arena
+// prefaulted and locked at load pays for its whole size, so it is the measured peak plus a margin, never the cap
+size_t common_state_buf_arena_bytes_for_peak(size_t peak_bytes, size_t margin_bytes, size_t cap_bytes);
 // the largest block the arena could place now, and whether it runs exact
 void common_state_buf_arena_frag(size_t & largest_free, bool & exact);
 // whether `p` lies inside the state arena's mapping (false with no arena)

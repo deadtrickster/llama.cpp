@@ -3,7 +3,7 @@
 // [pool-leg] the legacy device scratch pool, used where VMM is unavailable (HIP by default): a cache of device
 // buffers handed out to temporary ops and returned when the op ends. The bytes it retains are bounded by the
 // widest working set a step asks for, not by the sizes the run has seen:
-// - requests are rounded up to 1/8 size classes, so small growth reuses the class it already has;
+// - requests are rounded up to 1/16 size classes, so small growth reuses the class it already has;
 // - a request takes the smallest cached buffer that holds its class;
 // - a buffer that must be allocated first gives every cached buffer back (a larger one would have been reused),
 //   so the cache is empty whenever the live set grows and cached bytes never exceed a step's peak live bytes;
@@ -61,7 +61,7 @@ struct ggml_cuda_leg_pool {
     size_t n_released = 0;
 
     static constexpr size_t min_class   = 256;
-    static constexpr int    class_shift = 3; // 1/8 granularity: a class is at most 12.5% over its request
+    static constexpr int    class_shift = 4; // 1/16 granularity: a class is at most 6.25% over its request
 
     static size_t size_class(size_t size) {
         if (size <= min_class) {

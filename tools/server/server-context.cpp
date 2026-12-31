@@ -3161,6 +3161,7 @@ private:
     // [in-pass checkpoint] snapshots per decode (0 = checkpoints break the batch, as before), and whether the batch
     // being built holds a slot that takes them
     int32_t snap_max_n = -1;
+    size_t  snap_planes_logged = 0; // [in-pass checkpoint] the snapshot plane bytes last named in the log
     bool    snap_locked = false;
 
     // [chunk] the smallest capped prefill chunk: n_ubatch, because the near-end checkpoint 4 + n_ubatch tokens from
@@ -3232,6 +3233,13 @@ private:
         }
         if (!pos.empty()) {
             llama_snapshot_request(ctx_tgt, seq, pos.data(), (int32_t) pos.size());
+            // the planes are lazy: they grow to the columns a decode asks for, and this names what they hold now
+            const size_t bytes = llama_snapshot_bytes(ctx_tgt);
+            if (bytes != snap_planes_logged) {
+                SRV_INF("[in-pass checkpoint] %d column(s) asked, snapshot planes %.2f MiB (%d slot(s) the model allows)\n",
+                        (int) pos.size(), bytes / (1024.0 * 1024.0), snap_max());
+                snap_planes_logged = bytes;
+            }
         }
     }
 
@@ -3544,6 +3552,8 @@ private:
     int64_t t_avail_min_ms    = 0;
     size_t  avail_min         = SIZE_MAX;
     size_t  rss_at_avail_min  = 0;
+    int64_t arena_peak_written = 0; // [mem-static] the state arena peak last written to the measured file
+    int64_t snap_bytes_written = 0; // [mem-plan] the target's snapshot plane bytes last written to the measured file
     bool    plan_measured     = false;
     double  plan_cell_bytes   = 0.0;
     size_t  plan_dev_model    = 0, plan_dev_ctx = 0, plan_dev_compute = 0, plan_host = 0;
@@ -5382,6 +5392,18 @@ private:
             SRV_ERR("%s", "[mem-static] needs a state arena: --state-arena-mib N (or LLAMA_STATE_BUF_ARENA_MIB)\n");
             return false;
         }
+        // the arena is prefaulted and locked at load, so its whole size is paid for the whole run: size it from the peak
+        // the last run measured plus a margin, capped by the configured size, instead of locking the cap. The stored peak
+        // is a high-water mark across runs, so a short run cannot shrink the arena below it plus the margin
+        constexpr size_t ARENA_PEAK_MARGIN = 512ull << 20;
+        size_t arena_bytes = (size_t) arena_mib << 20;
+        common_mem_plan_measured meas_arena;
+        const bool   have_peak = common_mem_plan_measured_read(params_base, meas_arena) && meas_arena.arena_peak > 0;
+        const size_t peak      = have_peak ? (size_t) meas_arena.arena_peak : 0;
+        arena_bytes = common_state_buf_arena_bytes_for_peak(peak, ARENA_PEAK_MARGIN, arena_bytes);
+        SRV_INF("[mem-static] state arena %zu MiB from peak %zu MiB (+ %zu MiB margin, cap %lld MiB)%s\n",
+                arena_bytes >> 20, peak >> 20, ARENA_PEAK_MARGIN >> 20, (long long) arena_mib,
+                have_peak ? "" : " (no measured peak: the configured cap)");
         const size_t read_bytes = params_base.read_buf_mib >= 0 ? (size_t) params_base.read_buf_mib << 20
                                                                 : cache_buf_pool::readers_cap();
         if (read_bytes == 0) {
@@ -5389,8 +5411,8 @@ private:
             return false;
         }
         const int64_t t0 = ggml_time_us();
-        if (!common_state_buf_arena_init((size_t) arena_mib << 20, /*exact*/ true, /*strict*/ true)) {
-            SRV_ERR("[mem-static] cannot make the state arena of %lld MiB (or it was made before)\n", (long long) arena_mib);
+        if (!common_state_buf_arena_init(arena_bytes, /*exact*/ true, /*strict*/ true)) {
+            SRV_ERR("[mem-static] cannot make the state arena of %zu MiB (or it was made before)\n", arena_bytes >> 20);
             return false;
         }
         if (!cache_buf_pool::make_shared_static(read_bytes)) {
@@ -5407,8 +5429,8 @@ private:
             SRV_WRN("%s", "[mem-static] --no-warmup: the device pools grow under the first long prompt\n");
         }
         params_base.warmup_ubatch = true;
-        SRV_INF("[mem-static] state arena %lld MiB (exact runs, strict), group-read region %zu MiB, direct-write "
-                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", (long long) arena_mib,
+        SRV_INF("[mem-static] state arena %zu MiB (exact runs, strict), group-read region %zu MiB, direct-write "
+                "buffers %zu x %zu MiB, made in %.1f ms; device pools by a full-ubatch warmup\n", arena_bytes >> 20,
                 read_bytes >> 20, n_direct, CACHE_DIRECT_BUF_CAP >> 20, (ggml_time_us() - t0) / 1000.0);
         return true;
     }
@@ -5496,6 +5518,7 @@ private:
         const int64_t dev0  = dev_used();
         int32_t n_shapes = 0, n_kept = 0, n_new = 0, n_fail = 0;
         int64_t graph_dev = -1, graph_dev_dft = -1; // device bytes one captured graph holds, target and draft
+        int32_t graph_devs_tgt = 0, graph_devs_dft = 0; // graphs the two contexts captured
         std::string wide_desc;
         for (llama_context * c : { ctx_tgt, ctx_dft }) {
             if (c == nullptr) {
@@ -5553,6 +5576,7 @@ private:
             if (!devs.empty() && n_cap > 0) {
                 const int64_t g_dev = (dev_used() - dev_c0) - (rt_used() - rt_c0);
                 (tgt ? graph_dev : graph_dev_dft) = std::max<int64_t>(g_dev / n_cap, 0);
+                (tgt ? graph_devs_tgt : graph_devs_dft) = n_cap;
             }
         }
         const double  ms    = (ggml_time_us() - t0) / 1000.0;
@@ -5578,7 +5602,10 @@ private:
             m.kept_graph_host = n_new > 0 ? std::max<int64_t>(host / n_new, 0) : -1;
             m.dev_pools       = rt_now > 0 ? rt_now : -1;
             m.dev_graph       = devs.empty() ? -1 : graph_dev;
+            m.dev_graph_dft   = devs.empty() ? -1 : graph_dev_dft;
             m.dev_graphs      = devs.empty() ? 0 : n_shapes - n_fail;
+            m.dev_graphs_tgt  = devs.empty() ? 0 : graph_devs_tgt;
+            m.dev_graphs_dft  = devs.empty() ? 0 : graph_devs_dft;
             common_mem_plan_measured_write(params_base, m);
             const std::string kept_to = common_mem_plan_measured_path(params_base);
             SRV_INF("[mem-plan] for the next start: kept graph %.1f MiB%s, runtime pools %.1f MiB, device graph %.1f MiB "
@@ -6627,12 +6654,19 @@ private:
         return true;
     }
 
-    // [registry-budget] what one sequence record keeps in RAM: its prompt tokens and lists. Checkpoint state slabs
-    // belong to the checkpoint object, which records share, and are priced once across the registry
+    // [registry-budget] what one sequence record keeps on the heap: its prompt tokens and the lists it owns.
+    // Checkpoint state slabs are common_state_buf, not vectors, and are counted as state bufs in [mem]
     size_t seq_record_bytes(const server_sequence & s) const {
-        return seq_prompt(s).tokens.capacity() * sizeof(llama_token)
+        const server_prompt & p = seq_prompt(s);
+        return p.tokens.capacity() * sizeof(llama_token)
+             + p.pinned_n_tokens.capacity() * sizeof(int64_t)
+             + p.turn_start_n_tokens.capacity() * sizeof(int64_t)
+             + server_sessions_bytes(p.sessions)
+             + p.owner.capacity()
              + s.wt_groups.capacity() * sizeof(cache_group_id)
              + s.wt_draft_groups.capacity() * sizeof(cache_group_id)
+             + s.move_groups.capacity() * sizeof(cache_group_id)
+             + s.move_draft.capacity() * sizeof(cache_group_id)
              + s.recompute.capacity() * sizeof(llama_token)
              + s.generated_tokens.capacity() * sizeof(llama_token)
              + s.generated_token_probs.capacity() * sizeof(completion_token_output)
@@ -6641,20 +6675,16 @@ private:
     }
 
     size_t seq_registry_bytes() const {
+        // only heap no other budget prices. A checkpoint's state slabs are state bufs: the fixed state arena when
+        // there is one (prefaulted, locked, paid at load) or the state-buf pool, counted there, not here
         size_t n = 0;
-        std::unordered_set<const common_prompt_checkpoint *> seen;
         for (const auto & s : seqs) {
             n += seq_record_bytes(s);
-            for (const auto & c : seq_prompt(s).checkpoints) {
-                if (seen.insert(c.get()).second) {
-                    n += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
-                }
-            }
         }
         return n;
     }
 
-    // [registry-budget] a ceiling on what the stopped records keep in RAM: a finished conversation is evicted
+    // [registry-budget] a ceiling on the heap the stopped records keep: a finished conversation is evicted
     // through the prompt cache, so its state is written or already on disk before its bytes and cells go
     void seq_registry_trim() {
         const size_t cap = (size_t) params_base.seq_registry_mib << 20;
@@ -11342,6 +11372,34 @@ private:
             return cur != nullptr && !cur->spilled() ? "from the RAM tier" : "from the disk tier";
         };
 
+        // [restore-price] the read priced at what the devices that hold the record last measured: a restore whose
+        // bytes would outlast the prefill it replaces is not chosen - the prefill runs now, with no wait at all
+        if (restore_priced_exit()) {
+            const double tps = metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
+                ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
+                : 0.0;
+            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+            if (tps > 0.0 && cur != nullptr) {
+                const double read_ms    = prompt_cache->restore_read_eta_ms(*cur);
+                const double prefill_ms = n_tokens / tps * 1000.0;
+
+                if (read_ms > 0.0 && read_ms >= prefill_ms) {
+                    SRV_WRN("[pool] restore not chosen: reading %.3f MiB %s takes ~%.1f s at the measured device read "
+                            "rate, no shorter than the prefill of %zu tokens at %.1f t/s (~%.1f s); prefilling now\n",
+                            read_now() / (1024.0 * 1024.0), read_src(), read_ms / 1000.0, n_tokens, tps,
+                            prefill_ms / 1000.0);
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_READ_TOO_SLOW__\n");
+                    if (wait_deadline_ms != nullptr) {
+                        *wait_deadline_ms = 0;
+                    }
+                    if (wait_started_ms != nullptr) {
+                        *wait_started_ms = 0;
+                    }
+                    return false;
+                }
+            }
+        }
+
         // [pool-restore-wait] a restore that lands after its wait says so, as its timeout does below: the
         // two lines are how rescued restores are counted against timed-out ones
         const auto wait_landed = [&]() {
@@ -11476,7 +11534,13 @@ private:
                         const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
                         int64_t       bound_ms = cap_ms;
                         if (priced && tps > 0.0) {
-                            bound_ms = std::max<int64_t>(1, std::min<int64_t>(est_ms, cap_ms));
+                            // [restore-price] the wait is what the prefill is worth less the read the record would
+                            // take at the measured device rates: a wait of the whole price and then the read still
+                            // outlasts the prefill this switch is for
+                            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+                            const int64_t read_ms = cur != nullptr
+                                ? (int64_t) prompt_cache->restore_read_eta_ms(*cur) : 0;
+                            bound_ms = std::max<int64_t>(0, std::min<int64_t>(est_ms, cap_ms) - read_ms);
                         }
                         if (stalled && bound_ms > 1) {
                             SRV_WRN("[pool] restore wait stalled: %zu cells short for %zu passes with the pool at %u "
@@ -12691,6 +12755,7 @@ private:
                         SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_DOWN_WAIT__\n");
                     }
                 }
+                bool                 read_too_slow = false;
                 if (restore_priced_exit() && task.arena_wait_started_ms != 0) {
                     // priced once, when the wait was armed: a relaunch on a write or arena event looks nothing up
                     cap_ms = task.arena_wait_cap_ms;
@@ -12701,38 +12766,53 @@ private:
                     const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, task.tokens, slot.prompt.lora);
                     const size_t n_rec = cur != nullptr ? cur->n_tokens_indexed() : 0;
                     if (tps > 0.0 && n_rec > 0) {
-                        cap_ms = std::max<int64_t>(1, std::min<int64_t>(cap_ms,
-                                (int64_t) (n_rec / tps * 1000.0)));
-                        if (task.arena_wait_started_ms == 0) {
-                            SLT_WRN(slot, "[restore-wait] no room in the state arena for the record of %zu tokens: the "
-                                    "task waits for it up to %lld ms - the price of the prefill it replaces at %.1f "
-                                    "t/s - instead of %d ms\n", n_rec, (long long) cap_ms, tps,
-                                    params_base.pool_restore_wait_ms);
-                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_ARENA_PRICED__\n");
+                        const int64_t price_ms = (int64_t) (n_rec / tps * 1000.0);
+                        const double  read_ms  = cur != nullptr ? prompt_cache->restore_read_eta_ms(*cur) : 0.0;
+                        if (read_ms > 0.0 && read_ms >= price_ms) {
+                            read_too_slow = true;
+                            SLT_WRN(slot, "[restore-wait] restore not chosen: reading the record of %zu tokens takes "
+                                    "~%.1f s at the measured device read rate, no shorter than the prefill it replaces "
+                                    "at %.1f t/s (~%.1f s); prefilling now\n", n_rec, read_ms / 1000.0, tps,
+                                    n_rec / tps);
+                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_READ_TOO_SLOW__\n");
+                            cap_ms = 0;
+                        } else {
+                            cap_ms = std::max<int64_t>(1, std::min<int64_t>(cap_ms, price_ms - (int64_t) read_ms));
+                            if (task.arena_wait_started_ms == 0) {
+                                SLT_WRN(slot, "[restore-wait] no room in the state arena for the record of %zu tokens: the "
+                                        "task waits for it up to %lld ms - the price of the prefill it replaces at %.1f "
+                                        "t/s, less the ~%.1f s its read takes - instead of %d ms\n", n_rec, (long long) cap_ms,
+                                        tps, read_ms / 1000.0, params_base.pool_restore_wait_ms);
+                                SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_ARENA_PRICED__\n");
+                            }
                         }
                     }
                 }
-                if (task.arena_wait_started_ms == 0) {
-                    task.arena_wait_started_ms = now;
-                    task.arena_wait_cap_ms     = cap_ms;
-                    n_restore_arena_waits++;
-                    SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
-                            "to %lld ms\n", (long long) cap_ms);
+                if (!read_too_slow) {
+                    if (task.arena_wait_started_ms == 0) {
+                        task.arena_wait_started_ms = now;
+                        task.arena_wait_cap_ms     = cap_ms;
+                        n_restore_arena_waits++;
+                        SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
+                                "to %lld ms\n", (long long) cap_ms);
+                    }
+                    const int64_t deadline = task.arena_wait_started_ms + cap_ms;
+                    if (now < deadline) {
+                        task.restore_wait_deadline_ms = deadline;
+                        task.restore_wait_started_ms  = task.arena_wait_started_ms;
+                        // [wait-event] an arena wait asks again when a write lands or the arena's use drops
+                        task.wait_events = WAIT_EV_WRITE | WAIT_EV_ARENA;
+                        sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_ARENA, deadline - now);
+                        prompt_cache->update();
+                        return false;
+                    }
+                    n_restore_timeouts++;
+                    task.restore_wait_deadline_ms = 0;
+                    SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms: prefilling now\n",
+                            (long long) (now - task.arena_wait_started_ms));
+                } else {
+                    task.restore_wait_deadline_ms = 0;
                 }
-                const int64_t deadline = task.arena_wait_started_ms + cap_ms;
-                if (now < deadline) {
-                    task.restore_wait_deadline_ms = deadline;
-                    task.restore_wait_started_ms  = task.arena_wait_started_ms;
-                    // [wait-event] an arena wait asks again when a write lands or the arena's use drops
-                    task.wait_events = WAIT_EV_WRITE | WAIT_EV_ARENA;
-                    sched_explain_restore(slot, task, sched_rv, SA_RESTORE_WAIT_ARENA, deadline - now);
-                    prompt_cache->update();
-                    return false;
-                }
-                n_restore_timeouts++;
-                task.restore_wait_deadline_ms = 0;
-                SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms: prefilling now\n",
-                        (long long) (now - task.arena_wait_started_ms));
             }
 
             prompt_cache->update();
@@ -13485,6 +13565,8 @@ private:
                 }
                 if (r->window_lazy) {
                     if (path == nullptr || !prompt_cache->hydrate_delta(*path, r)) {
+                        SRV_WRN("[delta] %s: %s carries the record but its header could not be read back\n", id.c_str(),
+                                path != nullptr ? path->c_str() : "(no file)");
                         continue;
                     }
                 }
@@ -13496,6 +13578,8 @@ private:
                     }
                     return;
                 }
+                SRV_WRN("[delta] %s: the record in %s does not resolve against the %zu tokens of its state\n", id.c_str(),
+                        path != nullptr ? path->c_str() : "(no file)", p.tokens.size());
             }
         };
         for (const auto & slot : slots) {
@@ -13528,6 +13612,11 @@ private:
                     bool materialized = false;
                     if (st.view_indexed() && st.prompt.delta && st.prompt.tokens.empty()) {
                         materialized = prompt_cache->materialize_view(st);
+                        const auto par = st.prompt.delta->parent();
+                        if (!materialized && (delta_link_is(st.prompt.delta, id) || (par && par->id == id))) {
+                            SRV_WRN("[delta] %s: %s names the id but its tokens could not be read back\n", id.c_str(),
+                                    st.spill_path.c_str());
+                        }
                     }
                     consider(st.prompt, &st.spill_path);
                     if (st.view_indexed() && st.prompt.delta && (materialized || !st.prompt.tokens.empty())) {
@@ -13633,7 +13722,19 @@ private:
             }
             const auto par = st.prompt.delta->parent();
             if (delta_link_is(st.prompt.delta, id) || (par && par->id == id)) {
-                return answer("disk", st.n_tokens_indexed());
+                json out = answer("disk", st.n_tokens_indexed());
+                // [delta-peer] the file the record is in, as this box serves its directories (d0 is the first): the
+                // asker reads it even when its own listing of the peers does not carry it
+                const auto dirs   = prompt_cache->own_dirs();
+                const auto parent = std::filesystem::path(st.spill_path).parent_path().lexically_normal().string();
+                for (size_t d = 0; d < dirs.size(); d++) {
+                    if (std::filesystem::path(dirs[d]).lexically_normal().string() == parent) {
+                        out["dir"]  = (int) d;
+                        out["name"] = std::filesystem::path(st.spill_path).filename().string();
+                        break;
+                    }
+                }
+                return out;
             }
         }
         for (const auto & h : delta_held_finals) {
@@ -14897,8 +14998,24 @@ private:
             task.fetch_key = prompt_cache->submit_fetch_key(*st);
             prompt_cache->watch_next.reset();
         } else if (st != nullptr && st->spilled() && !st->resident) {
-            // [row-prefetch] a grouped record: its rows are read into the prefetch arena while the task waits
-            prompt_cache->prefetch_rows(*st);
+            // [row-prefetch] a grouped record: its rows are read into the prefetch arena while the task waits. A
+            // record whose read the devices would take longer on than the prefill it replaces is not read ahead:
+            // the launch will prefill instead, and reading it would only take the arena from one that restores
+            // [restore-price] the same price the restore decision charges
+            bool worth = true;
+            if (restore_priced_exit() && restore_rate_min_tokens() <= metrics.prompt.count && metrics.prompt.time > 0 &&
+                    !st->groups.empty()) {
+                const double tps = (double) metrics.prompt.count / metrics.prompt.time * 1e6;
+                const double read_ms = prompt_cache->restore_read_eta_ms(*st);
+                const double prefill_ms = (double) st->n_tokens_indexed() / tps * 1000.0;
+                if (read_ms > 0.0 && read_ms >= prefill_ms) {
+                    worth = false;
+                    SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_SKIPPED_READ_TOO_SLOW__\n");
+                }
+            }
+            if (worth) {
+                prompt_cache->prefetch_rows(*st);
+            }
         }
         return true;
     }
@@ -15381,11 +15498,29 @@ private:
                         if (!task.delta_flush_id.empty()) {
                             res->data = delta_flush(task.delta_flush_id);
                         } else if (!task.delta_lookup_id.empty()) {
+                            // [delta-peer] a peer said the record is on its disk and named the file: read it here
+                            // first, so a listing that missed it does not lose the id. What refused it is said here
+                            // and handed back to the caller
+                            json refused = json::array();
+                            for (const auto & from : task.delta_lookup_from) {
+                                std::string why;
+                                if (prompt_cache && prompt_cache->fetch_peer_record(from, why)) {
+                                    continue;
+                                }
+                                if (!prompt_cache) {
+                                    why = "this box has no cache tier";
+                                }
+                                SRV_WRN("[delta-peer] %s: the record a peer named at %s could not be read: %s\n",
+                                        task.delta_lookup_id.c_str(), from.c_str(), why.c_str());
+                                refused.push_back(json{ { "name", std::filesystem::path(from).filename().string() },
+                                                        { "why", why } });
+                            }
                             if (task.delta_lookup_refresh && prompt_cache) {
                                 prompt_cache->refresh_peers(/*force*/ true);
                             }
                             res->delta    = delta_find(task.delta_lookup_id, &res->delta_lora);
                             res->req_lora = get_task_lora_id(task);
+                            res->data     = json{ { "refused", std::move(refused) } };
                         } else {
                             res->data = cache_probe(task.tokens, task.cache_probe_media,
                                                     task.cache_probe_lora_set ? task.cache_probe_lora : get_task_lora_id(task));
@@ -18768,12 +18903,13 @@ private:
                         gpu_runtime / G, gpu_pool / G,
                         seat_heap, seq_heap, last_task, n_last_task, held_finals, delta_held_finals.size(), seq_registry,
                         st_anon, gpu_runtime, gpu_pool,
+                        peer_index_kib, own_index_kib, delta_recs_kib, ingest_kib,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0,
                         seq_registry >> 20, params_base.seq_registry_mib, seat_heap >> 20, seq_heap >> 20,
                         last_task >> 20, held_finals >> 20, st_anon >> 20, gpu_runtime >> 20, gpu_pool >> 20,
-                        peer_index_kib, own_index_kib, delta_recs_kib, ingest_kib, seq_copies >> 20);
+                        seq_copies >> 20);
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost, "
                         "%llu waited for state arena room, %llu launches skipped with no event, %llu idle rescans, "
                         "%llu installs asked again, %llu installs waited in place for cells\n",
@@ -18839,6 +18975,34 @@ private:
                                 "asked %zu MiB, peak %zu MiB in use, %zu MiB asked | largest free %zu MiB (%s)\n",
                                 ar_used >> 20, ar_size >> 20, ar_fb, ar_need >> 20, ar_peak_used >> 20, ar_peak_need >> 20,
                                 ar_largest >> 20, ar_exact ? "exact" : "buddy");
+                        // the next load sizes the arena from this peak, so it pays for the peak and not the cap
+                        const size_t ar_peak = std::max(ar_peak_used, ar_peak_need);
+                        if ((int64_t) ar_peak > arena_peak_written) {
+                            common_mem_plan_measured pm;
+                            if (!common_mem_plan_measured_read(params_base, pm)) {
+                                pm = common_mem_plan_measured();
+                            }
+                            pm.arena_peak = (int64_t) ar_peak;
+                            common_mem_plan_measured_write(params_base, pm);
+                            arena_peak_written = (int64_t) ar_peak;
+                        }
+                    }
+                }
+                // the snapshot planes are lazy: they hold the columns this run's decodes asked for, and the next plan
+                // prices them from what they grew to here
+                if (ctx_tgt != nullptr) {
+                    const size_t snap_now = llama_snapshot_bytes(ctx_tgt);
+                    if (snap_now > 0) {
+                        SRV_INF("[mem] snapshot planes: %.1f MiB\n", snap_now / (1024.0 * 1024.0));
+                    }
+                    if ((int64_t) snap_now > snap_bytes_written) {
+                        common_mem_plan_measured pm;
+                        if (!common_mem_plan_measured_read(params_base, pm)) {
+                            pm = common_mem_plan_measured();
+                        }
+                        pm.dev_snap = (int64_t) snap_now;
+                        common_mem_plan_measured_write(params_base, pm);
+                        snap_bytes_written = (int64_t) snap_now;
                     }
                 }
                 if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
@@ -26764,13 +26928,16 @@ static llama_tokens delta_token_view(const server_tokens & t) {
 }
 
 std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_http_req & req, const std::string & id,
-                                                                bool refresh, delta_lora_info * lora) const {
+                                                                bool refresh, delta_lora_info * lora,
+                                                                const std::vector<std::string> & from,
+                                                                std::string * refused) const {
     // a lookup reads no state of the routes; the response generator is only its channel to the loop
     auto res = const_cast<server_routes *>(this)->create_response();
     server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
     task.id                   = res->rd.get_new_id();
     task.delta_lookup_id      = id;
     task.delta_lookup_refresh = refresh;
+    task.delta_lookup_from    = from;
     if (lora != nullptr) {
         task.params.lora = lora->req_scales;
     }
@@ -26782,6 +26949,16 @@ std::shared_ptr<server_delta_record> server_routes::delta_lookup(const server_ht
         if (probe->delta) {
             lora->rec = probe->delta_lora;
         }
+    }
+    if (probe != nullptr && refused != nullptr) {
+        std::string why;
+        if (probe->data.is_object()) {
+            for (const auto & r : probe->data.value("refused", json::array())) {
+                why += why.empty() ? "" : ", ";
+                why += json_value(r, "name", std::string("?")) + " (" + json_value(r, "why", std::string("?")) + ")";
+            }
+        }
+        *refused = why;
     }
     return probe != nullptr ? probe->delta : nullptr;
 }
@@ -26902,6 +27079,8 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         std::string base;
         int         status = 0;
         std::string state;
+        int         dir    = -1;     // "disk": the directory the peer serves its record from, and its file
+        std::string name;
         bool        seen   = false;   // it answered once: a later failure is a box going down, not one that was down
     };
     std::vector<asked> peers;
@@ -26910,7 +27089,9 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         while (!base.empty() && base.back() == '/') {
             base.pop_back();
         }
-        peers.push_back({ base });
+        asked a;
+        a.base = base;
+        peers.push_back(a);
     }
     int64_t t_active   = ggml_time_ms();
     int64_t t_stopping = 0;
@@ -26936,7 +27117,12 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
                     return;
                 }
                 try {
-                    p.state = json_value(json::parse(reply), "state", std::string("none"));
+                    const json said = json::parse(reply);
+                    p.state = json_value(said, "state", std::string("none"));
+                    if (p.state == "disk") {
+                        p.dir  = json_value(said, "dir", -1);
+                        p.name = json_value(said, "name", std::string());
+                    }
                 } catch (const std::exception &) {
                     p.state = "none";   // an older peer that has no such route
                 }
@@ -26975,23 +27161,33 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
     // a peer that holds the id writes it; one still running the turn that continues it writes it when that turn
     // ends. Either way the record comes, and the wait ends when it does, when no peer holds the id any more, or at
     // the bound. A peer that stops answering holds nothing
+    std::vector<std::string> named;   // [delta-peer] the record files peers said are on their disks
+    std::string              refused; // what of those could not be read here, and why
     int n_asks = 0;
     int64_t t_asked = 0;
     while (!req.should_stop()) {
         if (n_asks == 0 || ggml_time_ms() - t_asked >= 1000) {
             n_asks++;
             t_asked = ggml_time_ms();
-            if (!ask()) {
+            const bool pending = ask();
+            named.clear();
+            for (const auto & p : peers) {
+                if (p.state == "disk" && p.dir >= 0 && !p.name.empty()) {
+                    named.push_back(p.base + "/d" + std::to_string(p.dir) + "/" + p.name);
+                }
+            }
+            if (!pending) {
                 // the record may have landed between the listing and the answer
-                if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
+                if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora, named, &refused)) {
                     return rec;
                 }
-                SRV_INF("[delta-peer] %s: no peer holds it (%s), %lld ms\n", id.c_str(),
-                        extra.value("peer", std::string()).c_str(), (long long) (ggml_time_ms() - t0));
+                SRV_INF("[delta-peer] %s: no peer holds it (%s%s), %lld ms\n", id.c_str(),
+                        extra.value("peer", std::string()).c_str(), refused.empty() ? "" : (", " + refused).c_str(),
+                        (long long) (ggml_time_ms() - t0));
                 return nullptr;
             }
         }
-        if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora)) {
+        if (auto rec = delta_lookup(req, id, /*refresh*/ true, lora, named, &refused)) {
             SRV_INF("[delta-peer] %s: %s, the record landed after %lld ms (%d asks)\n", id.c_str(),
                     extra.value("peer", std::string()).c_str(), (long long) (ggml_time_ms() - t0), n_asks);
             return rec;
@@ -27001,8 +27197,8 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
-    SRV_WRN("[delta-peer] %s: %s, no record within %lld ms\n", id.c_str(), extra.value("peer", std::string()).c_str(),
-            (long long) (ggml_time_ms() - t0));
+    SRV_WRN("[delta-peer] %s: %s%s, no record within %lld ms\n", id.c_str(), extra.value("peer", std::string()).c_str(),
+            refused.empty() ? "" : (", " + refused).c_str(), (long long) (ggml_time_ms() - t0));
     return nullptr;
 }
 

@@ -1958,6 +1958,169 @@ static void test_ring_bytes(const std::string & dir) {
 }
 
 //
+// [read-size] a restore reads contiguous row groups in large aligned reads, at a queue depth the process bounds,
+// and out of the arena it was given: the count of device reads and their sizes is what the test holds. Red with
+// LLAMA_SERVER_L2_READ_COALESCE_MIB=0 (one read per group), green with the default cap
+//
+static void test_read_coalescing(const std::string & dir) {
+    SECTION("a restore reads contiguous groups in large aligned reads");
+
+    cache_pack_store store(dir, MODEL, WINDOW);
+
+    std::string err;
+
+    if (!store.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    // 64 groups of 64 KiB appended in order: one contiguous 4 MiB stretch of the pack
+    const size_t N = 64;
+    const size_t G = 65536;
+
+    std::vector<cache_group_id>       ids;
+    std::vector<std::vector<uint8_t>> expect;
+
+    for (size_t i = 0; i < N; ++i) {
+        const auto payload = make_payload((llama_pos) i * WINDOW, 51, G);
+
+        cache_group_append res;
+
+        if (!store.append(make_key((llama_pos) i * WINDOW), payload.data(), payload.size(), res, err)) {
+            CHECK(false, "append %zu: %s", i, err.c_str());
+            return;
+        }
+
+        ids.push_back(res.id);
+        expect.push_back(payload);
+    }
+
+    // a fixed arena, as a deferred restore's read-ahead has: nothing is allocated after it, and every read lands
+    // in it
+    cache_buf_pool arena(cache_buf_pool::region_t{}, 12u << 20);
+
+    cache_pack_store::read_stats_reset();
+
+    {
+        cache_pack_store::stream s;
+
+        CHECK(s.begin(store, ids, 8, &arena, false, arena.max_idle_bytes()), "the stream did not start");
+
+        size_t n_out = 0;
+
+        for (;;) {
+            size_t           i = 0;
+            cache_group_view buf;
+            std::string      why;
+
+            if (!s.next(i, buf, why)) {
+                CHECK(why.empty(), "the stream failed on a store that holds every group: %s", why.c_str());
+                break;
+            }
+
+            CHECK(i == n_out, "the stream handed out group %zu when %zu was next", i, n_out);
+            if (i < expect.size()) {
+                CHECK(buf.size() == expect[i].size() && memcmp(buf.data(), expect[i].data(), expect[i].size()) == 0,
+                      "group %zu does not hold the bytes that were written", i);
+            }
+            n_out++;
+        }
+
+        CHECK(n_out == N, "the stream handed out %zu of %zu groups", n_out, N);
+    }
+
+    const auto rs = cache_pack_store::read_stats_get();
+
+    // the record is one contiguous run: it must not cost the device a read per group
+    CHECK(rs.calls >= 1, "a restore of %zu groups read nothing", N);
+    CHECK(rs.max_bytes >= 1u << 20, "the largest read of a contiguous %zu-group record was %llu bytes",
+          N, (unsigned long long) rs.max_bytes);
+    CHECK(rs.calls * 8 <= N, "a restore of %zu contiguous groups asked the device %llu times", N,
+          (unsigned long long) rs.calls);
+    CHECK(rs.max_bytes % cache_pack_store::ALIGN == 0, "the largest read was %llu bytes, not aligned",
+          (unsigned long long) rs.max_bytes);
+    CHECK(rs.peak_in_flight <= rs.queue_depth && rs.queue_depth >= 1 && rs.queue_depth <= 64,
+          "the read queue let %llu reads run over a depth of %llu", (unsigned long long) rs.peak_in_flight,
+          (unsigned long long) rs.queue_depth);
+
+    // the memory stayed inside the arena that was given: nothing was allocated, nothing is left out
+    const auto st = arena.stats();
+    CHECK(st.n_alloc == 0 && st.bytes_out == 0 && st.peak_out <= arena.region_bytes(),
+          "the arena allocated %llu buffers or held %zu of %zu bytes", (unsigned long long) st.n_alloc,
+          st.peak_out, arena.region_bytes());
+
+    // groups that are not next to each other in the pack are not one read: a decoy between every pair of the
+    // record's own breaks the run, and the queue still bounds what is in flight
+    {
+        std::vector<cache_group_id>       apart;
+        std::vector<std::vector<uint8_t>> apart_expect;
+
+        for (size_t i = 0; i < 32; ++i) {
+            const auto payload = make_payload((llama_pos) (N + i) * WINDOW, 52, G);
+
+            cache_group_append res;
+
+            if (!store.append(make_key((llama_pos) (N + i) * WINDOW), payload.data(), payload.size(), res, err)) {
+                CHECK(false, "append apart %zu: %s", i, err.c_str());
+                return;
+            }
+            apart.push_back(res.id);
+            apart_expect.push_back(payload);
+
+            const auto decoy = make_payload((llama_pos) (N + 1000 + i) * WINDOW, 53, 4096);
+
+            cache_group_append dres;
+
+            if (!store.append(make_key((llama_pos) (N + 1000 + i) * WINDOW), decoy.data(), decoy.size(), dres, err)) {
+                CHECK(false, "append decoy %zu: %s", i, err.c_str());
+                return;
+            }
+        }
+
+        cache_buf_pool arena2(cache_buf_pool::region_t{}, 12u << 20);
+
+        cache_pack_store::read_stats_reset();
+
+        {
+            cache_pack_store::stream s;
+
+            CHECK(s.begin(store, apart, 8, &arena2, false, arena2.max_idle_bytes()), "the apart stream did not start");
+
+            size_t n_out = 0;
+
+            for (;;) {
+                size_t           i = 0;
+                cache_group_view buf;
+                std::string      why;
+
+                if (!s.next(i, buf, why)) {
+                    CHECK(why.empty(), "the apart stream failed: %s", why.c_str());
+                    break;
+                }
+                CHECK(i == n_out && buf.size() == apart_expect[i].size() &&
+                      memcmp(buf.data(), apart_expect[i].data(), buf.size()) == 0,
+                      "apart group %zu is not the bytes that were written", i);
+                n_out++;
+            }
+            CHECK(n_out == apart.size(), "the apart stream handed out %zu of %zu groups", n_out, apart.size());
+        }
+
+        const auto rs2 = cache_pack_store::read_stats_get();
+
+        CHECK(rs2.calls == apart.size(), "a record whose groups are separated read %llu times, expected %zu",
+              (unsigned long long) rs2.calls, apart.size());
+        CHECK(rs2.peak_in_flight <= rs2.queue_depth, "the apart read let %llu reads run over a depth of %llu",
+              (unsigned long long) rs2.peak_in_flight, (unsigned long long) rs2.queue_depth);
+        const auto st2 = arena2.stats();
+        CHECK(st2.n_alloc == 0 && st2.bytes_out == 0 && st2.peak_out <= arena2.region_bytes(),
+              "the apart arena allocated %llu buffers or held %zu bytes", (unsigned long long) st2.n_alloc,
+              st2.peak_out);
+    }
+
+    printf("\n");
+}
+
+//
 // a group a write has promised and not landed yet is not missing. The checkpoint selection asks this before it names
 // a state or writes it again, and asking exists() there wrote a state a second time and left one the store was about
 // to hold out of the record's list
@@ -2400,6 +2563,7 @@ int main(void) {
     { test_dir d("room");    test_dir e("room-b"); test_dir_room(d.str(), e.str()); }
     { test_dir d("bufpool"); test_buf_pool(d.str()); }
     { test_dir d("ringbytes"); test_ring_bytes(d.str()); }
+    { test_dir d("readsize"); test_read_coalescing(d.str()); }
     { test_read_direct_range(); }
     { test_vfs_range_resumes(); }
     { test_dir d("peerlist"); test_peer_listing_behind_its_journal(d.str()); }

@@ -418,3 +418,6 @@ LLAMA_API void llama_snapshot_select(struct llama_context * ctx, int32_t i);
 // for a context whose memory keeps no recurrent rows (an MTP draft): its partial state names its cells at pos, the
 // depth of a snapshot of the target; -1 = live. false if the context has recurrent rows
 LLAMA_API bool llama_snapshot_pos(struct llama_context * ctx, llama_pos pos);
+
+// the bytes the snapshot planes hold now: they are allocated as the decodes ask for columns, 0 before the first
+LLAMA_API size_t llama_snapshot_bytes(struct llama_context * ctx);

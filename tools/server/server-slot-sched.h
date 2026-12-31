@@ -746,6 +746,9 @@ struct server_prompt_cache {
     // [shard] the writer thread's sends for a job whose conversation another box owns
     void l2_forward_rows(l2_write_job & job);
     void l2_forward_record(l2_write_job & job);
+    // [shard] a forwarded write-through job whose owner refused it is written here: the groups and checkpoint states
+    // the record names that this box's stores do not hold are read from the peers' stores first
+    void l2_local_fallback_copy(l2_write_job & job);
     void fwd_failed(const l2_write_job & job);
 
     // [shard] the owner's side: a forwarded body (on the serving thread), and its records indexed on the loop
@@ -1414,7 +1417,10 @@ struct server_prompt_cache {
     // the miss test and the rate limit, then refresh_peers(). The caller runs this before it prices a restore, or the price is for an entry the peers have already replaced
     void refresh_peers_for(const server_tokens & tokens_new, const std::string & owner_hint = "");
     // adopt one peer record's header into the index, the entry index_disk() would have built for it. False when the file is not (yet) a record this process can read
-    bool index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used);
+    bool index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used, std::string * why = nullptr);
+    // [delta-peer] a peer named a record file on its disk: read and indexed here now, so a lookup finds it even when
+    // this box's own listing of the peers did not. `why` says what refused it
+    bool fetch_peer_record(const std::string & path, std::string & why);
 
     // where a conversation's newest record ends and whether a pass wrote one. In and out: the caller keeps it per
     // seat, the pass reads it to decide whether another record is due and sets it when it writes one
@@ -1932,6 +1938,15 @@ struct server_prompt_cache {
         double & r = restore_cps_src[peer ? 1 : 0];
         r = r > 0.0 ? r + 0.2 * (x - r) : x;
     }
+
+    // [restore-price] what each device directory measured when a restore's rows came off it: bytes per ms,
+    // blended toward each restore's own read. A record whose read would outlast the prefill it replaces is not
+    // chosen, and the price of waiting for cells is the prefill's price less the read it would still take
+    mutable std::mutex read_rate_mtx;
+    std::map<std::string, std::pair<double, uint64_t>> device_read_rate; // dir -> {bytes per ms, samples}
+    void   note_device_read(const std::string & dir, size_t bytes, double ms);
+    void   note_stream_read_rate(cache_pack_store::stream & rows, double wall_ms);
+    double restore_read_eta_ms(const server_prompt_cache_state & st);
 
     // [restore-priced-exit] end an install at its price with what landed kept: the sequence holds the record's
     // positions [0, covered) and the seat is handed a prompt that says so, so it prefills the rest. False when

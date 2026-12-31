@@ -136,3 +136,22 @@ def test_block_diag_chunk_bounds_the_score(tmp_path):
         mib[name] = _score_mib(sp.log_path)
     assert outs["chunk64"] == outs["whole"]
     assert mib["chunk64"] * 4 <= mib["whole"], f"the chunked score is not bounded by the chunk: {mib}"
+
+
+NV = re.compile(r"\[size-dump\] kpool_pool_nv\s+NONE\s+x(\d+)\s+max\s+([0-9.]+) MiB")
+
+
+def test_block_diag_mask_inputs_are_a_visible_key_count(tmp_path):
+    """the block-diagonal mask is one I32 visible-key count per row, not an F16 [n_pool_seq, rows] row mask: a prompt
+    chunk's host input is a few bytes a token instead of the per-sequence pool cap (66,048 columns) over the chunk, so
+    the graph's mask inputs no longer hold the 258.5 MiB the dense mask rows did"""
+    sp = _mk(tmp_path, "nv", 2, 16384, {"LLAMA_GRAPH_SIZE_DUMP": "3000"}, n_ctx=65536)
+    sp.start(timeout_seconds=120)
+    sp.stop()
+    log = open(sp.log_path, errors="replace").read()
+    assert "[qsa-bd]" in log, "the block-diagonal indexer did not run"
+    assert "kpool_pool_mask" not in log, "the dense F16 block-diagonal mask is still a graph input"
+    m = NV.findall(log)
+    assert m, "no visible-key count input in the size dump"
+    for n, mib in m:
+        assert int(n) >= 1 and float(mib) <= 0.01, f"the nv input is {mib} MiB: {m}"

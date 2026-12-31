@@ -1002,6 +1002,9 @@ struct server_prompt_cache::l2_write_job {
     // punch may take for it. A group it deduped belongs to whoever wrote it, and is another record's to name
     std::vector<cache_group_id> wrote;
     std::vector<cache_group_id> wrote_ckpt;
+    // [shard] this job first tried its owner and came back to write here: its groups and states may be the
+    // owner's, read back from the peers' stores before the record lands locally
+    bool local_fallback = false;
 
     // [wear] an entry from RAM written as row groups: the writer splits these blobs by window, and the header is
     // built there once the list is known. split_dft is null when the draft rides whole in `drft`
@@ -4795,6 +4798,90 @@ void server_prompt_cache::spill_cost_saw_read(size_t bytes, double ms) {
     spill_cost_blend(spill_read_bytes_per_ms, spill_n_read, (double) bytes / ms);
 }
 
+// [restore-price] one device directory's measured read rate: bytes per ms, blended toward each restore's own read
+// so a device that got slow prices the restores it holds, and one that came back does too
+void server_prompt_cache::note_device_read(const std::string & dir, size_t bytes, double ms) {
+    if (dir.empty() || bytes < SPILL_COST_MIN_BYTES || ms <= 0.0) {
+        return;
+    }
+    const double sample = (double) bytes / ms;
+    std::lock_guard<std::mutex> lk(read_rate_mtx);
+    auto & r = device_read_rate[dir];
+    r.first  = r.second == 0 ? sample : r.first * 0.6 + sample * 0.4;
+    r.second++;
+}
+
+// a restore that finished says what each device delivered and how long the rows took to come off them
+void server_prompt_cache::note_stream_read_rate(cache_pack_store::stream & rows, double wall_ms) {
+    if (wall_ms <= 0.0) {
+        return;
+    }
+    for (const auto & d : rows.device_bytes()) {
+        note_device_read(d.first, d.second, wall_ms);
+    }
+}
+
+// [restore-price] estimated ms to read a record's own bytes at the rate each device that holds them measured.
+// Devices read in parallel, so the slowest one bounds; the record's payload is one file, priced at the measured
+// whole-restore read rate. 0 when nothing has been measured for a device that holds it
+// (callers treat that as "not priced yet" and restore as before)
+double server_prompt_cache::restore_read_eta_ms(const server_prompt_cache_state & st) {
+    double fallback = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(spill_cost_mtx);
+        if (spill_n_read > 0) {
+            fallback = spill_read_bytes_per_ms;
+        }
+    }
+
+    cache_pack_store * rows = st.from_peer ? peer_store(false) : packs.get();
+    std::map<std::string, size_t> by_dev;
+    if (rows != nullptr) {
+        for (const auto * list : { &st.groups, &st.draft_groups }) {
+            std::map<std::string, size_t> one;
+            if (list->empty() || !rows->bytes_by_device(*list, one)) {
+                continue; // an unlocatable list cannot be priced, and prices nothing
+            }
+            for (const auto & d : one) {
+                by_dev[d.first] += d.second;
+            }
+        }
+    }
+
+    double eta      = 0.0;
+    double min_rate = 0.0;
+    bool   any      = false;
+    for (const auto & d : by_dev) {
+        double r = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(read_rate_mtx);
+            const auto it = device_read_rate.find(d.first);
+            if (it != device_read_rate.end()) {
+                r = it->second.first;
+            }
+        }
+        if (r <= 0.0) {
+            r = fallback;
+        }
+        if (r <= 0.0) {
+            return 0.0; // a device holding the record has no measured rate yet
+        }
+        eta = std::max(eta, (double) d.second / r);
+        min_rate = min_rate <= 0.0 ? r : std::min(min_rate, r);
+        any = true;
+    }
+
+    if (st.spill_bytes > 0) {
+        const double r = fallback > 0.0 ? fallback : min_rate;
+        if (r > 0.0) {
+            eta += (double) st.spill_bytes / r;
+            any = true;
+        }
+    }
+
+    return any ? eta : 0.0;
+}
+
 // true when re-prefilling the entry costs more than SPILL_COST_MARGIN times the disk round trip of its bytes
 bool server_prompt_cache::spill_cost_worth(int n_tokens, size_t bytes) {
     double pref = 0.0;
@@ -7043,11 +7130,17 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
         return false;
     }
 
+    // [row-prefetch] a stream already reading these exact groups is the one to keep: a peer refresh re-indexes a
+    // record under a new uid, and starting its read again from group 0 threw away the arena it had filled (lu3:
+    // 154 GB fetched in 1.5 h, the same record read again on every peer refresh)
+    for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
+        if (it->groups == st.groups) {
+            it->uid = st.uid; // the entry this read is for now
+            return true;
+        }
+    }
     for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
         if (it->uid == st.uid) {
-            if (it->groups == st.groups) {
-                return true;
-            }
             it->s->cancel();
             row_prefetches.erase(it);
             break;
@@ -7083,8 +7176,11 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
     pf.t_ms   = ggml_time_ms();
     pf.s      = std::make_unique<cache_pack_store::stream>();
 
-    if (!pf.s->begin(*store, st.groups, st.groups.size(), prefetch_pool.get(), /*no_wait =*/ false,
-                     prefetch_pool->max_idle_bytes())) {
+    // [row-prefetch] a stream's read-ahead is a fair share of the arena: every deferred restore reads ahead, and
+    // one stream that took the whole arena left the rest waiting on it (lu3: 37 deferred restores, one arena)
+    const size_t share = std::max<size_t>(1, prefetch_pool->max_idle_bytes() / (row_prefetches.size() + 1));
+
+    if (!pf.s->begin(*store, st.groups, st.groups.size(), prefetch_pool.get(), /*no_wait =*/ false, share)) {
         return false;
     }
 
@@ -7098,31 +7194,40 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
 }
 
 std::unique_ptr<cache_pack_store::stream> server_prompt_cache::take_row_prefetch(const server_prompt_cache_state & st) {
-    for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
-        if (it->uid != st.uid) {
-            continue;
+    auto it = std::find_if(row_prefetches.begin(), row_prefetches.end(), [&](const row_prefetch & p) {
+        return p.uid == st.uid;
+    });
+    if (it == row_prefetches.end() || it->groups != st.groups) {
+        // [row-prefetch] a read of these exact groups serves the entry whatever uid the peer refresh gave it
+        auto it_g = std::find_if(row_prefetches.begin(), row_prefetches.end(), [&](const row_prefetch & p) {
+            return p.groups == st.groups;
+        });
+        if (it_g != row_prefetches.end()) {
+            it = it_g;
         }
-        std::unique_ptr<cache_pack_store::stream> s = std::move(it->s);
-        const bool same = it->groups == st.groups;
-        const int64_t age = ggml_time_ms() - it->t_ms;
-        row_prefetches.erase(it);
-        if (!same || s == nullptr || !s->started() || s->failed_now()) {
-            if (s) {
-                s->cancel();
-            }
-            return nullptr;
-        }
-        n_row_prefetch_used++;
-        // the groups still to read come from the shared read pool: the arena's buffers are held by restores that
-        // wait for cells, and an install waiting on them held its seat while they waited for it (lu2 12-28 22:53)
-        if (cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get()) {
-            s->use_pool(store->buf_pool());
-        }
-        SRV_INF(" - L2: [row-prefetch] the install starts on rows read ahead for %lld ms\n", (long long) age);
-        SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_USED__\n");
-        return s;
     }
-    return nullptr;
+    if (it == row_prefetches.end()) {
+        return nullptr;
+    }
+    std::unique_ptr<cache_pack_store::stream> s = std::move(it->s);
+    const bool same = it->groups == st.groups;
+    const int64_t age = ggml_time_ms() - it->t_ms;
+    row_prefetches.erase(it);
+    if (!same || s == nullptr || !s->started() || s->failed_now()) {
+        if (s) {
+            s->cancel();
+        }
+        return nullptr;
+    }
+    n_row_prefetch_used++;
+    // the groups still to read come from the shared read pool: the arena's buffers are held by restores that
+    // wait for cells, and an install waiting on them held its seat while they waited for it (lu2 12-28 22:53)
+    if (cache_pack_store * store = st.from_peer ? peer_store(false) : packs.get()) {
+        s->use_pool(store->buf_pool());
+    }
+    SRV_INF(" - L2: [row-prefetch] the install starts on rows read ahead for %lld ms\n", (long long) age);
+    SRV_DBG("%s", "__TEST_TAG_ROW_PREFETCH_USED__\n");
+    return s;
 }
 
 // a prefetch whose entry is gone, or that nobody claimed within the restore wait, gives its arena back
@@ -7132,8 +7237,10 @@ void server_prompt_cache::prune_row_prefetches() {
     }
     const int64_t now = ggml_time_ms();
     for (auto it = row_prefetches.begin(); it != row_prefetches.end();) {
+        // [row-prefetch] alive by its groups as well as its uid: a peer refresh re-indexes the record under a new
+        // uid, and the read-ahead of the same bytes is not dropped and restarted for it
         const bool alive = std::any_of(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
-            return st.uid == it->uid;
+            return st.uid == it->uid || st.groups == it->groups;
         });
         if (!alive || now - it->t_ms > 30 * 60 * 1000) {
             it->s->cancel();
@@ -7351,6 +7458,12 @@ void server_prompt_cache::l2_worker() {
                 job->status = -1;
                 job->err    = "the state could not be split into row groups";
                 job->new_groups.clear();
+            }
+
+            // [shard] a job that came back from an owner it could not reach names groups that may sit only in the
+            // peers' stores: bring those home first, so the record that lands here names rows this box holds
+            if (job->local_fallback) {
+                l2_local_fallback_copy(*job);
             }
 
             // the groups go first: a record must not name rows the store does not hold
@@ -7715,6 +7828,73 @@ void server_prompt_cache::l2_append_ckpt(l2_write_job & job) {
     wear_add(L2_WEAR_CHECKPOINTS, job.trigger, job.bytes_ckpt_written);
 
     job.new_ckpt_states.clear();
+}
+
+void server_prompt_cache::l2_local_fallback_copy(l2_write_job & job) {
+    if (job.status != 0) {
+        return;
+    }
+    const auto copy = [&](cache_pack_store * local, cache_pack_store * peer, const std::vector<cache_group_id> & ids,
+                          const std::vector<std::pair<cache_group_id, l2_bytes>> & staged, const char * what) {
+        if (local == nullptr || ids.empty()) {
+            return;
+        }
+        const auto is_staged = [&](const cache_group_id & id) {
+            for (const auto & s : staged) {
+                if (s.first == id) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::vector<cache_group_id> missing;
+        std::vector<std::vector<uint8_t>> payloads;
+        for (const auto & id : ids) {
+            if (id.hash_hi == 0 && id.hash_lo == 0) {
+                continue;
+            }
+            if (local->exists_or_pinned(id) || is_staged(id)) {
+                continue;
+            }
+            if (peer == nullptr) {
+                job.status = -1;
+                job.err    = std::string("no peer holds the ") + what + " this record names";
+                return;
+            }
+            std::vector<uint8_t> bytes;
+            std::string          err;
+            if (!peer->read(id, bytes, true, err) || bytes.empty()) {
+                job.status = -1;
+                job.err    = std::string("the ") + what + " this record names is not in the peers' stores" +
+                             (err.empty() ? "" : ": " + err);
+                return;
+            }
+            missing.push_back(id);
+            payloads.push_back(std::move(bytes));
+        }
+        if (missing.empty()) {
+            return;
+        }
+        std::vector<cache_pack_store::group_write> batch;
+        batch.reserve(missing.size());
+        for (size_t i = 0; i < missing.size(); i++) {
+            batch.push_back(cache_pack_store::group_write { missing[i], payloads[i].data(), payloads[i].size() });
+        }
+        std::vector<char> deduped, written;
+        std::string       err;
+        local->append_groups(batch, deduped, written, err);
+        for (size_t i = 0; i < batch.size(); i++) {
+            if (!written[i]) {
+                job.status = -1;
+                job.err    = err.empty() ? std::string("a ") + what + " did not land" : err;
+                return;
+            }
+        }
+    };
+    // draft rows share new_groups with the target's, so one list of staged payloads covers both
+    copy(packs.get(), peer_store(false), job.groups, job.new_groups, "row group");
+    copy(packs.get(), peer_store(false), job.draft_groups, job.new_groups, "draft row group");
+    copy(packs_ckpt.get(), peer_store(true), job.ckpt_named, job.new_ckpt_states, "checkpoint state");
 }
 
 // the rows a job staged go to the packs; a failure fails the job. A split job calls it once per batch
@@ -8121,6 +8301,73 @@ void server_prompt_cache::poll_writes() {
                 // [shard] the owner refused or could not be reached: the seat's list names the owner's groups,
                 // so it starts over and the next pass sends what the owner lacks
                 mark_wt_chunk_failure(job->seq);
+            }
+            // [shard] a forwarded write-through record whose owner did not take it is written here instead: the
+            // entry, the staged bytes and the seat's ownership all stay, so the id remains answerable
+            const std::string rdir = peer_fallback && job->through && !job->forward.empty() && !job->groups_only &&
+                                             !job->streamed && !job->plan && !job->split_tgt ? record_dir() : std::string();
+            if (!rdir.empty()) {
+                if (job->seq >= 0 && std::find(fwd_refused_seqs.begin(), fwd_refused_seqs.end(), job->seq) ==
+                                             fwd_refused_seqs.end()) {
+                    fwd_refused_seqs.push_back(job->seq);
+                }
+                const std::string owner = job->forward;
+                const std::string local_path = rdir + "/" + std::filesystem::path(job->path).filename().string();
+                const size_t kept = job->bytes + job->ckpt.size() + job->bytes_groups + job->bytes_ckpt + job->bytes_drft_tail;
+                auto nj = std::make_shared<l2_write_job>();
+                nj->uid              = job->uid;
+                nj->holds_entry      = job->holds_entry;
+                job->holds_entry     = false;
+                nj->path             = local_path;
+                nj->header           = std::move(job->header);
+                nj->main             = std::move(job->main);
+                nj->drft             = std::move(job->drft);
+                nj->ckpt             = std::move(job->ckpt);
+                nj->n_ckpt_states    = job->n_ckpt_states;
+                nj->ckpt_meta        = std::move(job->ckpt_meta);
+                nj->ckpt_sizes       = std::move(job->ckpt_sizes);
+                nj->ckpt_named       = std::move(job->ckpt_named);
+                nj->new_ckpt_states  = std::move(job->new_ckpt_states);
+                nj->bytes_ckpt       = job->bytes_ckpt;
+                nj->n_ckpt_new       = job->n_ckpt_new;
+                nj->bytes_ckpt_written = job->bytes_ckpt_written;
+                nj->bytes            = job->bytes;
+                nj->release_ram      = job->release_ram;
+                nj->through          = true;
+                nj->n_tokens         = job->n_tokens;
+                nj->trigger          = job->trigger;
+                nj->bytes_meta       = job->bytes_meta;
+                nj->batch            = job->batch;
+                nj->version          = job->version;
+                nj->seq              = -1;
+                nj->t_start          = ggml_time_us();
+                nj->groups           = std::move(job->groups);
+                nj->new_groups       = std::move(job->new_groups);
+                nj->tail             = std::move(job->tail);
+                nj->has_tail         = job->has_tail;
+                nj->draft_groups     = std::move(job->draft_groups);
+                nj->drft_tail        = std::move(job->drft_tail);
+                nj->bytes_drft_tail  = job->bytes_drft_tail;
+                nj->n_draft_new      = job->n_draft_new;
+                nj->bytes_draft_written = job->bytes_draft_written;
+                nj->bytes_groups     = job->bytes_groups;
+                nj->n_groups_new     = job->n_groups_new;
+                nj->bytes_groups_written = job->bytes_groups_written;
+                nj->wrote            = std::move(job->wrote);
+                nj->wrote_ckpt       = std::move(job->wrote_ckpt);
+                nj->release          = std::move(job->release);
+                nj->tip_adoptable    = job->tip_adoptable;
+                nj->local_fallback   = true;
+
+                state.writing   = true;
+                state.from_peer = false;
+                note_owner_now(state.prompt.tokens, owner);
+                state.prompt.owner.clear();
+                wt_staged_bytes += kept;
+                SRV_WRN(" - L2: the owner %s did not take %d tokens (%s): writing the write-through record here at %s, "
+                        "this box owns them now\n", owner.c_str(), job->n_tokens, job->err.c_str(), local_path.c_str());
+                l2_enqueue(std::move(nj));
+                continue;
             }
             if (!job->forward.empty() && job->seq < 0 && !job->through && peer_fallback) {
                 // [shard] an entry whose owner did not take it: it is written here once this pass is over
@@ -10589,6 +10836,11 @@ void server_prompt_cache::install_report(l2_install_job & job) {
             job.bytes / (1024.0 * 1024.0), job.it->data.main.size() / (1024.0 * 1024.0), src, t_ms);
     note_restore_rate(job.it->prompt.n_tokens(), t_ms, job.it->from_peer);
 
+    // [restore-price] what each device delivered, at what rate: the next restore of this record is priced with it
+    if (job.streamed && job.rows != nullptr) {
+        note_stream_read_rate(*job.rows, job.rows->wall_us() / 1000.0);
+    }
+
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
     // the read took while the read overlapped the install
@@ -11171,6 +11423,11 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
             (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
             state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
     note_restore_rate(state.prompt.n_tokens(), t_ms, state.from_peer);
+
+    // [restore-price] what each device delivered, at what rate: the next restore of this record is priced with it
+    if (streamed && pre != nullptr) {
+        note_stream_read_rate(*pre, pre->wall_us() / 1000.0);
+    }
 
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
@@ -13309,7 +13566,8 @@ static size_t l2_view_state_bytes(const server_prompt_cache_state & st) {
 }
 
 // adopt a peer's record into the index, as the scan at startup would have: the header names the tokens and the groups, and the entry holds those and the peer's path. Nothing is read past the header, and nothing is written
-bool server_prompt_cache::index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used) {
+bool server_prompt_cache::index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used,
+                                            std::string * why) {
     const auto     fp = cache_vfs_istream(path);
     std::istream & f  = *fp;
     uint32_t      version    = 0;
@@ -13319,6 +13577,9 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 
     if (!f || !l2_read_header(f, path, has_mtmd, &idx, &version, &bad_header) || idx.tokens.size() == 0) {
         // a record the peer is still writing reads as no header for a moment: it is left where it is, and a later listing reads it again
+        if (why != nullptr) {
+            *why = !f ? "the file could not be read" : "no header, or no tokens in it yet";
+        }
         return false;
     }
 
@@ -13335,6 +13596,9 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
             const cache_pack_store * salvage_in = peer_store(false);
 
             if (salvage_in == nullptr || !l2_salvage_grouped(path, idx, *salvage_in, state_recurrent)) {
+                if (why != nullptr) {
+                    *why = "no manifest, and its rows could not be salvaged from the peer's packs";
+                }
                 return false;
             }
 
@@ -13344,6 +13608,9 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
 
     if (grouped_record(idx) && peer_store(false) == nullptr) {
         // its rows are in the peer's packs and this process could not open them: indexed now it would win a match and then cannot install
+        if (why != nullptr) {
+            *why = "its rows are in the peer's packs, which this box could not open";
+        }
         return false;
     }
 
@@ -13378,6 +13645,31 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
     state.draft_groups = idx.draft_groups;
 
     states.push_back(std::move(state));
+
+    return true;
+}
+
+// [delta-peer] a peer said the record is on its disk and named the file: index it here now, so the lookup that
+// follows finds it even when this box's own listing of the peers did not (a view the index's cap dropped keeps its
+// file marked as seen, a listing that ran out of its budget, a directory this box does not list)
+bool server_prompt_cache::fetch_peer_record(const std::string & path, std::string & why) {
+    for (const auto & st : states) {
+        if (st.from_peer && st.spill_path == path) {
+            return true;   // already indexed: the lookup reads it from here
+        }
+    }
+
+    uint64_t size = 0;
+    if (!cache_vfs_stat(path, size) || size == 0) {
+        why = "the peer serves no such file (or it is empty)";
+        return false;
+    }
+
+    if (!index_peer_record(path, (size_t) size, ggml_time_us(), &why)) {
+        return false;
+    }
+
+    trim_peer_index();
 
     return true;
 }

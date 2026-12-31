@@ -212,6 +212,16 @@ int main() {
     const int64_t depth_max = 32768;
     const int widths[] = { 1, 2, 3, 4, 5 };
 
+    // 0. a class holds its request with at most 1/16 (6.25%) over it, so the rounding waste of a working set of
+    //    classes is half what 1/8 granularity cost
+    for (size_t v = 1; v <= 512 * MiB; v = v * 3 / 2 + 1) {
+        const size_t cls = ggml_cuda_leg_pool::size_class(v);
+        if (cls < v || cls - v > std::max<size_t>(256, v / 16) + 256) {
+            fprintf(stderr, "FAIL: class of %zu is %zu, more than 1/16 over the request\n", v, cls);
+            fail = 1;
+        }
+    }
+
     // 1. warm-up at the widest shapes (a 2048-token prefill chunk and every verify width), then traffic with
     //    growing KV depths and varying chunk sizes up to those widths
     {

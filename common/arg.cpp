@@ -3472,9 +3472,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_HOST_RAM_BUDGET_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--seq-registry-mib"}, "N",
-        string_format("[registry-budget] a ceiling in MiB on what the sequence registry keeps in RAM for conversations "
-            "off their seat: their prompt tokens and the state slabs of their checkpoints. Over it the least "
-            "valuable finished conversation is evicted through the prompt cache, as id or cell pressure would. "
+        string_format("[registry-budget] a ceiling in MiB on the heap the sequence registry keeps for conversations "
+            "off their seat: their prompt tokens and record lists. Checkpoint state slabs are state buffers "
+            "(the state arena or the state-buf pool), not counted here. Over it the least valuable finished "
+            "conversation is evicted through the prompt cache, as id or cell pressure would. "
             "0 = off (default: %d)", params.seq_registry_mib),
         [](common_params & params, int value) {
             params.seq_registry_mib = value;

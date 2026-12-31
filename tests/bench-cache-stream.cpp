@@ -3,6 +3,11 @@
 //
 //   bench-cache-stream --dir DIR [--groups N] [--group-mib M] [--run R] [--http] [--rate MBPS]
 //                      [--workers W] [--ring R] [--pass-ms P] [--slice-ms S] [--install-us U] [--reps K]
+//   bench-cache-stream --record FILE [--dir DIR] [--draft] ...   stream a real record's groups from its packs
+//
+// --record  the spill record whose own group list is streamed out of the packs in its directory (--dir, or the
+//           record's directory), as a restore reads it
+// --draft   stream the record's draft row groups instead of the target's
 //
 // --run R   groups written per pack before it rolls: a long conversation's groups sit in many packs in runs
 // --http    serve DIR on 127.0.0.1 and read it back as a peer would
@@ -22,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <thread>
@@ -37,6 +43,121 @@ static int64_t now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+// [read-size] the group lists out of a spill record's header, as the server reads them: the packed tokens, then
+// the checkpoints, then the target's row groups and the draft's
+static bool read_record_groups(const std::string & path, std::vector<cache_group_id> & target,
+                               std::vector<cache_group_id> & draft) {
+    std::ifstream f(path, std::ios::binary);
+    uint32_t      magic = 0, version = 0;
+    uint64_t      hlen = 0;
+
+    if (!f.read(reinterpret_cast<char *>(&magic), 4) || !f.read(reinterpret_cast<char *>(&version), 4) ||
+        !f.read(reinterpret_cast<char *>(&hlen), 8) || magic != 0x4C325350u) { // "L2SP"
+        return false;
+    }
+
+    std::vector<char> hdr((size_t) hlen);
+
+    if (hlen == 0 || !f.read(hdr.data(), (std::streamsize) hlen)) {
+        return false;
+    }
+
+    size_t p = 0;
+    const auto get = [&](void * dst, size_t n) {
+        if (p + n > hdr.size()) {
+            return false;
+        }
+        memcpy(dst, hdr.data() + p, n);
+        p += n;
+        return true;
+    };
+    const auto get_bytes = [&]() {
+        uint64_t n = 0;
+        if (!get(&n, 8) || p + n > hdr.size()) {
+            return false;
+        }
+        p += (size_t) n;
+        return true;
+    };
+
+    if (!get_bytes()) {
+        return false;
+    }
+
+    uint32_t n_ckpt = 0;
+    if (!get(&n_ckpt, 4)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_ckpt; ++i) {
+        int64_t  n_tokens = 0;
+        int32_t  id_task = 0, pos_min = 0, pos_max = 0;
+        uint64_t n_bytes = 0;
+        if (!get(&n_tokens, 8) || !get(&id_task, 4) || !get(&pos_min, 4) || !get(&pos_max, 4) || !get(&n_bytes, 8)) {
+            return false;
+        }
+        if (version >= 8) {
+            uint8_t named = 0;
+            if (!get(&named, 1)) {
+                return false;
+            }
+            if (named) {
+                int32_t  pos_lo = 0;
+                uint64_t hi = 0, lo = 0;
+                if (!get(&pos_lo, 4) || !get(&hi, 8) || !get(&lo, 8)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    uint8_t deep = 0;
+    if (!get(&deep, 1)) {
+        return false;
+    }
+
+    const auto get_list = [&](std::vector<cache_group_id> & list) {
+        uint32_t n = 0;
+        if (!get(&n, 4)) {
+            return false;
+        }
+        list.reserve(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            int32_t  pos = 0, win = 0;
+            uint64_t hi = 0, lo = 0;
+            if (!get(&pos, 4) || !get(&win, 4) || !get(&hi, 8) || !get(&lo, 8)) {
+                return false;
+            }
+            cache_group_id g;
+            g.key.pos_lo  = (llama_pos) pos;
+            g.key.n_window = win;
+            g.hash_hi     = hi;
+            g.hash_lo     = lo;
+            list.push_back(g);
+        }
+        return true;
+    };
+
+    if (version >= 5 && !get_list(target)) {
+        return false;
+    }
+    if (version >= 9 && !get_list(draft)) {
+        return false;
+    }
+    return true;
+}
+
+// the model key the packs of a directory are named by: pkp-<model_key>-<six digits>.pack
+static std::string model_key_in_dir(const std::string & dir) {
+    std::error_code ec;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("pkp-", 0) == 0 && name.size() > 16 && name.compare(name.size() - 5, 5, ".pack") == 0) {
+            return name.substr(4, name.size() - 16);
+        }
+    }
+    return std::string();
 }
 
 static void drop_cache(const std::string & dir) {
@@ -67,6 +188,8 @@ int main(int argc, char ** argv) {
     int         reps       = 3;
     size_t      interleave = 0;
     std::string peer;
+    std::string record;
+    bool        draft_only = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -102,6 +225,10 @@ int main(int argc, char ** argv) {
             http = true;
         } else if (a == "--reps") {
             reps = std::atoi(v());
+        } else if (a == "--record") {
+            record = v();
+        } else if (a == "--draft") {
+            draft_only = true;
         } else {
             fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -109,19 +236,51 @@ int main(int argc, char ** argv) {
     }
 
     if (dir.empty()) {
-        fprintf(stderr, "--dir is required\n");
-        return 2;
+        if (record.empty()) {
+            fprintf(stderr, "--dir is required\n");
+            return 2;
+        }
+        dir = std::filesystem::path(record).parent_path().string();
     }
 
-    const size_t group_bytes = (size_t) (group_mib * 1048576.0) / 4096 * 4096;
-    const size_t pack_max    = run * (group_bytes + 65536);
+    size_t      group_bytes = (size_t) (group_mib * 1048576.0) / 4096 * 4096;
+    size_t      pack_max    = run * (group_bytes + 65536);
+    std::string model_key   = MODEL;
+    int32_t     window      = WINDOW;
 
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
 
     std::vector<cache_group_id> ids;
-    {
+
+    if (!record.empty()) {
+        // [read-size] a real record: its own group list, streamed out of the packs in its directory
+        std::vector<cache_group_id> target, draft;
+
+        if (!read_record_groups(record, target, draft)) {
+            fprintf(stderr, "cannot read the record's groups: %s\n", record.c_str());
+            return 1;
+        }
+        ids = draft_only ? draft : target;
+        if (ids.empty()) {
+            fprintf(stderr, "the record names no row groups of that kind\n");
+            return 1;
+        }
+        model_key  = model_key_in_dir(dir);
+        window     = ids[0].key.n_window;
+        group_bytes = 0;
+        if (model_key.empty()) {
+            fprintf(stderr, "no pack in %s names a model key\n", dir.c_str());
+            return 1;
+        }
+        for (auto & g : ids) {
+            g.key.model_key = model_key;
+        }
+        printf("record %s: %zu %s groups, model %s, window %d\n", record.c_str(), ids.size(),
+               draft_only ? "draft" : "target", model_key.c_str(), (int) window);
+    } else {
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+
         cache_pack_store w(dir, MODEL, WINDOW, pack_max);
         std::string      err;
         if (!w.open(err)) {
@@ -150,7 +309,7 @@ int main(int argc, char ** argv) {
 
     // a record whose groups come back from its packs in turns of `interleave`, as a conversation that grew over
     // hours does: a pack holds its early windows and some later ones, so its reader is needed again later
-    if (interleave > 0) {
+    if (interleave > 0 && record.empty()) {
         std::vector<cache_group_id> order;
         const size_t                n_packs = (ids.size() + run - 1) / run;
         for (size_t at = 0; order.size() < ids.size(); at += interleave) {
@@ -192,7 +351,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    cache_pack_store r(std::vector<std::string>{ src }, MODEL, WINDOW, pack_max, "pkp-", /*read_only*/ true);
+    cache_pack_store r(std::vector<std::string>{ src }, model_key, window, pack_max, "pkp-", /*read_only*/ true);
     {
         std::string err;
         if (!r.open(err)) {
@@ -203,7 +362,7 @@ int main(int argc, char ** argv) {
 
     cache_pack_store::stream::set_workers(workers);
 
-    const double total_mib = (double) n_groups * group_bytes / 1048576.0;
+    const double total_mib = record.empty() ? (double) n_groups * group_bytes / 1048576.0 : 0.0;
 
     for (int rep = 0; rep < reps; ++rep) {
         drop_cache(dir);
@@ -218,6 +377,7 @@ int main(int argc, char ** argv) {
 
         size_t n_out  = 0;
         size_t passes = 0;
+        size_t bytes  = 0;
 
         while (n_out < ids.size()) {
             if (pass_ms > 0) {
@@ -244,6 +404,7 @@ int main(int argc, char ** argv) {
                     end = true;
                     break;
                 }
+                bytes += buf.size();
                 n_out++;
                 if (install_us > 0) {
                     const int64_t until = now_us() + install_us;
@@ -257,10 +418,13 @@ int main(int argc, char ** argv) {
         }
 
         const double ms = (now_us() - t0) / 1000.0;
+        const double mib = record.empty() ? total_mib : (double) bytes / 1048576.0;
+        const double per_group = record.empty() ? group_bytes / 1048576.0
+                                                : (n_out > 0 ? (double) bytes / n_out / 1048576.0 : 0.0);
         printf("%s workers=%d run=%zu groups=%zu x %.2f MiB ring=%zu pass=%dms share=%d%%: %.0f ms, %.2f GB/s, disk %.0f ms "
                "(%.1f in flight), verify %.0f ms, %zu passes, %.1f groups/pass\n",
-               http ? "http " : "local", workers, run, n_out, group_bytes / 1048576.0, ring, pass_ms, share, ms,
-               total_mib / 1024.0 / (ms / 1000.0), s.disk_us() / 1000.0, s.disk_us() / 1000.0 / ms,
+               http ? "http " : "local", workers, run, n_out, per_group, ring, pass_ms, share, ms,
+               mib / 1024.0 / (ms / 1000.0), s.disk_us() / 1000.0, s.disk_us() / 1000.0 / ms,
                s.verify_us() / 1000.0, passes, (double) n_out / std::max<size_t>(1, passes));
         fflush(stdout);
     }
@@ -269,7 +433,9 @@ int main(int argc, char ** argv) {
         srv->stop();
     }
 
-    std::filesystem::remove_all(dir, ec);
+    if (record.empty()) {
+        std::filesystem::remove_all(dir, ec);
+    }
 
     return 0;
 }

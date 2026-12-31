@@ -1241,7 +1241,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    // [qsa-bd] the mask is over the token's own run, n_pool_seq wide
+    // [qsa-bd] the mask is over the token's own run, n_pool_seq wide: one I32 visible-key count per row
     const bool     bd       = pool_cells_seq != nullptr;
     const uint32_t n_mask   = bd ? (uint32_t) pool_cells_seq->ne[0] : n_pool;
 
@@ -1253,13 +1253,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     uint32_t       mask_rows  = (uint32_t) pool_mask->ne[1];
     if (mask_split) {
         mask_rows = 0;
-        for (ggml_tensor * mc : *mask_chunks) {
-            GGML_ASSERT(mc->ne[0] == (int64_t) n_mask);
-            GGML_ASSERT(!sel_inputs || ggml_backend_buffer_is_host(mc->buffer));
-            mask_rows += (uint32_t) mc->ne[1];
+        for (ggml_tensor * nc : *mask_chunks) {
+            GGML_ASSERT(nc->type == GGML_TYPE_I32 && nc->ne[0] == 1);
+            GGML_ASSERT(!sel_inputs || ggml_backend_buffer_is_host(nc->buffer));
+            mask_rows += (uint32_t) nc->ne[1];
         }
     }
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_mask && mask_rows == n_tokens);
+    GGML_ASSERT(mask_rows == n_tokens && bd == mask_split);
+    GGML_ASSERT(mask_split || pool_mask->ne[0] == (int64_t) n_mask);
     GGML_ASSERT(!bd || (pool_lead != nullptr && pool_lead->ne[0] == (int64_t) n_tokens &&
                         pool_cells_seq->ne[1] == (int64_t) st.runs.size() && n_mask == st.n_pool_seq_graph()));
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
@@ -1508,16 +1509,26 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (!sel_inputs) {
         return;
     }
+    // the bd mask is one visible-key count per row: the prefix [0, nv) that the dense row spelled out in zeros and -inf
+    auto fill_nv_rows = [&](int32_t * data, uint32_t t0, uint32_t nt) {
+        for (uint32_t t = t0; t < t0 + nt; ++t) {
+            const uint32_t     i = t;
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const llama_pos    p = ubatch->pos[i];
+
+            const uint32_t p0 = seq_pool_start[s];
+            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+            data[i - t0] = (int32_t) nv;
+        }
+    };
     if (mask_split) {
         GGML_ASSERT(gm == nullptr); // the split mask is a block-diagonal prompt graph, which has no sel_mask
         uint32_t t0 = 0;
-        for (ggml_tensor * mc : *mask_chunks) {
-            const uint32_t nt = (uint32_t) mc->ne[1];
-            if (mc->type == GGML_TYPE_F16) {
-                fill_mask_rows((ggml_fp16_t *) mc->data, t0, nt);
-            } else {
-                fill_mask_rows((float *) mc->data, t0, nt);
-            }
+        for (ggml_tensor * nc : *mask_chunks) {
+            const uint32_t nt = (uint32_t) nc->ne[1];
+            fill_nv_rows((int32_t *) nc->data, t0, nt);
             t0 += nt;
         }
         GGML_ASSERT(t0 == n_tokens);
