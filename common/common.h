@@ -1907,13 +1907,13 @@ struct common_mem_plan_measured {
     int32_t dev_graphs      = 0;  // device graphs captured in all
     int32_t dev_graphs_tgt  = 0;  // device target graphs the graph warm-up captured
     int32_t dev_graphs_dft  = 0;  // device draft or MTP graphs the graph warm-up captured
-    int64_t arena_peak      = -1; // state arena bytes in use at its peak since start
-    int64_t dev_snap        = -1; // bytes the target's in-pass checkpoint snapshot planes held
+    int64_t arena_peak      = -1; // state arena bytes in use at its peak since start, a high-water mark across runs
+    int64_t dev_snap        = -1; // bytes the target's in-pass checkpoint snapshot planes held, a high-water mark across runs
 };
 // read: false when there is no file or it was measured for another shape.
 // write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0,
 // dev_graph_dft <= 0, dev_graphs_tgt <= 0, dev_graphs_dft <= 0, arena_peak <= 0, dev_snap < 0) keeps the file's own
-// value
+// value. arena_peak and dev_snap are high-water marks across runs: a smaller new figure keeps the stored larger one
 bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
 void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
 std::string common_mem_plan_measured_path(const common_params & params);

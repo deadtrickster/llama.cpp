@@ -5380,20 +5380,17 @@ private:
             return false;
         }
         // the arena is prefaulted and locked at load, so its whole size is paid for the whole run: size it from the peak
-        // the last run measured plus a margin, capped by the configured size, instead of locking the cap
-        constexpr double MiB = 1024.0 * 1024.0;
+        // the last run measured plus a margin, capped by the configured size, instead of locking the cap. The stored peak
+        // is a high-water mark across runs, so a short run cannot shrink the arena below it plus the margin
         constexpr size_t ARENA_PEAK_MARGIN = 512ull << 20;
         size_t arena_bytes = (size_t) arena_mib << 20;
         common_mem_plan_measured meas_arena;
-        if (common_mem_plan_measured_read(params_base, meas_arena) && meas_arena.arena_peak > 0) {
-            const size_t peak      = (size_t) meas_arena.arena_peak;
-            const size_t from_peak = common_state_buf_arena_bytes_for_peak(peak, ARENA_PEAK_MARGIN, arena_bytes);
-            if (from_peak < arena_bytes) {
-                SRV_INF("[mem-static] state arena from the measured peak: %.1f MiB peak + %zu MiB margin = %.1f MiB "
-                        "(cap %lld MiB)\n", peak / MiB, ARENA_PEAK_MARGIN >> 20, from_peak / MiB, (long long) arena_mib);
-                arena_bytes = from_peak;
-            }
-        }
+        const bool   have_peak = common_mem_plan_measured_read(params_base, meas_arena) && meas_arena.arena_peak > 0;
+        const size_t peak      = have_peak ? (size_t) meas_arena.arena_peak : 0;
+        arena_bytes = common_state_buf_arena_bytes_for_peak(peak, ARENA_PEAK_MARGIN, arena_bytes);
+        SRV_INF("[mem-static] state arena %zu MiB from peak %zu MiB (+ %zu MiB margin, cap %lld MiB)%s\n",
+                arena_bytes >> 20, peak >> 20, ARENA_PEAK_MARGIN >> 20, (long long) arena_mib,
+                have_peak ? "" : " (no measured peak: the configured cap)");
         const size_t read_bytes = params_base.read_buf_mib >= 0 ? (size_t) params_base.read_buf_mib << 20
                                                                 : cache_buf_pool::readers_cap();
         if (read_bytes == 0) {

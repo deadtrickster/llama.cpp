@@ -1972,7 +1972,8 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         return;
     }
     // what this warm-up could not measure stays what the last one did: a start whose host pages were trimmed
-    // while it warmed must not erase a good figure
+    // while it warmed must not erase a good figure. The state arena peak and the snapshot planes are high-water
+    // marks across runs: a short run that used little of either must not shrink the size the next start is built from
     common_mem_plan_measured keep, out = m;
     if (common_mem_plan_measured_read(params, keep, true)) {
         if (out.kept_graph_host <= 0) {
@@ -1998,8 +1999,12 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         }
         if (out.arena_peak <= 0) {
             out.arena_peak = keep.arena_peak;
+        } else if (keep.arena_peak > out.arena_peak) {
+            out.arena_peak = keep.arena_peak;
         }
         if (out.dev_snap < 0) {
+            out.dev_snap = keep.dev_snap;
+        } else if (keep.dev_snap > out.dev_snap) {
             out.dev_snap = keep.dev_snap;
         }
     }

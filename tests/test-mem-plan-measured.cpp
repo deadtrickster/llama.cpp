@@ -1,6 +1,7 @@
 // [mem-plan] The warm-up's measurements outlive a start: written to the file the next plan of the same shape reads,
-// and a line a warm-up could not measure keeps the last good figure instead of erasing it. A file measured for
-// another shape is not used.
+// and a line a warm-up could not measure keeps the last good figure instead of erasing it. The arena peak and the
+// snapshot planes are high-water marks across runs: a smaller new figure keeps the stored larger one. A file measured
+// for another shape is not used.
 //
 // No model, no server.
 
@@ -79,6 +80,15 @@ int main() {
     CHECK(r.arena_peak == m.arena_peak, "the arena peak the warm-up did not measure was kept: %lld", (long long) r.arena_peak);
     CHECK(r.dev_snap == m.dev_snap, "the snapshot planes the warm-up did not measure were kept: %lld", (long long) r.dev_snap);
 
+    // the arena peak and the snapshot planes are high-water marks across runs: a short run that measured less keeps
+    // the stored larger figure
+    n.arena_peak = 512ll << 20;
+    n.dev_snap   = 60ll << 20;
+    common_mem_plan_measured_write(params, n);
+    CHECK(common_mem_plan_measured_read(params, r), "read back after a smaller measurement");
+    CHECK(r.arena_peak == m.arena_peak, "a smaller arena peak keeps the stored larger one: %lld", (long long) r.arena_peak);
+    CHECK(r.dev_snap == m.dev_snap, "a smaller snapshot figure keeps the stored larger one: %lld", (long long) r.dev_snap);
+
     // a zero is no measurement either: a warm-up whose host pages shrank while it ran, and one without a device
     n.kept_graph_host = 0;
     n.dev_warm        = -1;
@@ -97,10 +107,16 @@ int main() {
           r.dev_graphs_dft, (long long) r.arena_peak);
     CHECK(r.dev_snap == m.dev_snap, "a -1 snapshot figure keeps the last: %lld", (long long) r.dev_snap);
 
-    // a zero snapshot figure is a measurement: a run that asked for no columns held none
+    // a larger snapshot figure replaces the stored one; a zero keeps it: the planes only grow, so the stored figure is
+    // the high-water mark across runs
+    n.dev_snap = 200ll << 20;
+    common_mem_plan_measured_write(params, n);
+    CHECK(common_mem_plan_measured_read(params, r) && r.dev_snap == (200ll << 20),
+          "a larger snapshot figure replaces the stored one: %lld", (long long) r.dev_snap);
     n.dev_snap = 0;
     common_mem_plan_measured_write(params, n);
-    CHECK(common_mem_plan_measured_read(params, r) && r.dev_snap == 0, "no snapshot planes is held as 0: %lld", (long long) r.dev_snap);
+    CHECK(common_mem_plan_measured_read(params, r) && r.dev_snap == (200ll << 20),
+          "a zero snapshot figure keeps the stored high-water mark: %lld", (long long) r.dev_snap);
 
     // the device graph map is priced by the count the warm-up measured times the per-graph bytes, never above the cap
     CHECK(common_mem_plan_graph_map_bytes(11ll << 20, 0, 64) == (704ll << 20), "an unmeasured count prices the cap");
