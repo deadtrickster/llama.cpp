@@ -135,38 +135,51 @@ int main() {
     }
 
     int fails = 0;
+    uint64_t kept_key = 0;
     for (int step = 0; step < N_STEPS; step++) {
-        const int k = step % 2;
-        graph_slot & g = slots[k];
-        // the meta entry is rebuilt every compute: what a llama graph rebuild does to it
-        g.gf->uid = 0;
+        // B: a graph rebuilt from scratch this step (new tensors) in the same buffer, as a draft or a re-planned
+        // width does; freed again right after its compute
+        {
+            graph_slot b;
+            build(b, 1 + (step % 2), w_up, w_down);
+            ggml_backend_sched_reset(sched[1]);
+            ggml_backend_sched_set_tensor_backend(sched[1], b.x, mb);
+            for (int i = 0; i < ggml_graph_n_nodes(b.gf); i++) {
+                ggml_backend_sched_set_tensor_backend(sched[1], ggml_graph_node(b.gf, i), mb);
+            }
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched[1], b.gf));
+            std::vector<float> x(ggml_nelements(b.x), 0.25f);
+            ggml_backend_tensor_set(b.x, x.data(), 0, ggml_nbytes(b.x));
+            GGML_ASSERT(ggml_backend_sched_graph_compute(sched[1], b.gf) == GGML_STATUS_SUCCESS);
+            ggml_free(b.ctx);
+        }
+        // A: the kept graph, its tensors unchanged; its key must not have moved
+        graph_slot & g = slots[0];
         std::vector<float> x(ggml_nelements(g.x));
         for (size_t i = 0; i < x.size(); i++) {
             x[i] = sinf(0.37f * (float) (i + 1));
         }
         ggml_backend_tensor_set(g.x, x.data(), 0, ggml_nbytes(g.x));
-        GGML_ASSERT(ggml_backend_sched_graph_compute(sched[k], g.gf) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched[0], g.gf) == GGML_STATUS_SUCCESS);
         std::vector<float> y(ggml_nelements(g.out));
         ggml_backend_tensor_get(g.out, y.data(), 0, ggml_nbytes(g.out));
         g.key = ggml_backend_meta_graph_node_key(mb);
-        if (step < 2) {
-            g.y = y;
-        } else if (y != g.y) {
-            printf("FAIL: slot %d output changed at step %d\n", k, step);
-            fails++;
-        }
-        if (step >= 2) {
-            static uint64_t first_key[2] = {};
-            if (first_key[k] == 0) {
-                first_key[k] = g.key;
-            } else if (first_key[k] != g.key) {
-                printf("FAIL: slot %d key moved at step %d: %016llx -> %016llx\n", k, step,
-                       (unsigned long long) first_key[k], (unsigned long long) g.key);
-                first_key[k] = g.key;
+        if (step == 0) {
+            g.y       = y;
+            kept_key  = g.key;
+        } else {
+            if (y != g.y) {
+                printf("FAIL: kept graph output changed at step %d\n", step);
+                fails++;
+            }
+            if (g.key != kept_key) {
+                printf("FAIL: kept graph key moved at step %d: %016llx -> %016llx\n", step,
+                       (unsigned long long) kept_key, (unsigned long long) g.key);
+                kept_key = g.key;
                 fails++;
             }
         }
-        printf("step %2d slot %d key %016llx\n", step, k, (unsigned long long) g.key);
+        printf("step %2d kept key %016llx\n", step, (unsigned long long) g.key);
     }
     int64_t hits = 0, misses = 0, evicted = 0;
     ggml_backend_meta_graph_cache_stats(mb, &hits, &misses, &evicted);
