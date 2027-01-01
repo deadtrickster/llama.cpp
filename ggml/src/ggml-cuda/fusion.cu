@@ -2442,6 +2442,17 @@ static int ggml_cuda_try_fuse_scale_view_silu(ggml_backend_cuda_context * cuda_c
         return e != nullptr && atoi(e) == 0;
     }();
     ggml_tensor * sc = cgraph->nodes[i];
+    static const bool dbg = getenv("GGML_HIP_SCALE_SILU_DEBUG") != nullptr;
+    if (dbg && sc->op == GGML_OP_SCALE) {
+        static int n_dbg = 0;
+        if (n_dbg++ < 4) {
+            std::string seq;
+            for (int q = i; q < std::min(cgraph->n_nodes, i + 4); ++q) {
+                seq += std::string(ggml_op_desc(cgraph->nodes[q])) + "(" + cgraph->nodes[q]->name + ") ";
+            }
+            fprintf(stderr, "scale_silu: i %d %s\n", i, seq.c_str());
+        }
+    }
     if (off || sc->op != GGML_OP_SCALE || sc->type != GGML_TYPE_F32 || i + 2 >= cgraph->n_nodes) {
         return 0;
     }
@@ -2454,6 +2465,16 @@ static int ggml_cuda_try_fuse_scale_view_silu(ggml_backend_cuda_context * cuda_c
     const ggml_op ops[3] = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
     const int idxs[3] = { i, i + 1, i + 2 };
     const int outs[2] = { i, i + 2 };
+    if (dbg) {
+        static int n_dbg2 = 0;
+        if (n_dbg2++ < 4) {
+            fprintf(stderr, "scale_silu: i %d cand sub %d mem %d ne0 %lld %lld nb1 %zu %zu vsrc %d offs %zu\n", i,
+                    (int) ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2),
+                    (int) ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outs, 2),
+                    (long long) sc->src[0]->ne[0], (long long) un->ne[0], sc->src[0]->nb[1], vw->nb[1],
+                    (int) (vw->view_src == sc), vw->view_offs);
+        }
+    }
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2) ||
             !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outs, 2)) {
         return 0;
