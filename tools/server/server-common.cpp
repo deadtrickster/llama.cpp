@@ -141,6 +141,15 @@ json format_error_response(const std::string & message, const enum error_type ty
             type_str = "exceed_context_size_error";
             code = 400;
             break;
+        case ERROR_TYPE_DELTA_RESEND:
+            // [delta-media] the same answer a delta miss gives before the task is posted: the client resends the
+            // whole conversation, which carries the media bytes and can be prefilled
+            return json {
+                {"code",    "resend_full"},
+                {"type",    "delta_miss"},
+                {"reason",  "no_restore"},
+                {"message", message},
+            };
     }
     return json {
         {"code", code},
@@ -973,6 +982,20 @@ bool server_tokens::pin_media(const server_media_ref ** lost) const {
         }
     }
     return all;
+}
+
+// [delta-media] the token index a restore of this prompt must reach to have every chunk with no supply in the KV:
+// the end of the deepest such chunk, 0 when every chunk has a supply
+size_t server_tokens::media_restore_floor() const {
+    size_t floor = 0;
+    for (const auto & [idx, ref] : map_idx_to_media) {
+        if (ref.has_data() || ref.file || ref.embd_pin || ref.full) {
+            continue;
+        }
+        const int n = mtmd_input_chunk_get_n_tokens(ref.get());
+        floor = std::max(floor, idx + (size_t) std::max(0, n));
+    }
+    return floor;
 }
 
 void server_tokens::push_back_placeholder(const server_media_ref & ref) {

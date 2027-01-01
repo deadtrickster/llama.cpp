@@ -573,6 +573,92 @@ bool server_embd_get(const server_embd_key & key, size_t n_tokens, size_t n_embd
     return true;
 }
 
+std::string server_embd_key_hex(const server_embd_key & chunk_key) {
+    return key_hex(chunk_key);
+}
+
+bool server_embd_key_from_hex(const std::string & hex, server_embd_key & chunk_key) {
+    if (hex.size() != chunk_key.size() * 2) {
+        return false;
+    }
+    const auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < chunk_key.size(); i++) {
+        const int hi = nib(hex[2 * i]);
+        const int lo = nib(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        chunk_key[i] = (uint8_t) ((hi << 4) | lo);
+    }
+    return true;
+}
+
+// [media-embd] the entry this box holds for a chunk, as the file it keeps it in, for a peer that has no rows of its
+// own: false when this box has none
+bool server_embd_export(const server_embd_key & chunk_key, std::vector<uint8_t> & out) {
+    const server_embd_key key = server_embd_key_of(chunk_key);
+    if (key == server_embd_key{}) {
+        return false;
+    }
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.on) {
+        return false;
+    }
+    const std::string path = path_of(s, key);
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size <= sizeof(embd_header) || size > s.cap) {
+        return false;
+    }
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    out.resize(size);
+    const size_t n = fread(out.data(), 1, size, f);
+    fclose(f);
+    if (n != size) {
+        return false;
+    }
+    embd_header h;
+    memcpy(&h, out.data(), sizeof(h));
+    if (memcmp(h.magic, EMB_MAGIC, sizeof(h.magic)) != 0 || h.version != EMB_VERSION || h.ns_hash != s.ns_hash) {
+        return false;
+    }
+    return true;
+}
+
+// [media-embd] the rows another box's tower made for the same image, stored here under this box's identity: the
+// entry carries that box's projector identity in its header and the rows are the same floats
+bool server_embd_import(const server_embd_key & chunk_key, const uint8_t * entry, size_t n) {
+    if (entry == nullptr || n < sizeof(embd_header)) {
+        return false;
+    }
+    embd_header h;
+    memcpy(&h, entry, sizeof(h));
+    if (memcmp(h.magic, EMB_MAGIC, sizeof(h.magic)) != 0 || h.version != EMB_VERSION || h.n_tokens == 0 ||
+            h.n_embd == 0) {
+        return false;
+    }
+    const size_t payload = (size_t) h.n_tokens * (size_t) h.n_embd * sizeof(float);
+    if (payload / sizeof(float) / (size_t) h.n_tokens != (size_t) h.n_embd || n < sizeof(h) + payload) {
+        return false;
+    }
+    const server_embd_key key = server_embd_key_of(chunk_key);
+    if (key == server_embd_key{}) {
+        return false;
+    }
+    h.image_id[sizeof(h.image_id) - 1] = 0;
+    return server_embd_put(key, (const float *) (entry + sizeof(h)), (size_t) h.n_tokens, (size_t) h.n_embd,
+                           std::string(h.image_id));
+}
+
 server_embd_counters server_embd_get_counters() {
     em_store & s = store();
     std::lock_guard<std::mutex> lk(s.mtx);

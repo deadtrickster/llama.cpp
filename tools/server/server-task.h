@@ -347,6 +347,11 @@ struct server_task {
     std::string delta_hit;
     int32_t     delta_depth = -1;
     int32_t     delta_gap   = -1;
+    // [delta-media] the prompt holds a media chunk with no supply (no bytes, no tower rows, no file): it cannot be
+    // prefilled, so a restore wait for it never times out into one - it waits for room or fails the turn to a resend.
+    // `restore_floor`: the token index a restore must reach to have every such chunk in the KV
+    bool        must_restore = false;
+    int32_t     restore_floor = 0;
     uint8_t eta_src       = 0;       // eta_src
 
     // [pool-restore-wait] absolute ms until which a launch refused pool cells waits for them (0 = not waiting).

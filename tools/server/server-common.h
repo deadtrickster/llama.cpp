@@ -71,6 +71,7 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+    ERROR_TYPE_DELTA_RESEND, // custom error: a delta turn the server cannot serve; the client sends it whole
 };
 
 // [queue-cap] the task queue is full: the request is refused with 503 instead of being queued
@@ -368,6 +369,11 @@ public:
     // store (preferred, so the tower does not run again), the bytes held from the media store, or the file the
     // prompt already holds. false names the first chunk with none of the three
     bool pin_media(const server_media_ref ** lost = nullptr) const;
+
+    // [delta-media] the token index a restore of this prompt must reach to have every chunk with no supply in the
+    // KV: the end of the deepest such chunk, 0 when every chunk has a supply. A restore below it needs that chunk
+    // encoded, which a prompt without its bytes or rows cannot do
+    size_t media_restore_floor() const;
 
     // [media-store] after tokenizing with chunks made from file headers: the files go into the store, the chunks'
     // data is found there or decoded into it, and chunks decoded at tokenization are counted. `wait`: block for room

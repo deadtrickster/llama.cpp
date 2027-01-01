@@ -39,6 +39,16 @@ bool server_embd_put(const server_embd_key & key, const float * embd, size_t n_t
                      const std::string & image_id);
 bool server_embd_get(const server_embd_key & key, size_t n_tokens, size_t n_embd, std::vector<float> & out);
 
+// [media-embd] a chunk's own key as a peer names its rows by: 64 hex digits, not this box's store key
+std::string server_embd_key_hex(const server_embd_key & chunk_key);
+bool        server_embd_key_from_hex(const std::string & hex, server_embd_key & chunk_key);
+// [media-embd] the entry this box holds for a chunk, as the file it keeps it in, for a peer that has no rows of its
+// own; false when this box has none
+bool server_embd_export(const server_embd_key & chunk_key, std::vector<uint8_t> & out);
+// [media-embd] the rows another box's tower made for the same image, stored here under this box's identity: the
+// entry carries that box's projector identity in its header and the rows are the same floats
+bool server_embd_import(const server_embd_key & chunk_key, const uint8_t * entry, size_t n);
+
 // called with every entry that leaves the disk: its key and the image it was made from, for the records that name
 // it to go with it
 void server_embd_set_evict_cb(std::function<void(const server_embd_key & key, const std::string & image_id)> fn);

@@ -276,4 +276,9 @@ struct server_delta_req {
     int32_t     depth = -1;
     int32_t     gap   = -1;
     uint64_t    pin_id = 0;
+    // [delta-media] a chunk of the prompt has no supply (no bytes, no tower rows, no file): the prompt cannot be
+    // prefilled, so the record must be restored and a wait for it never switches to a prefill. `restore_floor`: the
+    // token index a restore must reach to have every such chunk in the KV
+    bool        must_restore = false;
+    int32_t     restore_floor = 0;
 };

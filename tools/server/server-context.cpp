@@ -4442,7 +4442,16 @@ private:
             return json_value(out, "state", std::string()) == "none" ? 404 : 200;
         };
 
-        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest, release, flush);
+        // [media-embd] the tower's rows this box holds, for a peer that has none of its own: the box that encoded the
+        // image serves them by the chunk's key, and the peer stores them under its own projector identity
+        cache_vfs_server::embd_fn embd = [](const std::string & chunk_key_hex, std::vector<uint8_t> & out) {
+            server_embd_key chunk_key = {};
+            if (server_embd_key_from_hex(chunk_key_hex, chunk_key)) {
+                server_embd_export(chunk_key, out);
+            }
+        };
+
+        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest, release, flush, embd);
 
         for (const auto & addr : params_base.cache_serve) {
             std::string err;
@@ -5297,20 +5306,29 @@ private:
             // and the projector that made them: an image is encoded once, and a later prompt that needs it without
             // its bytes (a parked prefill resumed below it, a delta record's placeholder) decodes these instead
             if (mctx != nullptr && params_base.media_embd_mib > 0 && !prompt_cache->disk_dir.empty()) {
-                // the projector's identity: its file, its size and its stamp, and the width the target reads them at
-                std::string id = "mmproj|" + params_base.mmproj.path;
+                // [media-embd] the projector's identity: the target model it feeds and the width it feeds it at, and
+                // the projector's own bytes. Not the build: a rebuild that changes the tower's floats is a KL
+                // question gated on its own, and keying by the build orphaned every stored row on every deploy
+                std::string id = "model|";
                 {
-                    std::error_code ec;
-                    const auto sz = std::filesystem::file_size(params_base.mmproj.path, ec);
-                    id += "|" + std::to_string((long long) (ec ? 0 : sz));
-                    const auto mt = ec ? std::filesystem::file_time_type() : std::filesystem::last_write_time(params_base.mmproj.path, ec);
-                    id += "|" + std::to_string((long long) (ec ? 0 : mt.time_since_epoch().count()));
+                    char buf[256] = {0};
+                    llama_model_desc(model_tgt, buf, sizeof(buf));
+                    id += buf;
                 }
                 const int32_t n_embd_inp = llama_model_n_embd_inp(model_tgt);
                 id += "|n_embd_inp=" + std::to_string(n_embd_inp);
-                // another build's tower kernels may make other floats of the same pixels: they are another key when
-                // the fleet keys by build at all (LLAMA_CACHE_KEY_BUILD)
-                id += "|build=" + prompt_cache_build_identity();
+                const auto stamp = [](const std::string & path) {
+                    std::error_code ec;
+                    const auto sz = std::filesystem::file_size(path, ec);
+                    const auto mt = ec ? std::filesystem::file_time_type()
+                                       : std::filesystem::last_write_time(path, ec);
+                    return std::to_string((long long) (ec ? 0 : sz)) + ":" +
+                           std::to_string((long long) (ec ? 0 : mt.time_since_epoch().count()));
+                };
+                const std::string model_id  = model_content_id(params_base.model.path);
+                const std::string mmproj_id = model_content_id(params_base.mmproj.path);
+                id += "|model_content=" + (model_id.empty() ? stamp(params_base.model.path) : model_id);
+                id += "|mmproj_content=" + (mmproj_id.empty() ? stamp(params_base.mmproj.path) : mmproj_id);
                 uint64_t h = 0xcbf29ce484222325ull;
                 for (char c : id) {
                     h = (h ^ (uint8_t) c) * 0x100000001b3ull;
@@ -11773,7 +11791,8 @@ private:
     bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
                                int64_t * wait_started_ms, size_t * stall_passes = nullptr,
                                size_t * stall_need = nullptr, uint64_t * stall_pass0 = nullptr,
-                               bool * priced_out = nullptr, bool * overdue = nullptr) {
+                               bool * priced_out = nullptr, bool * overdue = nullptr,
+                               bool must_restore = false, bool * cannot = nullptr) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -11811,18 +11830,28 @@ private:
                 const double prefill_ms = n_tokens / tps * 1000.0;
 
                 if (read_ms > 0.0 && read_ms >= prefill_ms) {
-                    SRV_WRN("[pool] restore not chosen: reading %.3f MiB %s takes ~%.1f s at the measured device read "
-                            "rate, no shorter than the prefill of %zu tokens at %.1f t/s (~%.1f s); prefilling now\n",
-                            read_now() / (1024.0 * 1024.0), read_src(), read_ms / 1000.0, n_tokens, tps,
-                            prefill_ms / 1000.0);
-                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_READ_TOO_SLOW__\n");
-                    if (wait_deadline_ms != nullptr) {
-                        *wait_deadline_ms = 0;
+                    if (must_restore) {
+                        // [delta-media] the prefill this price switches to cannot run: the prompt holds a media chunk
+                        // with no supply, so the restore is the only way to serve the turn and the wait goes on
+                        SRV_WRN("[pool] restore not priced: reading %.3f MiB %s takes ~%.1f s at the measured device read "
+                                "rate, no shorter than the prefill of %zu tokens at %.1f t/s (~%.1f s), but the prompt "
+                                "holds media with no supply and cannot be prefilled: the restore is waited for\n",
+                                read_now() / (1024.0 * 1024.0), read_src(), read_ms / 1000.0, n_tokens, tps,
+                                prefill_ms / 1000.0);
+                    } else {
+                        SRV_WRN("[pool] restore not chosen: reading %.3f MiB %s takes ~%.1f s at the measured device read "
+                                "rate, no shorter than the prefill of %zu tokens at %.1f t/s (~%.1f s); prefilling now\n",
+                                read_now() / (1024.0 * 1024.0), read_src(), read_ms / 1000.0, n_tokens, tps,
+                                prefill_ms / 1000.0);
+                        SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_READ_TOO_SLOW__\n");
+                        if (wait_deadline_ms != nullptr) {
+                            *wait_deadline_ms = 0;
+                        }
+                        if (wait_started_ms != nullptr) {
+                            *wait_started_ms = 0;
+                        }
+                        return false;
                     }
-                    if (wait_started_ms != nullptr) {
-                        *wait_started_ms = 0;
-                    }
-                    return false;
                 }
             }
         }
@@ -11910,6 +11939,17 @@ private:
             // the flag's time cap alone (an escape hatch), every resend waits again, and a fallthrough is logged
             const int64_t cap_ms = params_base.pool_restore_wait_ms;
             if (cap_ms > 0 && wait_deadline_ms != nullptr && never_fits()) {
+                if (must_restore) {
+                    // [delta-media] the restore can never be admitted here and the prompt cannot be prefilled: the
+                    // turn cannot be served at all, so it answers the resend a delta miss gives
+                    SRV_WRN("[pool] restore of %zu tokens can never be admitted in a %u-cell pool, and the prompt holds "
+                            "media with no supply so it cannot be prefilled: the turn cannot be served\n",
+                            n_tokens, pool_size());
+                    if (cannot != nullptr) {
+                        *cannot = true;
+                    }
+                    return false;
+                }
                 SRV_WRN("[pool] restore of %zu tokens can never be admitted in a %u-cell pool: prefilling now\n",
                         n_tokens, pool_size());
                 SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_NEVER_FITS__\n");
@@ -11941,7 +11981,8 @@ private:
                     // [ladder] a wait the pool cannot close is not a reason to prefill when the prefill has no room
                     // either: every rung needs the same cells (lu2 22:00:50, all cells claimed by installs in flight,
                     // the stall exit fired after 4.3 s of fast idle passes)
-                    stalled     = (int64_t) *stall_passes >= stall_limit && prefill_runs_now();
+                    // [delta-media] a restore-only prompt cannot be prefilled at all, so the stall is no exit either
+                    stalled     = !must_restore && (int64_t) *stall_passes >= stall_limit && prefill_runs_now();
                 }
                 if (*wait_deadline_ms == 0) {
                     // [pool-restore-wait] the budget belongs to the CONVERSATION, not the task: a resend is a
@@ -11960,7 +12001,9 @@ private:
                             : 0.0;
                         const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
                         int64_t       bound_ms = cap_ms;
-                        if (priced && tps > 0.0) {
+                        // [delta-media] a prompt that cannot be prefilled has no price to wait out: the wait is the
+                        // flat cap, and the head is overdue at once so the scheduler may pause a generation for it
+                        if (priced && tps > 0.0 && !must_restore) {
                             // [restore-price] the wait is what the prefill is worth less the read the record would
                             // take at the measured device rates: a wait of the whole price and then the read still
                             // outlasts the prefill this switch is for
@@ -11992,6 +12035,9 @@ private:
                             if (priced_out != nullptr) {
                                 *priced_out = stalled;
                             }
+                            if (must_restore && overdue != nullptr) {
+                                *overdue = true;
+                            }
                             // a fresh wait counts its stall from now
                             if (stall_pass0 != nullptr) {
                                 *stall_pass0 = std::max<uint64_t>(loop_pass, 1);
@@ -12000,7 +12046,13 @@ private:
                                     *stall_passes = 0;
                                 }
                             }
-                            if (priced && tps > 0.0 && bound_ms < cap_ms) {
+                            if (must_restore) {
+                                SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; the prompt "
+                                        "holds media with no supply and cannot be prefilled, so the wait is not priced "
+                                        "and a generation may be paused for it; up to %lld ms\n",
+                                        n_tokens, read_now() / (1024.0 * 1024.0), read_src(), (long long) bound_ms);
+                                SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_MUST_RESTORE__\n");
+                            } else if (priced && tps > 0.0 && bound_ms < cap_ms) {
                                 SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms - the priced bound, the prefill it replaces at %.1f t/s (~%.1f s) - instead of %lld ms\n",
                                         n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
                                         (long long) bound_ms, tps, n_tokens / tps, (long long) cap_ms);
@@ -12087,6 +12139,19 @@ private:
             }
             if (!params_base.pool_restore_evict) {
                 rungs += ", --pool-restore-evict off";
+            }
+
+            // [delta-media] every wait above returned already: a restore-only prompt reaching here has no wait to
+            // take and no prefill that could run, so the turn cannot be served and the client resends it whole
+            if (must_restore) {
+                SRV_WRN("[pool] restore refused: %zu cells short of the pool's wall (%u cells, %zu held, %zu free); the "
+                        "prompt holds media with no supply so it cannot be prefilled and no wait was armed: the turn "
+                        "cannot be served\n",
+                        n_short, pool_size(), pool_cells_held(), pool_cells_free());
+                if (cannot != nullptr) {
+                    *cannot = true;
+                }
+                return false;
             }
 
             if (tps > 0.0) {
@@ -12858,7 +12923,7 @@ private:
     // "restored 138 tokens as 4 row groups" and was deferred 26 times. The install is not wrong (it
     // starts by emptying the sequence) it is just 0.5 s and a pass over every group, paid again.
     bool launch_prompt_cache(server_slot & slot, server_task & task, const slot_cache_io & io, uint64_t * fetch_key,
-            bool * seat_held = nullptr, bool resuming = false) {
+            bool * seat_held = nullptr, bool resuming = false, bool * failed = nullptr) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
         // [io-wait] the flag states what THIS attempt waits on, so it is decided again every time the launch is asked
@@ -13084,11 +13149,21 @@ private:
                 restore_asker_budget     = task.params.n_predict;
                 restore_asker_overdue    = task.restore_wait_overdue;
                 pp_recheck_ms            = 0;
+                bool cannot = false;
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
                         &task.restore_wait_stall_passes, &task.restore_wait_stall_need, &task.restore_wait_stall_pass0,
-                        &task.restore_wait_priced_out, &task.restore_wait_overdue);
+                        &task.restore_wait_priced_out, &task.restore_wait_overdue, task.must_restore, &cannot);
                 restore_asker_overdue = false;
                 restore_asker_id  = -1;
+                if (cannot) {
+                    // [delta-media] the restore can never land and the prompt cannot be prefilled
+                    send_error(task, "the state of this conversation cannot be restored and its prompt holds media this "
+                               "server no longer has: send the whole conversation", ERROR_TYPE_DELTA_RESEND);
+                    if (failed != nullptr) {
+                        *failed = true;
+                    }
+                    return false;
+                }
                 // [priced-pause] a head told to wait its bound asks again when the bound falls due
                 task.pause_recheck_ms = !load_now && restore_wait_ms != 0 ? pp_recheck_ms : 0;
                 // the head a victim was paused for is in, or not waiting any more: the victim may resume
@@ -13135,6 +13210,7 @@ private:
             const auto lora = get_task_lora_id(task);
 
             bool not_ready = false;
+            bool restore_failed = false;
 
             if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, cells_avail, slots.size(), &not_ready, fetch_key)) {
                 slot.prompt_clear();
@@ -13148,18 +13224,56 @@ private:
 
                     if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cells_avail, slots.size(), &not_ready, fetch_key)) {
                         slot.prompt_clear();
+                        restore_failed = true;
                     }
+                } else {
+                    restore_failed = true;
                 }
             }
 
+            if ((restore_failed || !load_now) && !not_ready && task.must_restore) {
+                // [delta-media] the restore did not land and the prompt cannot be prefilled: a seat that came back
+                // with another conversation's branch is a turn the client has to send whole, not a prefill that
+                // reaches a media chunk with no supply
+                SLT_WRN(slot, "[delta] the state of %zu tokens could not be restored and the prompt cannot be prefilled "
+                        "(a media chunk has no supply): the turn cannot be served\n", task.tokens.size());
+                if (task.delta_pin_id != 0) {
+                    delta_unpin(task.delta_pin_id);
+                    task.delta_pin_id = 0;
+                }
+                send_error(task, "the state of this conversation could not be restored and its prompt holds media this "
+                           "server no longer has: send the whole conversation", ERROR_TYPE_DELTA_RESEND);
+                if (failed != nullptr) {
+                    *failed = true;
+                }
+                return false;
+            }
+
             // [delta] a pinned peer state that could not be read falls back to the prefill rather than waiting
+            // [delta-media] a prompt that cannot be prefilled has no fallback to fall to: a record that cannot be read
+            // fails the turn to a resend, and one whose peer is only silent keeps waiting for that peer below
             bool delta_peer_fallback = false;
             if (prompt_cache && task.delta_pin_id != 0 && (prompt_cache->load_peer_failed || prompt_cache->load_peer_down)) {
-                delta_peer_fallback = true;
-                SLT_WRN(slot, "[delta] pinned peer state at depth %d could not be read; falling back to prefill\n",
-                        task.delta_depth);
-                delta_unpin(task.delta_pin_id);
-                task.delta_pin_id = 0;
+                if (task.must_restore && prompt_cache->load_peer_failed) {
+                    SLT_WRN(slot, "[delta] pinned peer state at depth %d could not be read and the prompt cannot be "
+                            "prefilled (a media chunk has no supply): the turn cannot be served\n", task.delta_depth);
+                    delta_unpin(task.delta_pin_id);
+                    task.delta_pin_id = 0;
+                    send_error(task, "the state of this conversation could not be read from the peer that holds it and "
+                               "its prompt holds media this server no longer has: send the whole conversation",
+                               ERROR_TYPE_DELTA_RESEND);
+                    if (failed != nullptr) {
+                        *failed = true;
+                    }
+                    return false;
+                }
+                if (!task.must_restore) {
+                    delta_peer_fallback = true;
+                    SLT_WRN(slot, "[delta] pinned peer state at depth %d could not be read; falling back to prefill\n",
+                            task.delta_depth);
+                    delta_unpin(task.delta_pin_id);
+                    task.delta_pin_id = 0;
+                }
             }
 
             // [arena] the record found no room in the state arena: the task waits for a landing or a release to give
@@ -13181,11 +13295,12 @@ private:
                         SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_DOWN_WAIT__\n");
                     }
                 }
+                const bool restore_only = task.must_restore;
                 bool                 read_too_slow = false;
-                if (restore_priced_exit() && task.arena_wait_started_ms != 0) {
+                if (restore_priced_exit() && task.arena_wait_started_ms != 0 && !restore_only) {
                     // priced once, when the wait was armed: a relaunch on a write or arena event looks nothing up
                     cap_ms = task.arena_wait_cap_ms;
-                } else if (restore_priced_exit()) {
+                } else if (restore_priced_exit() && !restore_only) {
                     const double tps = metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
                         ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                         : 0.0;
@@ -13220,7 +13335,9 @@ private:
                         task.arena_wait_cap_ms     = cap_ms;
                         n_restore_arena_waits++;
                         SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
-                                "to %lld ms\n", (long long) cap_ms);
+                                "to %lld ms%s\n", (long long) cap_ms,
+                                restore_only ? " - its prompt holds media with no supply and cannot be prefilled, so the "
+                                               "wait is not priced" : "");
                     }
                     const int64_t deadline = task.arena_wait_started_ms + cap_ms;
                     if (now < deadline) {
@@ -13232,8 +13349,21 @@ private:
                         prompt_cache->update();
                         return false;
                     }
-                    n_restore_timeouts++;
                     task.restore_wait_deadline_ms = 0;
+                    if (restore_only) {
+                        // [delta-media] the prefill this bound would switch to cannot run: the turn cannot be served
+                        SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms and the "
+                                "prompt cannot be prefilled (a media chunk has no supply): the turn cannot be served\n",
+                                (long long) (now - task.arena_wait_started_ms));
+                        send_error(task, "the state of this conversation could not be read into the state arena and its "
+                                   "prompt holds media this server no longer has: send the whole conversation",
+                                   ERROR_TYPE_DELTA_RESEND);
+                        if (failed != nullptr) {
+                            *failed = true;
+                        }
+                        return false;
+                    }
+                    n_restore_timeouts++;
                     SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms: prefilling now\n",
                             (long long) (now - task.arena_wait_started_ms));
                 } else {
@@ -15863,19 +15993,28 @@ private:
 
                     uint64_t fetch_key = resuming ? task.fetch_key : 0;
                     bool     seat_held = false;
+                    bool     launch_failed = false;
 
                     if (prompt_cache) {
                         prompt_cache->watch_next       = task.watch;
                         prompt_cache->session_next     = task.session_id;
                         prompt_cache->session_next_set = true;
                     }
-                    const bool launched = launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held, resuming);
+                    const bool launched = launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held, resuming,
+                                                              &launch_failed);
                     if (prompt_cache) {
                         prompt_cache->watch_next.reset();
                         prompt_cache->session_next.clear();
                         prompt_cache->session_next_set = false;
                     }
                     if (!launched) {
+                        if (launch_failed) {
+                            // [delta-media] the turn was answered with a resend and the seat is given back
+                            if (!seat_held && slot->bound()) {
+                                slot->seat_release();
+                            }
+                            break;
+                        }
                         // [mover] the record is being read on the mover thread. The seat goes back and the task
                         // waits, carrying the read it waits for: the queue will not hand it a seat until those
                         // bytes are here, and the loop decodes for everyone else in the meantime
@@ -21718,14 +21857,39 @@ private:
                                     const auto & cur = *ckpt;
 
                                     if (slot.task->delta_depth >= 0 && (int) cur.n_tokens < slot.task->delta_depth) {
-                                        SLT_WRN(slot, "[delta] checkpoint at n_tokens = %" PRId64 " is below the probed depth %d; falling back to prefill\n",
-                                                cur.n_tokens, slot.task->delta_depth);
-                                        if (slot.task->delta_pin_id != 0) {
-                                            delta_unpin(slot.task->delta_pin_id);
-                                            slot.task->delta_pin_id = 0;
+                                        if (slot.task->must_restore && (int) cur.n_tokens >= slot.task->restore_floor) {
+                                            // [delta-media] every chunk with no supply is below this checkpoint: the gap
+                                            // to the probed depth holds none, so the restore lands here and the gap is
+                                            // prefilled
+                                            SLT_INF(slot, "[delta] checkpoint at n_tokens = %" PRId64 " is below the probed "
+                                                    "depth %d; restoring it, the chunks with no supply end at %d\n",
+                                                    cur.n_tokens, slot.task->delta_depth, slot.task->restore_floor);
+                                        } else if (slot.task->must_restore) {
+                                            // [delta-media] the prefill this fallback switches to cannot run: the prompt
+                                            // holds a media chunk with no supply
+                                            SLT_WRN(slot, "[delta] checkpoint at n_tokens = %" PRId64 " is below the probed "
+                                                    "depth %d and the prompt cannot be prefilled (a media chunk has no "
+                                                    "supply): the turn cannot be served\n",
+                                                    cur.n_tokens, slot.task->delta_depth);
+                                            if (slot.task->delta_pin_id != 0) {
+                                                delta_unpin(slot.task->delta_pin_id);
+                                                slot.task->delta_pin_id = 0;
+                                            }
+                                            send_error(slot, "the state of this conversation restored below the depth it was "
+                                                       "probed at and its prompt holds media this server no longer has: send "
+                                                       "the whole conversation", ERROR_TYPE_DELTA_RESEND);
+                                            slot.release();
+                                            return;
+                                        } else {
+                                            SLT_WRN(slot, "[delta] checkpoint at n_tokens = %" PRId64 " is below the probed depth %d; falling back to prefill\n",
+                                                    cur.n_tokens, slot.task->delta_depth);
+                                            if (slot.task->delta_pin_id != 0) {
+                                                delta_unpin(slot.task->delta_pin_id);
+                                                slot.task->delta_pin_id = 0;
+                                            }
+                                            reuse = {};
+                                            break;
                                         }
-                                        reuse = {};
-                                        break;
                                     }
 
                                     // restore the context checkpoint
@@ -21806,6 +21970,21 @@ private:
                                         auto next_reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, cur.n_tokens);
                                         if (slot.task->delta_depth >= 0 &&
                                                 (next_reuse.ckpt == nullptr || (int) next_reuse.ckpt->n_tokens < slot.task->delta_depth)) {
+                                            if (slot.task->must_restore) {
+                                                // [delta-media] no prefill can serve this prompt
+                                                SLT_WRN(slot, "[delta] pinned checkpoint at n_tokens = %" PRId64 " could not be "
+                                                        "restored and the prompt cannot be prefilled (a media chunk has no "
+                                                        "supply): the turn cannot be served\n", cur.n_tokens);
+                                                if (slot.task->delta_pin_id != 0) {
+                                                    delta_unpin(slot.task->delta_pin_id);
+                                                    slot.task->delta_pin_id = 0;
+                                                }
+                                                send_error(slot, "the state of this conversation could not be restored and its "
+                                                           "prompt holds media this server no longer has: send the whole "
+                                                           "conversation", ERROR_TYPE_DELTA_RESEND);
+                                                slot.release();
+                                                return;
+                                            }
                                             SLT_WRN(slot, "[delta] pinned checkpoint at n_tokens = %" PRId64 " could not be restored; falling back to prefill\n",
                                                     cur.n_tokens);
                                             if (slot.task->delta_pin_id != 0) {
@@ -21822,6 +22001,18 @@ private:
                                         SLT_ERR(slot, "failed to load the context checkpoint at n_tokens = %" PRId64 ", pos %d..%d, %zu B resident, tiered = %d\n",
                                                 cur.n_tokens, cur.pos_min, cur.pos_max, cur.data_tgt.size(), (int) cur.tiered_tgt());
                                         if (slot.task->delta_pin_id != 0) {
+                                            if (slot.task->must_restore) {
+                                                SLT_WRN(slot, "[delta] pinned checkpoint at n_tokens = %" PRId64 " could not be "
+                                                        "restored and the prompt cannot be prefilled (a media chunk has no "
+                                                        "supply): the turn cannot be served\n", cur.n_tokens);
+                                                delta_unpin(slot.task->delta_pin_id);
+                                                slot.task->delta_pin_id = 0;
+                                                send_error(slot, "the state of this conversation could not be restored and its "
+                                                           "prompt holds media this server no longer has: send the whole "
+                                                           "conversation", ERROR_TYPE_DELTA_RESEND);
+                                                slot.release();
+                                                return;
+                                            }
                                             SLT_WRN(slot, "[delta] pinned checkpoint at n_tokens = %" PRId64 " could not be restored; falling back to prefill\n",
                                                     cur.n_tokens);
                                             delta_unpin(slot.task->delta_pin_id);
@@ -21910,6 +22101,19 @@ private:
 
                         if (slot.task->delta_pin_id != 0) {
                             if (slot.task->delta_depth >= 0 && n_past < slot.task->delta_depth) {
+                                if (slot.task->must_restore && n_past < slot.task->restore_floor) {
+                                    // [delta-media] the prefill below the probed depth would reach a chunk with no supply
+                                    SLT_WRN(slot, "[delta] restore landed at %d tokens, below the depth %d the chunks with no "
+                                            "supply end at, and the prompt cannot be prefilled: the turn cannot be served\n",
+                                            n_past, slot.task->restore_floor);
+                                    delta_unpin(slot.task->delta_pin_id);
+                                    slot.task->delta_pin_id = 0;
+                                    send_error(slot, "the state of this conversation restored below the depth it was "
+                                               "probed at and its prompt holds media this server no longer has: send the "
+                                               "whole conversation", ERROR_TYPE_DELTA_RESEND);
+                                    slot.release();
+                                    return;
+                                }
                                 SLT_ERR(slot, "[delta] restore landed at %d tokens, below the probed depth %d\n",
                                         n_past, slot.task->delta_depth);
                             } else if (slot.task->delta_depth >= 0) {
@@ -24991,7 +25195,9 @@ struct server_res_generator : server_res_spipe {
         data = safe_json_to_str(response_data);
     }
     void error(const json & error_data) {
-        status = json_value(error_data, "code", 500);
+        // [delta-media] a delta resend carries the code a miss does (409, resend_full), not an HTTP status
+        const bool resend = error_data.contains("code") && error_data.at("code").is_string();
+        status = resend ? 409 : json_value(error_data, "code", 500);
         data = safe_json_to_str({{ "error", error_data }});
     }
 };
@@ -25228,6 +25434,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 task.delta_depth = delta->depth;
                 task.delta_gap   = delta->gap;
                 task.delta_pin_id = delta->pin_id;
+                task.must_restore = delta->must_restore;
+                task.restore_floor = delta->restore_floor;
             }
 
             tasks.push_back(std::move(task));
@@ -27828,6 +28036,47 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::s
     return nullptr;
 }
 
+// [media-embd] the rows the tower made for an image live on the box that encoded it: a conversation whose record came
+// from a peer has no rows of its own, so the chunk's supply is asked for from the peers that serve the cache
+size_t server_routes::delta_media_rows_from_peers(const server_tokens & toks) const {
+    if (!server_embd_enabled() || params.cache_peer_url.empty()) {
+        return 0;
+    }
+    size_t got = 0;
+    cache_vfs_try_down try_down;
+    cache_vfs_deadline bound(params.delta_peer_wait_ms > 0 ? params.delta_peer_wait_ms : 5000);
+    for (const auto & [idx, ref] : toks.media_chunks()) {
+        if (ref.key_empty() || ref.has_data() || ref.file) {
+            continue;
+        }
+        if (server_embd_has(server_embd_key_of(ref.key))) {
+            continue;
+        }
+        const std::string hex = server_embd_key_hex(ref.key);
+        for (const auto & u : params.cache_peer_url) {
+            std::string base = u;
+            while (!base.empty() && base.back() == '/') {
+                base.pop_back();
+            }
+            std::vector<uint8_t> entry;
+            int         status = 0;
+            std::string err;
+            if (!cache_vfs_embd_get(base, hex, entry, status, err) || status != 200 || entry.empty()) {
+                continue;
+            }
+            if (server_embd_import(ref.key, entry.data(), entry.size())) {
+                SRV_INF("[media-embd] chunk %zu: the tower's rows came from %s (%zu bytes)\n", idx, base.c_str(),
+                        entry.size());
+                got++;
+                break;
+            }
+            SRV_WRN("[media-embd] chunk %zu: %s served %zu bytes that are not rows for this projector\n", idx,
+                    base.c_str(), entry.size());
+        }
+    }
+    return got;
+}
+
 // [delta-peer] an id made on a peer whose record is not here yet: every peer is asked to write what it holds, and the
 // request waits for the record
 std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const server_http_req & req, const std::string & id,
@@ -28537,13 +28786,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
         // [delta-media] the record's media is metadata only: pin every chunk's supply from admission until the
         // prefill consumes it, rows first (no encode) then bytes. Every chunk is pinned because a restore may land
-        // shallower than the probe. An image never makes the client resend: a chunk with no supply is logged.
+        // shallower than the probe. A chunk with no supply is not a resend at admission: the record can still be
+        // restored, and the task is marked restore-only so no wait for it may time out into a prefill that cannot run
         if (dtoks.has_media()) {
             const server_media_ref * lost = nullptr;
-            if (!dtoks.pin_media(&lost)) {
+            bool all = dtoks.pin_media(&lost);
+            if (!all && server_embd_enabled() && !params.cache_peer_url.empty()) {
+                // [media-embd] the rows the tower made for this image are on the box that encoded it, not here: ask
+                // the peers for them before the turn is admitted, so the record's chunk has a supply on this box
+                if (delta_media_rows_from_peers(dtoks) > 0) {
+                    lost = nullptr;
+                    all = dtoks.pin_media(&lost);
+                }
+            }
+            if (!all) {
                 const char * id = lost != nullptr ? mtmd_input_chunk_get_id(lost->get()) : nullptr;
                 SRV_WRN("[delta] %s: chunk %s of the prompt has no supply at admission (no bytes, no tower rows, no file): "
-                        "the prefill fails only if the restore lands below it\n", prev_id.c_str(), id != nullptr ? id : "?");
+                        "the prompt cannot be prefilled, so the record must be restored above token %zu\n",
+                        prev_id.c_str(), id != nullptr ? id : "?", dtoks.media_restore_floor());
+                dreq.must_restore  = true;
+                dreq.restore_floor = (int32_t) dtoks.media_restore_floor();
             }
             static const bool test_evict_admit = getenv("LLAMA_SERVER_TEST_EMBD_EVICT_ADMIT") != nullptr;
             if (test_evict_admit) {
