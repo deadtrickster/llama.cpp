@@ -668,6 +668,18 @@ bool dev_up(int ord) {
     d.karg = static_cast<char*>(ka);
     d.chain_ctr = reinterpret_cast<uint64_t*>(d.karg + (size_t)(d.mask + 1) * kKargSlot);
     *d.chain_ctr = 0;
+    {
+        // the kernels check that their kernarg segment sits in this ring before reading the chain
+        // record (hip-aql-chain.cuh); without the publication no kernel may chain
+        const unsigned long long ring[2] = { (unsigned long long)(uintptr_t)d.karg,
+                                             (unsigned long long)(d.mask + 1) * kKargSlot };
+        void* sym = nullptr;
+        if (hipGetSymbolAddress(&sym, HIP_SYMBOL(ggml_aql_ring)) != hipSuccess || !sym ||
+            hipMemcpy(sym, ring, sizeof ring, hipMemcpyHostToDevice) != hipSuccess) {
+            d.why = "the kernarg ring could not be published to the device";
+            return false;
+        }
+    }
     void* gates = nullptr;
     if (hsa_amd_memory_pool_allocate(pool, 64, 0, &gates) != HSA_STATUS_SUCCESS ||
         hsa_amd_agents_allow_access(1, &peer, nullptr, gates) != HSA_STATUS_SUCCESS) {

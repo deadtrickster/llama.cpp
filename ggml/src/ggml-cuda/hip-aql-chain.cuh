@@ -29,6 +29,12 @@
 
 #include <hip/hip_runtime.h>
 
+// The AQL runtime's kernarg ring (base, bytes), published by the runtime when the device comes up.
+// A kernel launched by HIP is not in that ring and must not read the record at the tail of its
+// argument segment: HIP sizes the segment to the kernel's own arguments and the read past its end
+// faults (mul_mat_q at a 32k prefill, 2027-01-01). Unset (both zero) means no AQL dispatch at all.
+__device__ unsigned long long ggml_aql_ring[2] = { 0ull, 0ull };
+
 #if defined(__HIP_DEVICE_COMPILE__)
 
 struct ggml_aql_chain_rec {
@@ -38,8 +44,11 @@ struct ggml_aql_chain_rec {
 };
 
 __device__ __forceinline__ const ggml_aql_chain_rec* ggml_aql_chain_get() {
-    const ggml_aql_chain_rec* r = (const ggml_aql_chain_rec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
-                                                              GGML_AQL_CHAIN_KARG_OFF);
+    const unsigned long long base = ggml_aql_ring[0], bytes = ggml_aql_ring[1];
+    const uintptr_t karg = (uintptr_t)__builtin_amdgcn_kernarg_segment_ptr();
+    if (!bytes || karg < base || karg + GGML_AQL_CHAIN_KARG_OFF + GGML_AQL_CHAIN_REC_BYTES > base + bytes)
+        return nullptr;
+    const ggml_aql_chain_rec* r = (const ggml_aql_chain_rec*)(karg + GGML_AQL_CHAIN_KARG_OFF);
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
     const unsigned long long* ctr = r->ctr;
     if (magic != GGML_AQL_CHAIN_MAGIC ||
