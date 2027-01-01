@@ -1281,6 +1281,9 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
     // every block reads the same value: the counter only moves at the end of the kernel, and kernels on one
     // stream are serialized
     const int token = exchange ? *(const volatile int *) seq_dev : 0;
+    if (exchange && count > 4096 && bid == 0 && tid == 0 && token < 45) {
+        printf("hc-dump: token %d count %d n_tokens %lld dst_dump %p\n", token, count, (long long) (count / n_embd), (const void *) dst_dump);
+    }
     const int slot  = token % GGML_CUDA_HC_AR_POOL;
     T_wire *       host_mine  = const_cast<T_wire *>(wire_mine_base) + (size_t) slot * wire_elems;
     const T_wire * wire_other = wire_other_base + (size_t) slot * wire_elems;
@@ -1401,7 +1404,7 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
                     float s = sum * p;
                     s += res[idst * hc_stride];
                     out[idst * hc_stride] = s;
-                    if (dst_dump != nullptr && exchange && count > 4096) {
+                    if (dst_dump != nullptr && exchange && count > 4096 && token >= 41 && token < 41 + 80) {
                         dst_dump[((size_t) (token - 41) * (size_t) count + (size_t) (it * n_embd + i0)) * (size_t) hc + (size_t) idst] = s;
                     }
                 }
@@ -1429,7 +1432,7 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
                 float s = sum * p;
                 s += res[idst * hc_stride];
                 out[idst * hc_stride] = s;
-                if (dst_dump != nullptr && exchange && count > 4096) {
+                if (dst_dump != nullptr && exchange && count > 4096 && token >= 41 && token < 41 + 80) {
                     dst_dump[((size_t) (token - 41) * (size_t) count + (size_t) (it * n_embd + i0)) * (size_t) hc + (size_t) idst] = s;
                 }
             }
@@ -1571,6 +1574,12 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
     float * dst_dump = g_hc_dst_dump[ctx.device];
+    if (getenv("GGML_HC_AR_TENSOR_DUMP") && count > 4096) {
+        static int n_p = 0;
+        if (n_p++ < 4) {
+            fprintf(stderr, "hc-dump-host: dev %d dst_dump %p slot %zu count %d\n", ctx.device, (void *) dst_dump, g_hc_dst_dump_slot[ctx.device], count);
+        }
+    }
 
 #define LAUNCH_HC_POST_AR_KERNEL(T_wire) \
     ggml_cuda_hc_post_ar_kernel<T_wire><<<grid, block, shmem, stream>>>( \
