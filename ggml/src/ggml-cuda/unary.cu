@@ -502,52 +502,7 @@ void ggml_cuda_op_geglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary_gated<op_gelu>(ctx, dst);
 }
 
-// GGML_HIP_SWIGLU_Q8_1: the shared expert's swiglu output read by its down mat-vec: one block a row writes
-// the output and its q8_1 rows (rows padded to MATRIX_ROW_PADDING) into the context's owned buffer
-static __global__ void swiglu_q8_1_f32(const float * x, const float * g, float * dst, block_q8_1 * y,
-        int nc, int y_row_blocks, int64_t o0, int64_t o1) {
-    const int   row = blockIdx.x;
-    const int   tid = threadIdx.x;
-    const float v   = ggml_cuda_op_silu_single(x[(int64_t) row * o0 + tid]) * g[(int64_t) row * o1 + tid];
-    dst[(int64_t) row * nc + tid] = v;
-    if (y == nullptr) {
-        return;
-    }
-    const float   amax = warp_reduce_max<32>(fabsf(v));
-    const float   d    = amax / 127.0f;
-    const int     q    = amax == 0.0f ? 0 : (int) roundf(v / d);
-    const int     isum = warp_reduce_sum<32>(q);
-    const int64_t ib   = (int64_t) row * y_row_blocks + tid / QK8_1;
-    y[ib].qs[tid % QK8_1] = (int8_t) q;
-    if ((tid & (QK8_1 - 1)) == 0) {
-        y[ib].ds = make_half2(d, d * (float) isum);
-    }
-}
-
 void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    static const bool off = [] {
-        const char * e = getenv("GGML_HIP_SWIGLU_Q8_1");
-        return e != nullptr && atoi(e) == 0;
-    }();
-    if (!off && src1 != nullptr && dst->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
-            src1->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && src0->nb[0] == sizeof(float) &&
-            src1->nb[0] == sizeof(float) && src0->nb[1] % sizeof(float) == 0 && src1->nb[1] % sizeof(float) == 0) {
-        const int64_t nc    = dst->ne[0];
-        const int64_t nrows = ggml_nrows(dst);
-        if (nc > 0 && nc <= 1024 && nc % QK8_1 == 0 && nrows > 0 && nrows <= 65535) {
-            const int    yrb    = (int) (GGML_PAD(nc, MATRIX_ROW_PADDING) / QK8_1);
-            const size_t nbytes = (size_t) nrows * (size_t) yrb * sizeof(block_q8_1);
-            ctx.q8_1_owned_put(dst, dst->data, nc, nrows, ctx.curr_stream_no, nbytes);
-            block_q8_1 * y = (block_q8_1 *) ctx.q8_1_owned_get(dst, dst->data, nc, nrows, ctx.curr_stream_no);
-            swiglu_q8_1_f32<<<(unsigned) nrows, (unsigned) nc, 0, ctx.stream()>>>(
-                    (const float *) src0->data, (const float *) src1->data, (float *) dst->data, y,
-                    (int) nc, yrb, src0->nb[1] / sizeof(float), src1->nb[1] / sizeof(float));
-            CUDA_CHECK(cudaGetLastError());
-            return;
-        }
-    }
     ggml_cuda_op_unary_gated<op_silu>(ctx, dst);
 }
 
