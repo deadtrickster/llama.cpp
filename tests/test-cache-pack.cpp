@@ -1950,6 +1950,37 @@ static void test_ring_bytes(const std::string & dir) {
         CHECK(region.acquire(R + 1, g2, &nn) == nullptr && !nn, "an ask larger than the region was not-now, not a failure");
     }
 
+    // [mem-pool-idle] a region with nothing out of it goes back to the OS once it has sat idle, and the next ask
+    // maps it again: the bytes still take a write, nothing is allocated, and a run that is out holds it in place
+    {
+        cache_buf_pool region(cache_buf_pool::region_t{}, 4u << 20);
+        const size_t   R = region.region_bytes();
+        CHECK(R == (4u << 20) && region.bytes_idle_now() == R, "a 4 MiB region holds %zu", R);
+
+        size_t    g  = 0;
+        bool      nn = false;
+        uint8_t * p  = region.acquire(1u << 20, g, &nn);
+        CHECK(p != nullptr && g == (1u << 20), "an ask of 1 MiB took %zu", g);
+        CHECK(region.release_idle(0) == 0, "a region with a run out was released");
+        region.give_back(p, g);
+
+        CHECK(region.release_idle(60000) == 0, "a region that just went quiet was released before its idle time");
+        CHECK(region.release_idle(0) == R, "an idle region of %zu bytes released another size", R);
+        CHECK(region.bytes_idle_now() == 0, "a released region reports %zu idle bytes", region.bytes_idle_now());
+        CHECK(region.release_idle(0) == 0, "a released region was released twice");
+
+        uint8_t * q = region.acquire(1u << 20, g, &nn);
+        CHECK(q != nullptr && g == (1u << 20), "an ask after a release took %zu", g);
+        memset(q, 0x5a, g);
+        CHECK(q[0] == 0x5a && q[g - 1] == 0x5a, "the remapped region did not take a write");
+        region.give_back(q, g);
+        const auto st = region.stats();
+        CHECK(st.n_alloc == 0 && st.bytes_out == 0 && region.bytes_idle_now() == R,
+              "a remapped region allocated %llu buffers or kept %zu bytes out", (unsigned long long) st.n_alloc,
+              st.bytes_out);
+        CHECK(region.release_idle(0) == R, "the remapped region was not released idle");
+    }
+
     // the reserve: one buffer made up front, nothing allocated later, one group at a time
     {
         std::vector<cache_group_id>       small_ids(ids.begin(), ids.begin() + N / 2);

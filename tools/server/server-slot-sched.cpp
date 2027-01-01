@@ -7531,8 +7531,9 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st, in
         reserved += p.budget;
         in_use   += p.s ? p.s->held_bytes() : 0;
     }
-    const size_t idle = prefetch_pool->bytes_idle_now();
-    // free for a new read-ahead: the idle buffers plus what the live ones hold past their own reservations
+    const size_t idle = prefetch_pool->bytes_free_now();
+    // free for a new read-ahead: the idle buffers (or the whole region when it was released idle) plus what the
+    // live ones hold past their own reservations
     if (idle + in_use < reserved + share) {
         return false;
     }

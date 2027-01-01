@@ -1,5 +1,6 @@
 import json
 import re
+import time
 
 import pytest
 from utils import *
@@ -231,3 +232,36 @@ def test_pool_gauges_graph_kept_caps():
             sp.stop()
     assert runs["cap_count"] == runs["uncapped"], "the entry cap changed the greedy tokens"
     assert runs["cap_bytes"] == runs["uncapped"], "the byte cap changed the greedy tokens"
+
+
+def test_static_pool_releases_when_idle():
+    """[mem-pool-idle] a group-read region with nothing out of it goes back to the OS once idle, its cap stays, and
+    the next request still reads through it"""
+    sp = ServerPreset.tinyllama2()
+    sp.server_metrics = True
+    sp.n_slots = 1
+    sp.extra_args = ["--pool-static", "--seq-max", "2", "--mem-static", "--state-arena-mib", "64",
+                     "--read-buf-mib", "16", "--restore-prefetch-mib", "8"]
+    sp.env = {"LLAMA_SERVER_STATIC_POOL_IDLE_S": "1"}
+    sp.start(timeout_seconds=120)
+    try:
+        r = sp.make_request("POST", "/completion", data={"prompt": "I believe", "n_predict": 4})
+        assert r.status_code == 200, r.body
+        metrics = parse_metrics(fetch_metrics(sp))
+        assert metric(metrics, "l2_read_ring_cap_bytes")[1] == 16 << 20
+        assert metric(metrics, "row_prefetch_cap_bytes")[1] == 8 << 20
+
+        deadline = time.time() + 30
+        idle = metric(metrics, "l2_read_ring_idle_bytes")[1]
+        while time.time() < deadline and idle != 0:
+            time.sleep(0.5)
+            metrics = parse_metrics(fetch_metrics(sp))
+            idle = metric(metrics, "l2_read_ring_idle_bytes")[1]
+        assert idle == 0, "the idle group-read region still holds bytes"
+        assert metric(metrics, "l2_read_ring_cap_bytes")[1] == 16 << 20
+
+        # the region is mapped again for a read that needs it
+        r = sp.make_request("POST", "/completion", data={"prompt": "I believe", "n_predict": 4})
+        assert r.status_code == 200, r.body
+    finally:
+        sp.stop()

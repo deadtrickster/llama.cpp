@@ -19292,6 +19292,34 @@ private:
         }
         spec_round_lap(__LINE__);
 
+        // [mem-pool-idle] under --mem-static the group-read region and the row prefetch arena are mapped and locked
+        // at load. Nothing is out of either most of the time, and host memory nobody holds is returned: the whole
+        // mapping goes back and the next ask maps it again. Once a second, and only when idle long enough
+        if (params_base.mem_static) {
+            static const int64_t static_idle_ms = [] {
+                if (const char * v = std::getenv("LLAMA_SERVER_STATIC_POOL_IDLE_S")) {
+                    return std::max<int64_t>(0, std::strtoll(v, nullptr, 10)) * 1000;
+                }
+                return (int64_t) 60 * 1000;
+            }();
+
+            static int64_t t_last_static_idle_ms = 0;
+            const int64_t now = ggml_time_ms();
+            if (static_idle_ms > 0 && (t_last_static_idle_ms == 0 || now - t_last_static_idle_ms >= 1000)) {
+                t_last_static_idle_ms = now;
+                const size_t a = cache_buf_pool::shared().release_idle(static_idle_ms);
+                const size_t b = prompt_cache && prompt_cache->prefetch_pool
+                               ? prompt_cache->prefetch_pool->release_idle(static_idle_ms)
+                               : 0;
+                if (a + b > 0) {
+                    const double M = 1024.0 * 1024.0;
+                    SRV_INF("[mem] static pools idle: released %.1f MiB (group reads %.1f, row prefetch %.1f)\n",
+                            (a + b) / M, a / M, b / M);
+                }
+            }
+        }
+        spec_round_lap(__LINE__);
+
         // [host-ram] and the process's own ceiling, on this pass: the pool's figures are what it is measured from,
         // and a suspended generation is only reachable while the server is running this loop. Off unless asked
         if (params_base.host_ram_budget_mib > 0) {
