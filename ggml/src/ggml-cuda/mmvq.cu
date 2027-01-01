@@ -1971,7 +1971,11 @@ static void mul_mat_vec_q_moe_launch(
     // (the down projection of a small expert: k=512, two blocks) leaves the block with almost no
     // work and multiplies the block count, so more rows per block amortises it.
     const int blocks_per_row = (int) (ncols_x / ggml_cuda_type_traits<type>::qk);
-    const int rows_per_block = blocks_per_row <= 2 ? 8 : blocks_per_row <= 4 ? 4 : 2;
+    static const int rows_override = [] {
+        const char * e = getenv("GGML_CUDA_MOE_MMVQ_ROWS");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    const int rows_per_block = rows_override > 0 ? rows_override : blocks_per_row <= 2 ? 8 : blocks_per_row <= 4 ? 4 : 2;
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
