@@ -4406,7 +4406,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
                 return sizes;   // the record has a resume point below its tip already
             }
         }
-        if (c->has_tgt() && (int64_t) c->n_tokens < tip &&
+        if (c->has_tgt() && (int64_t) c->n_tokens < tip && (!c->tiered_tgt() || l2_ckpt_in_store(*c, store)) &&
                 (best == sizes.size() || c->n_tokens > std::next(prompt.checkpoints.begin(), best)->get()->n_tokens)) {
             best = i;
         }
@@ -5863,6 +5863,19 @@ int server_prompt_cache::ckpt_stored_depth(const server_prompt & p, int hint) co
         }
     }
     return depth;
+}
+
+// [ckpt-tier] whether the store still holds this tiered state's bytes: the descriptor carries the hash
+bool server_prompt_cache::ckpt_tier_holds(const common_prompt_checkpoint & c) const {
+    if (packs_ckpt == nullptr || !c.tiered_tgt()) {
+        return false;
+    }
+    cache_group_id id;
+    id.key.pos_lo   = (llama_pos) c.n_tokens;
+    id.key.n_window = 1;
+    id.hash_hi      = c.tier_tgt.hi;
+    id.hash_lo      = c.tier_tgt.lo;
+    return packs_ckpt->exists(id);
 }
 
 // [ckpt-tier] read a tiered checkpoint's target state back into an arena buffer. The hash is verified by the store;
@@ -8509,6 +8522,9 @@ void server_prompt_cache::poll_writes() {
             if (job->status == 1) {
                 if (c != nullptr) {
                     c->tier_set(job->tier_id.hash_hi, job->tier_id.hash_lo, job->tier_n);
+                    // a tier copy is a group of its own: the disk budget gets its bytes back once the checkpoint that
+                    // pins it lets go, rather than keeping them until a restart
+                    packs_ckpt->mark_lived({ job->tier_id });
                     // a second pin for the same entry would never be given back: the set holds one per checkpoint
                     if (!ckpt_tier_pins.insert(job->tier_id).second && packs_ckpt) {
                         packs_ckpt->unpin({ job->tier_id });

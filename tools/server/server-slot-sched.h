@@ -1470,6 +1470,8 @@ struct server_prompt_cache {
     // descriptors are looked up by their hash and `hint` is the depth the record path last wrote, so no state
     // bytes are hashed here (the pass runs once a second)
     int ckpt_stored_depth(const server_prompt & p, int hint) const;
+    // [ckpt-tier] whether the store still holds this tiered state's bytes (the disk budget may have dropped them)
+    bool ckpt_tier_holds(const common_prompt_checkpoint & c) const;
     // read a tiered checkpoint's target state back into an arena buffer, verifying the hash. Throws
     // common_state_buf_full when the arena has no room ("not now"): the caller skips or prefills, never a malloc
     bool ckpt_read_back(const common_prompt_checkpoint & c, common_state_buf & out, std::string & err);

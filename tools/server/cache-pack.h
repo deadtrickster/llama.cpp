@@ -360,6 +360,10 @@ public:
     // n_missing() and pin_missing() already answer by
     bool exists_or_pinned(const cache_group_id & id) const;
 
+    // [ckpt-tier] a group that exists on its own: a tier copy no record has named yet. Once no pin and no record
+    // holds it, it is dead and reclaim() may give its bytes back
+    void mark_lived(const std::vector<cache_group_id> & ids);
+
     // does this directory of the pool take writes now? a device that refused the bytes is out until its wait runs
     // out, and everything that places bytes - a pack, a record - asks before it writes there
     bool dir_takes_writes(size_t d) const;

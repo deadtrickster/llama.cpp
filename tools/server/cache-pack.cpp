@@ -2641,6 +2641,25 @@ bool cache_pack_store::exists_or_pinned(const cache_group_id & id) const {
     return held_(key) || pinned_.count(key) != 0;
 }
 
+// [ckpt-tier] a tier copy is a group in its own right, not a placeholder for a write still in flight: marked here,
+// its bytes come back to the disk budget the moment the checkpoint that pinned it lets go, instead of sitting at
+// zero references, lived clear, reclaimable by nothing, until a restart
+void cache_pack_store::mark_lived(const std::vector<cache_group_id> & ids) {
+    if (ids.empty()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    for (const auto & id : ids) {
+        const auto it = index_.find(own(id));
+
+        if (it != index_.end() && it->second.refs == 0) {
+            it->second.lived = true;
+        }
+    }
+}
+
 bool cache_pack_store::exists_and_pin(const cache_group_id & id) {
     std::lock_guard<std::mutex> lock(mtx_);
 

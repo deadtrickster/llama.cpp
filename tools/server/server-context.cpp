@@ -14729,6 +14729,14 @@ private:
             visit(st.prompt, hint);
         }
 
+        // [ckpt-tier] a tiered state the store no longer holds (the disk budget dropped the copy): the checkpoint has
+        // no state any more, so its descriptor goes and the selection skips it
+        for (const auto & c : ckpt_tier_live) {
+            if (c->tiered_tgt() && !prompt_cache->ckpt_tier_holds(*c)) {
+                const_cast<common_prompt_checkpoint *>(c.get())->tier_clear();
+            }
+        }
+
         // the store entries the live tiered checkpoints still need stay pinned before anything can punch them; a
         // checkpoint that left its prompt lets its entry go here
         for (const auto & c : ckpt_tier_live) {
