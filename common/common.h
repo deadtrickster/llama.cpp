@@ -1914,6 +1914,7 @@ struct common_graph_map_stats {
     int64_t bytes        = 0;
     int64_t bytes_peak   = 0;
     int64_t cap_bytes    = 0;
+    int64_t dropped      = 0; // graphs not cached because one alone exceeds the byte cap
 };
 // false when the build has no CUDA graph map (CPU only), leaving out zero
 bool common_mem_graph_map_stats(common_graph_map_stats & out);

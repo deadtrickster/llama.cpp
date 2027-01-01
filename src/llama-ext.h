@@ -130,6 +130,7 @@ struct llama_graph_keep_info {
     size_t   kept_bytes = 0; // host bytes of the kept graphs now (meta buffers + child schedulers)
     size_t   kept_bytes_peak = 0; // high-water mark of kept_bytes since the context was made
     uint32_t n_kept_peak = 0; // high-water mark of n_kept since the context was made
+    uint64_t n_dropped  = 0; // graphs not kept because one alone exceeds the byte cap
     size_t   bytes_cap  = 0; // most bytes the kept graphs may hold, 0 = no byte cap (LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB)
     size_t   meta_bytes = 0; // the host meta buffer of one graph result, see llm_graph_result::reset
     uint32_t n_nodes    = 0; // nodes of the largest graph reserved so far

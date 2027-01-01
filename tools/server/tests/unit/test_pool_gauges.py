@@ -170,3 +170,64 @@ def test_pool_gauges_state_arena_cap():
     assert metric(metrics, "state_arena_peak_bytes")[1] <= cap
     assert metric(metrics, "l2_read_ring_cap_bytes")[1] == 16 << 20
     assert metric(metrics, "l2_read_ring_size_bytes")[1] > 0
+
+
+def _labeled(text: str, name: str, context: str = "target") -> int:
+    m = re.search(rf'llamacpp:{name}\{{context="{context}"\}} (\d+)', text)
+    assert m, f"missing llamacpp:{name} for {context}"
+    return int(m.group(1))
+
+
+def test_pool_gauges_graph_kept_caps():
+    """kept graphs are held to their entry and byte caps at every admission, and greedy tokens match an uncapped run"""
+    runs = {}
+    arms = (
+        ("uncapped", {"LLAMA_GRAPH_WIDTH_CACHE": "0"}),
+        ("cap_count", {"LLAMA_GRAPH_WIDTH_CACHE": "8", "LLAMA_GRAPH_WIDTH_CACHE_MAX": "3",
+                       "LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB": "64"}),
+        ("cap_bytes", {"LLAMA_GRAPH_WIDTH_CACHE": "8", "LLAMA_GRAPH_WIDTH_CACHE_MAX": "64",
+                       "LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB": "1"}),
+    )
+    for name, env in arms:
+        sp = ServerPreset.tinyllama2()
+        sp.server_metrics = True
+        sp.n_slots = 1
+        sp.n_predict = None
+        sp.temperature = 0.0
+        sp.env = env
+        sp.start()
+        try:
+            toks = []
+            # prompt lengths 1 .. 8 make eight kept shapes (more than the cap) and every decode adds width 1
+            for n in range(1, 9):
+                r = sp.make_request("POST", "/completion", data={
+                    "prompt": [1] + [450 + (i % 50) for i in range(n)],
+                    "n_predict": 4, "temperature": 0.0, "top_k": 1, "seed": 42,
+                    "cache_prompt": False, "return_tokens": True, "ignore_eos": True}, timeout=120)
+                assert r.status_code == 200, r.body
+                toks.append(r.body["tokens"])
+            r = sp.make_request("POST", "/completion", data={
+                "prompt": "I believe", "n_predict": 8, "temperature": 0.0, "top_k": 1, "seed": 42,
+                "cache_prompt": False, "return_tokens": True, "ignore_eos": True}, timeout=120)
+            assert r.status_code == 200, r.body
+            toks.append(r.body["tokens"])
+            runs[name] = toks
+            if name == "uncapped":
+                continue
+            text = fetch_metrics(sp)
+            cap_b = _labeled(text, "graph_kept_cap_bytes")
+            peak_b = _labeled(text, "graph_kept_peak_bytes")
+            cap_n = _labeled(text, "graph_kept_cap_count")
+            peak_n = _labeled(text, "graph_kept_peak_count")
+            assert peak_b <= cap_b, f"{name}: kept graph bytes peaked at {peak_b} over cap {cap_b}"
+            assert peak_n <= cap_n, f"{name}: kept graphs peaked at {peak_n} over cap {cap_n}"
+            assert peak_b > 0 and peak_n > 0, f"{name}: the cache kept no graph"
+            assert _labeled(text, "graph_kept_dropped_total") == 0
+            if name == "cap_count":
+                assert cap_n == 3 and peak_n == 3, (cap_n, peak_n)
+            else:
+                assert cap_b == 1 << 20, cap_b
+        finally:
+            sp.stop()
+    assert runs["cap_count"] == runs["uncapped"], "the entry cap changed the greedy tokens"
+    assert runs["cap_bytes"] == runs["uncapped"], "the byte cap changed the greedy tokens"

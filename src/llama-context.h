@@ -49,6 +49,7 @@ struct llama_graph_kept {
     ggml_backend_sched_ptr sched;
     uint64_t               last_used = 0;
     size_t                 bytes = 0; // host bytes counted against gf_res_width_bytes_max
+    bool                   dropped = false; // built once over the cap: erased at the next call
 };
 
 struct llama_context {
@@ -664,11 +665,13 @@ private:
     // rebuilds both
     size_t   gf_res_width_cap  = 0;
     // LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB: host bytes the kept graphs may hold, LRU eviction, 0 = no byte cap
-    // (default 64); an entry is kept until the next one evicts it, so the total is the cap plus the one in use
+    // (default 64); the pool is held to the cap at every admission: evict before inserting, and a single graph
+    // larger than the cap is built and not kept
     size_t   gf_res_width_bytes_max = 0;
     size_t   gf_res_width_bytes     = 0; // sum of the kept graphs' bytes
     size_t   gf_res_width_bytes_peak = 0; // high-water mark of gf_res_width_bytes since the context was made
     uint32_t gf_res_width_n_peak     = 0; // high-water mark of gf_res_width.size()
+    uint64_t gf_res_width_dropped    = 0; // graphs not kept because one alone exceeds the byte cap
     uint64_t gf_res_width_tick = 0;
     void graph_width_note_peak() {
         if (gf_res_width_bytes > gf_res_width_bytes_peak) {
@@ -679,6 +682,8 @@ private:
         }
     }
     void graph_width_evict_lru(uint64_t keep_key = 0);
+    void graph_width_drop_pending();
+    size_t graph_kept_meta_bytes() const;
     size_t graph_kept_bytes(const llama_graph_kept & kept) const;
 
     // the scheduler of the last process_ubatch graph: sched, or the one of a kept graph

@@ -6,6 +6,7 @@
 #include "moe-h16.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -257,9 +258,10 @@ struct ggml_backend_cuda_context {
     std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
     // map nodes and node properties of evicted graphs, for the next new key
     std::unique_ptr<ggml_cuda_graph_spares> cuda_graph_spares;
-    // [pool-gauges] this context's share of the process-wide graph map gauges
-    size_t graph_map_entries      = 0;
-    size_t graph_map_bytes        = 0;
+    // [pool-gauges] this context's graph map size now and its slot in the process-wide slot array
+    std::atomic<size_t> graph_map_entries{0};
+    std::atomic<size_t> graph_map_bytes{0};
+    size_t graph_map_slot        = SIZE_MAX;
     size_t graph_map_created_seen = 0;
     size_t graph_map_evicted_seen = 0;
 
