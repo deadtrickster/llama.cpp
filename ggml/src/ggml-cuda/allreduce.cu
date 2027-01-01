@@ -1522,14 +1522,14 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     if (const char * tdump = getenv("GGML_HC_AR_TENSOR_DUMP"); tdump != nullptr && exchange && count > 4096) {
         static int n_dump = 0;
-        if (n_dump++ == 0) {
+        if (n_dump++ < 200) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             char tag[64];
-            snprintf(tag, sizeof tag, "hc.dev%d.x", ctx.device);
+            snprintf(tag, sizeof tag, "hc.dev%d.x.%03d", ctx.device, n_dump - 1);
             ggml_cuda_ar_dump_buf(tdump, tag, x->data, (size_t) count * sizeof(float), true);
-            snprintf(tag, sizeof tag, "hc.dev%d.residual", ctx.device);
+            snprintf(tag, sizeof tag, "hc.dev%d.residual.%03d", ctx.device, n_dump - 1);
             ggml_cuda_ar_dump_buf(tdump, tag, residual->data, (size_t) count * hc * sizeof(float), true);
-            snprintf(tag, sizeof tag, "hc.dev%d.post", ctx.device);
+            snprintf(tag, sizeof tag, "hc.dev%d.post.%03d", ctx.device, n_dump - 1);
             ggml_cuda_ar_dump_buf(tdump, tag, post->data, ggml_nbytes(post), true);
         }
     }
@@ -1561,13 +1561,15 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     CUDA_CHECK(cudaGetLastError());
     if (const char * tdump = getenv("GGML_HC_AR_TENSOR_DUMP"); tdump != nullptr && exchange && count > 4096) {
         static int n_dump2 = 0;
-        if (n_dump2++ == 0) {
+        if (n_dump2++ < 200) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             char tag[64];
-            snprintf(tag, sizeof tag, "hc.dev%d.dst", ctx.device);
+            snprintf(tag, sizeof tag, "hc.dev%d.dst.%03d", ctx.device, n_dump2 - 1);
             ggml_cuda_ar_dump_buf(tdump, tag, dst->data, (size_t) count * hc * sizeof(float), true);
-            snprintf(tag, sizeof tag, "hc.dev%d.wire", ctx.device);
+            snprintf(tag, sizeof tag, "hc.dev%d.wire.%03d", ctx.device, n_dump2 - 1);
             ggml_cuda_ar_dump_buf(tdump, tag, st->wire[rank].host, st->buf_bytes * GGML_CUDA_HC_AR_POOL, false);
+            snprintf(tag, sizeof tag, "hc.dev%d.wire_peer.%03d", ctx.device, n_dump2 - 1);
+            ggml_cuda_ar_dump_buf(tdump, tag, st->wire[peer].host, st->buf_bytes * GGML_CUDA_HC_AR_POOL, false);
         }
     }
     return true;
