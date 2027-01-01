@@ -770,6 +770,7 @@ struct common_params {
     int32_t sse_ping_interval   = 30;            // SSE ping interval in seconds
     int32_t n_threads_http      = -1;    // number of threads to process HTTP requests (TODO: support threadpool)
     int32_t malloc_arena_max    = -1;    // glibc arenas at most N (mallopt M_ARENA_MAX); -1 = 8 under --mem-static, else glibc's own
+    int32_t malloc_mmap_kib     = -1;    // [malloc-mmap] a block over this many KiB gets a mapping of its own (mallopt M_MMAP_THRESHOLD); -1 = 256 under --mem-static
     int32_t http_admit          = -1;    // [admit] -1 = gate by bytes only, N > 0 = also N requests, 0 = no gate
     int32_t http_admit_mib      = 256;   // [admit] raw bytes of the admitted requests at once
     int32_t http_wait_mib       = 512;   // [admit] raw bytes the waiting requests may hold; over it a 503

@@ -103,7 +103,7 @@ GiB at 704512 cells x 6 sequences. "Now" is the ledger's line; "after" is this b
 
 | Item | GiB now | GiB after | How |
 |---|---|---|---|
-| HTTP threads' glibc arenas (other anon) | 0.3-0.7 (31 marks; estimated from the CPU runs) | 0.1-0.2 (8 marks) | `--malloc-arena-max` 8 under `--mem-static` (63ef3cab5e). `LLAMA_SERVER_MALLOC_TRIM_MIB=64` if `[mem]` shows the free half above 64 MiB: on the small model nothing was left to trim, so the default stays 512 |
+| HTTP threads' glibc arenas (other anon) | 0.3-0.7 (31 marks; estimated from the CPU runs) | 0.02-0.05 (8 marks, 5 MiB free between them) | `--malloc-arena-max` 8 under `--mem-static` (63ef3cab5e), and `--malloc-mmap-kib` 256 under `--mem-static`: the request path's transients are mappings of their own, so the arenas stay small and their tops are trimmed at 128 KiB. `malloc_trim` stays the last resort (`LLAMA_SERVER_MALLOC_TRIM_MIB`, default 512 MiB, which the free half no longer reaches) |
 | l2 read buffers, row prefetch, state arena at first traffic (other anon) | counted in 0.9 | 0 | static, at load (S1, in production) |
 | thread stacks | 0.001 | 0.001 | nothing to do |
 | KV cells' bookkeeping | 0.26, in no line | 0.26, a plan line | 67540fc6f2: 368 B a cell, 0.36 GiB at 1M |
@@ -141,16 +141,48 @@ now"). So the 512 MiB can come back at the cost of restores that wait, not of co
 The `[mem]` block prints `glibc heap in use, free, mmapped (trimmed)` and calls `malloc_trim(0)` whenever
 `mallinfo2().fordblks` is above `LLAMA_SERVER_MALLOC_TRIM_MIB` (default 512 MiB). `--malloc-arena-max 8` under
 `--mem-static` (63ef3cab5e) bounds the number of arenas, not each arena's high-water mark; the 0.8 GiB is that mark.
-`malloc_trim(0)` at idle should return whole free pages (glibc's `mtrim` madvises them `MADV_DONTNEED`), so most of
-the 0.8 GiB should come back once the free half is over the threshold or the threshold is lowered with
-`LLAMA_SERVER_MALLOC_TRIM_MIB=64`. Reasoned from the code and from glibc's rule, not measured on a halo: on the CPU
-small model a trim at 64 MiB changed nothing (nothing was left to trim there), and the halos were not touched.
+
+What fills an arena is the request path's transients: the body of a long POST, the JSON of it, the rendered chat
+prompt, the tokenizer's work and the JSON of a long `/tokenize` answer. glibc decides per block whether it is a
+mapping or arena memory by `M_MMAP_THRESHOLD`, and it **raises that threshold to the size of every block it just
+freed** (up to 32 MiB), then never lowers it, and with it `M_TRIM_THRESHOLD` to twice that. So the first long
+request's buffers are mappings that free returns, and every later one comes out of an arena: the arena grows, and
+its top, up to `M_TRIM_THRESHOLD`, is never given back. `malloc_trim(0)` only runs at the `[mem]` cadence into
+the middle of the same churn, and it can only return what is free at that instant.
+
+Measured on lab1x1 (small model, CPU, 200k-token `/tokenize` bodies 12 at a time and 8 conversations x 3 turns x
+2000 tokens, production-shaped pools, `LLAMA_SERVER_MALLOC_TRIM_MIB=0`, `malloc_info` per arena at the [mem] tick):
+
+| `--malloc-mmap-kib` | arenas `current` | of it free | free not in any bin (arena tops) | live in arenas | RssAnon after the traffic |
+|---|---|---|---|---|---|
+| 0 (glibc's own) | 187.25 MiB | 121.17 MiB | 112.64 MiB | 66.08 MiB | 11092.9 MiB |
+| 256 (the new default under `--mem-static`) | 17.68 MiB | 5.07 MiB | 1.01 MiB | 12.61 MiB | 10974.8 MiB |
+
+116 MiB of retained free and 118 MiB of RSS come back; the run's own wall clock is not compared, the box was at
+load 90-160 from other work while both ran. The live blocks that were cut out of the arenas (54 MiB, the graph
+outputs and the seats' own buffers) are mappings now, so `glibc_heap_mmapped_bytes` carries them: it is not a leak.
+
+`--malloc-mmap-kib 256` (mallopt `M_MMAP_THRESHOLD` 256 KiB and `M_TRIM_THRESHOLD` 128 KiB, both before any thread
+exists) is the fix: a block over the threshold is a mapping of its own, so its free returns the pages, and an arena
+top over 128 KiB is trimmed on the free that reaches it. The transients do not change size or count, they change
+where they live. Two consequences for the plan: the `mmapped` column is not a leak, and the `free` column is no
+longer the request path's high-water mark.
+
+What is left of the retention is `malloc_trim`'s job only as the last resort: with the pin the free half measures
+5 MiB, so the 512 MiB default never fires. Nothing in this branch moves `malloc_trim`'s threshold.
 
 ## Not verified
 
-- The arena high-water mark on a halo (10-25 MiB is an estimate from 6-25 MiB marks on the small model) and the
-  heap's composition there: the halos were not touched. The `[mem]` line's "glibc heap in use, free" and the
-  `[mem-plan]` audit's "lowest less the floor" are the two figures that size `--mem-plan-heap-mib`.
+- The halos themselves: the 0.8 GiB free and the mmap threshold creep that keeps it are measured on the CPU small
+  model on lab1x1, not on lu1/lu2/lu3. What to read after the deploy: `glibc_heap_free_bytes` should fall to a few
+  MiB per arena high-water and `glibc_heap_mmapped_bytes` should carry what it held; the sum of the two is what to
+  compare against the ledger's line.
+- The cost of the pin: it trades arena reuse of a block over 256 KiB for an mmap and a munmap, and a fault per page
+  touched. Not measured: the two lab1x1 runs of this branch ran at load 90-160 from other work, so their wall clock
+  is not comparable. A halo's own `[mem]` cadence and its prefill rate are the measurement that matters.
+- The arena high-water mark on a halo: the `[mem]` line's "glibc heap in use, free" and the `[mem-plan]` audit's
+  "lowest less the floor" are the two figures that size `--mem-plan-heap-mib`, and with the pin the free half is no
+  longer the request path's peak.
 - The cost of 31 HTTP threads sharing 8 arenas under a burst of large bodies (malloc lock contention while they
   parse and tokenize): not measured. `--malloc-arena-max 0` is glibc's own rule again.
 - The device pools split (load-time warm-up against graph warm-up) on HIP: CPU only here; the code path is the

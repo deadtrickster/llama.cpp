@@ -1251,6 +1251,16 @@ int llama_server(int argc, char ** argv) {
             SRV_INF("glibc arenas: at most %d (mallopt M_ARENA_MAX)\n", n);
         }
     }
+    // [malloc-mmap] glibc raises its mmap threshold to the size of a block it just freed, up to 32 MiB, and keeps it
+    // there: from then on a block of that size is cut out of an arena, which only gives back its top
+    {
+        const int kib = params.malloc_mmap_kib >= 0 ? params.malloc_mmap_kib : (params.mem_static ? 256 : 0);
+        if (kib > 0) {
+            mallopt(M_MMAP_THRESHOLD, kib << 10);
+            mallopt(M_TRIM_THRESHOLD, 128 << 10);
+            SRV_INF("glibc mmap threshold: %d KiB (mallopt M_MMAP_THRESHOLD, trim at 128 KiB)\n", kib);
+        }
+    }
 #endif
 
     // [near-superseded] the dry run: what the startup scan would reap from the directories given, read-only, before
