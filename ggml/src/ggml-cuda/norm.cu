@@ -987,6 +987,20 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize
     ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_tensor);
+    static const bool cs_stats = getenv("GGML_CUDA_CONVERT_SCRATCH_STATS") != nullptr;
+    if (cs_stats) {
+        static long long n_cs = 0, n_scratch = 0, n_stream = 0, n_fit = 0;
+        n_cs++;
+        n_scratch += scratch != nullptr;
+        n_stream  += scratch != nullptr && ctx.curr_stream_no == 0;
+        n_fit     += scratch != nullptr && ctx.curr_stream_no == 0 &&
+                     (ne01*ne02*ne03)*(GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1)*(long long) sizeof(block_q8_1) <=
+                     (long long) ggml_nbytes(scratch) && ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src);
+        if (n_cs % 1024 == 0) {
+            fprintf(stderr, "convert-scratch-write: %lld calls, scratch %lld, stream0 %lld, fit %lld\n",
+                    n_cs, n_scratch, n_stream, n_fit);
+        }
+    }
     if (scratch != nullptr && ctx.curr_stream_no == 0) {
         const int64_t nrows = ne01*ne02*ne03;
 

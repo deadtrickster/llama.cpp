@@ -2696,6 +2696,20 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// [TAG_Q8_1_HC_STATS] GGML_CUDA_FUSE_Q8_1_HC_STATS=1: how the q8_1 rows of a mat-vec were found, every 512 calls -
+// a producer's owned buffer, the per-compute cache, or a fresh quantise
+static void q8_1_hit_stat(int kind) {
+    static const bool on = getenv("GGML_CUDA_FUSE_Q8_1_HC_STATS") != nullptr;
+    static int64_t n = 0, owned = 0, cache = 0, quan = 0;
+    owned += kind == 0;
+    cache += kind == 1;
+    quan  += kind == 2;
+    if (on && ++n % 512 == 0) {
+        fprintf(stderr, "q8_1-hits: %lld calls, owned %lld, cache %lld, quantised %lld\n",
+                (long long) n, (long long) owned, (long long) cache, (long long) quan);
+    }
+}
+
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
 static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
     if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
@@ -2724,8 +2738,49 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
                                   src1->nb[2] == (size_t) ne11*ne10*ts_src1 && src1->nb[3] == (size_t) ne12*ne11*ne10*ts_src1;
 
     if (src1_rowmajor) {
+        // [TAG_Q8_1_HC] a producer kernel (dsv4_hc_pre) already wrote these rows; its buffer is owned by the context
+        // and outlives the per-compute cache, so a captured graph keeps reading the address it recorded
+        if (const char * owned = ctx.q8_1_owned_get(src1_root, src1->data, ne10, nrows_src1, ctx.curr_stream_no)) {
+            return owned;
+        }
         for (const auto & e : ctx.q8_1_cache) {
             if (e.tensor == src1_root && e.data == src1->data && e.ne10 == ne10 && e.nrows == nrows_src1 && e.stream_no == ctx.curr_stream_no) {
+                // [TAG_Q8_1_HC_CHK] GGML_CUDA_FUSE_Q8_1_HC_CHECK=1: diff a cache hit against the standalone quantise
+                // of the same src1, byte for byte, and print the first differing block (d/s and the 32 qs bytes)
+                static const bool chk = getenv("GGML_CUDA_FUSE_Q8_1_HC_CHECK") != nullptr;
+                static int chk_n = 0;
+                if (chk && chk_n < 6) {
+                    chk_n++;
+                    const size_t nb = nbytes_q8_1;
+                    ggml_cuda_pool_alloc<char> ref(ctx.q8_1_pool(), nb);
+                    quantize_row_q8_1_cuda(src1->data, src1->type, ref.get(), ne10, src1->nb[1] / ts_src1, src1->nb[2] / ts_src1,
+                            src1->nb[3] / ts_src1, ne10_padded, ne11, ne12, ne13, stream);
+                    std::vector<char> a(nb), b(nb);
+                    CUDA_CHECK(cudaMemcpyAsync(a.data(), e.buf->get(), nb, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(b.data(), ref.get(),    nb, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    size_t k = 0;
+                    while (k < nb && a[k] == b[k]) { k++; }
+                    const size_t bs = sizeof(block_q8_1);
+                    fprintf(stderr, "q8-1-hc-check %d: bytes %zu ne10 %lld nrows %lld, first diff at %zu (block %zu, off %zu of %zu) %s\n",
+                            chk_n, nb, (long long) ne10, (long long) nrows_src1, k, k / bs, k % bs, bs, k == nb ? "IDENTICAL" : "DIFF");
+                    if (k < nb) {
+                        const block_q8_1 * xa = (const block_q8_1 *) a.data();
+                        const block_q8_1 * xb = (const block_q8_1 *) b.data();
+                        const size_t ib = k / bs;
+                        const ggml_half2 da = xa[ib].ds, db = xb[ib].ds;
+                        fprintf(stderr, "q8-1-hc-check    block %zu: hit d/s %.8g %.8g | ref d/s %.8g %.8g\n", ib,
+                                (double) ggml_fp16_to_fp32(da.x), (double) ggml_fp16_to_fp32(da.y),
+                                (double) ggml_fp16_to_fp32(db.x), (double) ggml_fp16_to_fp32(db.y));
+                        std::string qa, qb;
+                        for (int j = 0; j < QK8_1; ++j) {
+                            qa += std::to_string((int) xa[ib].qs[j]) + " ";
+                            qb += std::to_string((int) xb[ib].qs[j]) + " ";
+                        }
+                        fprintf(stderr, "q8-1-hc-check    qs hit: %s\nq8-1-hc-check    qs ref: %s\n", qa.c_str(), qb.c_str());
+                    }
+                }
+                q8_1_hit_stat(1);
                 return e.buf->get();
             }
         }

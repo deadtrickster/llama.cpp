@@ -134,7 +134,8 @@ static __device__ __forceinline__ void dsv4_hc_pre_body(
         const float * w_scale_in,
         const float * w_base,
         float w_scale_out,
-        float w_bias_out) {
+        float w_bias_out,
+        block_q8_1 * y) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -167,7 +168,28 @@ static __device__ __forceinline__ void dsv4_hc_pre_body(
         }
     }
 
-    dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+    const float v = scale * sum;
+    dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(v);
+
+    // [TAG_Q8_1_HC] the activation quantised for the mat-vecs that read this row, as quantize_q8_1 does it: one
+    // warp per 32-element block (QK8_1), which this layout already holds - a warp writes 32 consecutive i0 of one
+    // token. amax is a max, so the reduction order does not matter and the rows are bit-identical to the standalone
+    // quantise kernel; the caller checks sd0 == 1 && sd1 == n_embd and n_embd % QK8_1 == 0 before passing y.
+    if constexpr (std::is_same_v<T, float>) {
+        if (y != nullptr) {
+            const float xi = v;
+            const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+            const float  d    = amax / 127.0f;
+            const int8_t q    = amax == 0.0f ? 0 : roundf(xi / d);
+            const int    isum = warp_reduce_sum<QK8_1, true>((int) q);
+            const int64_t ib  = (it*GGML_PAD(n_embd, MATRIX_ROW_PADDING) + i0) / QK8_1;
+            const int64_t iq  = i0 % QK8_1;
+            y[ib].qs[iq] = q;
+            if (iq == 0) {
+                y[ib].ds = make_half2(d, d*(float) isum);
+            }
+        }
+    }
 }
 
 template <bool gated, bool affine, typename T, bool exact = false>
@@ -491,6 +513,25 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         }
     }
 
+    // [TAG_Q8_1_HC] GGML_CUDA_FUSE_Q8_1_HC=0 turns this off; ON by default. The kernel also emits the q8_1 rows of
+    // its output into an owned buffer (ctx.q8_1_owned, one per producing tensor, the address stable so a captured
+    // graph replays it), and the mat-vecs that read this row skip quantize_q8_1. Exact: the blocks are byte-identical
+    // to quantize_q8_1 (GGML_CUDA_FUSE_Q8_1_HC_CHECK diffs them), greedy identical, KL 0 at 2k and 32k. Removes 126
+    // quantize_q8_1 kernels a step at 1 stream.
+    static const bool fuse_q8_1 = [] {
+        const char * e = getenv("GGML_CUDA_FUSE_Q8_1_HC");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    block_q8_1 * y = nullptr;
+    if constexpr (std::is_same_v<T, float>) {
+        // nbd0/nbd1 are dst->nb[0]/nb[1] in bytes: contiguous rows are sizeof(T) and n_embd*sizeof(T)
+        if (fuse_q8_1 && nbd0 == sizeof(T) && nbd1 == (size_t) n_embd*sizeof(T) && n_embd % QK8_1 == 0 && n_tokens > 0) {
+            const size_t nbytes = (size_t) n_tokens * (size_t) (GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1) * sizeof(block_q8_1);
+            ctx.q8_1_owned_put(dst, dst->data, n_embd, n_tokens, ctx.curr_stream_no, nbytes);
+            y = (block_q8_1 *) ctx.q8_1_owned_get(dst, dst->data, n_embd, n_tokens, ctx.curr_stream_no);
+        }
+    }
+
     // GGML_CUDA_HC_PRE_EXACT=1: the ungated sum rounds as the unfused MUL/ADD chain, so fusing changes no bit
     static const bool exact = getenv("GGML_CUDA_HC_PRE_EXACT") != nullptr && atoi(getenv("GGML_CUDA_HC_PRE_EXACT")) != 0;
     auto kernel = gated ? dsv4_hc_pre<true, false, T> :
@@ -504,7 +545,8 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             nbd0 / sizeof(T), nbd1 / sizeof(T),
             scale,
             affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
-            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
+            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f,
+            y);
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {

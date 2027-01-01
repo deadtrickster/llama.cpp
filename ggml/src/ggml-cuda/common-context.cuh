@@ -422,6 +422,27 @@ struct ggml_backend_cuda_context {
         std::unique_ptr<ggml_cuda_pool_alloc<char>> buf;
     };
     std::vector<q8_1_cache_entry> q8_1_cache;
+    // [TAG_Q8_1_HC] the q8_1 rows a producer kernel emitted (dsv4_hc_pre): owned here, not in the per-compute cache,
+    // because a captured graph keeps reading them after the compute that recorded it ended and cleared that cache.
+    // One entry per producing tensor, its buffer reused so the address a capture baked in stays valid.
+    std::vector<q8_1_cache_entry> q8_1_owned;
+    const char * q8_1_owned_get(const ggml_tensor * tensor, const void * data, int64_t ne10, int64_t nrows, int stream_no) const {
+        for (const auto & e : q8_1_owned) {
+            if (e.tensor == tensor && e.data == data && e.ne10 == ne10 && e.nrows == nrows && e.stream_no == stream_no) {
+                return e.buf->get();
+            }
+        }
+        return nullptr;
+    }
+    void q8_1_owned_put(const ggml_tensor * tensor, const void * data, int64_t ne10, int64_t nrows, int stream_no, size_t nbytes) {
+        for (auto & e : q8_1_owned) {
+            if (e.tensor == tensor && e.data == data && e.ne10 == ne10 && e.nrows == nrows && e.stream_no == stream_no) {
+                return; // the buffer the capture baked in stays
+            }
+        }
+        q8_1_owned.push_back({tensor, data, ne10, nrows, stream_no,
+                std::make_unique<ggml_cuda_pool_alloc<char>>(q8_1_pool(), nbytes)});
+    }
 
     // the cache has its own pool: the device pool is a stack and a cached buffer must not sit under
     // a caller's temporaries (mul_mat_id sorts its rows around the mat-vec) when those are freed

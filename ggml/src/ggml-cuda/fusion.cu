@@ -5015,20 +5015,51 @@ static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) 
     return src1;
 }
 
+// the q8_1 rows of the producer serve src1 when src1 has the producer's shape, or when each row of src1 is the
+// flatten of k rows of the producer (qwen4 hc_norm: hc rows of n_embd read as one row of hc*n_embd): the blocks are
+// the same only while the rows are unpadded, i.e. n_embd is a multiple of MATRIX_ROW_PADDING
+static bool ggml_cuda_convert_shape_ok(const ggml_tensor * producer, const ggml_tensor * src1) {
+    if (producer->ne[0] == src1->ne[0]) {
+        return true;
+    }
+    const int64_t n_prod = ggml_nrows(producer);
+    const int64_t n_src1 = ggml_nrows(src1);
+    return n_src1 > 0 && n_prod > n_src1 && n_prod % n_src1 == 0 &&
+           src1->ne[0] == producer->ne[0] * (n_prod / n_src1) &&
+           GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING) == producer->ne[0];
+}
+
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
+    static const bool cs_stats = getenv("GGML_CUDA_CONVERT_SCRATCH_STATS") != nullptr;
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;
     }
 
     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
     const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
+    if (cs_stats) {
+        static long long n_l = 0, n_s = 0, n_shape = 0, n_rows = 0;
+        n_l++;
+        n_s += scratch != nullptr;
+        if (scratch != nullptr) {
+            n_shape += producer->type == src1->type && producer->data == src1->data &&
+                       ggml_nelements(producer) == ggml_nelements(src1) && ggml_cuda_convert_shape_ok(producer, src1);
+            const int64_t want = std::max(ggml_nrows(producer), ggml_nrows(src1));
+            n_rows += ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) == want &&
+                      ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) == type;
+        }
+        if (n_l % 1024 == 0) {
+            fprintf(stderr, "convert-scratch-lookup: %lld calls, scratch %lld, shape %lld, rows %lld\n", n_l, n_s, n_shape, n_rows);
+        }
+    }
     if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
-            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
+            ggml_nelements(producer) != ggml_nelements(src1) || !ggml_cuda_convert_shape_ok(producer, src1)) {
         return nullptr;
     }
 
-    // written in the current graph_compute call, for all rows of src1
-    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
+    // written in the current graph_compute call, for all the producer's rows
+    const int64_t want_rows = std::max(ggml_nrows(producer), ggml_nrows(src1));
+    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != want_rows ||
             ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
         return nullptr;
     }
@@ -5067,11 +5098,13 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
     }();
+    static const bool stats = getenv("GGML_CUDA_CONVERT_SCRATCH_STATS") != nullptr;
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
-        int norm; // the RMS_NORM, the MUL is norm + 1
-        int last; // the last node that may read the converted rows, -1 if none
+        int     norm; // the RMS_NORM, the MUL is norm + 1
+        int     last; // the last node that may read the converted rows, -1 if none
+        int64_t wide; // the widest src1 row a reader reads (the flattened hc row is hc times the producer's)
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -5089,7 +5122,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        producers[mul] = { i, -1, mul->ne[0] };
     }
 
     if (producers.empty()) {
@@ -5107,8 +5140,22 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+        if (stats && it != producers.end()) {
+            static int n_show = 0;
+            if (n_show++ < 8) {
+                fprintf(stderr, "convert-scratch-reject: %s <- %s src0 %s quant %d contig %d j %d norm %d shape_ok %d nelem %d p[%lld,%lld,%lld,%lld] s[%lld,%lld,%lld,%lld] pad %lld\n",
+                        node->name, src1->name, ggml_type_name(src0->type), (int) ggml_is_quantized(src0->type),
+                        (int) ggml_is_contiguous(src1), j, it->second.norm, (int) ggml_cuda_convert_shape_ok(it->first, src1),
+                        (int) (ggml_nelements(it->first) == ggml_nelements(src1)),
+                        (long long) it->first->ne[0], (long long) it->first->ne[1], (long long) it->first->ne[2], (long long) it->first->ne[3],
+                        (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2], (long long) src1->ne[3],
+                        (long long) GGML_PAD(it->first->ne[0], MATRIX_ROW_PADDING));
+            }
+        }
+        if (it != producers.end() && j > it->second.norm + 1 && ggml_cuda_convert_shape_ok(it->first, src1) &&
+                ggml_nelements(it->first) == ggml_nelements(src1)) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+            it->second.wide = std::max(it->second.wide, src1->ne[0]);
         }
     }
 
@@ -5120,11 +5167,26 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         // the widest skinny matmul
         const int64_t max_rows   = (ggml_cuda_fn_fuse_mask() & 1) ? std::max<int64_t>(MMVQ_MAX_BATCH_SIZE, ggml_cuda_skinny_q8_max_cols())
                                                                   : MMVQ_MAX_BATCH_SIZE;
-        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+        const int64_t ne0_padded = GGML_PAD(info.wide, MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) max_rows * ne0_padded/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
+        if (stats) {
+            fprintf(stderr, "convert-scratch: %s [%lld,%lld] -> last node %d, %zu bytes\n", producer->name,
+                    (long long) producer->ne[0], (long long) producer->ne[1], info.last, nbytes);
+        }
+    }
+    if (stats) {
+        static int n_calls = 0;
+        int n_linked = 0;
+        for (const auto & [producer, info] : producers) {
+            n_linked += info.last >= 0;
+        }
+        if (n_calls++ < 24 || n_linked > 0) {
+            fprintf(stderr, "convert-scratch-graph: call %d graph %p nodes %d candidates %zu linked %d\n",
+                    n_calls, (void *) cgraph, cgraph->n_nodes, producers.size(), n_linked);
+        }
     }
 }
 

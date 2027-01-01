@@ -1238,6 +1238,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_l2warm_free(l2warm);
     ggml_cuda_ctx_state_drop(*this);
     ggml_cuda_moe_h16_free(*this);
+    // the q8_1 buffers hold allocations of q8_1_pools, which is a member destroyed before them
+    q8_1_cache_clear();
+    q8_1_owned.clear();
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
