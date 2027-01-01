@@ -229,8 +229,11 @@ struct vfs_bound {
         if (budget_us > 0) {
             on = true;
             const int64_t conn = std::min<int64_t>(budget_us, 300 * 1000);
+            // [shutdown-bound] the budget bounds the whole call between reads; one read without a byte is a peer
+            // that is gone, and a long budget must not turn a hung peer into a call the stop waits out
+            const int64_t read = std::min<int64_t>(budget_us, 5 * 1000 * 1000);
             c.set_connection_timeout(0, (time_t) conn);
-            c.set_read_timeout((time_t) (budget_us / 1000000), (time_t) (budget_us % 1000000));
+            c.set_read_timeout((time_t) (read / 1000000), (time_t) (read % 1000000));
         }
     }
     ~vfs_bound() {

@@ -26,6 +26,116 @@
 // HTTP implementation using cpp-httplib
 //
 
+// [shutdown-bound] one process-wide record of the stop, read by the watchdog while the stop runs: it outlives main
+// on purpose, so a watchdog that wakes after the stop finished never touches a destroyed static
+struct server_shutdown_state {
+    std::mutex                mtx;
+    std::atomic<int64_t>      deadline_us{0};
+    std::atomic<bool>         finished{false};
+    std::atomic<bool>         stopping{false};
+    std::atomic<const char *> stage{"start"};
+    struct request {
+        uint64_t    id = 0;
+        std::string path;
+        int64_t     t_us = 0;
+    };
+    std::vector<request> requests;
+    uint64_t             next_id = 1;
+    std::string          writes;
+};
+
+static server_shutdown_state & shutdown_state() {
+    static server_shutdown_state * s = new server_shutdown_state();
+    return *s;
+}
+
+void server_shutdown_begin(int64_t budget_ms) {
+    server_shutdown_state & s = shutdown_state();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    s.finished.store(false);
+    s.deadline_us.store(budget_ms > 0 ? ggml_time_us() + budget_ms * 1000 : 0);
+}
+
+void server_shutdown_stage(const char * stage) {
+    shutdown_state().stage.store(stage);
+}
+
+void server_shutdown_finished() {
+    shutdown_state().finished.store(true);
+}
+
+bool server_shutdown_done() {
+    return shutdown_state().finished.load();
+}
+
+void server_shutdown_stop_requests() {
+    shutdown_state().stopping.store(true);
+}
+
+bool server_shutdown_stopping() {
+    return shutdown_state().stopping.load();
+}
+
+// [shutdown-bound] the request's stop test: its client gone, or the server stopping
+static std::function<bool()> request_stop(const std::function<bool()> & client_gone) {
+    return [client_gone]() { return server_shutdown_stopping() || (client_gone && client_gone()); };
+}
+
+bool server_shutdown_begun() {
+    return shutdown_state().deadline_us.load() != 0;
+}
+
+int64_t server_shutdown_deadline_us() {
+    return shutdown_state().deadline_us.load();
+}
+
+int64_t server_shutdown_remaining_ms() {
+    const int64_t d = shutdown_state().deadline_us.load();
+    return d == 0 ? 0 : (d - ggml_time_us()) / 1000;
+}
+
+void server_shutdown_set_writes(const std::string & report) {
+    server_shutdown_state & s = shutdown_state();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    s.writes = report;
+}
+
+std::string server_shutdown_report() {
+    server_shutdown_state & s = shutdown_state();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    std::string out = std::string("stage ") + s.stage.load() + "; requests in flight " +
+                      std::to_string(s.requests.size());
+    const int64_t now = ggml_time_us();
+    for (const auto & r : s.requests) {
+        out += string_format(" [%s %.1f s]", r.path.c_str(), (now - r.t_us) / 1e6);
+    }
+    out += "; writes in flight: " + (s.writes.empty() ? std::string("none") : s.writes);
+    return out;
+}
+
+std::shared_ptr<void> server_shutdown_request_begin(const std::string & path) {
+    uint64_t id = 0;
+    {
+        server_shutdown_state & s = shutdown_state();
+        std::lock_guard<std::mutex> lk(s.mtx);
+        id = s.next_id++;
+        s.requests.push_back({ id, path, ggml_time_us() });
+    }
+    uint64_t * held = new uint64_t(id);
+    return std::shared_ptr<void>(held, [](void * p) {
+        const uint64_t gone = *static_cast<uint64_t *>(p);
+        delete static_cast<uint64_t *>(p);
+        server_shutdown_state & s = shutdown_state();
+        std::lock_guard<std::mutex> lk(s.mtx);
+        for (auto it = s.requests.begin(); it != s.requests.end(); ++it) {
+            if (it->id == gone) {
+                s.requests.erase(it);
+                break;
+            }
+        }
+    });
+}
+
 // [req-metrics] one account per POST request; its destructor fires when the Response is destroyed, after the
 // response has been written and the connection flushed
 struct req_account_guard {
@@ -1115,8 +1225,9 @@ void server_http_context::get(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
-            req.is_connection_closed
+            request_stop(req.is_connection_closed)
         });
+        request->shutdown_watch = server_shutdown_request_begin(request->path);
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
     };
@@ -1207,19 +1318,20 @@ static void run_handler(const server_http_context::handler_t & handler, const ht
         build_query_string(req),
         std::move(body),
         std::move(files),
-        req.is_connection_closed,
+        request_stop(req.is_connection_closed),
         std::move(admit)
     });
+    request->shutdown_watch = server_shutdown_request_begin(request->path);
     const uint64_t lease = slot_guard.lease;
     request->ingest       = slot_guard.get();
     request->ingest_lease = lease;
     request->t_arrive_us  = t_arrive_us;
     request->t_gate_us    = t_gate_us;
-    // [media-store] a request waiting for room for its media stops waiting when its client goes
+    // [media-store] a request waiting for room for its media stops waiting when its client goes or the stop starts
     struct closed_scope {
         explicit closed_scope(const std::function<bool()> * fn) { server_media_set_closed(fn); }
         ~closed_scope() { server_media_set_closed(nullptr); }
-    } closed(&req.is_connection_closed);
+    } closed(&request->should_stop);
     response = handler(*request);
     // the handler is done with the ring and the conversation (it may have let them go already); the response
     // may stream on without them
@@ -1278,7 +1390,7 @@ struct gate_stream {
 
     // the body goes into an ingest ring as it would have from the socket
     ingest_slot * fill_ring() {
-        ingest_slot_guard guard(ingest_acquire_slot(req->is_connection_closed));
+        ingest_slot_guard guard(ingest_acquire_slot(request_stop(req->is_connection_closed)));
         if (!guard) {
             return nullptr;
         }
@@ -1316,7 +1428,7 @@ struct gate_stream {
             admit = g_admit.wait(t, 250);
         }
         if (!admit) {
-            if (req->is_connection_closed()) {
+            if (req->is_connection_closed() || server_shutdown_stopping()) {
                 return false;
             }
             int p = 0, d = 0;
@@ -1380,7 +1492,7 @@ static bool gate_or_stream(const server_http_context::handler_t & handler, const
                            const server_http_context::handler_t * precheck, int64_t t_arrive_us) {
     int status = 0;
     if (!wants_event_stream(req) || req.is_multipart_form_data()) {
-        admit = g_admit.acquire(request_class(req), n_body, req.is_connection_closed, status);
+        admit = g_admit.acquire(request_class(req), n_body, request_stop(req.is_connection_closed), status);
         if (!admit) {
             set_admit_refusal(res, status);
         }
@@ -1410,9 +1522,10 @@ static bool gate_or_stream(const server_http_context::handler_t & handler, const
             build_query_string(req),
             std::move(st->body),
             {},
-            req.is_connection_closed,
+            request_stop(req.is_connection_closed),
             {}
         });
+        pre->shutdown_watch = server_shutdown_request_begin(pre->path);
         server_http_res_ptr refused = (*precheck)(*pre);
         if (refused) {
             process_handler_response(std::move(pre), refused, res);
@@ -1467,7 +1580,7 @@ static void post_body(const server_http_context::handler_t & handler, const http
             }
         } else {
             int status = 0;
-            admit = g_admit.acquire(request_class(req), n_body, req.is_connection_closed, status);
+            admit = g_admit.acquire(request_class(req), n_body, request_stop(req.is_connection_closed), status);
             if (!admit) {
                 set_admit_refusal(res, status);
             }
@@ -1594,7 +1707,7 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
         }
         // the slot is RAII from here: a throw before the handler's release gives it back, and with it the
         // conversation lock the request takes. run_handler releases it first; after that the guard is a no-op
-        ingest_slot_guard slot_guard(ingest_acquire_slot(req.is_connection_closed));
+        ingest_slot_guard slot_guard(ingest_acquire_slot(request_stop(req.is_connection_closed)));
         if (!slot_guard) {
             set_admit_refusal(res, 499);
             return;
@@ -1658,9 +1771,9 @@ void server_http_context::ws(const std::string & path, const server_http_context
             }
         };
         conn_impl conn(sock);
-        const std::function<bool()> should_stop = [&sock]() {
+        const std::function<bool()> should_stop = request_stop([&sock]() {
             return !sock.is_open();
-        };
+        });
         server_http_req request{
             get_params(req),
             get_headers(req),
@@ -1670,6 +1783,7 @@ void server_http_context::ws(const std::string & path, const server_http_context
             {},
             should_stop
         };
+        request.shutdown_watch = server_shutdown_request_begin(request.path);
         handler(request, conn);
     };
     for (const auto & srv : pimpl->servers) {
@@ -1687,8 +1801,9 @@ void server_http_context::del(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
-            req.is_connection_closed
+            request_stop(req.is_connection_closed)
         });
+        request->shutdown_watch = server_shutdown_request_begin(request->path);
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
     };

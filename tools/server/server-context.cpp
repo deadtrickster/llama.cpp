@@ -4005,7 +4005,12 @@ private:
                         return (int64_t) 120;
                     }();
                     secs_done = secs;
-                    c.shutdown_deadline_us = secs > 0 ? ggml_time_us() + secs * 1000000ll : 0;
+                    // [shutdown-bound] the flush is part of the stop, not longer than it
+                    int64_t deadline = secs > 0 ? ggml_time_us() + secs * 1000000ll : 0;
+                    if (c.stop_deadline_us != 0) {
+                        deadline = deadline != 0 ? std::min(deadline, c.stop_deadline_us) : c.stop_deadline_us;
+                    }
+                    c.shutdown_deadline_us = deadline;
                 } else {
                     c.shutdown_deadline_us = 0;
                 }
@@ -4143,7 +4148,7 @@ private:
             // one write in flight at this point, so the permit is free for the next and the last chance does not
             // come back "permit full" on a conversation it could still have written
             if (exiting) {
-                prompt_cache->wait_writes();
+                prompt_cache->wait_writes(prompt_cache->stop_deadline_us);
             }
             if (prompt_cache->shutdown_out_of_time()) {
                 n_skipped++;
@@ -4205,14 +4210,14 @@ private:
                 break;
             }
             if (serial) {
-                prompt_cache->wait_writes();
+                prompt_cache->wait_writes(prompt_cache->stop_deadline_us);
             }
             prompt_write_through_slot(slot, /*force*/ true);
         }
 
         // the grouped records must land before the spill runs: an entry whose record is on disk is spilled by
         // dropping its RAM, and one whose record did not land is written whole in that same pass
-        prompt_cache->wait_writes();
+        prompt_cache->wait_writes(prompt_cache->stop_deadline_us);
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -24774,6 +24779,11 @@ void server_context::start_loop() {
 
 void server_context::begin_shutdown() {
     impl->queue_tasks.begin_shutdown();
+    // [shutdown-bound] the cache's drain and its writer's join at exit are bounded by the stop's own deadline
+    if (impl->prompt_cache) {
+        impl->prompt_cache->stop_deadline_us = server_shutdown_deadline_us();
+        server_shutdown_set_writes(impl->prompt_cache->writes_in_flight_report());
+    }
 }
 
 bool server_context::drain_begin(int64_t bound_ms) {
@@ -27859,7 +27869,11 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
     int64_t t_stopping = 0;
     const auto ask = [&]() {
         std::vector<std::thread> threads;
-        const int64_t left_ms = std::max<int64_t>(1, params.delta_peer_wait_ms - (ggml_time_ms() - t0));
+        int64_t left_ms = std::max<int64_t>(1, params.delta_peer_wait_ms - (ggml_time_ms() - t0));
+        // [shutdown-bound] a stop ends the wait: no peer call outlives the stop's own bound
+        if (const int64_t rem = server_shutdown_remaining_ms(); rem != 0) {
+            left_ms = std::min(left_ms, std::max<int64_t>(1, rem));
+        }
         for (auto & p : peers) {
             threads.emplace_back([&p, &id, left_ms]() {
                 cache_vfs_deadline bound(left_ms);
@@ -27927,7 +27941,7 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
     std::string              refused; // what of those could not be read here, and why
     int n_asks = 0;
     int64_t t_asked = 0;
-    while (!req.should_stop()) {
+    while (!req.should_stop() && !queue_tasks.is_shutting_down()) {
         if (n_asks == 0 || ggml_time_ms() - t_asked >= 1000) {
             n_asks++;
             t_asked = ggml_time_ms();
@@ -27959,8 +27973,9 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_peers(const serve
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
-    SRV_WRN("[delta-peer] %s: %s%s, no record within %lld ms\n", id.c_str(), extra.value("peer", std::string()).c_str(),
-            refused.empty() ? "" : (", " + refused).c_str(), (long long) (ggml_time_ms() - t0));
+    SRV_WRN("[delta-peer] %s: %s%s, no record within %lld ms%s\n", id.c_str(), extra.value("peer", std::string()).c_str(),
+            refused.empty() ? "" : (", " + refused).c_str(), (long long) (ggml_time_ms() - t0),
+            req.should_stop() || queue_tasks.is_shutting_down() ? " (the stop ended the wait)" : "");
     return nullptr;
 }
 
@@ -28044,7 +28059,12 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
     // one bound for the peer wait and the stub read: a frozen peer must not get --delta-peer-wait-ms twice
     std::optional<cache_vfs_deadline> delta_bound;
     if (params.delta_peer_wait_ms > 0) {
-        delta_bound.emplace(params.delta_peer_wait_ms);
+        int64_t wait_ms = params.delta_peer_wait_ms;
+        // [shutdown-bound] a read started during the stop ends with the stop, not at the peer bound
+        if (const int64_t rem = server_shutdown_remaining_ms(); rem != 0) {
+            wait_ms = std::min(wait_ms, std::max<int64_t>(1, rem));
+        }
+        delta_bound.emplace(wait_ms);
     }
     if (!prev) {
         prev = delta_from_peers(req, prev_id, extra, &li);

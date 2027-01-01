@@ -31,6 +31,10 @@
 #include <thread> // for std::thread::hardware_concurrency
 #include <unordered_map>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -711,8 +715,40 @@ static int server_run_measure(common_params & params, server_role & role, common
 // router
 //
 
+// [shutdown-bound] a stop still waiting at its bound says what it waits on and exits: the supervisor's SIGKILL is
+// minutes later and says nothing about what was abandoned
+static void start_shutdown_watchdog() {
+    const int64_t deadline = server_shutdown_deadline_us();
+    if (deadline == 0) {
+        return;
+    }
+    std::thread([deadline]() {
+        while (ggml_time_us() < deadline) {
+            if (server_shutdown_done()) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (server_shutdown_done()) {
+            return;
+        }
+        SRV_WRN("shutdown: bound reached, abandoning %s\n", server_shutdown_report().c_str());
+        // the log is written by its own thread: without the drain the line an abandoned stop is logged for is lost
+        common_log_flush(common_log_main());
+        fflush(stdout);
+        fflush(stderr);
+#if !defined(_WIN32)
+        _exit(0);
+#endif
+    }).detach();
+}
+
 static int server_run_router(common_params & params, int argc, char ** argv, const server_run_opts & opts) {
     SRV_INF("%s", "starting server in router mode. models will be automatically loaded on-demand\n");
+    // [shutdown-bound] the stop's clock ends here, after every object the watchdog reports on is gone
+    struct shutdown_done_guard {
+        ~shutdown_done_guard() { server_shutdown_finished(); }
+    } shutdown_done;
 
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
@@ -802,6 +838,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 
     auto clean_up = [&]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
+        server_shutdown_stage("clean up");
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
         if (models_routes.has_value()) {
@@ -836,6 +873,12 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         if (service.has_value()) {
             service->stop();
         }
+        // [shutdown-bound] a stop still waiting at its bound says what it waits on and exits
+        if (!server_shutdown_begun()) {
+            server_shutdown_begin(30000);
+            start_shutdown_watchdog();
+        }
+        server_shutdown_stop_requests();
         ctx_http.stop();
     };
 
@@ -892,6 +935,10 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 //
 
 static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
+    // [shutdown-bound] the stop's clock ends here, after every object the watchdog reports on is gone
+    struct shutdown_done_guard {
+        ~shutdown_done_guard() { server_shutdown_finished(); }
+    } shutdown_done;
     // a router child reports its state to the router, a single-model server to its own /models/sse clients
     const bool managed = role.is_managed_by_router();
     const std::string model_name = server_get_model_name(params);
@@ -944,6 +991,19 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // setup clean up function, to be called before exit
     auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
+        // [shutdown-bound] the stop has one clock: the flush writes what it can before it, and past it the waits
+        // give up and say what they left behind instead of waiting for the supervisor's SIGKILL
+        static const int64_t shutdown_ms = [] {
+            const char * v = std::getenv("LLAMA_SERVER_SHUTDOWN_SECONDS");
+            if (v != nullptr && *v != '\0') {
+                return (int64_t) std::atoll(v) * 1000;
+            }
+            return (int64_t) 30000;
+        }();
+        server_shutdown_begin(shutdown_ms);
+        start_shutdown_watchdog();
+        server_shutdown_stop_requests();
+        server_shutdown_stage("flush");
         // a sleeping server must not be woken on the way out: the wake loads the model, and a stop that spends
         // minutes loading the model it is about to free is a stop the supervisor kills
         ctx_server.begin_shutdown();
@@ -951,10 +1011,13 @@ static int server_run_instance(common_params & params, server_role & role, commo
         // llama_backend_free() below, and not at all when killed during shutdown (router children)
         const int64_t t_flush_ms = ggml_time_ms();
         ctx_server.flush_prompt_cache();
+        server_shutdown_stage("drain");
         ctx_server.drain_flushed(ggml_time_ms() - t_flush_ms, ctx_http.n_drain_refused.load());
         // stop the session GC first, it finalizes live sessions and wakes pending readers
+        server_shutdown_stage("session gc");
         server_stream_session_manager_stop();
         sse_stopping.store(true); // disconnect the SSE clients
+        server_shutdown_stage("stop http");
         ctx_http.stop();
         ctx_server.terminate();
         mcp_mgr.shutdown();
@@ -973,6 +1036,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
         }
         sse_stopping.store(true);
         mcp_mgr.shutdown();
+        // [shutdown-bound] a handler waiting on a peer or on room stops with the server, not when its client leaves
+        server_shutdown_stop_requests();
         // this will unblock start_loop()
         ctx_server.terminate();
     };
@@ -1097,6 +1162,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     ctx_server.start_loop();
 
     clean_up();
+    server_shutdown_stage("join http workers");
     ctx_http.join();
     if (monitor_thread.joinable()) {
         monitor_thread.join();
@@ -1107,6 +1173,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         common_memory_breakdown_print(ll_ctx);
     }
 
+    server_shutdown_stage("free the context");
     return 0;
 }
 
