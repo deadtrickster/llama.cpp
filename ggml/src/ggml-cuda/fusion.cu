@@ -2386,6 +2386,40 @@ static bool ggml_cuda_gdn_dec8_gathers_dead(const ggml_cgraph * cgraph, int lo, 
 // (build_norm_gated) after it: VIEW(gdn) -> RMS_NORM -> MUL(w), SIGMOID(z) -> MUL. One kernel instead of three.
 // Entered at the first of the gathers of the pending rows (build_recurrent_attn_replay), the group also takes them:
 // the kernel then reads the pending rows of the cells in place and orders its stores after the reads.
+// [TAG_Q8_1_GDN] the GDN tail: RMS_NORM(x)*w, the sigmoid of a view z, and the MUL by it, one kernel (nodes
+// RMS_NORM, MUL, VIEW, VIEW, SIGMOID, MUL), which also writes the q8_1 rows of the MUL output that
+// linear_attn_out's mat-vec reads
+static int ggml_cuda_try_fuse_gdn_tail(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = [] {
+        const char * e = getenv("GGML_HIP_GDN_TAIL");
+        return e != nullptr && atoi(e) == 0;
+    }();
+    ggml_tensor * rms = cgraph->nodes[i];
+    if (off || rms->op != GGML_OP_RMS_NORM || rms->type != GGML_TYPE_F32 || i + 5 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mul1 = cgraph->nodes[i + 1];
+    ggml_tensor * v1   = cgraph->nodes[i + 2];
+    ggml_tensor * v2   = cgraph->nodes[i + 3];
+    ggml_tensor * sig  = cgraph->nodes[i + 4];
+    ggml_tensor * mul2 = cgraph->nodes[i + 5];
+    if (mul1->op != GGML_OP_MUL || (mul1->src[0] != rms && mul1->src[1] != rms) ||
+            v1->op != GGML_OP_VIEW || v2->op != GGML_OP_VIEW || v2->src[0] != v1 ||
+            sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != v2 ||
+            mul2->op != GGML_OP_MUL || mul2->src[0] != mul1 || mul2->src[1] != sig) {
+        return 0;
+    }
+    const ggml_op ops[6] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
+    const int out = i + 5;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 6, ops, &out, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_gdn_tail(*cuda_ctx, rms, mul1, v2, sig, mul2)) {
+        return 0;
+    }
+    return 5;
+}
+
 static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int entry) {
     // the gathers sit right before the prologue run (ggml_cuda_gather_gdn_prologue moves it to the gdn)
     int i = entry;
@@ -4116,6 +4150,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             }
         }
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_gdn_tail(cuda_ctx, cgraph, i)) {
             return n;
         }
     }

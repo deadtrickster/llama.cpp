@@ -1039,6 +1039,114 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     });
 }
 
+// [TAG_Q8_1_GDN] the GDN tail in one kernel: out = RMS_NORM(x)*w*sigmoid(z), and the q8_1 rows of out for the
+// mat-vec that reads them (linear_attn_out). Exact: the same float4 reduction at the same block size as
+// rms_norm_f32, the two rounded products the two unfused MULs round, and unary.cu's sigmoid.
+template <int BLOCK_SIZE>
+static __global__ void gdn_tail_norm_f32(
+        const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ z,
+        float * __restrict__ dst, block_q8_1 * __restrict__ y,
+        int ncols, int nrows, int64_t sx1, int64_t sz1, int64_t sd1, float eps) {
+    __shared__ float s_sum[32];
+    const int     row    = blockIdx.x;
+    const int     tid    = threadIdx.x;
+    const int     n4     = ncols / 4;
+    const bool    active = tid < n4;
+    const int64_t i0     = (int64_t) tid * 4;
+
+    float4 r  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  ss = 0.0f;
+    if (active) {
+        r  = ((const float4 *) (x + row*sx1))[tid];
+        ss = r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w;
+    }
+    ss = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(ss, s_sum);
+    __syncthreads();
+    const float rms = rsqrtf(ss / (float) ncols + eps);
+    if (!active) {
+        return;
+    }
+    const float4 zv = ((const float4 *) (z + row*sz1))[tid];
+    const float4 wv = ((const float4 *) w)[tid];
+    const float  o0 = __fmul_rn(__fmul_rn(__fmul_rn(rms, r.x), wv.x), 1.0f / (1.0f + expf(-zv.x)));
+    const float  o1 = __fmul_rn(__fmul_rn(__fmul_rn(rms, r.y), wv.y), 1.0f / (1.0f + expf(-zv.y)));
+    const float  o2 = __fmul_rn(__fmul_rn(__fmul_rn(rms, r.z), wv.z), 1.0f / (1.0f + expf(-zv.z)));
+    const float  o3 = __fmul_rn(__fmul_rn(__fmul_rn(rms, r.w), wv.w), 1.0f / (1.0f + expf(-zv.w)));
+    ((float4 *) (dst + row*sd1))[tid] = make_float4(o0, o1, o2, o3);
+    if (y == nullptr) {
+        return;
+    }
+    // 8 consecutive lanes hold 32 columns, one q8_1 block of the row the mat-vec reads
+    const float amax = warp_reduce_max<8>(fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))));
+    const float d    = amax / 127.0f;
+    const int   q0   = amax == 0.0f ? 0 : (int) roundf(o0 / d);
+    const int   q1   = amax == 0.0f ? 0 : (int) roundf(o1 / d);
+    const int   q2   = amax == 0.0f ? 0 : (int) roundf(o2 / d);
+    const int   q3   = amax == 0.0f ? 0 : (int) roundf(o3 / d);
+    const int   isum = warp_reduce_sum<8>((int) (q0 + q1 + q2 + q3));
+    const int64_t ib = ((int64_t) row * ncols + i0) / QK8_1;
+    const int64_t iq = i0 % QK8_1;
+    y[ib].qs[iq + 0] = (int8_t) q0;
+    y[ib].qs[iq + 1] = (int8_t) q1;
+    y[ib].qs[iq + 2] = (int8_t) q2;
+    y[ib].qs[iq + 3] = (int8_t) q3;
+    if ((tid & 7) == 0) {
+        y[ib].ds = make_half2(d, d*(float) isum);
+    }
+}
+
+// the RMS_NORM and the MUL that follows it, the sigmoid of a view z, and the MUL by it: one kernel, and the
+// q8_1 rows of its output when the mat-vec reads the flattened row (ncols*nrows_per_token, unpadded)
+bool ggml_cuda_op_gdn_tail(ggml_backend_cuda_context & ctx, ggml_tensor * rms, ggml_tensor * mul1,
+        ggml_tensor * z, ggml_tensor * sig, ggml_tensor * mul2) {
+    const ggml_tensor * x = rms->src[0];
+    const ggml_tensor * w = mul1->src[0] == rms ? mul1->src[1] : mul1->src[0];
+
+    if (x->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32 ||
+            w->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(z) ||
+            !ggml_is_contiguous(mul2) || !ggml_are_same_shape(x, z) || !ggml_are_same_shape(x, mul2)) {
+        return false;
+    }
+    const int64_t ncols = x->ne[0];
+    const int64_t nrows = ggml_nrows(x);
+    const int     n4    = (int) (ncols / 4);
+    if (ncols % 4 != 0 || n4 > 1024 || w->ne[0] != ncols || ggml_nrows(w) != 1 || nrows <= 0 || nrows > INT32_MAX) {
+        return false;
+    }
+
+    // the q8_1 rows of the output, when a mat-vec reads all of one token's rows as one unpadded row
+    block_q8_1 * y = nullptr;
+    const int64_t wide = ncols * x->ne[1];
+    const int64_t n_tok = x->ne[2]*x->ne[3];
+    if (x->ne[1] > 0 && n_tok > 0 && wide % QK8_1 == 0 && GGML_PAD(wide, MATRIX_ROW_PADDING) == wide &&
+            (x->ne[3] == 1 || x->ne[2] == 1)) {
+        const size_t nbytes = (size_t) n_tok * (size_t) (wide / QK8_1) * sizeof(block_q8_1);
+        ctx.q8_1_owned_put(mul2, mul2->data, wide, n_tok, ctx.curr_stream_no, nbytes);
+        y = (block_q8_1 *) ctx.q8_1_owned_get(mul2, mul2->data, wide, n_tok, ctx.curr_stream_no);
+    }
+
+    const dim3 block_dims(n4 <= 32 ? 32 : n4 <= 128 ? 128 : n4 <= 256 ? 256 : n4 <= 512 ? 512 : 1024, 1, 1);
+    const dim3 grid_dims((unsigned) nrows, 1, 1);
+    const int64_t sx1 = x->nb[1] / sizeof(float);
+    const int64_t sz1 = z->nb[1] / sizeof(float);
+    const int64_t sd1 = mul2->nb[1] / sizeof(float);
+    const float   eps = ggml_get_op_params_f32(rms, 0);
+#define GGML_GDN_TAIL_LAUNCH(BS)                                                                                     \
+    gdn_tail_norm_f32<BS><<<grid_dims, dim3(BS, 1, 1), 0, ctx.stream()>>>(                                            \
+            (const float *) x->data, (const float *) w->data, (const float *) z->data,                               \
+            (float *) mul2->data, y, (int) ncols, (int) nrows, sx1, sz1, sd1, eps)
+    switch ((int) block_dims.x) {
+        case 32:   GGML_GDN_TAIL_LAUNCH(32);   break;
+        case 128:  GGML_GDN_TAIL_LAUNCH(128);  break;
+        case 256:  GGML_GDN_TAIL_LAUNCH(256);  break;
+        case 512:  GGML_GDN_TAIL_LAUNCH(512);  break;
+        default:   GGML_GDN_TAIL_LAUNCH(1024); break;
+    }
+#undef GGML_GDN_TAIL_LAUNCH
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               dst,
                                      ggml_tensor *               mul_tensor,

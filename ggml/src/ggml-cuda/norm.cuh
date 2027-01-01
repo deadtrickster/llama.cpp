@@ -36,6 +36,10 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               mul_tensor,
                                      ggml_tensor *               add_tensor);
 
+// [TAG_Q8_1_GDN] RMS_NORM(x)*w*sigmoid(z) in one kernel, with the q8_1 rows of its output
+bool ggml_cuda_op_gdn_tail(ggml_backend_cuda_context & ctx, ggml_tensor * rms, ggml_tensor * mul1,
+        ggml_tensor * z, ggml_tensor * sig, ggml_tensor * mul2);
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
