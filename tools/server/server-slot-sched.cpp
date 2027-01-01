@@ -4505,10 +4505,8 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
     const int64_t newest_depth = ckpts.empty() ? 0 : (int64_t) ckpts[order.front()]->n_tokens;
     int64_t last_dist = 0;
 
-    // [delta] the end-of-turn checkpoint is the state the next delta continues from: a record that leaves it
-    // out makes the next turn rebuild from an older state (production: seat 0 held 86275, the 88163-token
-    // record named 85056). Carry the newest state even when the interval gate only names states the store
-    // already holds, so a state the store lacks is written rather than dropped from the record.
+    // [delta] the end-of-turn checkpoint is the state the next delta continues from: carry the newest state
+    // even when the interval gate only names states the store holds, so a state the store lacks is written.
     if (l2_tip_resume && !l2_tip_resume_skip && ckpt_tokens != 0 && !order.empty()) {
         const size_t i = order.front();
         const size_t n = ckpts[i]->bytes_tgt();
