@@ -1144,9 +1144,8 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                     s1->name ? s1->name : "-", ggml_op_name(s1->op), (s2 != nullptr && s2->name != nullptr) ? s2->name : "-",
                     s2 != nullptr ? ggml_op_name(s2->op) : "-", (int) ggml_cuda_op_mul_mat_use_fwht(dst));
         }
-        const bool had = dst->src[1]->name != nullptr && strstr(dst->src[1]->name, "kqv_out-39") != nullptr;
-        const bool wo  = dst->src[1]->src[1] != nullptr && dst->src[1]->src[1]->name != nullptr &&
-                         strstr(dst->src[1]->src[1]->name, "kqv_out-39") != nullptr;
+        const bool had = dst->src[1]->name != nullptr && strstr(dst->src[1]->name, "attn_pregate-39") != nullptr;
+        const bool wo  = dst->name != nullptr && strstr(dst->name, "attn_output-39") != nullptr;
         if (had || wo) {
             static int n_a39 = 0;
             if (n_a39++ < 8) {
