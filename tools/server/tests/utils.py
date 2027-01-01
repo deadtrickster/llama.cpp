@@ -1517,6 +1517,8 @@ def download_file(url: str, output_file_path: str | None = None) -> str:
     file_name = url.split('/').pop()
     output_file = f'./tmp/{file_name}' if output_file_path is None else output_file_path
     if not os.path.exists(output_file):
+        # the default ./tmp is not in git: wget's temp file is made beside the target and needs the directory
+        os.makedirs(os.path.dirname(output_file) or '.', exist_ok=True)
         print(f"Downloading {url} to {output_file}")
         wget.download(url, out=output_file)
         print(f"Done downloading to {output_file}")
