@@ -1105,6 +1105,12 @@ bool ggml_cuda_op_gdn_tail(ggml_backend_cuda_context & ctx, ggml_tensor * rms, g
     if (x->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32 ||
             w->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(z) ||
             !ggml_is_contiguous(mul2) || !ggml_are_same_shape(x, z) || !ggml_are_same_shape(x, mul2)) {
+        if (getenv("GGML_HIP_GDN_TAIL_DEBUG") != nullptr) {
+            fprintf(stderr, "gdn_tail-op: no: types/contig/shape x %d z %d mul2 %d w %d cx %d cz %d cm %d sxz %d sxm %d\n",
+                    (int) x->type, (int) z->type, (int) mul2->type, (int) w->type, (int) ggml_is_contiguous(x),
+                    (int) ggml_is_contiguous(z), (int) ggml_is_contiguous(mul2), (int) ggml_are_same_shape(x, z),
+                    (int) ggml_are_same_shape(x, mul2));
+        }
         return false;
     }
     const int64_t ncols = x->ne[0];

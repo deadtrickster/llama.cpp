@@ -2420,9 +2420,12 @@ static int ggml_cuda_try_fuse_gdn_tail(ggml_backend_cuda_context * cuda_ctx, ggm
             mul2->op != GGML_OP_MUL || mul2->src[0] != mul1 || mul2->src[1] != sig) {
         return 0;
     }
-    const ggml_op ops[6] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
+    // the two views of the qkvz mat-vec are not part of the subgraph: a view of an external tensor cannot be
+    // fused (ggml_can_fuse_subgraph_ext), and they are no-ops the backend skips anyway
+    const ggml_op ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    const int idxs[4]  = { i, i + 1, i + 4, i + 5 };
     const int out = i + 5;
-    if (!ggml_can_fuse_subgraph(cgraph, i, 6, ops, &out, 1)) {
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out, 1)) {
         return 0;
     }
     if (!ggml_cuda_op_gdn_tail(*cuda_ctx, rms, mul1, v2, sig, mul2)) {
