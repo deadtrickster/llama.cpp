@@ -35,6 +35,13 @@ struct media_store {
     uint64_t next_ticket = 0;
     std::deque<uint64_t> waiting;      // blocking reservations, served in arrival order
     std::function<void()> wake;
+    struct drop_note {
+        server_media_key key = {};
+        const char *     why = nullptr;
+    };
+    static constexpr size_t N_DROP_NOTES = 64;
+    std::array<drop_note, N_DROP_NOTES> drop_notes = {};
+    size_t drop_next = 0;
     server_media_stats st;
 
     bool enabled() const { return !entries.empty(); }
@@ -65,6 +72,8 @@ struct media_store {
             held  -= e.bytes;
             files -= e.file ? e.bytes : 0;
             n_used--;
+            drop_notes[drop_next % N_DROP_NOTES] = { e.key, "the last reference let go (a prompt in the KV or a task)" };
+            drop_next++;
             e = media_entry();
             fn = wake;
         }
@@ -137,6 +146,8 @@ void server_media_init(uint32_t n_slots, size_t cap_bytes) {
     s.entries.assign(n_slots, media_entry());
     s.cap        = n_slots > 0 ? cap_bytes : 0;
     s.st         = server_media_stats();
+    s.drop_notes = {};
+    s.drop_next  = 0;
     s.st.cap     = s.cap;
     s.st.n_slots = n_slots;
 }
@@ -217,6 +228,17 @@ server_media_chunk server_media_find(const server_media_key & key) {
         }
     }
     return nullptr;
+}
+
+std::string server_media_last_drop(const server_media_key & key) {
+    media_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    for (const auto & n : s.drop_notes) {
+        if (n.why != nullptr && n.key == key) {
+            return n.why;
+        }
+    }
+    return "";
 }
 
 server_media_file server_media_find_file(const server_media_key & key) {

@@ -918,25 +918,58 @@ void server_tokens::push_back_chunk(server_media_chunk meta) {
     map_idx_to_media[start_idx] = std::move(ref);
 }
 
-// [delta-media] the chunks the prefill from `from` on has to encode: one whose data the store still holds, whose
-// file it can decode again, or whose rows the vision tower made (they are in the embd store) can be; one with
-// none of the three cannot, and the record that named it is treated as gone rather than answered with a 500
-bool server_tokens::media_from_ok(size_t from, const server_media_ref ** lost) const {
+// why a chunk has no supply left: the store entry was dropped, the tower rows were evicted, or neither was ever
+// there. Used by the pin at admission and by the assertion-class throw of ensure_data
+static std::string media_supply_missing(const server_media_ref & ref) {
+    if (ref.key_empty()) {
+        return "no key, no file and no tower rows";
+    }
+    std::string why = "no bytes in the media store";
+    const std::string m = server_media_last_drop(ref.key);
+    if (!m.empty()) {
+        why += " (" + m + ")";
+    }
+    if (server_embd_enabled()) {
+        const std::string e = server_embd_last_drop(server_embd_key_of(ref.key));
+        why += e.empty() ? ", no tower rows" : ", tower rows gone (" + e + ")";
+    } else {
+        why += ", the tower-row store is off";
+    }
+    why += ", no file";
+    return why;
+}
+
+// [media-pin] hold what the prefill will need for every chunk: tower rows pinned in the embd store (preferred),
+// bytes held from the media store, or the file the prompt already holds
+bool server_tokens::pin_media(const server_media_ref ** lost) const {
     for (const auto & [idx, ref] : map_idx_to_media) {
-        const size_t n_tok = mtmd_input_chunk_get_n_tokens(ref.get());
-        if (idx + n_tok <= from || ref.has_data()) {
-            continue;
+        bool ok = ref.has_data();
+        if (!ref.key_empty()) {
+            if (server_embd_enabled()) {
+                if (!ref.embd_pin) {
+                    ref.embd_pin = server_embd_pin(server_embd_key_of(ref.key));
+                }
+                if (ref.embd_pin) {
+                    ok = true;
+                }
+            }
+            if (!ok && !ref.full) {
+                ref.full = server_media_find(ref.key);
+                if (ref.full) {
+                    ok = true;
+                }
+            }
         }
-        if (ref.file || server_media_find(ref.key)) {
-            continue;
+        if (ref.file) {
+            ok = true;
         }
-        if (server_embd_has(server_embd_key_of(ref.key))) {
-            continue;
+        if (!ok) {
+            if (lost != nullptr) {
+                *lost = &ref;
+            }
+            SRV_WRN("[media-store] chunk %zu cannot be pinned: %s\n", idx, media_supply_missing(ref).c_str());
+            return false;
         }
-        if (lost != nullptr) {
-            *lost = &ref;
-        }
-        return false;
     }
     return true;
 }
@@ -1643,9 +1676,9 @@ server_media_status server_tokens::ensure_data(mtmd_context * mctx, size_t idx) 
         return SERVER_MEDIA_OK;
     }
     if (!ref.file) {
-        // nothing left to decode it from: a chunk read from a record whose data the store let go, or a prompt
-        // tokenized for counting only. Typed: the conversation has to be sent whole, this is not a server fault
-        throw server_media_lost("a media chunk to encode has no data");
+        // nothing left to decode it from: a chunk read from a record whose data and rows were already gone before
+        // admission, or a prompt tokenized for counting only. Assertion-class: a genuine bug, not a client error
+        throw server_media_lost("a media chunk to encode has no data: " + media_supply_missing(ref));
     }
     // this chunk and every later one of the same file that needs it, out of one decode
     std::vector<const server_media_ref *> refs;
@@ -1669,11 +1702,14 @@ server_media_status server_tokens::ensure_data(mtmd_context * mctx, size_t idx) 
     return SERVER_MEDIA_OK;
 }
 
-size_t server_tokens::drop_data_below(size_t n) const {
+size_t server_tokens::drop_data_below(size_t n, bool release_pins) const {
     size_t n_dropped = 0;
     for (const auto & [idx, ref] : map_idx_to_media) {
         if (idx >= n) {
             break;
+        }
+        if (release_pins) {
+            ref.embd_pin.reset();
         }
         if (ref.full && ref.file && ref.full != ref.meta) {
             ref.full.reset();
@@ -1726,6 +1762,7 @@ void server_tokens::release_media() const {
         }
         ref.full.reset();
         ref.file.reset();
+        ref.embd_pin.reset();
     }
 }
 
@@ -1738,6 +1775,9 @@ server_tokens server_tokens::clone(bool with_data) const {
     for (const auto & [idx, ref] : map_idx_to_media) {
         if (with_data || !ref.full || mtmd_input_chunk_is_placeholder(ref.get())) {
             res.map_idx_to_media[idx] = ref;
+            if (!with_data) {
+                res.map_idx_to_media[idx].embd_pin.reset();
+            }
         } else {
             server_tokens one;
             one.has_mtmd = true;
@@ -1761,8 +1801,9 @@ void server_tokens::assign(const server_tokens & other) {
         tokens        = other.tokens;
     }
     map_idx_to_media = other.map_idx_to_media;
-    // as clone(): a chunk whose data the store holds is shared without it
+    // as clone(): a chunk whose data the store holds is shared without it; a copy never holds the pins
     for (auto & [idx, ref] : map_idx_to_media) {
+        ref.embd_pin.reset();
         if (ref.full && !mtmd_input_chunk_is_placeholder(ref.get())) {
             server_tokens one;
             one.has_mtmd = true;

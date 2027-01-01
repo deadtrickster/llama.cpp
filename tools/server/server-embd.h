@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,13 @@ bool server_embd_enabled();
 server_embd_key server_embd_key_of(const server_embd_key & chunk_key);
 
 bool server_embd_has(const server_embd_key & key);
+// [media-pin] holds the entry for a key: while the handle lives an eviction for the disk cap skips it. Null when
+// the store is off or the key has no entry now
+std::shared_ptr<void> server_embd_pin(const server_embd_key & key);
+// why a key left the store, for the log of a chunk that later has no rows; empty when it was never evicted
+std::string server_embd_last_drop(const server_embd_key & key);
+// test only: evict every entry no pin holds, as a zero cap would, and return how many were removed
+size_t server_embd_test_evict_unpinned();
 // false: not stored (the store is off, the entry is larger than the cap, or the write failed)
 // `image_id`: the image's own SHA-256 hex, kept in the entry so an eviction can find the records that name it
 bool server_embd_put(const server_embd_key & key, const float * embd, size_t n_tokens, size_t n_embd,
@@ -44,6 +52,9 @@ struct server_embd_counters {
     uint64_t misses         = 0;
     uint64_t evicted        = 0;
     uint64_t evicted_records = 0;
+    uint64_t pins           = 0;  // pin handles taken
+    uint64_t pin_skips      = 0;  // evictions skipped because a pin holds the entry
+    uint64_t pinned         = 0;  // entries pinned now
     uint64_t failed         = 0;
     uint64_t bytes          = 0;  // entries on disk
     uint64_t n_entries      = 0;

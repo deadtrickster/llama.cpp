@@ -9,6 +9,7 @@
 #include <ctime>
 #include <filesystem>
 #include <list>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 
@@ -51,6 +52,14 @@ struct em_store {
     size_t hot_peak  = 0;
 
     std::function<void(const server_embd_key &, const std::string &)> on_evict;
+    std::map<server_embd_key, uint32_t> pins;
+    struct drop_note {
+        server_embd_key key = {};
+        const char *    why = nullptr;
+    };
+    static constexpr size_t N_DROP_NOTES = 64;
+    std::array<drop_note, N_DROP_NOTES> drop_notes = {};
+    size_t drop_next = 0;
     server_embd_counters st;
 };
 
@@ -278,6 +287,79 @@ void hot_add_locked(em_store & s, const server_embd_key & key, std::shared_ptr<c
     }
 }
 
+// the entries a cap or a test asks to leave, oldest first; pinned keys stay and are counted
+std::vector<std::pair<server_embd_key, std::string>> evict_locked(em_store & s, bool force, const char * why) {
+    std::vector<std::pair<server_embd_key, std::string>> evicted;
+    uint64_t total = 0;
+    auto rows_on_disk = list_entries(s, total);
+    size_t removed = 0;
+    for (const auto & r : rows_on_disk) {
+        if (!force && total <= s.cap) {
+            break;
+        }
+        if (s.pins.find(r.key) != s.pins.end()) {
+            s.st.pin_skips++;
+            continue;
+        }
+        std::error_code ec;
+        if (!std::filesystem::remove(r.path, ec)) {
+            continue;
+        }
+        total -= r.bytes;
+        removed++;
+        s.st.evicted++;
+        s.drop_notes[s.drop_next % em_store::N_DROP_NOTES] = { r.key, why };
+        s.drop_next++;
+        evicted.emplace_back(r.key, r.image_id);
+        hot_drop_locked(s, r.key);
+    }
+    s.st.bytes     = total;
+    s.st.n_entries = rows_on_disk.size() - removed;
+    return evicted;
+}
+
+void notify_evicted(const std::vector<std::pair<server_embd_key, std::string>> & evicted,
+                    const std::function<void(const server_embd_key &, const std::string &)> & cb) {
+    if (cb) {
+        for (const auto & [k, image] : evicted) {
+            cb(k, image);
+        }
+    }
+}
+
+void embd_unpin(const server_embd_key & key) {
+    em_store & s = store();
+    std::vector<std::pair<server_embd_key, std::string>> evicted;
+    std::function<void(const server_embd_key &, const std::string &)> cb;
+    uint64_t total = 0;
+    size_t   cap   = 0;
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        if (!s.on) {
+            return;
+        }
+        auto it = s.pins.find(key);
+        if (it != s.pins.end() && --it->second == 0) {
+            s.pins.erase(it);
+        }
+        s.st.pinned = s.pins.size();
+        evicted = evict_locked(s, false, "the disk cap after a pin let go");
+        total   = s.st.bytes;
+        cap     = s.cap;
+        cb      = s.on_evict;
+    }
+    notify_evicted(evicted, cb);
+    if (!evicted.empty()) {
+        LOG_INF("srv  %12.*s: [media-embd] evicted %zu entr%s, %.1f MiB left of a %.1f MiB cap\n", 12, __func__,
+                evicted.size(), evicted.size() == 1 ? "y" : "ies", total / 1048576.0, cap / 1048576.0);
+    }
+}
+
+struct embd_pin_handle {
+    server_embd_key key;
+    ~embd_pin_handle() { embd_unpin(key); }
+};
+
 } // namespace
 
 void server_embd_init(const std::string & dir, const std::string & ns, size_t disk_bytes, size_t hot_bytes) {
@@ -298,6 +380,9 @@ void server_embd_init(const std::string & dir, const std::string & ns, size_t di
     s.hot.clear();
     s.hot_bytes = 0;
     s.hot_peak  = 0;
+    s.pins.clear();
+    s.drop_notes = {};
+    s.drop_next  = 0;
     if (!s.on) {
         return;
     }
@@ -356,6 +441,59 @@ bool server_embd_has(const server_embd_key & key) {
     return std::filesystem::exists(path_of(s, key), ec);
 }
 
+std::shared_ptr<void> server_embd_pin(const server_embd_key & key) {
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.on) {
+        return nullptr;
+    }
+    bool has = false;
+    for (const auto & h : s.hot) {
+        if (h.key == key) {
+            has = true;
+            break;
+        }
+    }
+    if (!has) {
+        std::error_code ec;
+        has = std::filesystem::exists(path_of(s, key), ec);
+    }
+    if (!has) {
+        return nullptr;
+    }
+    s.pins[key]++;
+    s.st.pins++;
+    s.st.pinned = s.pins.size();
+    return std::shared_ptr<embd_pin_handle>(new embd_pin_handle{ key });
+}
+
+std::string server_embd_last_drop(const server_embd_key & key) {
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    for (const auto & n : s.drop_notes) {
+        if (n.why != nullptr && n.key == key) {
+            return n.why;
+        }
+    }
+    return "";
+}
+
+size_t server_embd_test_evict_unpinned() {
+    em_store & s = store();
+    std::vector<std::pair<server_embd_key, std::string>> evicted;
+    std::function<void(const server_embd_key &, const std::string &)> cb;
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        if (!s.on) {
+            return 0;
+        }
+        evicted = evict_locked(s, true, "the test eviction between admission and prefill");
+        cb = s.on_evict;
+    }
+    notify_evicted(evicted, cb);
+    return evicted.size();
+}
+
 bool server_embd_put(const server_embd_key & key, const float * embd, size_t n_tokens, size_t n_embd,
                      const std::string & image_id) {
     em_store & s = store();
@@ -386,36 +524,15 @@ bool server_embd_put(const server_embd_key & key, const float * embd, size_t n_t
     // the cap, and the records that name what it takes: outside the lock, the callback reads the disk
     {
         std::unique_lock<std::mutex> lk2(s.mtx);
-        std::vector<std::pair<server_embd_key, std::string>> evicted;
-        uint64_t total = 0;
-        auto rows_on_disk = list_entries(s, total);
-        size_t removed = 0;
-        for (const auto & r : rows_on_disk) {
-            if (total <= s.cap) {
-                break;
-            }
-            std::error_code ec;
-            if (!std::filesystem::remove(r.path, ec)) {
-                continue;
-            }
-            total -= r.bytes;
-            removed++;
-            s.st.evicted++;
-            evicted.emplace_back(r.key, r.image_id);
-            hot_drop_locked(s, r.key);
-        }
-        s.st.bytes     = total;
-        s.st.n_entries = rows_on_disk.size() - removed;
-        auto cb = s.on_evict;
+        auto evicted = evict_locked(s, false, "the disk cap on a tower write");
+        auto cb      = s.on_evict;
+        const uint64_t total = s.st.bytes;
+        const size_t   cap   = s.cap;
         lk2.unlock();
-        if (cb) {
-            for (const auto & [k, image] : evicted) {
-                cb(k, image);
-            }
-        }
+        notify_evicted(evicted, cb);
         if (!evicted.empty()) {
             LOG_INF("srv  %12.*s: [media-embd] evicted %zu entr%s, %.1f MiB left of a %.1f MiB cap\n", 12, __func__,
-                    evicted.size(), evicted.size() == 1 ? "y" : "ies", total / 1048576.0, s.cap / 1048576.0);
+                    evicted.size(), evicted.size() == 1 ? "y" : "ies", total / 1048576.0, cap / 1048576.0);
         }
     }
     return true;
@@ -463,5 +580,6 @@ server_embd_counters server_embd_get_counters() {
     st.hot_bytes   = s.hot_bytes;
     st.hot_peak    = s.hot_peak;
     st.hot_entries = s.hot.size();
+    st.pinned      = s.pins.size();
     return st;
 }

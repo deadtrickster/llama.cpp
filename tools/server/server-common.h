@@ -221,6 +221,9 @@ struct server_media_ref {
     mutable server_media_chunk meta;  // the chunk; without data when made from a file header or read from a record
     mutable server_media_chunk full;  // the chunk with its data, from the store; let go once it is in the KV
     mutable server_media_file file;   // the file it is decoded from again, set when it can be
+    // [media-pin] the tower rows held for this chunk until the prefill consumes it: the handle keeps eviction from
+    // taking the entry
+    mutable std::shared_ptr<void> embd_pin;
     server_media_key   key  = {};
     uint32_t           part = 0;      // which chunk of its file (an image split into slices makes several)
     uint64_t           decode_bytes = 0; // what decoding its file holds at once: the pixels and every chunk of it
@@ -243,7 +246,8 @@ struct server_media_gone : std::runtime_error {
 };
 
 // [delta-media] a chunk the prefill has to encode and which nothing can supply: it came from a record, so it has no
-// file, and the store no longer holds its data. The conversation has to be sent whole
+// file, and neither the store nor the embd store holds it. An assertion-class error: the data was lost before it
+// was pinned, which is a server bug
 struct server_media_lost : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -360,10 +364,10 @@ public:
     // then hand back the data of a chunk another prompt still holds
     void push_back_chunk(server_media_chunk meta);
 
-    // [delta-media] whether every chunk that starts at or past `from` can be encoded: a chunk below it is in the KV
-    // and is never encoded again, while one past it needs its data, in the chunk or in the store, or a file to
-    // decode it from. false names the first chunk that has none of the three
-    bool media_from_ok(size_t from, const server_media_ref ** lost = nullptr) const;
+    // [media-pin] hold what the prefill will need for every chunk of this prompt: the tower rows pinned in the embd
+    // store (preferred, so the tower does not run again), the bytes held from the media store, or the file the
+    // prompt already holds. false names the first chunk with none of the three
+    bool pin_media(const server_media_ref ** lost = nullptr) const;
 
     // [media-store] after tokenizing with chunks made from file headers: the files go into the store, the chunks'
     // data is found there or decoded into it, and chunks decoded at tokenization are counted. `wait`: block for room
@@ -376,8 +380,9 @@ public:
     server_media_status ensure_data(mtmd_context * mctx, size_t idx) const;
 
     // [media-store] let go of the data of the chunks that start below n (they are in the KV cache); a chunk that
-    // cannot be decoded again keeps it. Returns how many were let go
-    size_t drop_data_below(size_t n) const;
+    // cannot be decoded again keeps its bytes. `release_pins` also lets go of the tower-row pins: false when the
+    // data is given back for room and the prompt still waits for a seat. Returns how many chunk data were let go
+    size_t drop_data_below(size_t n, bool release_pins = true) const;
 
     // [media-store] a finished prompt kept for reference: its chunks keep their metadata only
     void release_media() const;

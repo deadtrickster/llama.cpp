@@ -787,6 +787,9 @@ static std::string server_stall_metrics(server_queue & queue_tasks, server_respo
             { "media_embd_failed_total",       "Tower outputs that could not be written",                "counter", es.failed },
             { "media_embd_evicted_total",      "Entries evicted for the disk cap",                       "counter", es.evicted },
             { "media_embd_evicted_records_total", "Records evicted with the rows they named",            "counter", es.evicted_records },
+            { "media_embd_pins_total",         "Tower-row entries pinned against eviction",               "counter", es.pins },
+            { "media_embd_pin_skips_total",    "Evictions skipped because a pin holds the entry",         "counter", es.pin_skips },
+            { "media_embd_pinned_entries",     "Tower-row entries pinned now",                            "gauge",   es.pinned },
         };
         for (const auto & r : rows) {
             out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\nllamacpp:%s %llu\n",
@@ -11096,8 +11099,8 @@ private:
             try {
                 st = tokens.ensure_data(mctx, idx);
             } catch (const server_media_lost & e) {
-                // [delta-media] the state the prompt was built on went below the chunk between the lookup and the
-                // prefill: the bytes are nowhere on this box, so the conversation has to be sent whole again
+                // [delta-media] assertion-class: the chunk's supply was already gone before admission; the log says
+                // which drop path took it (ensure_data built the detail)
                 err  = e.what();
                 lost = true;
             } catch (const std::exception & e) {
@@ -11111,9 +11114,13 @@ private:
             queue_tasks.yield_to_queue(run);
         }
         if (!err.empty()) {
-            SLT_ERR(slot, "[media-store] %s\n", err.c_str());
-            send_error(slot, lost ? string_format("failed to process mtmd chunk: %s: send the whole conversation", err.c_str())
-                                  : "failed to process mtmd chunk: " + err, ERROR_TYPE_SERVER);
+            if (lost && slot.task && slot.task->delta_depth >= 0 && (int64_t) idx < slot.task->delta_depth) {
+                SLT_ERR(slot, "[media-store] %s (chunk %zu is below the probed delta depth %d: the restore landed shallower)\n",
+                        err.c_str(), idx, slot.task->delta_depth);
+            } else {
+                SLT_ERR(slot, "[media-store] %s\n", err.c_str());
+            }
+            send_error(slot, "failed to process mtmd chunk: " + err, ERROR_TYPE_SERVER);
             slot.release();
             return -1;
         }
@@ -11123,11 +11130,11 @@ private:
             // theirs again once seated
             size_t n = 0;
             queue_tasks.visit_deferred([&](const server_task & t) {
-                n += t.tokens.drop_data_below(SIZE_MAX);
+                n += t.tokens.drop_data_below(SIZE_MAX, /* release_pins */ false);
             });
             for (auto & sq : seqs) {
                 if (sq.slot == nullptr && sq.task) {
-                    n += sq.task->tokens.drop_data_below(SIZE_MAX);
+                    n += sq.task->tokens.drop_data_below(SIZE_MAX, /* release_pins */ false);
                 }
             }
             SLT_DBG(slot, "[media-store] no room for the data of chunk %zu now, %zu waiting prompt(s) let go of theirs\n", idx, n);
@@ -21742,6 +21749,11 @@ private:
                     // [media-store] the chunks below the prompt's cached prefix are in the KV: their data goes.
                     // LLAMA_SERVER_MEDIA_DROP_TEST: all of it goes, as after a lost state, and is decoded again
                     if (input_tokens.has_media()) {
+                        if (slot.task->delta_depth >= 0 && slot.prompt.n_tokens() < slot.task->delta_depth) {
+                            SLT_WRN(slot, "[delta-media] restore landed at %d tokens, below the probed depth %d: the chunks "
+                                    "below it are prefilled from the media the task pinned at admission\n",
+                                    (int) slot.prompt.n_tokens(), slot.task->delta_depth);
+                        }
                         static const bool drop_test = getenv("LLAMA_SERVER_MEDIA_DROP_TEST") != nullptr;
                         input_tokens.drop_data_below(drop_test ? SIZE_MAX : (size_t) slot.prompt.n_tokens());
                     }
@@ -22623,6 +22635,11 @@ private:
         }
 
         // [media-store] the data of every chunk left, before anything goes in the batch
+        if (input_tokens.has_media() && slot.task->delta_depth >= 0 && slot.prompt.n_tokens() < slot.task->delta_depth) {
+            SLT_WRN(slot, "[delta-media] restore landed at %d tokens, below the probed depth %d: the chunks below it are "
+                    "prefilled from the media the task pinned at admission\n",
+                    (int) slot.prompt.n_tokens(), slot.task->delta_depth);
+        }
         input_tokens.drop_data_below((size_t) slot.prompt.n_tokens());
         for (size_t idx = slot.prompt.n_tokens(); idx < (size_t) slot.task->n_tokens(); idx++) {
             if (input_tokens[idx] != LLAMA_TOKEN_NULL || slot.mbatch.contains(idx)) {
@@ -28204,17 +28221,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             return miss("gone", string_format("the state of %s is gone from every tier (deepest %d of %d tokens, %d needed)",
                                               prev_id.c_str(), depth, prev->n_stable, need));
         }
-        // [delta-media] the kept prefix's media is in the record as metadata only. Below the depth the state covers
-        // the chunk is in the KV and is never encoded again; past it the gap is prefilled and the rows the vision
-        // tower made are in the embd store, so no bytes are needed. A chunk with neither is the record's own
-        // failure to answer, and the state it names is treated as gone rather than as a 500 out of the prefill
+        // [delta-media] the record's media is metadata only: pin every chunk's supply from admission until the
+        // prefill consumes it, rows first (no encode) then bytes. Every chunk is pinned because a restore may land
+        // shallower than the probe. An image never makes the client resend: a chunk with no supply is logged.
         if (dtoks.has_media()) {
             const server_media_ref * lost = nullptr;
-            if (!dtoks.media_from_ok((size_t) std::max(depth, 0), &lost)) {
+            if (!dtoks.pin_media(&lost)) {
                 const char * id = lost != nullptr ? mtmd_input_chunk_get_id(lost->get()) : nullptr;
-                return miss("gone", string_format("the media of %s (chunk %s) is past the %d restored tokens and neither "
-                            "its bytes nor the rows the tower made are on this server: send the whole conversation",
-                            prev_id.c_str(), id != nullptr ? id : "?", depth));
+                SRV_WRN("[delta] %s: chunk %s of the prompt has no supply at admission (no bytes, no tower rows, no file): "
+                        "the prefill fails only if the restore lands below it\n", prev_id.c_str(), id != nullptr ? id : "?");
+            }
+            if (getenv("LLAMA_SERVER_TEST_EMBD_EVICT_ADMIT") != nullptr) {
+                const size_t n = server_embd_test_evict_unpinned();
+                SRV_WRN("[delta] test: evicted %zu unpinned tower-row entries between admission and prefill\n", n);
             }
         }
         hit = tier;

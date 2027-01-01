@@ -181,6 +181,45 @@ def test_a_delta_after_a_restart_decodes_the_rows_the_tower_made(tmp_path):
         s.stop()
 
 
+def test_an_eviction_between_admission_and_prefill_keeps_the_pinned_rows(tmp_path):
+    """the rows a delta will prefill from are pinned at admission: an eviction that runs between the lookup and the
+    prefill skips them, the turn answers 200 and the tower does not run again"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _server(cache, reply_end="off", groups=True)
+    s.start(timeout_seconds=300)
+    try:
+        b1, _ = _delta_body(text_history())
+        r1 = _post(s, b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        b2, h2 = _delta_body(image_history(51))
+        r2 = _post(s, b2, SESSION)
+        assert r2.status_code == 200, r2.text
+        st2 = r2.json()["delta_state"]
+        assert st2["response_id"], st2
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 1 and m["media_embd_puts_total"] == 1, m
+        assert m["media_embd_entries"] == 1, m
+    finally:
+        kill(s)
+
+    s = _server(cache, reply_end="off", groups=True)
+    s.env["LLAMA_SERVER_TEST_EMBD_EVICT_ADMIT"] = "1"
+    s.start(timeout_seconds=300)
+    try:
+        b3, _ = _delta_body(TAIL, previous_response_id=st2["response_id"], conversation_hash=h2)
+        r3 = _post(s, b3, SESSION)
+        assert r3.status_code == 200, r3.text[:400]
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 0, f"the tower ran for an image whose pinned rows were held: {m}"
+        assert m["media_embd_hits_total"] >= 1, f"the pinned rows were not decoded: {m}"
+        assert m["media_embd_pins_total"] >= 1, f"the admission did not pin the rows: {m}"
+        assert m["media_embd_pin_skips_total"] >= 1, f"the test eviction did not meet the pin: {m}"
+        assert m["media_embd_evicted_total"] == 0, f"the pinned rows were evicted: {m}"
+    finally:
+        s.stop()
+
+
 def test_rows_are_evicted_with_the_stub_that_names_them(tmp_path):
     """the store is capped: a further image's rows push the first's out, and the stub that named them goes with them"""
     cache = str(tmp_path / "cache")

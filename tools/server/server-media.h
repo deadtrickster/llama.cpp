@@ -71,6 +71,9 @@ server_media_status server_media_reserve(server_media_reservation & r, size_t by
 // a live chunk with this key, or nullptr
 server_media_chunk server_media_find(const server_media_key & key);
 
+// why a key left the store, for the log of a chunk that later has no bytes; empty when it was never dropped
+std::string server_media_last_drop(const server_media_key & key);
+
 // a live file with this SHA-256, or nullptr
 server_media_file server_media_find_file(const server_media_key & key);
 
