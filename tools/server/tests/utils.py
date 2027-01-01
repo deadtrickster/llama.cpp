@@ -322,6 +322,7 @@ class ServerProcess:
     host_ram_budget_mib: int | None = None      # [host-ram] a ceiling on live + pooled + staging
     cache_ckpt_trail_keep: int | None = None    # [cache-wear] hold a superseded record's ckpt states for its successor
     cache_ckpt_interval_names: bool | None = None  # [cache-wear] a closed ckpt interval still names stored states
+    cache_ckpt_tier: bool | None = None    # [ckpt-tier] only the newest checkpoint state of a live conversation stays in the arena
     cache_wt_trail_keep: int | None = None      # [cache-wear] hold a superseded record's row groups for its successor
     cache_record_at_tip: bool | None = None     # [cache-wear] reply-end record covers the tip; release adopts it
     cache_spill_grouped: bool | None = None     # [wear] an off-seat state is written as row groups
@@ -755,6 +756,9 @@ class ServerProcess:
         if self.cache_ckpt_interval_names is not None:
             server_args.extend(["--cache-tier-ckpt-interval-names" if self.cache_ckpt_interval_names
                                 else "--no-cache-tier-ckpt-interval-names"])
+        if self.cache_ckpt_tier is not None:
+            server_args.extend(["--cache-tier-ckpt-tier" if self.cache_ckpt_tier
+                                else "--no-cache-tier-ckpt-tier"])
         if self.cache_record_at_tip is not None:
             server_args.extend(["--cache-tier-record-at-tip" if self.cache_record_at_tip
                                 else "--no-cache-tier-record-at-tip"])

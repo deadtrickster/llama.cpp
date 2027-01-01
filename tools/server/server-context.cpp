@@ -3376,6 +3376,10 @@ private:
                 it = slot.snap_pending.erase(it);
             }
         }
+        // [ckpt-tier] a snapshot-filled checkpoint is the newest of its prompt: the one it superseded goes to the store
+        if (ok) {
+            ckpt_tier_pass();
+        }
     }
 
     bool add_bos_token = true;
@@ -3872,6 +3876,7 @@ private:
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int64_t t_last_seq_registry_ms = 0; // [registry-budget] the pass that prices the stopped sequence records
     int64_t t_last_abandon_ms     = 0; // [pool-suspend] the pass that frees copies nobody resumed
+    int64_t t_last_ckpt_tier_ms   = 0; // [ckpt-tier] the pass that keeps the newest checkpoint state resident
     int     n_host_ram_over       = 0; // [host-ram] consecutive passes over the budget: one spike must not shed
     bool    n_host_ram_stalled    = false; // [host-ram] the last over-budget pass could give nothing back
     int64_t t_last_suspend_over_ms = 0; // [pool-suspend] a slot at the wall asks every tick; say so once a second
@@ -5533,6 +5538,12 @@ private:
             // [cache-trail] and whether a record carries the states this store lacks too, which is what keeps a
             // conversation's resume points through a replica hop or a disk round trip
             prompt_cache->carry_ckpt_trail = params_base.cache_carry_ckpt_trail;
+            // [ckpt-tier] keep only the newest checkpoint state of a live conversation and its pinned preamble rung in
+            // the arena; the older ones live in the checkpoint store and are read back when a cut needs them
+            prompt_cache->ckpt_tier_enabled = params_base.cache_ckpt_tier;
+            if (params_base.cache_ckpt_tier && prompt_cache->packs_ckpt == nullptr) {
+                SRV_WRN("%s", " - L2: [ckpt-tier] no checkpoint store is open: every checkpoint state stays in the arena\n");
+            }
             // [budget] and whether the ceiling may take a resume point no record gives back rather than refuse the
             // next conversation: a read at the next restore costs less than an entry nothing can be admitted into
             prompt_cache->shed_unwritten       = params_base.cache_shed_unwritten_ckpt;
@@ -5740,6 +5751,10 @@ private:
         SRV_INF("[mem-static] state arena %zu MiB from peak %zu MiB (+ %zu MiB margin, cap %lld MiB)%s\n",
                 arena_bytes >> 20, peak >> 20, ARENA_PEAK_MARGIN >> 20, (long long) arena_mib,
                 have_peak ? "" : " (no measured peak: the configured cap)");
+        SRV_INF("[mem-static] [ckpt-tier] %s: the arena holds the newest checkpoint state of every live conversation and "
+                "its pinned preamble rung; the older ones stay in the checkpoint store%s\n",
+                params_base.cache_ckpt_tier ? "on" : "off",
+                params_base.cache_ckpt_tier ? ", and a peak measured with it off is not used" : "");
         const size_t read_bytes = params_base.read_buf_mib >= 0 ? (size_t) params_base.read_buf_mib << 20
                                                                 : cache_buf_pool::readers_cap();
         if (read_bytes == 0) {
@@ -14631,6 +14646,136 @@ private:
                 n_tokens, (n_tgt + n_dft) / (1024.0 * 1024.0));
     }
 
+    // [ckpt-tier] what one pass holds between calls: the live checkpoints, the ones that stay resident, and the store
+    // ids to pin. Cleared at the end of every pass, so no checkpoint outlives its prompt here. Members, not locals: a
+    // pass runs on the decode loop, and the steady state allocates nothing
+    std::vector<std::shared_ptr<const common_prompt_checkpoint>> ckpt_tier_live;
+    std::vector<const common_prompt_checkpoint *>                ckpt_tier_keep;
+    std::vector<cache_group_id>                                  ckpt_tier_desired;
+    size_t n_ckpt_live_resident = 0, bytes_ckpt_live_resident = 0;
+    size_t n_ckpt_live_tiered   = 0, bytes_ckpt_live_tiered   = 0;   // the last pass's live set, for the [ckpt-tier] line
+
+    // [ckpt-tier] keep only the newest checkpoint state of every live conversation, and its pinned preamble rung, in
+    // the arena: an older state goes to the checkpoint store the records already name their states in, and its slab is
+    // given back. A cut below the newest reads the state back on demand. Server thread only
+    void ckpt_tier_pass() {
+        if (!prompt_cache || !prompt_cache->ckpt_tier_on()) {
+            return;
+        }
+        ckpt_tier_live.clear();
+        ckpt_tier_keep.clear();
+        ckpt_tier_desired.clear();
+
+        const auto visit = [&](const server_prompt & p) {
+            const common_prompt_checkpoint * newest = nullptr;
+            for (const auto & c : p.checkpoints) {
+                if (newest == nullptr || c->n_tokens > newest->n_tokens) {
+                    newest = c.get();
+                }
+            }
+            // the pinned preamble rung: a restored conversation has no preamble_pin and its shallowest pin is the same
+            // kind of rung
+            const int64_t pin = p.preamble_pin >= 0 ? p.preamble_pin
+                : (p.pinned_n_tokens.empty() ? -1 : *std::min_element(p.pinned_n_tokens.begin(), p.pinned_n_tokens.end()));
+            for (const auto & c : p.checkpoints) {
+                ckpt_tier_live.push_back(c);
+                if (c.get() == newest || (pin >= 0 && c->n_tokens == pin)) {
+                    ckpt_tier_keep.push_back(c.get());
+                }
+            }
+        };
+        for (const auto & slot : slots) {
+            visit(slot.prompt);
+        }
+        for (const auto & s : seqs) {
+            if (s.slot == nullptr) {
+                visit(s.prompt);
+            }
+        }
+        for (const auto & st : prompt_cache->states) {
+            if (!st.dropped && !st.broken) {
+                visit(st.prompt);
+            }
+        }
+
+        // the store entries the live tiered checkpoints still need stay pinned before anything can punch them; a
+        // checkpoint that left its prompt lets its entry go here
+        for (const auto & c : ckpt_tier_live) {
+            if (c->tiered_tgt()) {
+                cache_group_id id;
+                id.key.pos_lo   = (llama_pos) c->n_tokens;
+                id.key.n_window = 1;
+                id.hash_hi      = c->tier_tgt.hi;
+                id.hash_lo      = c->tier_tgt.lo;
+                ckpt_tier_desired.push_back(id);
+            }
+        }
+        prompt_cache->ckpt_tier_sync(ckpt_tier_desired);
+
+        // an older state goes to the store: a write if the store lacks it (the checkpoint stays resident until it
+        // lands), or its arena slab back at once when the store holds it
+        for (const auto & c : ckpt_tier_live) {
+            if (c->data_tgt.empty() || c->tier_pending) {
+                continue;
+            }
+            if (std::find(ckpt_tier_keep.begin(), ckpt_tier_keep.end(), c.get()) != ckpt_tier_keep.end()) {
+                continue;
+            }
+            prompt_cache->tier_ckpt(c);
+        }
+
+        // a pin that moved onto a tiered state brings it back into the arena: after the releases above, so the slab it
+        // needs is the one an older state just gave back. An arena with no room leaves it in the store ("not now")
+        for (const auto & c : ckpt_tier_live) {
+            if (!c->tiered_tgt()) {
+                continue;
+            }
+            if (std::find(ckpt_tier_keep.begin(), ckpt_tier_keep.end(), c.get()) == ckpt_tier_keep.end()) {
+                continue;
+            }
+            std::string err;
+            try {
+                if (prompt_cache->ckpt_make_resident(c, err)) {
+                    SRV_INF("[ckpt-tier] the pinned checkpoint at %d tokens (%.3f MiB) is resident again\n",
+                            (int) c->n_tokens, (double) c->tier_tgt.n / (1024.0 * 1024.0));
+                } else if (!err.empty()) {
+                    SRV_DBG("[ckpt-tier] the pinned checkpoint at %d tokens did not read back (%s): it stays in the store\n",
+                            (int) c->n_tokens, err.c_str());
+                }
+            } catch (const common_state_buf_full &) {
+                prompt_cache->n_ckpt_readback_refused++;
+                SRV_WRN("[ckpt-tier] no room in the state arena for the pinned checkpoint at %d tokens (%.3f MiB): it "
+                        "stays in the store, asked again next pass\n", (int) c->n_tokens,
+                        (double) c->tier_tgt.n / (1024.0 * 1024.0));
+            }
+        }
+
+        // the live set the next [ckpt-tier] line reports: one state per conversation is what the arena pays for, so a
+        // shared checkpoint counts once
+        n_ckpt_live_resident = bytes_ckpt_live_resident = n_ckpt_live_tiered = bytes_ckpt_live_tiered = 0;
+        for (size_t i = 0; i < ckpt_tier_live.size(); i++) {
+            const auto & c = ckpt_tier_live[i];
+            bool dup = false;
+            for (size_t j = 0; j < i && !dup; j++) {
+                dup = ckpt_tier_live[j].get() == c.get();
+            }
+            if (dup) {
+                continue;
+            }
+            if (!c->data_tgt.empty()) {
+                n_ckpt_live_resident++;
+                bytes_ckpt_live_resident += c->data_tgt.size();
+            } else if (c->tiered_tgt()) {
+                n_ckpt_live_tiered++;
+                bytes_ckpt_live_tiered += (size_t) c->tier_tgt.n;
+            }
+        }
+
+        ckpt_tier_live.clear();
+        ckpt_tier_keep.clear();
+        ckpt_tier_desired.clear();
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // snap_row >= 0: the depth is inside the batch about to be decoded; the state is filled from the decode's
     // snapshot of the token at that batch row (fill_snap_checkpoints)
@@ -14795,6 +14940,10 @@ private:
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
+        // [ckpt-tier] the state just made is the newest; the one that was newest until now goes to the store, so the
+        // arena holds one state per conversation through a long prefill instead of every grid point
+        ckpt_tier_pass();
+
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
@@ -14840,10 +14989,41 @@ private:
     }
 
     // returns false if the appendix could not be written completely
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) {
         n_written = 0;
         if (slot.prompt.checkpoints.empty()) {
             return true;
+        }
+        // [ckpt-tier] a tiered state is read back for the file: a slot file does not name the checkpoint store. One the
+        // store no longer holds, or the arena cannot take now, is left out and the count says how many were written
+        struct ckpt_entry {
+            const common_prompt_checkpoint * cur;
+            common_state_buf rb;
+        };
+        std::vector<ckpt_entry> entries;
+        entries.reserve(slot.prompt.checkpoints.size());
+        size_t n_tiered = 0;
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            const auto & cur = *ckpt;
+            if (!cur.tiered_tgt() || prompt_cache == nullptr) {
+                entries.push_back({ &cur, {} });
+                continue;
+            }
+            std::string err;
+            common_state_buf rb;
+            try {
+                if (prompt_cache->ckpt_read_back(cur, rb, err)) {
+                    n_tiered++;
+                    entries.push_back({ &cur, std::move(rb) });
+                } else {
+                    SLT_WRN(slot, "the context checkpoint at n_tokens = %" PRId64 " did not read back for the slot file (%s) - left out\n",
+                            cur.n_tokens, err.c_str());
+                }
+            } catch (const common_state_buf_full &) {
+                prompt_cache->n_ckpt_readback_refused++;
+                SLT_WRN(slot, "no room in the state arena to read back the context checkpoint at n_tokens = %" PRId64 " for the slot file - left out\n",
+                        cur.n_tokens);
+            }
         }
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
         if (!ofs) {
@@ -14852,16 +15032,16 @@ private:
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        const uint32_t count   = (uint32_t) entries.size();
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
-        for (const auto & ckpt : slot.prompt.checkpoints) {
-            const auto & cur = *ckpt;
+        for (const auto & e : entries) {
+            const auto & cur = *e.cur;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
+            ckpt_write_buf(ofs, e.rb.empty() ? cur.data_tgt : e.rb, n_written);
             ckpt_write_buf(ofs, cur.data_dft,  n_written);
             ckpt_write_buf(ofs, cur.data_spec, n_written);
         }
@@ -14870,8 +15050,8 @@ private:
             SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
             return false;
         }
-        SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
-                count, (float) n_written / 1024 / 1024, filepath.c_str());
+        SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB, %zu read back from the checkpoint store) to '%s'\n",
+                count, (float) n_written / 1024 / 1024, n_tiered, filepath.c_str());
         return true;
     }
 
@@ -18877,6 +19057,17 @@ private:
         }
         spec_round_lap(__LINE__);
 
+        // [ckpt-tier] once a second: an older checkpoint state goes to the store and gives its slab back, and a pin
+        // that moved onto a tiered state reads it back
+        if (prompt_cache && prompt_cache->ckpt_tier_on()) {
+            const int64_t now = ggml_time_ms();
+            if (t_last_ckpt_tier_ms == 0 || now - t_last_ckpt_tier_ms >= 1000) {
+                t_last_ckpt_tier_ms = now;
+                ckpt_tier_pass();
+            }
+        }
+        spec_round_lap(__LINE__);
+
         // [pool-suspend] copies whose client may be gone, once a second
         {
             const int64_t now = ggml_time_ms();
@@ -19172,6 +19363,22 @@ private:
                             arena_peak_written = (int64_t) ar_peak;
                         }
                     }
+                }
+                // [ckpt-tier] what the arena holds now that a conversation keeps only its newest state there
+                if (prompt_cache && prompt_cache->ckpt_tier_on()) {
+                    const double MiB = 1024.0 * 1024.0;
+                    const uint64_t n_rb = prompt_cache->n_ckpt_readback.load();
+                    const uint64_t us_rb = prompt_cache->us_ckpt_readback.load();
+                    SRV_INF("[ckpt-tier] on: %zu state(s) resident (%.1f MiB), %zu in the store (%.1f MiB) | %llu "
+                            "tiered (%.1f MiB), %llu write failure(s), %llu read back (%.1f MiB in %.1f ms, %.1f MiB/s), "
+                            "%llu refused (no room), %llu read-back failure(s)\n",
+                            n_ckpt_live_resident, bytes_ckpt_live_resident / MiB, n_ckpt_live_tiered,
+                            bytes_ckpt_live_tiered / MiB, (unsigned long long) prompt_cache->n_ckpt_tiered.load(),
+                            prompt_cache->bytes_ckpt_tiered.load() / MiB, (unsigned long long) prompt_cache->n_ckpt_tier_fail.load(),
+                            (unsigned long long) n_rb, prompt_cache->bytes_ckpt_readback.load() / MiB, us_rb / 1000.0,
+                            us_rb > 0 ? prompt_cache->bytes_ckpt_readback.load() / (us_rb / 1e6) / MiB : 0.0,
+                            (unsigned long long) prompt_cache->n_ckpt_readback_refused.load(),
+                            (unsigned long long) prompt_cache->n_ckpt_readback_fail.load());
                 }
                 // the snapshot planes are lazy: they hold the columns this run's decodes asked for, and the next plan
                 // prices them from what they grew to here
@@ -21200,8 +21407,12 @@ private:
                                     }
                                 }
 
-                                if (reuse.ckpt) {
-                                    const auto & cur = *reuse.ckpt;
+                                // [ckpt-tier] a cut below the newest checkpoint resumes from a state the store holds: it is
+                                // read back into the arena for this restore, and an arena with no room ("not now") falls
+                                // to the next lower candidate, or to a full re-prefill when there is none
+                                while (reuse.ckpt) {
+                                    auto ckpt = reuse.ckpt;
+                                    const auto & cur = *ckpt;
 
                                     // restore the context checkpoint
                                     // n_past is the length of the prefix shared with the cached prompt; whatever is restored
@@ -21212,15 +21423,30 @@ private:
                                     // is already what we want
                                     const int64_t n_diverge = n_past;
 
-                                    if (!cur.load_tgt(ctx_tgt, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                        !cur.load_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                                        if (cur.id_task != -1) {
-                                            GGML_ABORT("failed to restore context checkpoint\n");
+                                    bool loaded = false;
+                                    const bool tiered = cur.tiered_tgt();
+                                    common_state_buf rb;
+                                    if (!tiered && !cur.data_tgt.empty()) {
+                                        loaded = cur.load_tgt(ctx_tgt, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                    } else if (tiered && prompt_cache) {
+                                        std::string err;
+                                        try {
+                                            loaded = prompt_cache->ckpt_read_back(cur, rb, err) &&
+                                                llama_state_seq_set_data_ext(ctx_tgt, rb.data(), rb.size(), slot.seq_id,
+                                                        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == rb.size();
+                                            if (!loaded && !err.empty()) {
+                                                SLT_WRN(slot, "the context checkpoint at n_tokens = %" PRId64 " did not read back (%s)\n",
+                                                        cur.n_tokens, err.c_str());
+                                            }
+                                        } catch (const common_state_buf_full &) {
+                                            // [arena] not now: the state stays in the store and the cut takes a lower one
+                                            prompt_cache->n_ckpt_readback_refused++;
+                                            SLT_WRN(slot, "no room in the state arena to read back the context checkpoint at n_tokens = %" PRId64 ", skipped\n",
+                                                    cur.n_tokens);
                                         }
-                                        // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
-                                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
-                                        reuse = {};
-                                    } else {
+                                    }
+
+                                    if (loaded && cur.load_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.seq_id, cur.data_spec);
 
@@ -21249,12 +21475,31 @@ private:
                                                 depth, cur.n_tokens, n_newest,
                                                 (int) slot.prompt.tokens.size() - (int) cur.n_tokens);
 
-                                        SLT_INF(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                        SLT_INF(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB%s)\n",
+                                                cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past,
+                                                (double) (tiered ? (size_t) cur.tier_tgt.n : cur.size()) / (1024.0 * 1024.0),
+                                                tiered ? ", read back from the checkpoint store" : "");
+
+                                        if (n_past < n_diverge) {
+                                            slot.divergence_n = n_diverge;
+                                        }
+                                        break;
                                     }
 
-                                    if (n_past < n_diverge) {
-                                        slot.divergence_n = n_diverge;
+                                    if (tiered || cur.data_tgt.empty()) {
+                                        // a state the store no longer holds, one the arena could not take, or a
+                                        // checkpoint with no state at all: the cut takes the next lower candidate
+                                        reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, cur.n_tokens);
+                                        continue;
                                     }
+                                    if (cur.id_task != -1) {
+                                        SLT_ERR(slot, "failed to load the context checkpoint at n_tokens = %" PRId64 ", pos %d..%d, %zu B resident, tiered = %d\n",
+                                                cur.n_tokens, cur.pos_min, cur.pos_max, cur.data_tgt.size(), (int) cur.tiered_tgt());
+                                        GGML_ABORT("failed to restore context checkpoint\n");
+                                    }
+                                    // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
+                                    SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                                    reuse = {};
                                 }
 
                                 if (reuse.n_past == 0 && !reuse.ckpt) {

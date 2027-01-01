@@ -166,6 +166,45 @@ int main() {
         CHECK(live == live0, "the checkpoint's slab stayed live after it was cleared");
     }
 
+    // 9. [ckpt-tier] a checkpoint state that goes to the store gives its arena slab back, and a tiered state is not a
+    //    resident one: load_tgt() must not report success for bytes that are not here (it would skip tokens nobody
+    //    computed), and the checkpoint is still a resume point, so it is not empty
+    common_state_buf_pool_set_cap(4096 * MIB);
+    {
+        size_t n_live = 0, live0 = 0, live = 0;
+        common_state_buf_live_stats(n_live, live0);
+        {
+            common_prompt_checkpoint ck;
+            ck.update_pos(100, 0, 99);
+            ck.data_tgt.resize(64 * MIB);
+            ck.data_tgt.data()[0] = 1;
+            const size_t n = ck.data_tgt.size();
+            CHECK(ck.has_tgt() && !ck.tiered_tgt() && !ck.empty(), "a resident checkpoint state is not seen as resident");
+            CHECK(ck.size() == n && ck.state_bytes() == n && ck.bytes_tgt() == n, "a resident state's bytes do not add up");
+
+            ck.tier_set(0x1111, 0x2222, n);
+            CHECK(ck.tiered_tgt(), "a state the store holds is not seen as tiered");
+            CHECK(ck.data_tgt.capacity() == 0, "a tiered checkpoint kept %zu MiB mapped", ck.data_tgt.capacity() / MIB);
+            CHECK(ck.bytes_tgt() == n && ck.state_bytes() == n, "a tiered state lost its size");
+            CHECK(ck.size() == 0, "a tiered state still counts %zu MiB resident", ck.size() / MIB);
+            CHECK(!ck.empty(), "a tiered checkpoint is still a resume point and must not read as empty");
+            CHECK(ck.load_tgt(nullptr, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY), "load_tgt with no context must answer true");
+            common_state_buf_live_stats(n_live, live);
+            CHECK(live == live0, "a tiered checkpoint still counts %zu MiB live", (live - live0) / MIB);
+
+            // the bytes are resident again, or the checkpoint is dropped, and the tier descriptor goes with it
+            ck.tier_clear();
+            CHECK(!ck.tiered_tgt() && !ck.has_tgt() && ck.empty(), "tier_clear() left the checkpoint tiered or non-empty");
+            ck.tier_set(0x1111, 0x2222, n);
+            ck.update_tgt(nullptr, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            CHECK(!ck.tiered_tgt() && ck.empty(), "update_tgt() left the old tier descriptor in place");
+            ck.tier_set(0x1111, 0x2222, n);
+            ck.clear();
+            CHECK(!ck.tiered_tgt() && !ck.has_tgt() && ck.empty(), "clear() left the old tier descriptor in place");
+        }
+    }
+    common_state_buf_pool_set_cap(0);
+
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

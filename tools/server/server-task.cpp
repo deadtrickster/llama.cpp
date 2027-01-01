@@ -2300,6 +2300,7 @@ std::string server_task_result_metrics::to_metrics() {
         };
         static const char * const triggers[] = {
             "per_turn", "idle", "evict", "shutdown", "mirror", "chunk", "tip", "ingest", "periodic",
+            "ckpt_tier",
         };
         static_assert(sizeof(triggers) / sizeof(triggers[0]) == L2_WEAR_TRIGGER_COUNT, "a trigger without a label");
         static const char * const depths[] = {

@@ -64,6 +64,9 @@ def budget_server(cache_dir: str, log: str, *, cache_ram: int, **flags) -> Serve
     sp.cache_tier_disk_mib = 512
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
+    # the budget is filled by checkpoint states in RAM: with [ckpt-tier] on only the newest state of a conversation
+    # stays there, the tier is no longer full, and the shed this test is about never happens
+    sp.cache_ckpt_tier = False
     sp.checkpoint_grid = 64
     sp.checkpoint_min_step = 0
     sp.n_ctx_checkpoints = 8
