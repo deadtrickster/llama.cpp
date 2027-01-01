@@ -388,6 +388,33 @@ template <typename T>
 static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
     const ggml_tensor * x = dst->src[0];
 
+    // [TAG_ATTN39_DUMP] GGML_ATTN39_DUMP=<prefix>: dump the layer-39 hc_mixed output and its inputs
+    const char * a39 = getenv("GGML_ATTN39_DUMP");
+    if (a39 != nullptr && dst->name != nullptr && strstr(dst->name, "hc_mixed-39") != nullptr) {
+        static int n_hc = 0;
+        if (n_hc++ < 4) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            const ggml_tensor * w = dst->src[1];
+            const ggml_tensor * hg = (w != nullptr) ? w->src[0] : nullptr;
+            const ggml_tensor * ts[4] = { dst, x, w, hg };
+            const char * tn[4] = { "hc_mixed", "xn", "gate_reshaped", "hc_gate" };
+            for (int i = 0; i < 4; i++) {
+                if (ts[i] == nullptr || ts[i]->data == nullptr) continue;
+                const size_t nb = ggml_nbytes(ts[i]);
+                std::vector<char> buf(nb);
+                if (cudaMemcpy(buf.data(), ts[i]->data, nb, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    char fn[1024];
+                    snprintf(fn, sizeof fn, "%s.dev%d.%s.bin", a39, ctx.device, tn[i]);
+                    FILE * o = fopen(fn, "wb");
+                    if (o) { fwrite(buf.data(), 1, nb, o); fclose(o); }
+                    GGML_LOG_WARN("attn39-hc: dev %d %s (%s) ne %lld,%lld,%lld,%lld %s %zu bytes -> %s\n", ctx.device, tn[i],
+                            ts[i]->name ? ts[i]->name : "-", (long long) ts[i]->ne[0], (long long) ts[i]->ne[1],
+                            (long long) ts[i]->ne[2], (long long) ts[i]->ne[3], ggml_type_name(ts[i]->type), nb, fn);
+                }
+            }
+        }
+    }
+
     // when fused, read the raw weights from before the MUL -> ADD -> SIGMOID -> SCALE chain
     const bool          affine  = weights_scale != nullptr;
     const ggml_tensor * add     = affine ? weights_scale->src[0]->src[0] : nullptr;
