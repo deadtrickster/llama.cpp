@@ -2219,6 +2219,30 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
              (dst->src[3] != nullptr && dst->src[3]->name != nullptr && strstr(dst->src[3]->name, "kq_mask_qsa") != nullptr))) {
         const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mk = dst->src[3], * kr = dst->src[5];
         const best_fattn_kernel best = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+        // [TAG_FA_DATA_DUMP] GGML_FA_DATA_DUMP=<prefix>: dump the layer-39 prefill attention's q/K/V/mask/dst raw bytes
+        const char * dd = getenv("GGML_FA_DATA_DUMP");
+        if (dd != nullptr && best == BEST_FATTN_KERNEL_MMA_F16 && dst->src[3] != nullptr && dst->src[3]->name != nullptr &&
+                strstr(dst->src[3]->name, "kq_mask_qsa-39") != nullptr) {
+            static int n_dd = 0;
+            if (n_dd++ < 2) {
+                cudaStream_t s = ctx.stream();
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                const ggml_tensor * ts[4] = { Q, K, V, mk };
+                const char * tn[4] = { "q", "k", "v", "mask" };
+                for (int i = 0; i < 4; i++) {
+                    if (ts[i] == nullptr || ts[i]->data == nullptr) continue;
+                    const size_t nb = ggml_nbytes(ts[i]);
+                    std::vector<char> buf(nb);
+                    if (cudaMemcpy(buf.data(), ts[i]->data, nb, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        char fn[1024];
+                        snprintf(fn, sizeof fn, "%s.dev%d.%s.bin", dd, ggml_cuda_get_device(), tn[i]);
+                        FILE * o = fopen(fn, "wb");
+                        if (o) { fwrite(buf.data(), 1, nb, o); fclose(o); }
+                        GGML_LOG_WARN("fa-data: dev %d %s %zu bytes -> %s\n", ggml_cuda_get_device(), tn[i], nb, fn);
+                    }
+                }
+            }
+        }
         fprintf(stderr, "fa-shape: dst %s q %s mask %s dev %d best %d ids_only %d | Q ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | K ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | V ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | mask ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld type %d flags %d | kv_rows ne %lld,%lld nb %lld,%lld | dst ne %lld,%lld,%lld,%lld\n",
                 dst->name ? dst->name : "-", dst->src[0]->name, (mk != nullptr && mk->name != nullptr) ? mk->name : "-", ggml_cuda_get_device(), (int) best,
                 mk != nullptr && (mk->flags & GGML_TENSOR_FLAG_IDS_ONLY) != 0,
@@ -2260,6 +2284,27 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
+    }
+
+    // [TAG_FA_DATA_DUMP] the layer-39 prefill attention's output, after the kernel
+    if (getenv("GGML_FA_DATA_DUMP") != nullptr && dst->src[3] != nullptr && dst->src[3]->name != nullptr &&
+            strstr(dst->src[3]->name, "kq_mask_qsa-39") != nullptr && dst->src[0] != nullptr &&
+            dst->src[0]->name != nullptr && strstr(dst->src[0]->name, "Qcur-39") != nullptr && dst->ne[2] == 256) {
+        static int n_dd2 = 0;
+        if (n_dd2++ < 2) {
+            const char * dd = getenv("GGML_FA_DATA_DUMP");
+            cudaStream_t s = ctx.stream();
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            const size_t nb = ggml_nbytes(dst);
+            std::vector<char> buf(nb);
+            if (cudaMemcpy(buf.data(), dst->data, nb, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                char fn[1024];
+                snprintf(fn, sizeof fn, "%s.dev%d.dst.bin", dd, ggml_cuda_get_device());
+                FILE * o = fopen(fn, "wb");
+                if (o) { fwrite(buf.data(), 1, nb, o); fclose(o); }
+                GGML_LOG_WARN("fa-data: dev %d dst %zu bytes -> %s\n", ggml_cuda_get_device(), nb, fn);
+            }
+        }
     }
 }
 
