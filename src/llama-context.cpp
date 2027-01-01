@@ -2833,6 +2833,10 @@ void llama_context::snapshot_release() {
     // the kept graphs and the previous graph name the planes that just went
     graph_width_clear();
     gf_res_prev_active = nullptr;
+    if (gf_res_lane) {
+        gf_res_lane->reset();
+        gf_res_lane_alloc = false;
+    }
 }
 
 bool llama_context::snapshot_taken(int32_t i) const {
@@ -2841,8 +2845,8 @@ bool llama_context::snapshot_taken(int32_t i) const {
 
 void llama_context::snapshot_select(int32_t i) {
     if (auto * mem = snap_mem()) {
-        // the planes hold the columns a ubatch took, from 0: the request's index is offset by the first it took
-        mem->snap_sel = snapshot_taken(i) && i >= snap_cur_base ? i - snap_cur_base : -1;
+        // a plane column is the request's index: every ubatch of one decode writes its own columns
+        mem->snap_sel = snapshot_taken(i) ? i : -1;
     }
 }
 
@@ -2893,10 +2897,10 @@ void llama_context::snapshot_plan(const llama_ubatch & ubatch) {
     if (snap_cur_at.empty()) {
         return;
     }
-    // the planes hold the columns this ubatch takes, not every column the decode asked for: a decode that takes
-    // none allocates none, and a request of n positions costs the k that are its decode points
+    // the planes hold one column per requested snapshot, so a decode split into several ubatches keeps the
+    // snapshots of every ubatch; a decode that takes none allocates none
     const size_t before = mem->snap_bytes();
-    if (!mem->snap_alloc((int32_t) snap_cur_at.size())) {
+    if (!mem->snap_alloc((int32_t) snap_req.size())) {
         snap_cur_at.clear();
         snap_cur_base = 0;
         return; // no room for the planes: this decode takes none, the checkpoint is dropped like one not taken
@@ -2906,9 +2910,13 @@ void llama_context::snapshot_plan(const llama_ubatch & ubatch) {
         // captured graphs that named it; the next decode rebuilds either way)
         graph_width_clear();
         gf_res_prev_active = nullptr;
+        if (gf_res_lane) {
+            gf_res_lane->reset();
+            gf_res_lane_alloc = false;
+        }
     }
     for (size_t i = 0; i < at_pos.size(); ++i) {
-        mem->snap_pos[i] = at_pos[i];
+        mem->snap_pos[snap_cur_base + (int32_t) i] = at_pos[i];
     }
 }
 
@@ -5014,7 +5022,7 @@ llm_graph_params llama_context::graph_params(
         /*.cb          =*/ graph_get_cb(sched.get()),
         /*.res         =*/ res,
         /*.snap_at     =*/ snap_cur_at,
-        /*.snap_base   =*/ 0, // the planes hold only this ubatch's columns
+        /*.snap_base   =*/ snap_cur_base, // a plane column is the request's index
     };
 }
 
@@ -5048,7 +5056,7 @@ void llama_context::graph_params_fill(
     out.cb            = graph_get_cb(sched_build);
     out.res           = res;
     out.snap_at       = snap_cur_at;
-    out.snap_base     = 0; // the planes hold only this ubatch's columns
+    out.snap_base     = snap_cur_base; // a plane column is the request's index
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
