@@ -2929,8 +2929,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_embeddings_nextn_rows(params.ctx_tgt, row, 1, pending_h[seq_id].data());
                 }
                 batch.set_embd_state_row(idx, row);
-            } else if (dev_rows && dev_accept) {
-                // round 1 reads the scratch row the verify graph's accept copied the accepted h row to
+            } else if (dev_rows && dev_accept && llama_spec_accept_ran(params.ctx_tgt)) {
+                // round 1 reads the scratch row the verify graph's accept copied the accepted h row to; a batch whose
+                // graph had no accept node (the prompt) left that row stale, so the host row is the one to read
                 batch.set_embd_state_row(idx, n_batch_tgt + seq_id);
             } else {
                 batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });

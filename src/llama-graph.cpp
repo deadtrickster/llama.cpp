@@ -1786,6 +1786,7 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_h_nextn_dev = nullptr;
     t_spec_accept = nullptr;
     t_inp_pos     = nullptr;
 
@@ -5634,7 +5635,10 @@ void llm_graph_context::build_h_nextn_dev() const {
     inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
     ggml_set_input(inp->idxs);
 
-    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
+    // the accept node reads these rows: it takes this node as its h source so the order is a graph dependency
+    ggml_tensor * node = ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs);
+    ggml_build_forward_expand(gf, node);
+    res->t_h_nextn_dev = node;
 
     res->add_input(std::move(inp));
 }
@@ -5644,7 +5648,8 @@ void llm_graph_context::build_h_nextn_dev() const {
 // row n_batch + seq_id, so neither the picks nor the h row come to the host. Only an equal-length batch of
 // outputs has a width and a row per sequence the node can carry, and a mixed batch falls back to the host.
 void llm_graph_context::build_spec_accept() const {
-    if (spec_state == nullptr || spec_eog == nullptr || h_nextn_dev == nullptr || res->t_sampled.empty()) {
+    // the rows the accept reads are the ones this graph wrote: without that node they may be another round's
+    if (spec_state == nullptr || spec_eog == nullptr || res->t_h_nextn_dev == nullptr || res->t_sampled.empty()) {
         return;
     }
 
@@ -5669,6 +5674,17 @@ void llm_graph_context::build_spec_accept() const {
         }
     }
 
+    // the node reads and writes h_nextn rows by the ubatch's row, which is the batch row only when the ubatch
+    // covers the whole batch (build_h_nextn_dev writes the batch rows)
+    if (ubatch.data == nullptr || (int64_t) ubatch.data->batch_idxs.size() != n_tokens) {
+        return;
+    }
+    for (int64_t r = 0; r < n_tokens; ++r) {
+        if (ubatch.data->batch_idxs[r] != r) {
+            return;
+        }
+    }
+
     ggml_tensor * last = nullptr;
     for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
         const int64_t row0   = (int64_t) s*W;
@@ -5688,7 +5704,7 @@ void llm_graph_context::build_spec_accept() const {
             (int32_t) W, (int32_t) row0, (int32_t) (cparams.n_batch + seq_id),
             (int32_t) n_embd, (int32_t) (seq_id*16), (int32_t) n_vocab,
         };
-        last = ggml_spec_accept(ctx0, picks, res->t_inp_tokens, spec_eog, res->t_inp_pos, h_nextn_dev, spec_state, params);
+        last = ggml_spec_accept(ctx0, picks, res->t_inp_tokens, spec_eog, res->t_inp_pos, res->t_h_nextn_dev, spec_state, params);
         ggml_format_name(last, "spec_accept_%d", seq_id);
 
         ggml_build_forward_expand(gf, last);

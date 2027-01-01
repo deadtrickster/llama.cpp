@@ -249,6 +249,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp_attn = false;
     cparams.embeddings_nextn_dev      = false;
     cparams.ctx_state_src             = nullptr;
+    cparams.spec_accept_dev           = false;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;

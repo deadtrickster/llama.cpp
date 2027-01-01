@@ -1140,6 +1140,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_h_nextn_dev = nullptr; // the node that wrote the batch rows of h_nextn_dev (build_h_nextn_dev)
     ggml_tensor * t_spec_accept = nullptr; // the device accept's node, nullptr when the round decided on the host
     ggml_tensor * t_inp_pos     = nullptr; // the batch positions, read by the device accept
 
