@@ -702,7 +702,7 @@ public:
 
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
-            res.seq[j] = seq_bits_all(idx);
+            res.seq_bits_set_all(j, seq_bits_all(idx));
 
             assert(shift[idx] == 0);
         }
@@ -723,7 +723,7 @@ public:
 
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
-            res.seq[j] = seq_bits_all(idx);
+            res.seq_bits_set_all(j, seq_bits_all(idx));
 
             assert(shift[idx] == 0);
         }
@@ -811,7 +811,7 @@ public:
 
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
-            seq_bits_set_all(idx, other.seq[j]);
+            seq_bits_set_all(idx, other.seq_bits_all(j));
 
             if (pos[idx] != -1) {
                 seq_pos_add(i + j);
@@ -844,7 +844,7 @@ public:
 
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
-            seq_bits_set_all(idx, other.seq[j]);
+            seq_bits_set_all(idx, other.seq_bits_all(j));
 
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
