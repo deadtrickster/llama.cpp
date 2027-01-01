@@ -108,7 +108,7 @@ constexpr uint32_t kQueuePackets = 4096;
 constexpr uint32_t kKargSlot     = 1024;
 constexpr uint32_t kKargMax      = kKargSlot - 256;
 constexpr int      kMaxDevices   = 16;
-constexpr int      kPlayRing     = 1024;
+constexpr int      kPlayRing     = 16;
 constexpr int      kReserve      = 4;
 
 // ------------------------------------------------------------------ the HIP entry points we hook
@@ -314,7 +314,7 @@ bool env_host_stats() {
 struct HostStats {
     long    n_play = 0, n_put = 0, n_wait = 0, n_sleep = 0, n_ring = 0;
     int64_t t_play = 0, t_put = 0, t_wait = 0, t_ring = 0;
-    int64_t t_hdp = 0, t_widx = 0, t_door = 0;
+    int64_t t_hdp = 0, t_widx = 0, t_door = 0, t_hip = 0, t_pack = 0;
 };
 
 HostStats& host_stats() {
@@ -1182,13 +1182,18 @@ bool tape_play(void* tape_v, void* stream_v, int device) {
     const uint32_t one[3] = { 1, 1, 1 };
     int unrung = 0;
     // the stream's earlier work done -> the queue's first packet waits for it
+    const bool hst = env_host_stats();
+    int64_t t_hip0 = hst ? host_now_ns() : 0;
     ggml_aql_store_kernel<<<1, 1, 0, stream>>>(d.gates, g_in);
+    if (hst) host_stats().t_hip += host_now_ns() - t_hip0;
     bool seg_open = false;
     const auto open_segment = [&]() {
         unsigned char ka[kKargMax];
         unsigned long long* w = d.gates;
         const std::vector<const void*> vals = { &w, &g_in };
+        const int64_t tp0 = hst ? host_now_ns() : 0;
         pack_karg(*d.k_spin, one, one, 0, vals, ka);
+        if (hst) host_stats().t_pack += host_now_ns() - tp0;
         put_kernel(d, *d.k_spin, one, one, 0, ka, d.k_spin->karg_n, false, true, &unrung);
         seg_open = true;
     };
@@ -1197,10 +1202,14 @@ bool tape_play(void* tape_v, void* stream_v, int device) {
         unsigned char ka[kKargMax];
         unsigned long long* w = d.gates + 1;
         const std::vector<const void*> vals = { &w, &g_out };
+        const int64_t tp0 = hst ? host_now_ns() : 0;
         pack_karg(*d.k_store, one, one, 0, vals, ka);
+        if (hst) host_stats().t_pack += host_now_ns() - tp0;
         put_kernel(d, *d.k_store, one, one, 0, ka, d.k_store->karg_n, false, false, &unrung);
         ring(d);
+        const int64_t th0 = hst ? host_now_ns() : 0;
         ggml_aql_spin_kernel<<<1, 1, 0, stream>>>(d.gates + 1, g_out);
+        if (hst) host_stats().t_hip += host_now_ns() - th0;
         seg_open = false;
         g_in = ++d.gen;
         g_out = ++d.gen;
@@ -1230,9 +1239,9 @@ bool tape_play(void* tape_v, void* stream_v, int device) {
         if (++h.n_play % 64 == 0) {
             const double n = (double) h.n_play * 1e3;
             fprintf(stderr, "hip-aql-host: plays %ld | ms/play: play %.2f put %.2f (wait_room %.2f, %.1f sleeps) ring %.2f "
-                            "(hdp %.2f widx %.2f door %.2f) | nodes %.0f/play\n",
+                            "(hdp %.2f widx %.2f door %.2f) hip %.2f pack %.2f | nodes %.0f/play\n",
                     h.n_play, h.t_play / n, h.t_put / n, h.t_wait / n, (double) h.n_sleep / h.n_play, h.t_ring / n,
-                    h.t_hdp / n, h.t_widx / n, h.t_door / n, (double) h.n_put / h.n_play);
+                    h.t_hdp / n, h.t_widx / n, h.t_door / n, h.t_hip / n, h.t_pack / n, (double) h.n_put / h.n_play);
         }
     }
     return true;
