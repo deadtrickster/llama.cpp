@@ -127,6 +127,7 @@ struct rms_norm_convert_dst {
     block_q8_1_mmq * mmq_d4              = nullptr;
     block_q8_1_mmq * mmq_ds4             = nullptr;
     int64_t          mmq_stride_token    = 0;
+    int64_t          mmq_blocks_per_row  = 0;  // blocks of one producer row in a flattened row (0: the row is the token)
     int64_t          mmq_stride_channel  = 0;
     int64_t          mmq_stride_sample   = 0;
 };
@@ -299,9 +300,12 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                             const int8_t m3    = amax == 0.0f ? 0 : (int8_t) roundf(v.w * d_inv);
                             const int    msum  = warp_reduce_sum<8>((int) m0 + m1 + m2 + m3);
                             if (valid) {
-                                const int     kb  = i / (QK8_1_MMQ / 4);   // 128-value block within the row
+                                const int     kb0 = i / (QK8_1_MMQ / 4);    // 128-value block within the producer row
                                 const int     sub = (i / 8) % 4;            // 32-value sub-block within it
-                                const int64_t ib  = kb*convert.mmq_stride_token + row +
+                                // the matmul's row is the producer row, or the flatten of its rows per token
+                                const int64_t tok = convert.mmq_blocks_per_row > 0 ? channel : row;
+                                const int64_t kb  = convert.mmq_blocks_per_row > 0 ? row*convert.mmq_blocks_per_row + kb0 : kb0;
+                                const int64_t ib  = kb*convert.mmq_stride_token + tok +
                                                     channel*convert.mmq_stride_channel + sample*convert.mmq_stride_sample;
                                 char4 mv;
                                 mv.x = m0; mv.y = m1; mv.z = m2; mv.w = m3;
@@ -1055,9 +1059,15 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // picks which one it reads. Independent of the convert scratch, which is sized for MMVQ_MAX_BATCH_SIZE rows
     // and does not fit the verify batch. The dispatch writes them only when the row takes the vec path, so the
     // shape and alignment checks here are the dispatch's own.
+    // the matmul reads the flatten of the producer's rows per token (qwen4 hc_norm: hc rows of n_embd read as
+    // one row of hc*n_embd, the rows unpadded) when the output has a channel dim, else the row itself
+    const bool    mmq_flat   = ne02 > 1;
+    const int64_t mmq_wide   = mmq_flat ? ne00 * ne01 : ne00;     // the matmul's src1 row width
+    const int64_t mmq_tokens = mmq_flat ? ne02 * ne03 : nrows;    // its columns
     const bool mmq_ok = ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src) &&
-            ctx.curr_stream_no == 0 && ne02*ne03 == 1 && ne00 > 0 && ne00 % QK8_1_MMQ == 0 && ne00/4 <= 4096 &&
-            mul_ncols == (int) ne00 && nrows > 0 && nrows <= INT32_MAX &&
+            ctx.curr_stream_no == 0 && ne03 == 1 && ne00 > 0 && ne00 % QK8_1_MMQ == 0 && ne00/4 <= 4096 &&
+            (!mmq_flat || GGML_PAD(mmq_wide, MATRIX_ROW_PADDING) == mmq_wide) &&
+            mul_ncols == (int) ne00 && nrows > 0 && nrows <= INT32_MAX && mmq_tokens > 0 &&
             ggml_cuda_is_aligned(mul_src, 16) && ggml_cuda_is_aligned(rms_norm_src, 4*ts0) &&
             ((uintptr_t) mul_tensor->data % (4*ts0)) == 0;
     static const bool mmq_stats = getenv("GGML_CUDA_FUSE_Q8_1_MMQ_STATS") != nullptr;
@@ -1066,25 +1076,26 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         n_calls++;
         n_ok += mmq_ok;
         if (n_calls <= 8 || n_calls % 4096 == 0) {
-            fprintf(stderr, "q8_1-mmq-producer: %lld calls, %lld ok | mul %s ne %lldx%lldx%lldx%lld mul_ncols %d stream %d contig %d same %d\n",
+            fprintf(stderr, "q8_1-mmq-producer: %lld calls, %lld ok | mul %s ne %lldx%lldx%lldx%lld flat %d wide %lld tokens %lld mul_ncols %d stream %d contig %d same %d\n",
                     n_calls, n_ok, mul_tensor->name, (long long) ne00, (long long) ne01, (long long) ne02, (long long) ne03,
-                    mul_ncols, ctx.curr_stream_no, (int) ggml_is_contiguous(mul_tensor),
-                    (int) ggml_are_same_shape(mul_tensor, rms_norm_src));
+                    (int) mmq_flat, (long long) mmq_wide, (long long) mmq_tokens, mul_ncols, ctx.curr_stream_no,
+                    (int) ggml_is_contiguous(mul_tensor), (int) ggml_are_same_shape(mul_tensor, rms_norm_src));
         }
     }
     if (mmq_ok) {
         // a full J tile past the last k block: the matmul's tile reads up to J - 1 columns past the last token
-        const size_t mmq_nbytes = (size_t) nrows * (size_t) (ne00/QK8_1_MMQ) * sizeof(block_q8_1_mmq) +
+        const size_t mmq_nbytes = (size_t) mmq_tokens * (size_t) (mmq_wide/QK8_1_MMQ) * sizeof(block_q8_1_mmq) +
                                   (size_t) 128 * sizeof(block_q8_1_mmq);
-        ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, ne00, nrows, ctx.curr_stream_no,
+        ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, mmq_wide, mmq_tokens, ctx.curr_stream_no,
                                (int) MMQ_Q8_1_DS_LAYOUT_D4, mmq_nbytes);
-        ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, ne00, nrows, ctx.curr_stream_no,
+        ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, mmq_wide, mmq_tokens, ctx.curr_stream_no,
                                (int) MMQ_Q8_1_DS_LAYOUT_DS4, mmq_nbytes);
-        convert.mmq_d4  = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, ne00, nrows,
+        convert.mmq_d4  = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, mmq_wide, mmq_tokens,
                                                                     ctx.curr_stream_no, (int) MMQ_Q8_1_DS_LAYOUT_D4);
-        convert.mmq_ds4 = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, ne00, nrows,
+        convert.mmq_ds4 = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, mmq_wide, mmq_tokens,
                                                                     ctx.curr_stream_no, (int) MMQ_Q8_1_DS_LAYOUT_DS4);
-        convert.mmq_stride_token = nrows;
+        convert.mmq_stride_token   = mmq_tokens;
+        convert.mmq_blocks_per_row = mmq_flat ? ne00/QK8_1_MMQ : 0;
     }
 
     if (scratch != nullptr && ctx.curr_stream_no == 0) {
