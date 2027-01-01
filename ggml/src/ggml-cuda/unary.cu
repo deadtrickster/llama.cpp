@@ -1023,21 +1023,25 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
 // GGML_HIP_SCALE_SILU: the hc_mix chain SCALE (1/hc) -> VIEW (the n_lo rows) -> SILU in one kernel. The
 // scaled rows the view drops go to the SCALE output (the inject view reads them), and the q8_1 rows of
 // the SILU output go to the context's owned buffer for the hc_up mat-vec (rows padded to MATRIX_ROW_PADDING).
+// x and dst_silu may be the same buffer (see the __syncthreads below), so neither is __restrict__
 static __global__ void scale_view_silu_f32(
-        const float * __restrict__ x, float * __restrict__ dst_silu, float * __restrict__ dst_scale,
+        const float * x, float * dst_silu, float * dst_scale,
         block_q8_1 * __restrict__ y, int n_all, int n_lo, int y_row_blocks, float s) {
     const int     row    = blockIdx.x;
     const int     tid    = threadIdx.x;
     const float * xr     = x + (int64_t) row * n_all;
     const int     n_tail = n_all - n_lo;
+    const float   vt     = tid < n_tail ? xr[n_lo + tid] * s : 0.0f;
+    const float   v      = tid < n_lo   ? xr[tid] * s       : 0.0f;
+    // the SILU output may sit in the buffer of x (dead after the SCALE), so every read is done before any write
+    __syncthreads();
 
     if (tid < n_tail) {
-        dst_scale[(int64_t) row * n_all + n_lo + tid] = xr[n_lo + tid] * s;
+        dst_scale[(int64_t) row * n_all + n_lo + tid] = vt;
     }
     if (tid >= n_lo) {
         return;
     }
-    const float v = xr[tid] * s;
     const float o = v / (1.0f + expf(-v));
     dst_silu[(int64_t) row * n_lo + tid] = o;
     if (y == nullptr) {

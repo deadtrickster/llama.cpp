@@ -2476,7 +2476,7 @@ static int ggml_cuda_try_fuse_scale_view_silu(ggml_backend_cuda_context * cuda_c
         }
     }
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2) ||
-            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outs, 2)) {
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outs, 2, sc->src[0])) {
         return 0;
     }
     if (!ggml_cuda_op_scale_view_silu(*cuda_ctx, sc, vw, un)) {
