@@ -426,9 +426,5 @@ LLAMA_API void llama_snapshot_select(struct llama_context * ctx, int32_t i);
 // depth of a snapshot of the target; -1 = live. false if the context has recurrent rows
 LLAMA_API bool llama_snapshot_pos(struct llama_context * ctx, llama_pos pos);
 
-// the bytes the snapshot planes hold now: they are allocated for the columns a decode takes and freed when the
-// caller releases them, 0 before the first decode takes one
+// the bytes the snapshot planes hold now: they are allocated as the decodes ask for columns, 0 before the first
 LLAMA_API size_t llama_snapshot_bytes(struct llama_context * ctx);
-
-// frees the snapshot planes: the columns belong to the decode that took them, and a checkpoint holds only a copy
-LLAMA_API void llama_snapshot_release(struct llama_context * ctx);

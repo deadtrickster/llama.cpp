@@ -171,8 +171,6 @@ public:
     // allocates the n slots a decode asked for, next to each layer's state, growing the plane when a decode asks
     // for more; false if they cannot be allocated, leaving none
     bool snap_alloc(int32_t n);
-    // frees the planes: the columns belong to the decode that took them, nothing of them outlives the checkpoint
-    void snap_free();
     // the bytes the snapshot planes hold right now, 0 before the first snapshot is requested
     size_t snap_bytes() const { return snap_bytes_raw; }
 

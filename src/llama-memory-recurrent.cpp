@@ -1590,22 +1590,6 @@ bool llama_memory_recurrent::snap_alloc(int32_t n) {
     return true;
 }
 
-void llama_memory_recurrent::snap_free() {
-    if (snap_bufs.empty() && snap_r_l.empty()) {
-        return;
-    }
-    const size_t was = snap_bytes_raw;
-    snap_bufs.clear();
-    snap_r_l.clear();
-    snap_s_l.clear();
-    snap_p_l.clear();
-    snap_pos.clear();
-    snap_cap       = 0;
-    snap_bytes_raw = 0;
-    snap_sel       = -1;
-    LLAMA_LOG_INFO("%s: snapshot planes freed, %.2f MiB\n", __func__, was/1024.0/1024.0);
-}
-
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
 

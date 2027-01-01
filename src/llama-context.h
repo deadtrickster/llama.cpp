@@ -367,7 +367,6 @@ public:
     void    snapshot_select(int32_t i);
     bool    snapshot_pos(llama_pos pos);
     size_t  snapshot_bytes() const;
-    void    snapshot_release();
 
 private:
     class llama_memory_recurrent * snap_mem() const;
