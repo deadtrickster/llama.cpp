@@ -15503,6 +15503,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // discard-and-prefill behaviour
     load_arena_refused   = false;
     load_peer_down       = false;
+    load_peer_failed     = false;
     load_ladder_relaunch = false;
     bool ladder_retried = false;
     // a claim of an install that ran across passes: its grant is as old as the install
@@ -15617,6 +15618,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         if (it_best->view_indexed() && it_best->prompt.tokens.empty()) {
             if (!materialize_view(*it_best)) {
                 if (it_best->from_peer) {
+                    load_peer_failed = true;
                     SRV_WRN(" - L2: %s could not be read back for its tokens - the view is dropped, this turn prefills\n",
                             it_best->spill_path.c_str());
 
@@ -15702,6 +15704,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             }
 
             if (staged != nullptr && !staged->ok) {
+                if (it_best->from_peer) {
+                    load_peer_failed = true;
+                }
                 drop_fetch(staged);
                 if (staged->corrupt) {
                     SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
@@ -15782,6 +15787,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             const auto read = unspill(*it_best, want_depth);
 
             if (read == L2_READ_CORRUPT) {
+                if (it_best->from_peer) {
+                    load_peer_failed = true;
+                }
                 SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
                 if (peer_dead != nullptr && it_best->from_peer) {
                     std::error_code ec_gone;
@@ -15793,6 +15801,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (read == L2_READ_TRANSIENT) {
                 // the read failed for a reason that may pass and the entry is a stub again: nothing is installed -
                 // a partial payload here would be "restored" into the slot as if it were the conversation
+                if (it_best->from_peer) {
+                    load_peer_failed = true;
+                }
                 if (l2_arena_refused_tl) {
                     load_arena_refused = true;   // the caller waits for room, bounded by the restore wait
                     SRV_WRN("%s", " - L2: no room in the state arena to read the record now - keeping it, the turn waits\n");

@@ -461,6 +461,9 @@ public:
         callback_update_slots = std::move(callback);
     }
 
+    // [delta] a queued task with a pinned delta state left the queue before it restored: release its pin on the loop
+    std::function<void(uint64_t)> on_delta_pin_cancel;
+
     // Register callback for sleeping state change; multiple callbacks are allowed
     // for example: register order cb0, cb1, cb2
     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)

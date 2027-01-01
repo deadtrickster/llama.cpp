@@ -878,6 +878,9 @@ void server_queue::cleanup_pending_task(int id_target) {
     auto erase_id = [&](std::deque<server_task> & q) {
         for (auto it = q.begin(); it != q.end();) {
             if (it->id == id_target) {
+                if (it->delta_pin_id != 0 && on_delta_pin_cancel) {
+                    on_delta_pin_cancel(it->delta_pin_id);
+                }
                 queued_task_bytes.fetch_sub(it->queue_bytes, std::memory_order_relaxed);
                 it = q.erase(it);
             } else {

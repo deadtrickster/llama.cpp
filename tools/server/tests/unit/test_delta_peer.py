@@ -2,6 +2,7 @@ import glob
 import os
 import re
 import subprocess
+import threading
 import time
 
 import pytest
@@ -377,5 +378,52 @@ def test_a_forwarded_write_through_whose_owner_ingest_refuses_stays_local(tmp_pa
         st3 = state_of(a.turn())
         assert st3["response_id"], st3
         assert "no peer holds it" not in pool.log("z"), pool.log("z")[-3000:]
+    finally:
+        pool.stop()
+
+def test_a_peer_record_that_becomes_unreadable_after_the_probe_falls_back_to_prefill(tmp_path):
+    """[delta] a probe that hits a peer record, whose read then fails, must not hang the turn: it logs the fallback,
+    releases the pin and prefills the delta prompt"""
+    pool = Pool(tmp_path, ["x", "y"], env={"LLAMA_SERVER_TEST_DELTA_PIN_HOLD_MS": "3000"})
+    try:
+        a = Conversation(pool.srv("x"), "R")
+        st1 = state_of(a.turn())
+        assert st1["response_id"], st1
+        xdir = pool.boxes["x"]["dir"]
+        for _ in range(100):
+            if glob.glob(os.path.join(xdir, "l2p-*.spill")):
+                break
+            time.sleep(0.2)
+        assert glob.glob(os.path.join(xdir, "l2p-*.spill")), sorted(os.listdir(xdir))
+
+        a.server = pool.srv("y")
+        a.add_user("Continue the story.")
+        out = {}
+
+        def run():
+            out["r"] = a.turn()
+
+        t = threading.Thread(target=run)
+        t.start()
+        ylog = pool.boxes["y"]["srv"].log_path
+        deadline = time.time() + 30
+        pinned = False
+        while time.time() < deadline:
+            if "[delta] pinned the state" in read_log(ylog):
+                pinned = True
+                break
+            time.sleep(0.05)
+        assert pinned, read_log(ylog)[-4000:]
+        pool.boxes["x"]["side"].stop()
+        t.join(timeout=60)
+        assert not t.is_alive(), "the delta hung after its peer record became unreadable"
+        res = out.get("r")
+        assert res is not None, "no response"
+        assert res.status_code == 200, res.text
+        logy = read_log(ylog)
+        assert "peer live prefix not pinned" in logy, logy[-4000:]
+        assert "[delta] pinned peer state at depth" in logy and "falling back to prefill" in logy, logy[-5000:]
+        st = state_of(res)
+        assert st["prefilled"] > 0, st
     finally:
         pool.stop()
