@@ -4335,10 +4335,10 @@ static void ggml_cuda_dev_timing_drain(int dev) {
         s.cnt[b][dev]++;
         s.acc_nodes[b][dev] += s.nodes[dev][i];
         if (s.cnt[b][dev] % 64 == 0) {
-            const long n_other = s.cnt[1 - b][dev] ? s.cnt[1 - b][dev] : 1;
-            fprintf(stderr, "[dev-timing] dev %d %s: %.2f ms/graph, %.0f nodes (n=%ld) | %s %.2f ms/graph (n=%ld)\n", dev,
-                    b == 0 ? "big" : "small", s.acc_ms[b][dev] / s.cnt[b][dev], (double) s.acc_nodes[b][dev] / s.cnt[b][dev], s.cnt[b][dev],
-                    b == 0 ? "small" : "big", s.acc_ms[1 - b][dev] / n_other, s.cnt[1 - b][dev]);
+            fprintf(stderr, "[dev-timing] dev %d %s: %.2f ms/graph, %.0f nodes, last 64 (n=%ld)\n", dev,
+                    b == 0 ? "big" : "small", s.acc_ms[b][dev] / 64, (double) s.acc_nodes[b][dev] / 64, s.cnt[b][dev]);
+            s.acc_ms[b][dev] = 0.0;
+            s.acc_nodes[b][dev] = 0;
         }
     }
 }
