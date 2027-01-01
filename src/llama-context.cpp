@@ -3750,7 +3750,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             a[4] += t_end - t[0];
             if (++a[5] % every == 0) {
                 const double n = (double) a[5] * 1e3;
-                LLAMA_LOG_INFO("decode-timing: ctx_type %d calls %" PRId64 " | per call ms: prep %.3f wait %.3f ubatch %.3f post %.3f total %.3f\n",
+                // stderr: the server's log level drops llama's INFO lines
+                fprintf(stderr, "decode-timing: ctx_type %d calls %" PRId64 " | per call ms: prep %.3f wait %.3f ubatch %.3f post %.3f total %.3f\n",
                         ctx_type, a[5], a[0] / n, a[1] / n, a[2] / n, a[3] / n, a[4] / n);
             }
         }
