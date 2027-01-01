@@ -2,6 +2,7 @@
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
 #include "ggml.h"
+#include "hip-aql-chain.cuh"
 #include "topk-moe.cuh"
 
 #include <cmath>
@@ -19,8 +20,7 @@
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
 template <int n_experts, bool has_bias>
-__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
-__global__ void topk_moe_cuda(const float *         logits,
+static __device__ __forceinline__ void topk_moe_cuda_body(const float *         logits,
                               float *               weights,
                               int32_t *             ids,
                               const float *         bias,
@@ -66,6 +66,22 @@ __global__ void topk_moe_cuda(const float *         logits,
     __syncthreads();
 
     topk_moe_row_compute<n_experts, has_bias>(wt, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, threadIdx.x);
+}
+
+template <int n_experts, bool has_bias>
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
+__global__ void topk_moe_cuda(const float *         logits,
+                              float *               weights,
+                              int32_t *             ids,
+                              const float *         bias,
+                              const int             n_rows,
+                              const int             n_expert_used,
+                              const float           clamp_val,
+                              const float           scale_val,
+                              const topk_moe_config config) {
+    ggml_aql_chain_wait();
+    topk_moe_cuda_body<n_experts, has_bias>(logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+    ggml_aql_chain_done();
 }
 
 template<bool has_bias>

@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 
 #include "convert.cuh"
+#include "hip-aql-chain.cuh"
 #include "mmq-config.cuh"
 #include "unary.cuh"
 
@@ -353,9 +354,8 @@ static __device__ __forceinline__ void mmq_get_tile_indices(
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
-static __global__ void mul_mat_q(
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling, mmq_iter_order iter_order>
+static __device__ __forceinline__ void mul_mat_q_body(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, void * __restrict__ dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
@@ -631,6 +631,26 @@ static __global__ void mul_mat_q(
         (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
          tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+}
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
+static __global__ void mul_mat_q(
+        const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, void * __restrict__ dst, float * __restrict__ tmp_fixup,
+        const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
+        const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
+        const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
+        const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+        const uint3 ntj, const uint3 ntizw, const ggml_type type_dst) {
+    ggml_aql_chain_wait();
+    mul_mat_q_body<type, J, fallback, prec_src1, has_fusion, force_tiling, iter_order>(
+        x, x_gate, y, ids_dst, tile_spec, dst, tmp_fixup, y_scale, glu_op, glu_limit, x_scale, gate_scale,
+        blocks_per_ne00, nrows_x, ncols_dst, stride_row_x, ncols_y, stride_col_dst, channel_ratio, nchannels_y,
+        stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, nsamples_y, stride_sample_x,
+        stride_sample_y, stride_sample_dst, ntj, ntizw, type_dst);
+    ggml_aql_chain_done();
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>

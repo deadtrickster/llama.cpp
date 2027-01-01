@@ -4,6 +4,7 @@
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
+#include "hip-aql-chain.cuh"
 #include "mmvq.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
@@ -967,9 +968,8 @@ static __device__ __forceinline__ const mmvq_group_args & mmvq_group(const mmvq_
 // strides describe that workspace) and mul_mat_vec_q_split_k_reduce sums the slabs in a fixed order.
 // Used when the output is too narrow to fill the GPU: a 16384 -> 24 projection is 12 blocks.
 // For a group launch, group holds the mmvq_group_args (one weight type, 2D src1, F32 dst, no fusion, ids, channels or samples), otherwise it is empty.
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool split_k = false, typename... group_t>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
-static __global__ void mul_mat_vec_q(
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k, bool halve_iters, bool split_k, typename... group_t>
+static __device__ __forceinline__ void mul_mat_vec_q_body(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
         const ggml_type type_dst, const uint32_t ncols_x, uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
         uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
@@ -1352,6 +1352,23 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool split_k = false, typename... group_t>
+__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
+        const ggml_type type_dst, const uint32_t ncols_x, uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const uint32_t ids_stride, const uint32_t split_len, group_t... group) {
+    ggml_aql_chain_wait();
+    mul_mat_vec_q_body<type, ncols_dst, has_fusion, small_k, halve_iters, split_k, group_t...>(
+        vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y,
+        stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
+        stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, split_len, group...);
+    ggml_aql_chain_done();
+}
+
 // sums the split_k partial slabs, one thread per output element, slabs in index order so the
 // result does not depend on scheduling
 static __global__ void mul_mat_vec_q_split_k_reduce(
@@ -1400,8 +1417,7 @@ static bool mmvq_split_k_disabled() {
 // No shared memory reduction needed since each warp works alone.
 // This kernel has few compiled configurations, so the type of dst is a template parameter.
 template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst>
-__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
-static __global__ void mul_mat_vec_q_moe(
+static __device__ __forceinline__ void mul_mat_vec_q_moe_body(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         ggml_cuda_float_type_t<type_dst> * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
@@ -1563,6 +1579,22 @@ static __global__ void mul_mat_vec_q_moe(
     } else if constexpr (type != GGML_TYPE_NVFP4) {
         GGML_UNUSED_VARS(x_scale, gate_scale);
     }
+}
+
+template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst>
+__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_moe(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+        ggml_cuda_float_type_t<type_dst> * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t ncols_dst, const uint32_t ids_stride) {
+    ggml_aql_chain_wait();
+    mul_mat_vec_q_moe_body<type, c_rows_per_block, has_fusion, type_dst>(
+        vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
+        stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_stride);
+    ggml_aql_chain_done();
 }
 
 static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {

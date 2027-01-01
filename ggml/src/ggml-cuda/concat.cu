@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
 #include "concat.cuh"
+#include "hip-aql-chain.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -23,6 +24,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
                                                                              size_t    stride_x,
                                                                              size_t    stride_y,
                                                                              size_t    stride_dst) {
+    ggml_aql_chain_wait();
     static_assert(dim >= 0 && dim <= 2, "dim must be in [0, 2]");
 
     const int64_t n = ne0 * ne1 * ne2;
@@ -66,6 +68,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
             }
         }
     }
+    ggml_aql_chain_done();
 }
 
 template <typename T>

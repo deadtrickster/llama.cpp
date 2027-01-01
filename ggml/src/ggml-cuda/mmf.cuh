@@ -8,6 +8,7 @@
 #include "mma.cuh"
 #include "mmid.cuh"
 #include "convert.cuh"
+#include "hip-aql-chain.cuh"
 
 using namespace ggml_cuda_mma;
 
@@ -48,8 +49,7 @@ struct mmf_ids_data {
 };
 
 template <typename T, int rows_per_block, int cols_per_block, int nwarps>
-__launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
-static __global__ void mul_mat_f(
+static __device__ __forceinline__ void mul_mat_f_body(
         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
         const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
         const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
@@ -220,6 +220,20 @@ static __global__ void mul_mat_f(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
     NO_DEVICE_CODE;
 #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+}
+
+template <typename T, int rows_per_block, int cols_per_block, int nwarps>
+__launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
+static __global__ void mul_mat_f(
+        const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
+        const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    ggml_aql_chain_wait();
+    mul_mat_f_body<T, rows_per_block, cols_per_block, nwarps>(x, y, dst, ncols, stride_row, stride_col_y, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+    ggml_aql_chain_done();
 }
 
 //This kernel is for larger batch sizes of mul_mat_id

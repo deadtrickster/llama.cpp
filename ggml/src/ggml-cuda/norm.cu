@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
+#include "hip-aql-chain.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
 #include <cstdint>
@@ -152,6 +153,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
                                     const float   scale_out            = 1.0f,
                                     const rms_norm_convert_dst<T_convert> convert = {}) {
+    ggml_aql_chain_wait();
     constexpr bool do_convert = !std::is_void_v<T_convert>;
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
@@ -324,6 +326,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
             }
         }
     }
+    ggml_aql_chain_done();
 }
 
 template <int block_size>

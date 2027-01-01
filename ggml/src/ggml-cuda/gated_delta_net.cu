@@ -1,5 +1,6 @@
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
+#include "hip-aql-chain.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
@@ -71,9 +72,8 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const T * row, const 
 
 // T: type of q, k and v
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
-__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
-gated_delta_net_cuda(const T *     q,
+template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay, int cols_per_warp, bool prologue>
+static __device__ __forceinline__ void gated_delta_net_cuda_body(const T *     q,
                                      const T *     k,
                                      const T *     v,
                                      const float * g,
@@ -343,6 +343,20 @@ gated_delta_net_cuda(const T *     q,
             state[col * S_v + i] = s_shard[r];
         }
     }
+}
+
+template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+gated_delta_net_cuda(const T * q, const T * k, const T * v, const float * g, const float * beta, const float * curr_state,
+                     float * dst, float * state, int64_t H, int64_t n_tokens, int64_t n_seqs,
+                     int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
+                     int64_t sb1, int64_t sb2, int64_t sb3, const uint3 neqk1_magic, const uint3 rq3_magic,
+                     float scale, int64_t state_slot_stride, int K, const gdn_replay_args rep) {
+    ggml_aql_chain_wait();
+    gated_delta_net_cuda_body<T, S_v, KDA, keep_rs_t, replay, cols_per_warp, prologue>(
+        q, k, v, g, beta, curr_state, dst, state, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+    ggml_aql_chain_done();
 }
 
 template <typename T, bool KDA, bool keep_rs_t, bool replay = false>

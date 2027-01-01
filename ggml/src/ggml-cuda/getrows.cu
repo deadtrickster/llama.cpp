@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
+#include "hip-aql-chain.cuh"
 #include "getrows.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
@@ -80,6 +81,7 @@ static __global__ void k_get_rows_float(
         /*const size_t s0,*/ const size_t s1, const size_t s2, const size_t s3,
         /*const size_t nb00,*/ const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t s10, const size_t s11, const size_t s12/*, const size_t s13*/) {
+    ggml_aql_chain_wait();
 
     ggml_cuda_pdl_lc();
     const src0_t  * GGML_CUDA_RESTRICT src0 = src0_ptr;
@@ -102,6 +104,7 @@ static __global__ void k_get_rows_float(
             dst_row[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
         }
     }
+    ggml_aql_chain_done();
 }
 
 template<typename dst_t>

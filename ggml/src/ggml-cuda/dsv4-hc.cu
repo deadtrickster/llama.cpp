@@ -6,6 +6,7 @@
 #include "ctx-state.cuh"
 #include "common-reduce.cuh"
 #include "common-math.cuh"
+#include "hip-aql-chain.cuh"
 #include "dense-f16.cuh"
 #include "fusion.cuh"
 #include "mmvq.cuh"
@@ -114,7 +115,7 @@ static __global__ void dsv4_hc_comb_f32(
 // affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
 // exact: the sum rounds each product and each add, as the unfused MUL/ADD chain does (no FMA contraction)
 template <bool gated, bool affine, typename T, bool exact = false>
-static __global__ void dsv4_hc_pre(
+static __device__ __forceinline__ void dsv4_hc_pre_body(
         const T * x,
         const T * weights,
         T * dst,
@@ -169,9 +170,36 @@ static __global__ void dsv4_hc_pre(
     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
 }
 
+template <bool gated, bool affine, typename T, bool exact = false>
+static __global__ void dsv4_hc_pre(
+        const T * x,
+        const T * weights,
+        T * dst,
+        int64_t n_embd,
+        int64_t hc,
+        int64_t n_tokens,
+        int64_t sx0,
+        int64_t sx1,
+        int64_t sx2,
+        int64_t sw0,
+        int64_t sw1,
+        int64_t sw2,
+        int64_t sd0,
+        int64_t sd1,
+        float   scale,
+        const float * w_scale_in,
+        const float * w_base,
+        float w_scale_out,
+        float w_bias_out) {
+    ggml_aql_chain_wait();
+    dsv4_hc_pre_body<gated, affine, T, exact>(x, weights, dst, n_embd, hc, n_tokens, sx0, sx1, sx2, sw0, sw1, sw2,
+                                              sd0, sd1, scale, w_scale_in, w_base, w_scale_out, w_bias_out);
+    ggml_aql_chain_done();
+}
+
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
 template <bool has_comb, bool gated, typename T>
-static __global__ void dsv4_hc_post(
+static __device__ __forceinline__ void dsv4_hc_post_body(
         const T * x,
         const T * residual,
         const T * post,
@@ -224,6 +252,37 @@ static __global__ void dsv4_hc_post(
     }
 
     dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
+}
+
+template <bool has_comb, bool gated, typename T>
+static __global__ void dsv4_hc_post(
+        const T * x,
+        const T * residual,
+        const T * post,
+        const T * comb,
+        T * dst,
+        int64_t n_embd,
+        int64_t hc,
+        int64_t n_tokens,
+        int64_t sx0,
+        int64_t sx1,
+        int64_t sr0,
+        int64_t sr1,
+        int64_t sr2,
+        int64_t sp0,
+        int64_t sp1,
+        int64_t sc0,
+        int64_t sc1,
+        int64_t sc2,
+        int64_t sd0,
+        int64_t sd1,
+        int64_t sd2,
+        float gate_scale_in,
+        float gate_scale_out) {
+    ggml_aql_chain_wait();
+    dsv4_hc_post_body<has_comb, gated, T>(x, residual, post, comb, dst, n_embd, hc, n_tokens, sx0, sx1, sr0, sr1, sr2,
+                                          sp0, sp1, sc0, sc1, sc2, sd0, sd1, sd2, gate_scale_in, gate_scale_out);
+    ggml_aql_chain_done();
 }
 
 // GGML_HIP_HC_VEC (default off): float4 paths for contiguous F32 HC_PRE (gated) and HC_POST (no comb),

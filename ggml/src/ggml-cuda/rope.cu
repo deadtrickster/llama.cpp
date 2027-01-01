@@ -5,6 +5,7 @@
 #include "ggml-cuda/common-fastdiv.cuh"
 #include "ggml-cuda/common-math.cuh"
 #include "ggml.h"
+#include "hip-aql-chain.cuh"
 #include "rope.cuh"
 
 struct rope_corr_dims {
@@ -806,6 +807,7 @@ static __global__ void rms_norm_mul_rope(
         const mrope_sections sections,
         const int64_t * row_indices, const int set_rows_stride,
         const bool is_neox, const bool is_mrope, const bool is_imrope) {
+    ggml_aql_chain_wait();
     ggml_cuda_pdl_lc();
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -880,6 +882,7 @@ static __global__ void rms_norm_mul_rope(
             }
         }
     }
+    ggml_aql_chain_done();
 }
 
 template <typename T, typename D>

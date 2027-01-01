@@ -1,16 +1,24 @@
 #include "common-context.cuh"
 #include "fill.cuh"
 #include "convert.cuh"
+#include "hip-aql-chain.cuh"
 
 #define CUDA_FILL_BLOCK_SIZE 256
 
 template <typename T>
-static __global__ void fill_kernel(T * dst, const int64_t k, const T value) {
+static __device__ __forceinline__ void fill_kernel_body(T * dst, const int64_t k, const T value) {
     const int64_t i = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= k) {
         return;
     }
     dst[i] = value;
+}
+
+template <typename T>
+static __global__ void fill_kernel(T * dst, const int64_t k, const T value) {
+    ggml_aql_chain_wait();
+    fill_kernel_body<T>(dst, k, value);
+    ggml_aql_chain_done();
 }
 
 void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

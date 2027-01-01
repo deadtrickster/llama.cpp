@@ -136,3 +136,11 @@ if (GGML_HIP_RCCL)
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+
+# the AQL dispatch path (hip-aql.cu) writes HSA packets into a queue of its own
+find_library(HSA_RUNTIME64 hsa-runtime64 HINTS "${ROCM_PATH}/lib" "${ROCM_PATH}/lib64" "${ROCM_PATH}/core-7.14/lib")
+if (HSA_RUNTIME64)
+    target_link_libraries(ggml-hip PRIVATE ${HSA_RUNTIME64})
+else()
+    message(WARNING "libhsa-runtime64 not found: GGML_HIP_AQL will not link")
+endif()

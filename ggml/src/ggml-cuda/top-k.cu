@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "argsort.cuh"
+#include "hip-aql-chain.cuh"
 #include "top-k.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
@@ -114,6 +115,7 @@ static __global__ void top_k_radix_histogram(
         int block_cols,
         int blocks_per_row,
         int shift) {
+    ggml_aql_chain_wait();
     constexpr int NBINS = 1 << RADIX_BITS;
 
     const int row = blockIdx.x / blocks_per_row;
@@ -139,6 +141,7 @@ static __global__ void top_k_radix_histogram(
     const size_t histogram_offset =
         ((size_t) row * blocks_per_row + row_block) * NBINS;
     block_histograms[histogram_offset + tid] = histogram[tid];
+    ggml_aql_chain_done();
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>
@@ -147,6 +150,7 @@ static __global__ void top_k_radix_select(
         top_k_radix_state * __restrict__ states,
         int blocks_per_row,
         int shift) {
+    ggml_aql_chain_wait();
     constexpr int NBINS = 1 << RADIX_BITS;
 
     const int row = blockIdx.x;
@@ -171,6 +175,7 @@ static __global__ void top_k_radix_select(
         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
         states[row] = state;
     }
+    ggml_aql_chain_done();
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>

@@ -3,6 +3,7 @@
 #include "common-fastdiv.cuh"
 #include "binbcast.cuh"
 #include "convert.cuh"
+#include "hip-aql-chain.cuh"
 #include <cstdint>
 #include <utility>
 
@@ -35,7 +36,7 @@ template <float (*bin_op)(const float, const float),
           typename src1_t,
           typename dst_t,
           typename... src1_ptrs>
-static __global__ void k_bin_bcast(const src0_t *         src0,
+static __device__ __forceinline__ void k_bin_bcast_body(const src0_t *         src0,
                                    const src1_t *         src1,
                                    dst_t *                dst,
                                    const uint32_t         ne0,
@@ -100,6 +101,24 @@ static __global__ void k_bin_bcast(const src0_t *         src0,
            break;
         }
     }
+}
+
+template <float (*bin_op)(const float, const float),
+          typename src0_t,
+          typename src1_t,
+          typename dst_t,
+          typename... src1_ptrs>
+static __global__ void k_bin_bcast(const src0_t * src0, const src1_t * src1, dst_t * dst,
+                                   const uint32_t ne0, const uint32_t ne1, const uint32_t ne2,
+                                   const uint3 ne3, const uint3 ne10, const uint3 ne11, const uint3 ne12, const uint3 ne13,
+                                   const uint32_t s1, const uint32_t s2, const uint32_t s3,
+                                   const uint32_t s00, const uint32_t s01, const uint32_t s02, const uint32_t s03,
+                                   const uint32_t s10, const uint32_t s11, const uint32_t s12, const uint32_t s13,
+                                   src1_ptrs... src1s) {
+    ggml_aql_chain_wait();
+    k_bin_bcast_body<bin_op, src0_t, src1_t, dst_t, src1_ptrs...>(src0, src1, dst, ne0, ne1, ne2, ne3, ne10, ne11, ne12, ne13,
+        s1, s2, s3, s00, s01, s02, s03, s10, s11, s12, s13, src1s...);
+    ggml_aql_chain_done();
 }
 
 template <float (*bin_op)(const float, const float),
