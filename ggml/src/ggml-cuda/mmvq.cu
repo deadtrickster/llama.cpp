@@ -1975,7 +1975,12 @@ static void mul_mat_vec_q_moe_launch(
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    const dim3 block_dims(warp_size, ncols_dst);
+    // RDNA4: a 64-thread block (ncols 2) measured 1.5x slower per byte than the 96-thread one (ncols 3)
+    // for the same kernel and per-warp work, so pad the block to 4 warps; the extra warps exit at once
+    // (token_idx >= ncols_dst).
+    const int cc_moe = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int bdim_y = get_device_table_id(cc_moe) == MMVQ_PARAMETERS_RDNA4 ? (int) std::max<uint32_t>(ncols_dst, 4) : (int) ncols_dst;
+    const dim3 block_dims(warp_size, bdim_y);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = mmvq_has_fusion(fusion);
