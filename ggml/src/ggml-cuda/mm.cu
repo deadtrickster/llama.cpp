@@ -1133,4 +1133,33 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {
         ggml_cuda_op_mul_mat_scale(ctx, dst);
     }
+
+    // [TAG_ATTN39_DUMP] GGML_ATTN39_DUMP=<prefix>: dump the v_rot hadamard's output/input and the wo's output/input
+    const char * a39 = getenv("GGML_ATTN39_DUMP");
+    if (a39 != nullptr && dst->src[1] != nullptr) {
+        const bool had = dst->src[1]->name != nullptr && strstr(dst->src[1]->name, "kqv_out-39") != nullptr;
+        const bool wo  = dst->src[1]->src[1] != nullptr && dst->src[1]->src[1]->name != nullptr &&
+                         strstr(dst->src[1]->src[1]->name, "kqv_out-39") != nullptr;
+        if (had || wo) {
+            static int n_a39 = 0;
+            if (n_a39++ < 8) {
+                CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+                const ggml_tensor * ts[2] = { dst, dst->src[1] };
+                const char * tn[2] = { had ? "vrot_out" : "wo_out", had ? "vrot_in" : "wo_in" };
+                for (int i = 0; i < 2; i++) {
+                    const size_t nb = ggml_nbytes(ts[i]);
+                    std::vector<char> buf(nb);
+                    if (cudaMemcpy(buf.data(), ts[i]->data, nb, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        char fn[1024];
+                        snprintf(fn, sizeof fn, "%s.dev%d.%s.bin", a39, ctx.device, tn[i]);
+                        FILE * o = fopen(fn, "wb");
+                        if (o) { fwrite(buf.data(), 1, nb, o); fclose(o); }
+                        GGML_LOG_WARN("attn39: dev %d %s (%s) ne %lld,%lld,%lld,%lld %s %zu bytes -> %s\n", ctx.device, tn[i],
+                                ts[i]->name ? ts[i]->name : "-", (long long) ts[i]->ne[0], (long long) ts[i]->ne[1],
+                                (long long) ts[i]->ne[2], (long long) ts[i]->ne[3], ggml_type_name(ts[i]->type), nb, fn);
+                    }
+                }
+            }
+        }
+    }
 }
