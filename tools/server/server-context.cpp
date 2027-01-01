@@ -21533,14 +21533,14 @@ private:
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
                                 // [delta] the probe found a state at this depth and the turn must resume at or above it:
-                                // if the seat's own checkpoints no longer hold it, put the pinned state back
-                                if (slot.task->delta_pin_id != 0 && slot.task->delta_depth >= 0 &&
-                                        (reuse.ckpt == nullptr || (int) reuse.ckpt->n_tokens < slot.task->delta_depth)) {
+                                // put the exact pinned state on the seat, replacing a shallower or equal-depth reuse
+                                if (slot.task->delta_pin_id != 0 && slot.task->delta_depth >= 0) {
                                     auto pit = delta_ckpt_pins.find(slot.task->delta_pin_id);
                                     if (pit != delta_ckpt_pins.end() && pit->second.ckpt != nullptr) {
                                         const auto & pinned = pit->second.ckpt;
                                         if ((int) pinned->n_tokens >= slot.task->delta_depth && (int) pinned->n_tokens <= n_prefix &&
-                                                pinned->pos_max <= slot.prompt.tokens.pos_next(n_prefix)) {
+                                                pinned->pos_max <= slot.prompt.tokens.pos_next(n_prefix) &&
+                                                (reuse.ckpt == nullptr || (int) reuse.ckpt->n_tokens <= (int) pinned->n_tokens)) {
                                             auto at = slot.prompt.checkpoints.begin();
                                             while (at != slot.prompt.checkpoints.end() && (*at)->n_tokens < pinned->n_tokens) {
                                                 ++at;

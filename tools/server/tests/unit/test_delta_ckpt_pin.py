@@ -62,7 +62,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.extra_args = ["--cache-tier-key-legacy-ctx", "528384", "--cache-tier-read-workers", "8"]
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_TEST_STEP_DELAY_US": "100000",
-              "LLAMA_ARG_CACHE_TIER_WT_PERMIT_MIB": "1024", "LLAMA_ARG_CACHE_TIER_WT_STAGE_MIB": "256"}
+               "LLAMA_ARG_CACHE_TIER_WT_PERMIT_MIB": "1024", "LLAMA_ARG_CACHE_TIER_WT_STAGE_MIB": "256"}
     for k, v in kw.items():
         setattr(sp, k, v)
     return sp
@@ -82,11 +82,11 @@ def post(s: ServerProcess, body: bytes, session: str, timeout: float = 120):
                          headers={"Content-Type": "application/json", "X-Session-Id": session})
 
 
-def test_a_delta_waiting_for_a_seat_restores_the_pinned_checkpoint_depth(tmp_path):
+def run_delta(tmp_path, **server_kw) -> str:
     cache = str(tmp_path / "cache")
     os.makedirs(cache)
     log = str(tmp_path / "server.log")
-    s = make_server(cache, log)
+    s = make_server(cache, log, **server_kw)
     s.start(timeout_seconds=300)
     try:
         history = [
@@ -124,7 +124,10 @@ def test_a_delta_waiting_for_a_seat_restores_the_pinned_checkpoint_depth(tmp_pat
     finally:
         s.stop()
 
-    text = open(log, errors="replace").read()
+    return open(log, errors="replace").read()
+
+
+def check_wait_and_restore(text: str) -> int:
     probed = PROBED.findall(text)
     pinned = PINNED.findall(text)
     restored = RESTORED.findall(text)
@@ -135,7 +138,7 @@ def test_a_delta_waiting_for_a_seat_restores_the_pinned_checkpoint_depth(tmp_pat
     assert int(pinned[-1][2]) >= 1, f"the probed depth {depth} was not a checkpoint: {pinned[-1]}"
     assert probed[-1][0] == "seat", f"the probe did not hit a seat: {probed[-1]}"
     assert int(probed[-1][1]) == depth, f"probe depth {probed[-1][1]} != pinned depth {depth}"
-    assert restored, (f"no restore landed line; log tail:\n{text[-5000:]}")
+    assert restored, f"no restore landed line; log tail:\n{text[-5000:]}"
     landed, want = int(restored[-1][0]), int(restored[-1][1])
     assert landed == want == depth, f"restore landed at {landed}, probed {want}, pinned {depth}"
     assert any(int(n) >= depth and int(n_past) >= depth for n, n_past in ckpts), (
@@ -149,6 +152,29 @@ def test_a_delta_waiting_for_a_seat_restores_the_pinned_checkpoint_depth(tmp_pat
     assert any("restored context checkpoint" in line for line in lines[pin_at:restore_at]), (
         "the restore did not wait for a seat while the delta was pinned:\n" + "\n".join(lines[pin_at:restore_at]))
     assert any("selected slot by id (1)" in line for line in lines), "the delta was not forced onto seat 1"
+    return depth
+
+
+def test_a_seat_held_delta_copies_the_pinned_checkpoint(tmp_path):
+    """the probed state stays resident on seat 0 while the delta waits on seat 1: the restore must use the copied
+    pinned checkpoint, not a record"""
+    text = run_delta(tmp_path, seq_max=3)
+    depth = check_wait_and_restore(text)
+    lines = text.splitlines()
+    assert any(f"[delta] using the pinned checkpoint at n_tokens = {depth} " in line for line in lines), (
+        f"the pinned checkpoint at {depth} was not copied to the task's seat:\n" + "\n".join(
+            line for line in lines if "[delta]" in line))
+    assert "seq_evict" not in text, "seat 0 was evicted before the restore; this case is the seat-held one"
+
+
+def test_an_evicted_seat_delta_carries_the_checkpoint_in_the_record(tmp_path):
+    """seat 0 is evicted before the restore, so its last RAM copy leaves; the record must carry the end-of-turn
+    checkpoint and the restore must still land at the probed depth"""
+    text = run_delta(tmp_path)
+    depth = check_wait_and_restore(text)
+    lines = text.splitlines()
+    assert any("seq_evict" in line and "saved to the prompt cache" in line for line in lines), (
+        "seat 0 was not evicted before the restore:\n" + "\n".join(line for line in lines if "seq_evict" in line))
     assert depth in {int(n) for n in RECORD_DEPTH.findall(text)}, (
         f"the end-of-turn checkpoint {depth} is not in any record's depths:\n" + "\n".join(
             line for line in lines if "record depths" in line))
