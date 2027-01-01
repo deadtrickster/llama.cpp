@@ -431,10 +431,13 @@ def test_a_lazy_grammar_that_fires_mid_reply_hands_the_rest_to_the_host(tmp_path
         base = _completion(reference, LIST_PROMPT, extra=_lazy_grammar(NEVER_TRIGGER), ignore_eos=False)
 
         # the reply's own tokens are the tokenizer's answer for these positions: a word the middle of the reply
-        # carries, taken as the id the sampler will accept, needs no re-tokenization guess
+        # carries, taken as the id the sampler will accept, needs no re-tokenization guess. It has to be a token
+        # the reply emits for the FIRST time there: tokens[len // 2] of a numbered list is the newline it opened
+        # with, and a token trigger on that fires on the reply's first accepted token, so no round comes before it
         tokens = base.get("tokens")
         assert tokens and len(tokens) > 8, f"the reference reply has no tokens to pick a trigger from: {base}"
-        tok = tokens[len(tokens) // 2]
+        tok = next((t for i, t in enumerate(tokens) if i >= len(tokens) // 2 and t not in tokens[:i]), None)
+        assert tok is not None, f"the reply repeats every token of its second half: {tokens}"
 
         firing = _lazy_grammar([{"type": 0, "value": "mid-reply token", "token": tok}])
         base = _completion(reference, LIST_PROMPT, extra=firing, ignore_eos=False)
