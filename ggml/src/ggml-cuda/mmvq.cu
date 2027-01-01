@@ -754,27 +754,6 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                     return 1;
             }
         }
-        // ncols_dst 2-4: one warp a block leaves a small-M shape (m = 260, 512) with 8 warps a CU, which cannot
-        // hide the weight read's latency (the 1-stream verify's 512x2048 runs at 160 GB/s); two warps a block
-        // double the warps a CU and halve each warp's K span.
-        if (ncols_dst >= 2 && ncols_dst <= 4) {
-            switch (type) {
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
-                case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q8_0:
-                case GGML_TYPE_Q2_K:
-                case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
-                case GGML_TYPE_Q6_K:
-                case GGML_TYPE_IQ4_NL:
-                case GGML_TYPE_IQ4_XS:
-                    return 2;
-                default:
-                    return 1;
-            }
-        }
         return 1;
     }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
