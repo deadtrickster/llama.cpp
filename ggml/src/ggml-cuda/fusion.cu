@@ -2482,7 +2482,7 @@ static int ggml_cuda_try_fuse_scale_view_silu(ggml_backend_cuda_context * cuda_c
     if (!ggml_cuda_op_scale_view_silu(*cuda_ctx, sc, vw, un)) {
         return 0;
     }
-    return 3;
+    return 2;
 }
 
 static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int entry) {
