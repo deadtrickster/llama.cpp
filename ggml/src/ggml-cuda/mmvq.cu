@@ -2523,10 +2523,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
-    // RDNA4 ncols 2-4 is one warp per block; a short row (<= 32 K blocks) with many rows launches
-    // one block per row, so give a block 4 rows (calc_rows_per_block) and cut the block count 4x.
-    const bool rdna4_wide = table_id == MMVQ_PARAMETERS_RDNA4 &&
-        (ncols_x / ggml_cuda_type_traits<type>::qk) <= 32 && nrows_x >= 512;
+    // RDNA4 ncols 2-4 is one warp per block; a short row with many rows launches one block per row,
+    // so give a block 4 rows (calc_rows_per_block) and cut the block count 4x. A row that fits one
+    // K iteration (8192x256, 8 blocks) is already at the harness floor per block and regressed 2.8x
+    // with 4 rows, so the row must take at least two iterations.
+    constexpr int vdr_wide = get_vdr_mmvq(type);
+    constexpr int qi_wide  = ggml_cuda_type_traits<type>::qi;
+    const int blocks_per_row_wide  = ncols_x / ggml_cuda_type_traits<type>::qk;
+    const int blocks_per_iter_wide = vdr_wide * warp_size / qi_wide;
+    const bool rdna4_wide = table_id == MMVQ_PARAMETERS_RDNA4 && nrows_x >= 512 &&
+        blocks_per_row_wide <= 32 && blocks_per_row_wide > blocks_per_iter_wide;
 
     if (rdna4_wide) {
         switch (ncols_dst) {
