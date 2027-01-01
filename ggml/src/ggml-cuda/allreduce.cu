@@ -932,12 +932,12 @@ bool ggml_cuda_ar_allreduce(
 
     if (const char * tdump = getenv("GGML_CUDA_AR_TENSOR_DUMP"); tdump != nullptr && ggml_nelements(tensors[0]) > 4096) {
         static int n_dump = 0;
-        if (n_dump++ == 0) {
+        if (n_dump++ < 200) {
             for (int i = 0; i < n; ++i) {
                 ggml_cuda_set_device(p->devices[i]);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 char tag[64];
-                snprintf(tag, sizeof tag, "ar.dev%d.in", i);
+                snprintf(tag, sizeof tag, "ar.dev%d.in.%03d", i, n_dump - 1);
                 ggml_cuda_ar_dump_buf(tdump, tag, tensors[i]->data, input_nbytes, true);
             }
         }
