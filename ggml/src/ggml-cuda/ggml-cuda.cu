@@ -2903,6 +2903,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
+        case GGML_OP_DSV4_HC_POST_AR:
+            // the meta backend's graph walk sets i32[2]: the op exchanges when set, writes the value src[0] already
+            // holds when clear
+            if (!ggml_cuda_ar_hc_post(ctx, dst)) {
+                GGML_ABORT("GGML_OP_DSV4_HC_POST_AR: no two-device all-reduce pipeline, or the shapes do not fit");
+            }
+            break;
         case GGML_OP_DSV4_HC_READ:
             ggml_cuda_op_dsv4_hc_read(ctx, dst);
             break;
@@ -5758,6 +5765,26 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                 (op->src[3] == nullptr || op->src[3]->type == op->type);
+        case GGML_OP_DSV4_HC_POST_AR: {
+            // the exchange is inside the kernel: it needs a live two-device all-reduce pipeline on this device. The
+            // post weights may be a view (the hc rows of a combined down+inject matmul), so only their row stride is
+            // required to be plain F32.
+            const bool ok = op->type == GGML_TYPE_F32 &&
+                op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && op->src[2]->nb[0] == sizeof(float) &&
+                ggml_cuda_ar_pipeline_find(dev_ctx->device) != nullptr;
+            if (!ok) {
+                static int n_log = 0;
+                if (n_log++ < 8) {
+                    GGML_LOG_WARN("%s: DSV4_HC_POST_AR '%s' not supported on device %d: types %d/%d/%d/%d contig %d%d nb0 %zu pipeline %p\n",
+                            __func__, op->name, dev_ctx->device, (int) op->type, (int) op->src[0]->type,
+                            (int) op->src[1]->type, (int) op->src[2]->type, (int) ggml_is_contiguous(op->src[0]),
+                            (int) ggml_is_contiguous(op->src[1]), op->src[2]->nb[0],
+                            (const void *) ggml_cuda_ar_pipeline_find(dev_ctx->device));
+                }
+            }
+            return ok;
+        }
         case GGML_OP_DSV4_HC_READ:
             {
                 // the activation is f32; a weight tensor is fine as f32 or as any type with a to-fp32 path

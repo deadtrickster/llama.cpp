@@ -1581,6 +1581,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_LIM_MASK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
+            case GGML_OP_DSV4_HC_POST_AR: {
+                // the collective is inside the kernel and the output is the same on every rank, so the op is
+                // MIRRORED like any other hc write; the graph walk decides whether src[0] still needs the exchange
+                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+            } break;
             case GGML_OP_UNARY: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
             } break;
@@ -2296,6 +2301,9 @@ static void ggml_backend_meta_buffer_copy(ggml_backend_buffer_t buffer, const gg
             }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
+            if (!is_set) {
+                GGML_LOG_ERROR("%s: a partial tensor is read to the host: '%s' (%s)\n", __func__, tensor->name, ggml_op_desc(tensor));
+            }
             GGML_ASSERT(is_set);
             GGML_ASSERT(tensor->type == GGML_TYPE_F32);
             GGML_ASSERT(offset % sizeof(float) == 0);
@@ -3161,6 +3169,68 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 return i_delayed;
             };
 
+            // The fused all-reduce write exchanges inside its own kernel, so the collective the walk would place at
+            // its src[0] is the op's: no subgraph ends there, and the op is told to exchange. The all-reduce target of
+            // a partial is the node the walk would reduce (the partial itself, or the ADD a delayed branch ends at).
+            std::map<const ggml_tensor *, int> node_index;
+            std::map<const ggml_tensor *, int> fused_uses;
+            for (int i = 0; i < cgraph->n_nodes; i++) {
+                const ggml_tensor * node = cgraph->nodes[i];
+                node_index[node] = i;
+                if (node->op == GGML_OP_DSV4_HC_POST_AR && node->src[0] != nullptr) {
+                    fused_uses[node->src[0]]++;
+                }
+            }
+            std::map<int, int> ar_target; // partial node -> the node whose tensors the collective would reduce
+            for (int i = 0; i < cgraph->n_nodes; i++) {
+                if (ggml_backend_meta_get_split_state(cgraph->nodes[i], /*assume_sync =*/ false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+                    continue;
+                }
+                ar_target[i] = get_i_delayed(i);
+            }
+            std::set<int> fused_targets; // targets whose only use is a fused op: the op exchanges, the walk does not cut
+            for (const auto & [i, t] : ar_target) {
+                const auto it = fused_uses.find(cgraph->nodes[t]);
+                if (it != fused_uses.end() && it->second == ggml_node_get_use_count(cgraph, t)) {
+                    fused_targets.insert(t);
+                }
+            }
+            for (int i = 0; i < cgraph->n_nodes; i++) {
+                ggml_tensor * node = cgraph->nodes[i];
+                if (node->op != GGML_OP_DSV4_HC_POST_AR || node->src[0] == nullptr) {
+                    continue;
+                }
+                const auto it = node_index.find(node->src[0]);
+                const int exchange = it != node_index.end() && fused_targets.count(it->second) != 0 ? 1 : 0;
+                // i32[2]: the kernel exchanges when set, writes the already reduced value when clear. Both the meta
+                // node and the per-backend tensors already made for it carry the flag.
+                ggml_set_op_params_i32(node, 2, exchange);
+                for (size_t j = 0; j < n_backends; j++) {
+                    ggml_tensor * simple = backend_ctx->backend_configs[j].nodes[i];
+                    if (simple != nullptr && simple != node) {
+                        ggml_set_op_params_i32(simple, 2, exchange);
+                    }
+                }
+                // GGML_META_DEBUG_HC_AR=1: which fused writes exchange and what the walk would have reduced
+                static const bool hc_ar_debug = getenv("GGML_META_DEBUG_HC_AR") != nullptr && atoi(getenv("GGML_META_DEBUG_HC_AR")) != 0;
+                if (hc_ar_debug) {
+                    GGML_LOG_WARN("%s: hc-ar '%s' src[0] '%s' (%s) axis %d uses %d exchange %d\n", __func__, node->name,
+                            node->src[0]->name, ggml_op_desc(node->src[0]),
+                            (int) ggml_backend_meta_get_split_state(node->src[0], /*assume_sync =*/ false).axis,
+                            ggml_node_get_use_count(cgraph, it != node_index.end() ? it->second : 0), exchange);
+                }
+            }
+            {
+                static const bool hc_ar_debug = getenv("GGML_META_DEBUG_HC_AR") != nullptr && atoi(getenv("GGML_META_DEBUG_HC_AR")) != 0;
+                if (hc_ar_debug) {
+                    for (const auto & [i, t] : ar_target) {
+                        GGML_LOG_WARN("%s: partial %d '%s' (%s) -> reduce target %d '%s'%s\n", __func__, i,
+                                cgraph->nodes[i]->name, ggml_op_desc(cgraph->nodes[i]), t, cgraph->nodes[t]->name,
+                                fused_targets.count(t) ? " (fused)" : "");
+                    }
+                }
+            }
+
             int i_start = 0;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -3169,6 +3239,10 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 }
                 const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(node, /*assume_sync =*/ false);
                 if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+                    const auto t = ar_target.find(i);
+                    if (t != ar_target.end() && fused_targets.count(t->second) != 0) {
+                        continue;
+                    }
                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
                 }
                 const bool new_subgraph = i + 1 == cgraph->n_nodes || split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;

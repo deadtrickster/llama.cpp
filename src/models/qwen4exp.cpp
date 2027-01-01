@@ -793,25 +793,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t nt = residual->ne[2];
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
-    w = ggml_scale(ctx0, w, 2.0f);
-
     ggml_tensor * cur = nullptr;
-    if (cparams.fused_dsv4_hc_post && il >= 0) {
-        // identity comb: every stream adds the same block output, scaled by its own weight
-        cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
+    // GGML_TP_FUSE_HC_AR=1: under tensor split the block output is a partial and the all-reduce rides in the write
+    static const bool fuse_hc_ar = getenv("GGML_TP_FUSE_HC_AR") != nullptr && atoi(getenv("GGML_TP_FUSE_HC_AR")) != 0;
+    if (cparams.fused_dsv4_hc_post && il >= 0 && fuse_hc_ar && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        // identity comb: every stream adds the same block output, scaled by its own weight; the gate is in the
+        // write's kernel, as the plain path's gate fusion has it
+        cur = ggml_dsv4_hc_post_ar_gated(ctx0, block_out, residual, inject, 2.0f);
     } else {
-        w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
+        ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+        w = ggml_scale(ctx0, w, 2.0f);
+        if (cparams.fused_dsv4_hc_post && il >= 0) {
+            // identity comb: every stream adds the same block output, scaled by its own weight
+            cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
+        } else {
+            w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
 
-        // expand the weight chain first so that repeat, mul and add land next to each other in the
-        // graph, where the CUDA backend fuses them into one launch over the wide residual
-        ggml_build_forward_expand(gf, w);
+            // expand the weight chain first so that repeat, mul and add land next to each other in the
+            // graph, where the CUDA backend fuses them into one launch over the wide residual
+            ggml_build_forward_expand(gf, w);
 
-        ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
-        b = ggml_repeat_4d(ctx0, b, n_embd, hc, nt, 1);
+            ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
+            b = ggml_repeat_4d(ctx0, b, n_embd, hc, nt, 1);
 
-        cur = ggml_add(ctx0, residual, ggml_mul(ctx0, b, w));
+            cur = ggml_add(ctx0, residual, ggml_mul(ctx0, b, w));
+        }
     }
     cb(cur, "hc_combine", il);
 

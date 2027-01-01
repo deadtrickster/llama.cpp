@@ -416,6 +416,9 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        // the same write with an all-reduce of x fused into it: the two ranks exchange their partial x over pinned
+        // host memory inside the kernel, so tensor split has no collective of its own at the hyper-connection
+        GGML_OP_DSV4_HC_POST_AR,
         GGML_OP_DSV4_HC_READ,
         GGML_OP_TOP_K_MASK,
         GGML_OP_MOE_ROUTE,
@@ -2621,6 +2624,22 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // ggml_dsv4_hc_post with comb == NULL and the sum of x over the two tensor-parallel ranks: the kernel reads the
+    // peer's partial itself (CUDA only, only under tensor split; x is the local partial)
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post_ar(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * post);
+
+    // the same with the post weights gated in the kernel: post is the raw gate, p = scale*sigmoid(post)
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post_ar_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * gate,
+            float                 scale);
 
     // the hyper-connection read: hc_down rows and, behind them, the hc_inject rows, from one pass over x
     GGML_API struct ggml_tensor * ggml_dsv4_hc_read(

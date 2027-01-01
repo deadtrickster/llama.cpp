@@ -1109,6 +1109,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
+    "DSV4_HC_POST_AR",
     "DSV4_HC_READ",
     "TOP_K_MASK",
     "MOE_ROUTE",
@@ -1134,7 +1135,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1229,6 +1230,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_comb(mixes, scale, base)",
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
+    "dsv4_hc_post_ar(x, residual, post)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "moe_route(cand, probs)",
     "lim_mask(lim)",
@@ -1253,7 +1255,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6932,6 +6934,63 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[3] = comb;
 
     return result;
+}
+
+struct ggml_tensor * ggml_dsv4_hc_post_ar_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post,
+        float                 gate_scale) {
+    GGML_ASSERT(residual->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(post->type == GGML_TYPE_F32);
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t hc       = residual->ne[1];
+
+    GGML_ASSERT(hc > 0);
+    GGML_ASSERT(x->ne[2] == 1);
+    GGML_ASSERT(x->ne[3] == 1);
+    GGML_ASSERT(residual->ne[0] == n_embd);
+    GGML_ASSERT(residual->ne[2] == n_tokens);
+    GGML_ASSERT(residual->ne[3] == 1);
+    GGML_ASSERT(post->ne[0] == hc);
+    GGML_ASSERT(post->ne[1] == n_tokens);
+    GGML_ASSERT(post->ne[2] == 1);
+    GGML_ASSERT(post->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+
+    // f32[0] = the gate scale (0 = the post tensor is the weights); i32[2] is the exchange flag, set by the meta
+    // backend's graph walk
+    ggml_set_op_params_f32(result, 0, gate_scale);
+
+    result->op     = GGML_OP_DSV4_HC_POST_AR;
+    result->src[0] = x;
+    result->src[1] = residual;
+    result->src[2] = post;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_dsv4_hc_post_ar(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post) {
+    return ggml_dsv4_hc_post_ar_impl(ctx, x, residual, post, 0.0f);
+}
+
+struct ggml_tensor * ggml_dsv4_hc_post_ar_gated(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * gate,
+        float                 scale) {
+    GGML_ASSERT(scale != 0.0f);
+    return ggml_dsv4_hc_post_ar_impl(ctx, x, residual, gate, scale);
 }
 
 // The hyper-connection read: one pass over the activation producing the hc_down rows and, behind them,

@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <mutex>
 
 // ---------------------------------------------------------------------------
 // AllReduce for tensor-parallel inference across two GPUs (CUDA or
@@ -372,6 +374,7 @@ struct ggml_cuda_ar_pipeline {
     // the abort word both devices and the host read, and the resets so far
     ggml_cuda_ar_host_mapping abort_word;
     uint64_t                  timeout_ticks[GGML_CUDA_MAX_DEVICES];
+    uint64_t                  hc_timeout_ticks[GGML_CUDA_MAX_DEVICES]; // the fused HC-post-AR kernel's spin deadline
     uint64_t                  timeout_ms;
     uint64_t                  n_timeouts;
 };
@@ -558,6 +561,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         ticks_per_ms = (uint64_t) rate_khz;
 #endif // defined(GGML_USE_HIP)
         p->timeout_ticks[i] = p->timeout_ms * ticks_per_ms;
+        // the fused write's kernel has no abort word: it only ends its spin at a deadline, so it always has one
+        p->hc_timeout_ticks[i] = (p->timeout_ms > 0 ? p->timeout_ms : 20000) * ticks_per_ms;
     }
     if (p->timeout_ms > 0) {
         GGML_LOG_INFO("%s: [ar-timeout] a peer that does not arrive within %llu ms fails its reduction and resets the pair\n",
@@ -645,6 +650,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
                   __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
 
+    ggml_cuda_ar_pipeline_register(p);
     return p;
 }
 
@@ -652,6 +658,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     if (!p) {
         return;
     }
+    ggml_cuda_ar_pipeline_unregister(p);
 
     // Drain all in-flight kernels before tearing down resources.
     for (int i = 0; i < p->n_devices; ++i) {
@@ -1102,6 +1109,409 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// GGML_OP_DSV4_HC_POST_AR: the all-reduce of the hyper-connection write's input, in the write's own kernel.
+//
+// Under tensor split every layer all-reduces twice (the mixer output and the MoE output), each right before the
+// hyper-connection write that consumes it: 80 collectives a pass, each a kernel of its own and a cut in the meta
+// backend's subgraphs (a host round trip a cut). The write is elementwise over the reduced row, so the exchange
+// and the write fit in one kernel: phase 1 writes this rank's partial into pinned host memory, phase 2 signals
+// and spins on the peer, phase 3 reads the peer's partial, sums in the AR's order (both sides through the wire
+// type, so the two ranks hold bit-identical sums) and writes the hc output for its element.
+//
+// The token comes from a device-side counter, not the host: the op sits inside a per-device graph that the CUDA
+// backend captures, and a captured graph would replay a host-side token stale. Each rank advances its own
+// counter once per call (the two ranks run the same op sequence), the kernel reads it at entry and block 0
+// writes it back at exit. Two wire slots: before writing a slot again (call N+2) a block waits for the peer's
+// "consumed" signal of the call that last used it (call N), which is the same guarantee acquire_slot's host wait
+// gives the plain AR, without the host.
+// ---------------------------------------------------------------------------
+
+static constexpr int GGML_CUDA_HC_AR_POOL = 2;
+
+struct ggml_cuda_hc_post_ar_state {
+    int  devices[2] = {-1, -1};
+    ggml_cuda_ar_host_mapping wire[GGML_CUDA_MAX_DEVICES];   // POOL slots of buf_bytes each
+    ggml_cuda_ar_host_mapping arrival;                        // (slot, rank, block) arrival ints
+    ggml_cuda_ar_host_mapping consumed;                       // (slot, rank, block) "peer read my slot" ints
+    int * seq[GGML_CUDA_MAX_DEVICES] = {};                    // device-side call sequence, one per rank
+    size_t buf_bytes = 0;
+    bool   init = false;
+};
+
+static std::mutex g_hc_post_ar_mtx;
+static std::map<ggml_cuda_ar_pipeline *, ggml_cuda_hc_post_ar_state> g_hc_post_ar_states;
+
+static int * ggml_cuda_hc_ar_block_int(const ggml_cuda_ar_host_mapping & m, int slot, int rank, int block) {
+    const size_t offset = ((size_t) slot * 2 + (size_t) rank) * GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE
+                        + (size_t) block * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    return reinterpret_cast<int *>(m.dev + offset);
+}
+
+static ggml_cuda_hc_post_ar_state * ggml_cuda_hc_post_ar_state_get(ggml_cuda_ar_pipeline * p, size_t need) {
+    std::lock_guard<std::mutex> lk(g_hc_post_ar_mtx);
+    ggml_cuda_hc_post_ar_state & st = g_hc_post_ar_states[p];
+    if (!st.init) {
+        st.devices[0] = p->devices[0];
+        st.devices[1] = p->devices[1];
+        const size_t arrival_bytes = (size_t) GGML_CUDA_HC_AR_POOL * 2 * GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+        bool ok = st.arrival.alloc(arrival_bytes) == cudaSuccess && st.consumed.alloc(arrival_bytes) == cudaSuccess;
+        for (int i = 0; ok && i < 2; i++) {
+            ggml_cuda_set_device(st.devices[i]);
+            ok = cudaMalloc(reinterpret_cast<void **>(&st.seq[i]), sizeof(int)) == cudaSuccess;
+            if (ok) {
+                // the sequence starts at 1, so the first token is 1 and the first POOL calls write an unused slot
+                const int one = 1;
+                CUDA_CHECK(cudaMemcpy(st.seq[i], &one, sizeof(int), cudaMemcpyHostToDevice));
+            }
+        }
+        if (ok) {
+            ggml_cuda_set_device(st.devices[0]);
+            ok = cudaMemset(st.arrival.dev, 0, arrival_bytes) == cudaSuccess &&
+                 cudaMemset(st.consumed.dev, 0, arrival_bytes) == cudaSuccess;
+        }
+        if (!ok) {
+            GGML_LOG_ERROR("%s: [hc-post-ar] state allocation failed\n", __func__);
+            return nullptr;
+        }
+        st.init = true;
+    }
+    if (need > st.buf_bytes) {
+        const size_t bytes = (size_t) GGML_CUDA_HC_AR_POOL * need;
+        for (int i = 0; i < 2; i++) {
+            ggml_cuda_set_device(st.devices[i]);
+            ggml_cuda_ar_host_mapping fresh;
+            if (fresh.alloc(bytes) != cudaSuccess) {
+                GGML_LOG_ERROR("%s: [hc-post-ar] wire allocation failed (%zu bytes)\n", __func__, bytes);
+                return nullptr;
+            }
+            st.wire[i] = fresh;
+        }
+        st.buf_bytes = need;
+    }
+    return &st;
+}
+
+// one thread per element of the reduced row; the hc streams of that element are written by the same thread. With
+// exchange the partial is published to the wire and the peer's read back (phases 0-2); without it the op is the
+// plain write over the value src[0] already holds.
+template <typename T_wire>
+static __global__ void ggml_cuda_hc_post_ar_kernel(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        float * __restrict__ dst,
+        const T_wire * __restrict__ wire_mine_base,
+        const T_wire * __restrict__ wire_other_base,
+        size_t wire_elems,
+        int count,
+        int * arrival_mine, int * arrival_other,
+        int * consumed_mine, int * consumed_other,
+        int * seq_dev,
+        int64_t n_embd, int64_t hc,
+        int64_t sp0, int64_t sp1,
+        bool exchange, bool zero_local, float gate_scale,
+        uint64_t timeout_ticks) {
+    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
+    constexpr int ARRIVAL_INTS  = (int) (GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+    // the arrival and consumed rings are indexed (slot, rank, block): the base pointers name (slot 0, rank)
+    constexpr int SLOT_INTS     = 2 * GGML_CUDA_AR_KERNEL_BLOCKS * ARRIVAL_INTS;
+
+    const int tid       = threadIdx.x;
+    const int nt        = blockDim.x;
+    const int bid       = blockIdx.x;
+    const int gtid      = bid * nt + tid;
+    const int gnt       = gridDim.x * nt;
+    const int count_vec = count / ELEMS_PER_VEC;
+    const int tail      = count_vec * ELEMS_PER_VEC;
+
+    // every block reads the same value: the counter only moves at the end of the kernel, and kernels on one
+    // stream are serialized
+    const int token = exchange ? *(const volatile int *) seq_dev : 0;
+    const int slot  = token % GGML_CUDA_HC_AR_POOL;
+    T_wire *       host_mine  = const_cast<T_wire *>(wire_mine_base) + (size_t) slot * wire_elems;
+    const T_wire * wire_other = wire_other_base + (size_t) slot * wire_elems;
+
+    int * my_arr     = arrival_mine   + slot * SLOT_INTS + bid * ARRIVAL_INTS;
+    int * other_arr  = arrival_other  + slot * SLOT_INTS + bid * ARRIVAL_INTS;
+    int * my_cons    = consumed_mine  + slot * SLOT_INTS + bid * ARRIVAL_INTS;
+    int * other_cons = consumed_other + slot * SLOT_INTS + bid * ARRIVAL_INTS;
+
+    // the gated weights depend on (token, stream) only: one sigmoid each, shared by the block, not one per element
+    const int64_t n_tokens = count / n_embd;
+    extern __shared__ float post_smem[];
+    const bool use_smem = gate_scale != 0.0f && n_tokens * hc <= 8192;
+    if (use_smem) {
+        for (int64_t i = tid; i < n_tokens * hc; i += nt) {
+            const int64_t it   = i / hc;
+            const int64_t idst = i % hc;
+            post_smem[i] = gate_scale * (1.0f / (1.0f + expf(-post[it * sp1 + idst * sp0])));
+        }
+        __syncthreads();
+    }
+
+    // phase 0: the peer must have read this slot's previous use before it is written again
+    if (exchange && token > GGML_CUDA_HC_AR_POOL) {
+        if (tid == 0) {
+            const int want = token - GGML_CUDA_HC_AR_POOL;
+            const uint64_t t0 = timeout_ticks ? ggml_cuda_ar_ticks() : 0;
+            uint32_t spins = 0;
+            while (ggml_cuda_ar_signal_get(other_cons) != want) {
+                if (timeout_ticks && (++spins & 255u) == 0u && ggml_cuda_ar_ticks() - t0 > timeout_ticks) {
+                    break; // a peer that never comes ends the wait: wrong output, a live box
+                }
+#ifdef GGML_USE_HIP
+                __builtin_amdgcn_s_sleep(4);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+                __nanosleep(100);
+#else
+                NO_DEVICE_CODE;
+#endif
+            }
+        }
+        __syncthreads();
+    }
+
+    // phase 1: this rank's partial into the wire
+    if (exchange) {
+        for (int i = gtid; i < count_vec; i += gnt) {
+            const int off = i * ELEMS_PER_VEC;
+            T_wire wire[ELEMS_PER_VEC];
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                wire[k] = zero_local ? ggml_cuda_cast<T_wire>(0.0f) : ggml_cuda_cast<T_wire>(x[off + k]);
+            }
+            ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+        }
+        if (bid == 0 && tid < count - tail) {
+            host_mine[tail + tid] = zero_local ? ggml_cuda_cast<T_wire>(0.0f) : ggml_cuda_cast<T_wire>(x[tail + tid]);
+        }
+
+        __threadfence_system();
+        __syncthreads();
+    }
+
+    // phase 2: signal, then spin for the peer
+    if (exchange && tid == 0) {
+        ggml_cuda_ar_signal_set(my_arr, token);
+        __threadfence_system();
+        const uint64_t t0 = timeout_ticks ? ggml_cuda_ar_ticks() : 0;
+        uint32_t spins = 0;
+        while (ggml_cuda_ar_signal_get(other_arr) != token) {
+            if (timeout_ticks && (++spins & 255u) == 0u && ggml_cuda_ar_ticks() - t0 > timeout_ticks) {
+                break;
+            }
+#ifdef GGML_USE_HIP
+            __builtin_amdgcn_s_sleep(4);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(100);
+#else
+            NO_DEVICE_CODE;
+#endif
+        }
+    }
+    if (exchange) {
+        __syncthreads();
+        __threadfence_system();
+    }
+
+    // phase 3: sum with the peer's partial (or take the already reduced value) and write the hyper-connection output
+    const int64_t hc_stride  = n_embd;
+    const int64_t tok_stride = n_embd * hc;
+    {
+        for (int i = gtid; i < count_vec; i += gnt) {
+            const int off = i * ELEMS_PER_VEC;
+            T_wire wire[ELEMS_PER_VEC];
+            if (exchange) {
+                ggml_cuda_memcpy_1<sizeof(wire)>(wire, &wire_other[off]);
+            }
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                const int e = off + k;
+                const int64_t i0 = e % n_embd;
+                const int64_t it = e / n_embd;
+                float sum = x[e];
+                if (exchange) {
+                    sum = ggml_cuda_cast<float>(wire[k]);
+                    if (!zero_local) {
+                        sum += ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(x[e]));
+                    }
+                }
+                float * out = dst + it * tok_stride + i0;
+                const float * res = residual + it * tok_stride + i0;
+                const float * pw  = post + it * sp1;
+                for (int64_t idst = 0; idst < hc; ++idst) {
+                    float p = use_smem ? post_smem[it * hc + idst] : pw[idst * sp0];
+                    if (gate_scale != 0.0f && !use_smem) {
+                        p = gate_scale * (1.0f / (1.0f + expf(-p)));
+                    }
+                    float s = sum * p;
+                    s += res[idst * hc_stride];
+                    out[idst * hc_stride] = s;
+                }
+            }
+        }
+        if (bid == 0 && tid < count - tail) {
+            const int e = tail + tid;
+            const int64_t i0 = e % n_embd;
+            const int64_t it = e / n_embd;
+            float sum = x[e];
+            if (exchange) {
+                sum = ggml_cuda_cast<float>(wire_other[e]);
+                if (!zero_local) {
+                    sum += ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(x[e]));
+                }
+            }
+            float * out = dst + it * tok_stride + i0;
+            const float * res = residual + it * tok_stride + i0;
+            const float * pw  = post + it * sp1;
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                float p = use_smem ? post_smem[it * hc + idst] : pw[idst * sp0];
+                if (gate_scale != 0.0f && !use_smem) {
+                    p = gate_scale * (1.0f / (1.0f + expf(-p)));
+                }
+                float s = sum * p;
+                s += res[idst * hc_stride];
+                out[idst * hc_stride] = s;
+            }
+        }
+    }
+
+    // this block is done with the peer's slot
+    if (exchange) {
+        __syncthreads();
+        if (tid == 0) {
+            ggml_cuda_ar_signal_set(my_cons, token);
+            __threadfence_system();
+        }
+        // the next call's token, once every block of this call is past its reads
+        if (bid == 0 && tid == 0) {
+            *(volatile int *) seq_dev = token + 1;
+        }
+    }
+}
+
+bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x        = dst->src[0];
+    const ggml_tensor * residual = dst->src[1];
+    const ggml_tensor * post     = dst->src[2];
+    if (x == nullptr || residual == nullptr || post == nullptr) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 ||
+            post->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(residual) || !ggml_is_contiguous(dst) ||
+            post->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t hc       = residual->ne[1];
+    if (x->ne[2] != 1 || x->ne[3] != 1 || residual->ne[0] != n_embd || residual->ne[2] != n_tokens ||
+            post->ne[0] != hc || post->ne[1] != n_tokens || dst->ne[0] != n_embd || dst->ne[1] != hc ||
+            dst->ne[2] != n_tokens) {
+        return false;
+    }
+    // i32[2] is the meta backend's exchange flag, f32[0] the gate scale (0 = src[2] holds the weights)
+    const bool  exchange   = ggml_get_op_params_i32(dst, 2) != 0;
+    const float gate_scale = ggml_get_op_params_f32(dst, 0);
+
+    const int count = (int) (n_embd * n_tokens);
+
+    ggml_cuda_ar_pipeline * p = nullptr;
+    ggml_cuda_hc_post_ar_state * st = nullptr;
+    bool   use_bf16   = false;
+    int    rank       = 0;
+    int    peer       = 1;
+    uint64_t timeout_ticks = 0;
+    if (exchange) {
+        p = ggml_cuda_ar_pipeline_find(ctx.device);
+        if (p == nullptr || p->n_devices != 2) {
+            return false;
+        }
+        rank = p->devices[0] == ctx.device ? 0 : 1;
+        peer = 1 - rank;
+        use_bf16   = p->bf16_threshold > 0 && (size_t) count * sizeof(float) >= p->bf16_threshold;
+        const size_t wire_bytes = (size_t) count * (use_bf16 ? 2 : 4);
+        st = ggml_cuda_hc_post_ar_state_get(p, wire_bytes);
+        if (st == nullptr) {
+            return false;
+        }
+        timeout_ticks = p->hc_timeout_ticks[rank];
+    }
+    const bool zero_local = exchange && (x->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+
+    ggml_cuda_set_device(ctx.device);
+    cudaStream_t stream = ctx.stream();
+    const dim3 grid(GGML_CUDA_AR_KERNEL_BLOCKS);
+    const dim3 block(256);
+    const size_t shmem = gate_scale != 0.0f && n_tokens * hc <= 8192 ? (size_t) n_tokens * hc * sizeof(float) : 0;
+
+    const void * wire_mine  = st != nullptr ? (const void *) st->wire[rank].dev : nullptr;
+    const void * wire_other = st != nullptr ? (const void *) st->wire[peer].dev : nullptr;
+    const size_t wire_elems = st != nullptr ? st->buf_bytes : 0;
+    int * arrival_mine  = st != nullptr ? ggml_cuda_hc_ar_block_int(st->arrival,  0, rank, 0) : nullptr;
+    int * arrival_other = st != nullptr ? ggml_cuda_hc_ar_block_int(st->arrival,  0, peer, 0) : nullptr;
+    int * consumed_mine = st != nullptr ? ggml_cuda_hc_ar_block_int(st->consumed, 0, rank, 0) : nullptr;
+    int * consumed_other = st != nullptr ? ggml_cuda_hc_ar_block_int(st->consumed, 0, peer, 0) : nullptr;
+    int * seq_dev = st != nullptr ? st->seq[rank] : nullptr;
+
+#define LAUNCH_HC_POST_AR_KERNEL(T_wire) \
+    ggml_cuda_hc_post_ar_kernel<T_wire><<<grid, block, shmem, stream>>>( \
+        reinterpret_cast<const float *>(x->data), \
+        reinterpret_cast<const float *>(residual->data), \
+        reinterpret_cast<const float *>(post->data), \
+        reinterpret_cast<float *>(dst->data), \
+        reinterpret_cast<const T_wire *>(wire_mine), \
+        reinterpret_cast<const T_wire *>(wire_other), \
+        wire_elems / sizeof(T_wire), \
+        count, \
+        arrival_mine, arrival_other, \
+        consumed_mine, consumed_other, \
+        seq_dev, \
+        n_embd, hc, \
+        (int64_t) (post->nb[0] / sizeof(float)), (int64_t) (post->nb[1] / sizeof(float)), \
+        exchange, zero_local, gate_scale, \
+        timeout_ticks)
+
+    if (use_bf16) {
+        LAUNCH_HC_POST_AR_KERNEL(nv_bfloat16);
+    } else {
+        LAUNCH_HC_POST_AR_KERNEL(float);
+    }
+#undef LAUNCH_HC_POST_AR_KERNEL
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+// the pipeline of a device, for ops that exchange inside their own kernel (the comm context owns it)
+static std::mutex g_ar_pipelines_mtx;
+static std::vector<ggml_cuda_ar_pipeline *> g_ar_pipelines;
+
+void ggml_cuda_ar_pipeline_register(ggml_cuda_ar_pipeline * p) {
+    std::lock_guard<std::mutex> lk(g_ar_pipelines_mtx);
+    g_ar_pipelines.push_back(p);
+}
+
+void ggml_cuda_ar_pipeline_unregister(ggml_cuda_ar_pipeline * p) {
+    std::lock_guard<std::mutex> lk(g_ar_pipelines_mtx);
+    g_ar_pipelines.erase(std::remove(g_ar_pipelines.begin(), g_ar_pipelines.end(), p), g_ar_pipelines.end());
+}
+
+ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_find(int device) {
+    std::lock_guard<std::mutex> lk(g_ar_pipelines_mtx);
+    for (ggml_cuda_ar_pipeline * p : g_ar_pipelines) {
+        for (int i = 0; i < (int) p->n_devices; i++) {
+            if (p->devices[i] == device) {
+                return p;
+            }
+        }
+    }
+    return nullptr;
+}
+
 #else // defined(GGML_USE_MUSA)
 
 // MUSA lacks the host-mapped pinned-memory APIs (cudaHostAllocPortable
@@ -1116,6 +1526,16 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t) {
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
 }
 bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
+    return false;
+}
+void ggml_cuda_ar_pipeline_register(ggml_cuda_ar_pipeline *) {
+}
+void ggml_cuda_ar_pipeline_unregister(ggml_cuda_ar_pipeline *) {
+}
+ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_find(int) {
+    return nullptr;
+}
+bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context &, ggml_tensor *) {
     return false;
 }
 
