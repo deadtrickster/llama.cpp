@@ -4276,6 +4276,91 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
     }
 }
 
+// GGML_CUDA_DEV_TIMING=1: device time of each graph compute, per device, from an event pair read one call
+// later (a graph launch is async, so the pair is queried when the device is next used). Two buckets:
+// big (a target verify half, >= 512 nodes) and small (the draft and the rest). Prints per 64 samples.
+struct ggml_cuda_dev_timing_state {
+    cudaEvent_t ev[2][16] = {};
+    bool        pending[16] = {};
+    int         bucket[16] = {};
+    double      acc_ms[2][16] = {};
+    long        n[2][16] = {};
+};
+
+static ggml_cuda_dev_timing_state & ggml_cuda_dev_timing() {
+    static ggml_cuda_dev_timing_state s;
+    return s;
+}
+
+static bool ggml_cuda_dev_timing_on() {
+    static const bool on = [] {
+        const char * env = getenv("GGML_CUDA_DEV_TIMING");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
+static void ggml_cuda_dev_timing_read(int dev) {
+    auto & s = ggml_cuda_dev_timing();
+    if (dev < 0 || dev >= 16 || !s.pending[dev] || s.ev[0][dev] == nullptr || s.ev[1][dev] == nullptr) {
+        return;
+    }
+#if defined(__HIP_PLATFORM_AMD__)
+    if (hipEventQuery(s.ev[1][dev]) != hipSuccess) {
+#else
+    if (cudaEventQuery(s.ev[1][dev]) != cudaSuccess) {
+#endif
+        return;
+    }
+    float ms = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (hipEventElapsedTime(&ms, s.ev[0][dev], s.ev[1][dev]) != hipSuccess) {
+#else
+    if (cudaEventElapsedTime(&ms, s.ev[0][dev], s.ev[1][dev]) != cudaSuccess) {
+#endif
+        s.pending[dev] = false;
+        return;
+    }
+    const int b = s.bucket[dev];
+    s.acc_ms[b][dev] += ms;
+    s.n[b][dev]++;
+    s.pending[dev] = false;
+    if (s.n[b][dev] % 64 == 0) {
+        const long n_other = s.n[1 - b][dev] ? s.n[1 - b][dev] : 1;
+        fprintf(stderr, "[dev-timing] dev %d %s: %.2f ms/graph (n=%ld) | %s %.2f ms/graph (n=%ld)\n", dev,
+                b == 0 ? "big" : "small", s.acc_ms[b][dev] / s.n[b][dev], s.n[b][dev],
+                b == 0 ? "small" : "big", s.acc_ms[1 - b][dev] / n_other, s.n[1 - b][dev]);
+    }
+}
+
+static void ggml_cuda_dev_timing_start(int dev, const ggml_cgraph * cgraph, cudaStream_t stream) {
+    if (dev < 0 || dev >= 16) {
+        return;
+    }
+    auto & s = ggml_cuda_dev_timing();
+    ggml_cuda_dev_timing_read(dev);
+    if (s.ev[0][dev] == nullptr) {
+        if (cudaEventCreateWithFlags(&s.ev[0][dev], 0) != cudaSuccess ||
+            cudaEventCreateWithFlags(&s.ev[1][dev], 0) != cudaSuccess) {
+            return;
+        }
+    }
+    s.bucket[dev] = cgraph->n_nodes >= 512 ? 0 : 1;
+    CUDA_CHECK(cudaEventRecord(s.ev[0][dev], stream));
+    s.pending[dev] = true;
+}
+
+static void ggml_cuda_dev_timing_end(int dev, cudaStream_t stream) {
+    if (dev < 0 || dev >= 16) {
+        return;
+    }
+    auto & s = ggml_cuda_dev_timing();
+    if (!s.pending[dev] || s.ev[1][dev] == nullptr) {
+        return;
+    }
+    CUDA_CHECK(cudaEventRecord(s.ev[1][dev], stream));
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const bool    stats_on = ggml_cuda_graph_stats_get().every > 0;
@@ -4283,6 +4368,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     int           stats_path = 0;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    const bool dev_timing = ggml_cuda_dev_timing_on();
+    if (dev_timing) {
+        ggml_cuda_dev_timing_start(cuda_ctx->device, cgraph, cuda_ctx->stream());
+    }
 
 #ifdef USE_CUDA_GRAPH
     // memory that a graph of this context pointed into was freed during an earlier capture of it: the launches
@@ -4425,6 +4514,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 #endif
         ggml_cuda_graph_stats_add(cgraph, use_cuda_graph ? (cuda_graph_update_required ? 2 : 3) : stats_path, ggml_time_us() - t_stats0,
                 n_map, n_captured);
+    }
+
+    if (dev_timing) {
+        ggml_cuda_dev_timing_end(cuda_ctx->device, cuda_ctx->stream());
     }
 
     return GGML_STATUS_SUCCESS;
