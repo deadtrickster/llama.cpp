@@ -193,6 +193,7 @@ llama_kv_cache::llama_kv_cache(
 
     v_cells.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
+        v_cells[s].set_seq_max(n_seq_max);
         v_cells[s].resize(kv_size);
     }
 
@@ -1580,6 +1581,11 @@ bool llama_kv_cache::seq_max_resize(uint32_t n_seq_max_new) {
 
     n_seq_max = n_seq_max_new;
 
+    // the sequence sets of every cell follow the ceiling: a byte a cell while every id is below 8
+    for (auto & c : v_cells) {
+        c.set_seq_max(n_seq_max);
+    }
+
     // ids above the ceiling hold no cells (checked above), so their memos go too
     for (auto it = kpool_scans.begin(); it != kpool_scans.end(); ) {
         if ((uint32_t) it->first >= n_seq_max_new) {
@@ -2551,6 +2557,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     {
         const int64_t t_install = ggml_time_us();
         llama_kv_cells cells_new;
+        cells_new.set_seq_max(n_seq_max);
         cells_new.resize(n_new);
         for (const auto & r : plan) {
             cells_new.set(r.dst, cells.cp(r.src, r.n));
