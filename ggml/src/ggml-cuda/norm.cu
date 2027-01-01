@@ -1064,7 +1064,11 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const bool    mmq_flat   = ne02 > 1;
     const int64_t mmq_wide   = mmq_flat ? ne00 * ne01 : ne00;     // the matmul's src1 row width
     const int64_t mmq_tokens = mmq_flat ? ne02 * ne03 : nrows;    // its columns
-    const bool mmq_ok = ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src) &&
+    static const bool fuse_q8_1_mmq = [] {
+        const char * e = getenv("GGML_CUDA_FUSE_Q8_1_MMQ");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool mmq_ok = fuse_q8_1_mmq && ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src) &&
             ctx.curr_stream_no == 0 && ne03 == 1 && ne00 > 0 && ne00 % QK8_1_MMQ == 0 && ne00/4 <= 4096 &&
             (!mmq_flat || GGML_PAD(mmq_wide, MATRIX_ROW_PADDING) == mmq_wide) &&
             mul_ncols == (int) ne00 && nrows > 0 && nrows <= INT32_MAX && mmq_tokens > 0 &&
