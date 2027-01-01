@@ -4906,6 +4906,14 @@ ggml_tensor * llm_graph_context::build_rs(
         ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
     }
 
+    // the copy-index input must stay a graph node: set_input writes into it and asserts a host buffer, and
+    // dropping every node that reads it would leave it unallocated
+    ggml_tensor * copy_input = state_copy;
+    while (copy_input->view_src) {
+        copy_input = copy_input->view_src;
+    }
+    ggml_build_forward_expand(gf, copy_input);
+
     // copy states
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
     // one gather of the states i0..n_rs (ubatch states then extra states), sized by n_rs so the reserve covers every split
