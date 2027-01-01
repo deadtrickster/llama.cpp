@@ -261,6 +261,7 @@ struct ggml_backend_cuda_context {
     // [pool-gauges] this context's graph map size now and its slot in the process-wide slot array
     std::atomic<size_t> graph_map_entries{0};
     std::atomic<size_t> graph_map_bytes{0};
+    std::atomic<size_t> graph_map_captured{0}; // entries that hold a captured graph
     size_t graph_map_slot        = SIZE_MAX;
     size_t graph_map_created_seen = 0;
     size_t graph_map_evicted_seen = 0;

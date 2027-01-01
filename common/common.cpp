@@ -1847,6 +1847,7 @@ int64_t common_mem_device_used() {
 extern "C" int64_t ggml_cuda_runtime_bytes(void) __attribute__((weak));
 extern "C" int64_t ggml_cuda_pool_bytes(void) __attribute__((weak));
 extern "C" void    ggml_cuda_graph_map_stats(int64_t *, int64_t *, int64_t *, int64_t *, int64_t *, int64_t *) __attribute__((weak));
+extern "C" void    ggml_cuda_graph_map_captured(int64_t *, int64_t *) __attribute__((weak));
 extern "C" int64_t ggml_cuda_graph_map_dropped(void) __attribute__((weak));
 #endif
 
@@ -1885,6 +1886,13 @@ bool common_mem_graph_map_stats(common_graph_map_stats & out) {
     }
     if (fn != nullptr) {
         fn(&out.entries, &out.entries_peak, &out.cap_entries, &out.bytes, &out.bytes_peak, &out.cap_bytes);
+        void (*cap)(int64_t *, int64_t *) = ggml_cuda_graph_map_captured;
+        if (cap == nullptr) {
+            cap = (decltype(cap)) dlsym(RTLD_DEFAULT, "ggml_cuda_graph_map_captured");
+        }
+        if (cap != nullptr) {
+            cap(&out.captured, &out.captured_peak);
+        }
         int64_t (*dropped)(void) = ggml_cuda_graph_map_dropped;
         if (dropped == nullptr) {
             dropped = (decltype(dropped)) dlsym(RTLD_DEFAULT, "ggml_cuda_graph_map_dropped");
@@ -1964,6 +1972,8 @@ static bool common_mem_plan_measured_read(const common_params & params, common_m
                 m.dev_graphs_tgt = std::stoi(v);
             } else if (k == "dev_graphs_dft") {
                 m.dev_graphs_dft = std::stoi(v);
+            } else if (k == "dev_graphs_captured") {
+                m.dev_graphs_captured = std::stoi(v);
             } else if (k == "arena_peak") {
                 m.arena_peak = std::stoll(v);
             } else if (k == "ckpt_tier") {
@@ -2042,6 +2052,9 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         } else if (keep.dev_snap > out.dev_snap) {
             out.dev_snap = keep.dev_snap;
         }
+        if (out.dev_graphs_captured < keep.dev_graphs_captured) {
+            out.dev_graphs_captured = keep.dev_graphs_captured;
+        }
     }
     const std::string tmp = path + ".tmp";
     {
@@ -2055,6 +2068,7 @@ void common_mem_plan_measured_write(const common_params & params, const common_m
         f << "dev_graphs=" << out.dev_graphs << "\n";
         f << "dev_graphs_tgt=" << out.dev_graphs_tgt << "\n";
         f << "dev_graphs_dft=" << out.dev_graphs_dft << "\n";
+        f << "dev_graphs_captured=" << out.dev_graphs_captured << "\n";
         f << "arena_peak=" << out.arena_peak << "\n";
         f << "ckpt_tier=" << (params.cache_ckpt_tier ? 1 : 0) << "\n";
         f << "dev_snap=" << out.dev_snap << "\n";
@@ -2295,15 +2309,20 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
             } else {
                 per = map_per;
             }
-            // the map holds at most GGML_CUDA_GRAPH_MAX graphs a context; price the count the warm-up captured
-            const int32_t meas_n = tgt_ctx ? meas.dev_graphs_tgt : meas.dev_graphs_dft;
-            const bool    have_n = map_meas && meas_n > 0 && map_max > 0;
-            const int64_t count  = have_n ? std::min<int64_t>(meas_n, map_max) : map_max;
+            // the map holds at most GGML_CUDA_GRAPH_MAX graphs a context. The count is the captured graphs the maps
+            // held in the last run (a high-water mark: the warm-up alone only captures the shapes it runs), else the
+            // shapes the warm-up captured
+            const int32_t meas_warm = tgt_ctx ? meas.dev_graphs_tgt : meas.dev_graphs_dft;
+            const bool    from_cap  = meas.dev_graphs_captured > 0;
+            const int32_t meas_n    = from_cap ? meas.dev_graphs_captured : meas_warm;
+            const bool    have_n    = map_meas && meas_n > 0 && map_max > 0;
+            const int64_t count     = have_n ? std::min<int64_t>(meas_n, map_max) : map_max;
             map_dev[i] += common_mem_plan_graph_map_bytes(per, have_n ? meas_n : 0, map_max);
             map_host   += map_spare;
             if (first) {
                 map_desc += string_format("%s%s %lld x %.1f MiB%s", map_desc.empty() ? "" : ", ", g.name,
-                    (long long) count, per / MiB, map_meas ? (have_n ? " measured" : " measured graph") : "");
+                    (long long) count, per / MiB,
+                    map_meas ? (have_n ? (from_cap ? " measured, captured" : " measured") : " measured graph") : "");
             }
         }
     }

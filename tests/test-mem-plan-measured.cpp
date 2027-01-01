@@ -45,6 +45,7 @@ int main() {
     m.dev_graphs      = 12;
     m.dev_graphs_tgt  = 8;
     m.dev_graphs_dft  = 8;
+    m.dev_graphs_captured = 63;
     m.arena_peak      = 3392ll << 20;
     m.dev_snap        = 120ll << 20;
     common_mem_plan_measured_write(params, m);
@@ -54,11 +55,12 @@ int main() {
     CHECK(common_mem_plan_measured_read(params, r), "read back");
     CHECK(r.kept_graph_host == m.kept_graph_host && r.dev_warm == m.dev_warm && r.dev_pools == m.dev_pools &&
           r.dev_graph == m.dev_graph && r.dev_graph_dft == m.dev_graph_dft && r.dev_graphs == m.dev_graphs &&
-          r.dev_graphs_tgt == m.dev_graphs_tgt && r.dev_graphs_dft == m.dev_graphs_dft && r.arena_peak == m.arena_peak &&
+          r.dev_graphs_tgt == m.dev_graphs_tgt && r.dev_graphs_dft == m.dev_graphs_dft &&
+          r.dev_graphs_captured == m.dev_graphs_captured && r.arena_peak == m.arena_peak &&
           r.dev_snap == m.dev_snap,
-          "read %lld %lld %lld %lld %lld %d %d %d %lld %lld", (long long) r.kept_graph_host, (long long) r.dev_warm,
+          "read %lld %lld %lld %lld %lld %d %d %d %d %lld %lld", (long long) r.kept_graph_host, (long long) r.dev_warm,
           (long long) r.dev_pools, (long long) r.dev_graph, (long long) r.dev_graph_dft, r.dev_graphs,
-          r.dev_graphs_tgt, r.dev_graphs_dft, (long long) r.arena_peak, (long long) r.dev_snap);
+          r.dev_graphs_tgt, r.dev_graphs_dft, r.dev_graphs_captured, (long long) r.arena_peak, (long long) r.dev_snap);
 
     // a warm-up that kept no new graph, or ran without a device, measures nothing for those lines: the file keeps them
     common_mem_plan_measured n;
@@ -117,6 +119,21 @@ int main() {
     common_mem_plan_measured_write(params, n);
     CHECK(common_mem_plan_measured_read(params, r) && r.dev_snap == (200ll << 20),
           "a zero snapshot figure keeps the stored high-water mark: %lld", (long long) r.dev_snap);
+
+    // the captured graphs of the map are a high-water mark too: the plan prices the map at how many graphs the maps
+    // really held captured, which the warm-up alone does not reach
+    n.dev_graphs_captured = 9;
+    common_mem_plan_measured_write(params, n);
+    CHECK(common_mem_plan_measured_read(params, r) && r.dev_graphs_captured == m.dev_graphs_captured,
+          "a smaller captured count keeps the stored larger one: %d", r.dev_graphs_captured);
+    n.dev_graphs_captured = 100;
+    common_mem_plan_measured_write(params, n);
+    CHECK(common_mem_plan_measured_read(params, r) && r.dev_graphs_captured == 100,
+          "a larger captured count replaces the stored one: %d", r.dev_graphs_captured);
+    n.dev_graphs_captured = 0;
+    common_mem_plan_measured_write(params, n);
+    CHECK(common_mem_plan_measured_read(params, r) && r.dev_graphs_captured == 100,
+          "a zero captured count keeps the stored high-water mark: %d", r.dev_graphs_captured);
 
     // the device graph map is priced by the count the warm-up measured times the per-graph bytes, never above the cap
     CHECK(common_mem_plan_graph_map_bytes(11ll << 20, 0, 64) == (704ll << 20), "an unmeasured count prices the cap");

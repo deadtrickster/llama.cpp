@@ -1908,13 +1908,15 @@ int64_t common_mem_device_runtime_bytes();
 int64_t common_mem_device_pool_bytes();
 // [pool-gauges] the CUDA graph map's entries and node property bytes, their high-water marks and caps
 struct common_graph_map_stats {
-    int64_t entries      = 0;
-    int64_t entries_peak = 0;
-    int64_t cap_entries  = 0;
-    int64_t bytes        = 0;
-    int64_t bytes_peak   = 0;
-    int64_t cap_bytes    = 0;
-    int64_t dropped      = 0; // graphs not cached because one alone exceeds the byte cap
+    int64_t entries       = 0;
+    int64_t entries_peak  = 0;
+    int64_t cap_entries   = 0;
+    int64_t bytes         = 0;
+    int64_t bytes_peak    = 0;
+    int64_t cap_bytes     = 0;
+    int64_t captured      = 0; // entries of the fullest map that hold a captured graph
+    int64_t captured_peak = 0; // high-water mark of any one map's captured graphs
+    int64_t dropped       = 0; // graphs not cached because one alone exceeds the byte cap
 };
 // false when the build has no CUDA graph map (CPU only), leaving out zero
 bool common_mem_graph_map_stats(common_graph_map_stats & out);
@@ -1926,9 +1928,10 @@ struct common_mem_plan_measured {
     int64_t dev_pools       = -1; // device bytes the runtime alloc sites hold after the warm-up: pools and scratches
     int64_t dev_graph       = -1; // device bytes one captured target graph holds in the device graph map
     int64_t dev_graph_dft   = -1; // device bytes one captured draft or MTP graph holds in the device graph map
-    int32_t dev_graphs      = 0;  // device graphs captured in all
-    int32_t dev_graphs_tgt  = 0;  // device target graphs the graph warm-up captured
-    int32_t dev_graphs_dft  = 0;  // device draft or MTP graphs the graph warm-up captured
+    int32_t dev_graphs        = 0;  // device graphs captured in all
+    int32_t dev_graphs_tgt    = 0;  // device target graphs the graph warm-up captured
+    int32_t dev_graphs_dft    = 0;  // device draft or MTP graphs the graph warm-up captured
+    int32_t dev_graphs_captured = 0; // captured entries the fullest graph map held, a high-water mark across runs
     int64_t arena_peak      = -1; // state arena bytes in use at its peak since start, a high-water mark across runs
     int64_t dev_snap        = -1; // bytes the target's in-pass checkpoint snapshot planes held, a high-water mark across runs
     int32_t ckpt_tier       = -1; // [ckpt-tier] whether the run that measured arena_peak kept only the newest checkpoint resident
@@ -1936,12 +1939,13 @@ struct common_mem_plan_measured {
 // read: false when there is no file or it was measured for another shape.
 // write: a field the warm-up could not measure (kept_graph_host <= 0, dev_pools < 0, dev_graph <= 0,
 // dev_graph_dft <= 0, dev_graphs_tgt <= 0, dev_graphs_dft <= 0, arena_peak <= 0, dev_snap < 0) keeps the file's own
-// value. arena_peak and dev_snap are high-water marks across runs: a smaller new figure keeps the stored larger one
+// value. arena_peak, dev_snap and dev_graphs_captured are high-water marks across runs: a smaller new figure keeps the
+// stored larger one
 bool common_mem_plan_measured_read (const common_params & params, common_mem_plan_measured & out);
 void common_mem_plan_measured_write(const common_params & params, const common_mem_plan_measured & m);
 std::string common_mem_plan_measured_path(const common_params & params);
 // [mem-plan] what a context's device graph map costs: the measured count times the per-graph bytes, never above
-// GGML_CUDA_GRAPH_MAX; a count the warm-up did not measure falls back to the cap
+// GGML_CUDA_GRAPH_MAX; a count the measurement did not give falls back to the cap
 int64_t common_mem_plan_graph_map_bytes(int64_t per_graph_bytes, int32_t measured_count, int64_t map_max);
 
 // [mem-static] make the state arena now at `bytes` (2 MiB granules), not at first use from LLAMA_STATE_BUF_ARENA_MIB.

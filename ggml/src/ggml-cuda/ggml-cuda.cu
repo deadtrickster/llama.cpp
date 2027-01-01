@@ -1109,12 +1109,14 @@ static std::vector<ggml_backend_cuda_context *> ggml_cuda_ctx_live[GGML_CUDA_MAX
 struct graph_map_slot {
     std::atomic<int64_t> entries{0};
     std::atomic<int64_t> bytes{0};
+    std::atomic<int64_t> captured{0};
 };
 static constexpr size_t GGML_CUDA_GRAPH_MAP_SLOTS = 1024;
 static graph_map_slot g_graph_map_slots[GGML_CUDA_GRAPH_MAP_SLOTS];
 static std::atomic<size_t> g_graph_map_next_slot{0};
 static std::atomic<int64_t> g_graph_map_entries_peak{0};
 static std::atomic<int64_t> g_graph_map_bytes_peak{0};
+static std::atomic<int64_t> g_graph_map_captured_peak{0};
 static std::atomic<int64_t> g_graph_map_dropped{0};
 
 static void ggml_cuda_graph_map_peak(std::atomic<int64_t> & peak, int64_t now) {
@@ -1126,14 +1128,21 @@ static void ggml_cuda_graph_map_peak(std::atomic<int64_t> & peak, int64_t now) {
 static void ggml_cuda_graph_map_note(ggml_backend_cuda_context & ctx) {
     const int64_t entries = (int64_t) ctx.cuda_graphs.size();
     const int64_t bytes   = (int64_t) ggml_graph_cache_bytes(ctx.cuda_graphs);
+    int64_t captured = 0;
+    for (const auto & [k, g] : ctx.cuda_graphs) {
+        captured += g && !g->instances.empty();
+    }
     ctx.graph_map_entries.store((size_t) entries, std::memory_order_relaxed);
     ctx.graph_map_bytes.store((size_t) bytes, std::memory_order_relaxed);
+    ctx.graph_map_captured.store((size_t) captured, std::memory_order_relaxed);
     if (ctx.graph_map_slot < GGML_CUDA_GRAPH_MAP_SLOTS) {
         g_graph_map_slots[ctx.graph_map_slot].entries.store(entries, std::memory_order_relaxed);
         g_graph_map_slots[ctx.graph_map_slot].bytes.store(bytes, std::memory_order_relaxed);
+        g_graph_map_slots[ctx.graph_map_slot].captured.store(captured, std::memory_order_relaxed);
     }
     ggml_cuda_graph_map_peak(g_graph_map_entries_peak, entries);
     ggml_cuda_graph_map_peak(g_graph_map_bytes_peak, bytes);
+    ggml_cuda_graph_map_peak(g_graph_map_captured_peak, captured);
 }
 #endif
 
@@ -1211,6 +1220,21 @@ extern "C" void ggml_cuda_graph_map_stats(int64_t * entries, int64_t * entries_p
 // graphs not cached because their node properties alone exceed the map's byte cap
 extern "C" int64_t ggml_cuda_graph_map_dropped() {
     return g_graph_map_dropped.load(std::memory_order_relaxed);
+}
+
+// [pool-gauges] the captured graphs (entries with an exec) of the fullest map and the peak of any one map. The
+// runtime exposes no size for an exec, so the bytes are the plan's per-graph measurement times this count
+extern "C" void ggml_cuda_graph_map_captured(int64_t * captured, int64_t * captured_peak) {
+    int64_t max_c = 0;
+    for (const auto & s : g_graph_map_slots) {
+        max_c = std::max(max_c, s.captured.load(std::memory_order_relaxed));
+    }
+    if (captured != nullptr) {
+        *captured = max_c;
+    }
+    if (captured_peak != nullptr) {
+        *captured_peak = g_graph_map_captured_peak.load(std::memory_order_relaxed);
+    }
 }
 
 bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {

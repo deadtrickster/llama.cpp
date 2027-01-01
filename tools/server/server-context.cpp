@@ -3831,6 +3831,10 @@ public:
             row("graph_map_bytes", "Node property bytes now in the fullest CUDA graph map", "gauge", gm.bytes);
             row("graph_map_peak_bytes", "High-water mark of any one CUDA graph map's node property bytes since start", "gauge", gm.bytes_peak);
             row("graph_map_cap_bytes", "Byte cap of each CUDA graph map's node properties (GGML_CUDA_GRAPH_MAX_MB, 0 = uncapped)", "gauge", gm.cap_bytes);
+            row("graph_map_captured", "Captured graphs (entries with an exec) now in the fullest CUDA graph map", "gauge", gm.captured);
+            row("graph_map_captured_peak", "High-water mark of any one CUDA graph map's captured graphs since start", "gauge", gm.captured_peak);
+            // the runtime has no query for an exec's size: the bytes are the count at the per-graph bytes the plan measured
+            row("graph_map_captured_bytes", "Device bytes of the captured graphs in the fullest map, at the measured per-graph bytes", "gauge", gm.captured * params_base.mem_plan_graph_map);
             row("graph_map_dropped_total", "Graphs not cached because one alone exceeds the graph map byte cap", "counter", gm.dropped);
         }
         row("glibc_heap_in_use_bytes", "glibc heap bytes in use (mallinfo2 uordblks), sampled at the [mem] cadence", "gauge", g_heap_in_use_bytes.load(std::memory_order_relaxed));
@@ -3924,6 +3928,7 @@ private:
     size_t  rss_at_avail_min  = 0;
     int64_t arena_peak_written = 0; // [mem-static] the state arena peak last written to the measured file
     int64_t snap_bytes_written = 0; // [mem-plan] the target's snapshot plane bytes last written to the measured file
+    int64_t captured_written   = 0; // [mem-plan] the graph map's captured graphs last written to the measured file
     bool    plan_measured     = false;
     double  plan_cell_bytes   = 0.0;
     size_t  plan_dev_model    = 0, plan_dev_ctx = 0, plan_dev_compute = 0, plan_host = 0;
@@ -19694,6 +19699,20 @@ private:
                         pm.dev_snap = (int64_t) snap_now;
                         common_mem_plan_measured_write(params_base, pm);
                         snap_bytes_written = (int64_t) snap_now;
+                    }
+                }
+                // the graph map's captured count is a high-water mark as well: the next plan prices the map at how many
+                // graphs the maps really held captured, not at the shapes one warm-up ran
+                {
+                    common_graph_map_stats gm;
+                    if (common_mem_graph_map_stats(gm) && gm.captured_peak > captured_written) {
+                        common_mem_plan_measured pm;
+                        if (!common_mem_plan_measured_read(params_base, pm)) {
+                            pm = common_mem_plan_measured();
+                        }
+                        pm.dev_graphs_captured = (int32_t) gm.captured_peak;
+                        common_mem_plan_measured_write(params_base, pm);
+                        captured_written = gm.captured_peak;
                     }
                 }
                 if (params_base.mem_plan_margin_mib > 0 || params_base.mem_plan) {
