@@ -1975,19 +1975,13 @@ static void mul_mat_vec_q_moe_launch(
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    // RDNA4 at ncols 2: a 64-thread block measured 1.5x slower per byte than the 96-thread one at ncols 3 for the
-    // same kernel and per-warp work, so pad the block to 4 warps (the extra warps exit at token_idx >= ncols_dst).
-    // Only the wide gate/up row (k >= 1024) of q4_K and q6_K gains; the down row (k = 512) and q5_K regress.
-    const bool pad_block = ncols_dst == 2 && ncols_x >= 1024 &&
-        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) &&
-        get_device_table_id(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) == MMVQ_PARAMETERS_RDNA4;
-    const dim3 block_dims(warp_size, pad_block ? 4 : ncols_dst);
+    const dim3 block_dims(warp_size, ncols_dst);
     static const bool moe_launch_stats = getenv("GGML_CUDA_MMVQ_MOE_STATS") != nullptr;
     if (moe_launch_stats) {
         static int n_shown = 0;
         if (n_shown++ < 24) {
-            fprintf(stderr, "[moe-launch] type %s ncols_dst %u ncols_x %u nrows_x %u nch %d pad %d\n",
-                    ggml_type_name(type), ncols_dst, ncols_x, nrows_x, nchannels_dst, (int) pad_block);
+            fprintf(stderr, "[moe-launch] type %s ncols_dst %u ncols_x %u nrows_x %u nch %d\n",
+                    ggml_type_name(type), ncols_dst, ncols_x, nrows_x, nchannels_dst);
         }
     }
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
