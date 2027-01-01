@@ -2570,9 +2570,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     if (rdna4_wide) {
         switch (ncols_dst) {
-            case 2: launch(std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{}, std::false_type{}); break;
-            case 3: launch(std::integral_constant<int, 3>{}, std::true_type{}, std::false_type{}, std::false_type{}); break;
-            case 4: launch(std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{}, std::false_type{}); break;
+            case 2: launch(std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{}, std::true_type{}); break;
+            case 3: launch(std::integral_constant<int, 3>{}, std::true_type{}, std::false_type{}, std::true_type{}); break;
+            case 4: launch(std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{}, std::true_type{}); break;
             default: break;
         }
         if (ncols_dst >= 2 && ncols_dst <= 4) {
