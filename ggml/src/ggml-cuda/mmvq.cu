@@ -1972,12 +1972,7 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    // GGML_CUDA_MOE_MMVQ_ROWS=<2|4|8>: rows per block, an A/B knob (the model's MoE batch is ncols_dst 3)
-    static const int rows_knob = [] {
-        const char * e = getenv("GGML_CUDA_MOE_MMVQ_ROWS");
-        return e != nullptr ? atoi(e) : 2;
-    }();
-    const int rows_per_block = rows_knob > 0 ? rows_knob : 2;
+    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
@@ -1985,8 +1980,8 @@ static void mul_mat_vec_q_moe_launch(
     if (moe_launch_stats) {
         static int n_shown = 0;
         if (n_shown++ < 24) {
-            fprintf(stderr, "[moe-launch] type %s ncols_dst %u ncols_x %u nrows_x %u nch %d rpb %d\n",
-                    ggml_type_name(type), ncols_dst, ncols_x, nrows_x, nchannels_dst, rows_per_block);
+            fprintf(stderr, "[moe-launch] type %s ncols_dst %u ncols_x %u nrows_x %u nch %d\n",
+                    ggml_type_name(type), ncols_dst, ncols_x, nrows_x, nchannels_dst);
         }
     }
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
@@ -2001,31 +1996,23 @@ static void mul_mat_vec_q_moe_launch(
             ncols_dst, ids_stride);
     };
 
-    const auto launch_rpb = [&](auto rpb_tag) {
-        constexpr int rpb = decltype(rpb_tag)::value;
-        switch (type_dst) {
-            case GGML_TYPE_F32:
-                if (has_fusion) {
-                    launch(mul_mat_vec_q_moe<type, rpb, true,  GGML_TYPE_F32>, (float *) dst);
-                } else {
-                    launch(mul_mat_vec_q_moe<type, rpb, false, GGML_TYPE_F32>, (float *) dst);
-                }
-                break;
-            case GGML_TYPE_BF16:
-                if (has_fusion) {
-                    launch(mul_mat_vec_q_moe<type, rpb, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
-                } else {
-                    launch(mul_mat_vec_q_moe<type, rpb, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
-                }
-                break;
-            default:
-                GGML_ABORT("fatal error");
-        }
-    };
-    switch (rows_per_block) {
-        case 8:  launch_rpb(std::integral_constant<int, 8>{}); break;
-        case 4:  launch_rpb(std::integral_constant<int, 4>{}); break;
-        default: launch_rpb(std::integral_constant<int, 2>{}); break;
+    switch (type_dst) {
+        case GGML_TYPE_F32:
+            if (has_fusion) {
+                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
+            } else {
+                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
+            }
+            break;
+        case GGML_TYPE_BF16:
+            if (has_fusion) {
+                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+            } else {
+                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+            }
+            break;
+        default:
+            GGML_ABORT("fatal error");
     }
 }
 
