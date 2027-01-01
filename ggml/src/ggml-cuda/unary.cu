@@ -1053,7 +1053,7 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
 // scaled rows the view drops go to the SCALE output (the inject view reads them), and the q8_1 rows of
 // the SILU output go to the context's owned buffer for the hc_up mat-vec (rows padded to MATRIX_ROW_PADDING).
 // x and dst_silu may be the same buffer (see the __syncthreads below), so neither is __restrict__
-static __global__ void scale_view_silu_f32(
+static __device__ __forceinline__ void scale_view_silu_f32_body(
         const float * x, float * dst_silu, float * dst_scale,
         block_q8_1 * __restrict__ y, int n_all, int n_lo, int y_row_blocks, float s) {
     const int     row    = blockIdx.x;
@@ -1085,6 +1085,15 @@ static __global__ void scale_view_silu_f32(
     if ((tid & (QK8_1 - 1)) == 0) {
         y[ib].ds = make_half2(d, d * (float) isum);
     }
+}
+
+static __global__ void scale_view_silu_f32(
+        const float * x, float * dst_silu, float * dst_scale,
+        block_q8_1 * __restrict__ y, int n_all, int n_lo, int y_row_blocks, float s,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
+    scale_view_silu_f32_body(x, dst_silu, dst_scale, y, n_all, n_lo, y_row_blocks, s);
+    ggml_aql_chain_done(aql_rec);
 }
 
 bool ggml_cuda_op_scale_view_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale, ggml_tensor * view, ggml_tensor * unary) {
@@ -1125,7 +1134,7 @@ bool ggml_cuda_op_scale_view_silu(ggml_backend_cuda_context & ctx, ggml_tensor *
     const float s = ggml_get_op_params_f32(scale, 0);
     scale_view_silu_f32<<<grid_dims, block_dims, 0, ctx.stream()>>>(
             (const float *) x->data, (float *) unary->data, (float *) scale->data, y,
-            (int) n_all, (int) n_lo, yrb, s);
+            (int) n_all, (int) n_lo, yrb, s, ggml_aql_chain_rec{});
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

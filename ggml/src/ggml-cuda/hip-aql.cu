@@ -206,6 +206,7 @@ bool chainable_ident(const std::string& ident) {
         // ggml-cuda kernels that bracket their body with ggml_aql_chain_wait/done
         "quantize_q8_1",
         "quantize_mmq_q8_1",
+        "scale_view_silu_f32",
         "mul_mat_vec_q_moe",
         "mul_mat_vec_f",
         "rms_norm_f32",
@@ -321,6 +322,31 @@ uint64_t chain_max_blocks() {
         return e && e[0] ? std::strtoull(e, nullptr, 10) : (uint64_t)256;
     }();
     return n;
+}
+
+// A kernel's own block limit (GGML_HIP_AQL_NO_PERKERNEL=1 turns the table off). The prologue runs in
+// every block while the acquire it replaces is saved once per packet, so the limit is where a grid's
+// per-block cost overtakes that saving. Measured on qwen4 (2027-01-01): the moderate grids
+// (mm_ids_helper 269, dsv4_hc_post 384, rms_norm_f32 384, k_set_rows 384, quantize_mmq_q8_1 384,
+// unary_op_kernel 384, gated_delta_net_cuda 1024, concat_cont 1536, blit 2048, k_get_rows_float
+// 2112, mul_mat_q 3072) win when chained; the big mat-vecs (mul_mat_vec_q 8192 and up to 248320,
+// mul_mat_vec_q_moe 8192, mul_mat_vec_f 8192) lose ~17% at 1 stream and stay on the global limit.
+uint64_t chain_limit(const std::string& ident) {
+    static const bool off = [] {
+        const char* e = std::getenv("GGML_HIP_AQL_NO_PERKERNEL");
+        return e && e[0] && std::atoi(e) != 0;
+    }();
+    static const struct { const char* ident; uint64_t blocks; } kLimit[] = {
+        { "mm_ids_helper", 512 },       { "dsv4_hc_post", 512 },      { "rms_norm_f32", 512 },
+        { "k_set_rows", 512 },          { "quantize_mmq_q8_1", 512 }, { "unary_op_kernel", 512 },
+        { "gated_delta_net_cuda", 2048 }, { "concat_cont", 2048 },    { "ggml_aql_blit_kernel", 2048 },
+        { "k_get_rows_float", 4096 },   { "mul_mat_q", 4096 },
+    };
+    const uint64_t global = chain_max_blocks();
+    if (global == 0 || off) return global;
+    for (const auto& e : kLimit)
+        if (ident == e.ident) return e.blocks;
+    return global;
 }
 
 std::string fmt(const char* f, ...) {
@@ -814,12 +840,18 @@ uint64_t put_kernel(Dev& d, const Kernel& k, const uint32_t grid[3], const uint3
 
 std::mutex g_note_mu;
 std::map<std::string, long> g_note;
-std::map<std::string, long> g_plain;   // tape nodes of kernels that do not chain, by identifier
+// tape nodes of kernels that do not chain, by identifier and reason (0 no record, 1 over the block
+// limit, 2 the GGML_HIP_AQL_NOCHAIN knob): count, blocks summed, largest grid
+struct Unchained { long n = 0; unsigned long long blocks = 0, blocks_max = 0; };
+std::map<std::string, Unchained> g_plain[3];
 
-void note_plain(const std::string& ident) {
+void note_plain(const std::string& ident, int reason, unsigned long long blocks) {
     if (!env_stats()) return;
     std::lock_guard<std::mutex> lk(g_note_mu);
-    g_plain[ident]++;
+    Unchained& u = g_plain[reason][ident];
+    u.n++;
+    u.blocks += blocks;
+    if (blocks > u.blocks_max) u.blocks_max = blocks;
 }
 
 void tape_note(const std::string& why) {
@@ -962,12 +994,15 @@ void* tape_build(void* graph_v, int device) {
         tn.k = k;
         for (int d = 0; d < 3; ++d) { tn.grid[d] = grid[d]; tn.block[d] = block[d]; }
         tn.shm = shm;
-        tn.chained = k->chained && !nochained(k->ident) && (uint64_t)grid[0] * grid[1] * grid[2] <= chain_max_blocks();
+        tn.chained = k->chained && !nochained(k->ident) && (uint64_t)grid[0] * grid[1] * grid[2] <= chain_limit(k->ident);
         tn.blocks = (uint64_t)grid[0] * grid[1] * grid[2];
         tn.karg_n = k->karg_n;
         tn.karg.assign(tn.karg_n, 0);
         pack_karg(*k, grid, block, shm, vals, tn.karg.data());
-        if (!tn.chained) note_plain(k->ident);
+        if (!tn.chained) {
+            const int reason = !k->chained ? 0 : nochained(k->ident) ? 2 : 1;
+            note_plain(k->ident, reason, tn.blocks);
+        }
         t->nodes.push_back(std::move(tn));
     };
     for (size_t oi = 0; oi < n && why.empty(); ++oi) {
@@ -1186,11 +1221,26 @@ void log_stats() {
     {
         std::lock_guard<std::mutex> lk(g_note_mu);
         for (const auto& kv : g_note) GGML_LOG_WARN("hip-aql: fallback %ld x %s\n", kv.second, kv.first.c_str());
-        std::vector<std::pair<long, std::string>> v;
-        for (const auto& kv : g_plain) v.emplace_back(kv.second, kv.first);
-        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        for (size_t i = 0; i < v.size() && i < 16; ++i)
-            GGML_LOG_WARN("hip-aql: unchained %ld x %s\n", v[i].first, v[i].second.c_str());
+        static const char* const kReason[3] = { "no record", "over the block limit", "NOCHAIN knob" };
+        for (int r = 0; r < 3; ++r) {
+            long tot = 0;
+            unsigned long long blocks = 0;
+            std::vector<std::pair<long, const std::string*>> v;
+            for (const auto& kv : g_plain[r]) {
+                tot += kv.second.n;
+                blocks += kv.second.blocks;
+                v.emplace_back(kv.second.n, &kv.first);
+            }
+            if (tot == 0) continue;
+            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            GGML_LOG_WARN("hip-aql: unchained (%s): %ld nodes, %llu blocks over %ld kernels\n", kReason[r], tot,
+                          blocks, (long)g_plain[r].size());
+            for (size_t i = 0; i < v.size() && i < 24; ++i) {
+                const Unchained& u = g_plain[r].at(*v[i].second);
+                GGML_LOG_WARN("hip-aql:   %ld x %s, %llu blocks, max %llu\n", u.n, v[i].second->c_str(), u.blocks,
+                              u.blocks_max);
+            }
+        }
     }
 }
 

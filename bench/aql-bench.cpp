@@ -449,7 +449,10 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "graph";
     const int N = argc > 2 ? atoi(argv[2]) : 2000;
     const int reps = argc > 3 ? atoi(argv[3]) : 50;
-    const unsigned blocks = 16, threads = 256;
+    // argv[4] "touch" for the 1-block kernel (the pure dispatch floor), else the grid's block count
+    const bool touch = argc > 4 && std::strcmp(argv[4], "touch") == 0;
+    const unsigned blocks = argc > 4 && atoi(argv[4]) > 0 ? (unsigned) atoi(argv[4]) : 16;
+    const unsigned threads = argc > 5 && atoi(argv[5]) > 0 ? (unsigned) atoi(argv[5]) : 256;
     const int n = 4096;
 
     CK(hipSetDevice(0));
@@ -552,8 +555,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // aql, aql-free, aql-bare, aql-chain, aql-chain-bare; optional 4th arg "touch" for the 1-block
-    // kernel (the pure dispatch floor).
     const bool touch = argc > 4 && std::strcmp(argv[4], "touch") == 0;
     const bool chain = std::strncmp(mode.c_str(), "aql-chain", 9) == 0;
     const bool barrier = mode == "aql";

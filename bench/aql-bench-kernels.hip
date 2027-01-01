@@ -28,6 +28,16 @@ __device__ __forceinline__ const BenchChainRec* bench_chain_rec() {
     return r;
 }
 
+__device__ __forceinline__ void bench_barrier() {
+#ifdef BENCH_CHAIN_RAW_BARRIER
+    // the block sync without __syncthreads' SE-scope cache invalidation: the acquire fence below is
+    // what makes the previous kernel's writes visible, the barrier only holds the other threads back
+    asm volatile("s_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ void bench_chain_wait() {
     const BenchChainRec* r = bench_chain_rec();
     if (!r) return;
@@ -42,7 +52,7 @@ __device__ __forceinline__ void bench_chain_wait() {
             else __builtin_amdgcn_s_sleep(16);
         }
     }
-    __syncthreads();
+    bench_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     asm volatile("s_dcache_inv" ::: "memory");
 }
@@ -51,7 +61,7 @@ __device__ __forceinline__ void bench_chain_done() {
     const BenchChainRec* r = bench_chain_rec();
     if (!r) return;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __syncthreads();
+    bench_barrier();
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
