@@ -212,10 +212,11 @@ static __global__ void dsv4_hc_pre(
         const float * w_scale_in,
         const float * w_base,
         float w_scale_out,
-        float w_bias_out) {
+        float w_bias_out,
+        block_q8_1 * y) {
     ggml_aql_chain_wait();
     dsv4_hc_pre_body<gated, affine, T, exact>(x, weights, dst, n_embd, hc, n_tokens, sx0, sx1, sx2, sw0, sw1, sw2,
-                                              sd0, sd1, scale, w_scale_in, w_base, w_scale_out, w_bias_out);
+                                              sd0, sd1, scale, w_scale_in, w_base, w_scale_out, w_bias_out, y);
     ggml_aql_chain_done();
 }
 
