@@ -1254,6 +1254,7 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
         const float * __restrict__ post,
         float * __restrict__ dst,
         float * __restrict__ dst_dump,
+        float * __restrict__ x_dump,
         const T_wire * __restrict__ wire_mine_base,
         const T_wire * __restrict__ wire_other_base,
         size_t wire_elems,
@@ -1336,6 +1337,9 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
             #pragma unroll
             for (int k = 0; k < ELEMS_PER_VEC; ++k) {
                 wire[k] = zero_local ? ggml_cuda_cast<T_wire>(0.0f) : ggml_cuda_cast<T_wire>(x[off + k]);
+                if (x_dump != nullptr && exchange && count > 4096 && token >= 41 && token < 41 + 80) {
+                    x_dump[(size_t) (token - 41) * (size_t) count + (size_t) (off + k)] = x[off + k];
+                }
             }
             ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
         }
@@ -1456,6 +1460,7 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
 // [TAG_AR_TENSOR_DUMP] device-side per-call dst dump: the kernel copies each big call's dst into its token's slot
 // (no host sync, so the exchange is not perturbed); the host writes the buffer at exit.
 static float * g_hc_dst_dump[GGML_CUDA_MAX_DEVICES] = {};
+static float * g_hc_x_dump[GGML_CUDA_MAX_DEVICES] = {};
 static size_t  g_hc_dst_dump_slot[GGML_CUDA_MAX_DEVICES] = {};
 static bool    g_hc_dst_dump_registered = false;
 static void ggml_cuda_hc_dst_dump_at_exit(void) {
@@ -1478,6 +1483,19 @@ static void ggml_cuda_hc_dst_dump_at_exit(void) {
                 fclose(o);
             }
             GGML_LOG_WARN("hc-dst-dump: dev %d %zu bytes -> %s\n", d, nbytes, fn);
+        }
+        if (g_hc_x_dump[d] != nullptr) {
+            const size_t xn = 80 * g_hc_dst_dump_slot[d] / 4 * sizeof(float);
+            std::vector<char> xb(xn);
+            if (cudaMemcpy(xb.data(), g_hc_x_dump[d], xn, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                char fn[1024];
+                snprintf(fn, sizeof fn, "%s.dev%d.x.bin", prefix, d);
+                FILE * o = fopen(fn, "wb");
+                if (o) {
+                    fwrite(xb.data(), 1, xn, o);
+                    fclose(o);
+                }
+            }
         }
     }
 }
@@ -1566,6 +1584,7 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 CUDA_CHECK(cudaFree(g_hc_dst_dump[ctx.device]));
             }
             CUDA_CHECK(cudaMalloc(&g_hc_dst_dump[ctx.device], 80 * slot * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&g_hc_x_dump[ctx.device], 80 * (slot / 4) * sizeof(float)));
             g_hc_dst_dump_slot[ctx.device] = slot;
         }
         if (!g_hc_dst_dump_registered) {
@@ -1574,6 +1593,7 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
     float * dst_dump = g_hc_dst_dump[ctx.device];
+    float * x_dump   = g_hc_x_dump[ctx.device];
     if (getenv("GGML_HC_AR_TENSOR_DUMP") && count > 4096) {
         static int n_p = 0;
         if (n_p++ < 4) {
@@ -1588,6 +1608,7 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         reinterpret_cast<const float *>(post->data), \
         reinterpret_cast<float *>(dst->data), \
         dst_dump, \
+        x_dump, \
         reinterpret_cast<const T_wire *>(wire_mine), \
         reinterpret_cast<const T_wire *>(wire_other), \
         wire_elems / sizeof(T_wire), \
