@@ -75,12 +75,6 @@ static void l2_drop_page_cache_fd(int fd, uint64_t offset, size_t n) {
 #endif
 }
 
-static int64_t l2_pool_now_us() {
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
 static uint8_t * l2_aligned_alloc(size_t cap) {
 #if defined(_WIN32)
     return static_cast<uint8_t *>(_aligned_malloc(cap, cache_pack_store::ALIGN));
@@ -148,72 +142,30 @@ cache_buf_pool::cache_buf_pool(size_t n, size_t cap) : max_idle_(n * size_class(
 }
 
 cache_buf_pool::cache_buf_pool(region_t, size_t bytes) : max_idle_(0) {
-    fixed_  = true;
+    fixed_ = true;
     const size_t n = bytes / cache_pack_store::ALIGN;
     if (n == 0) {
         return;
     }
-    region_pool_  = true;
-    region_bytes_ = n * cache_pack_store::ALIGN;
-    if (!map_region_locked()) {
-        region_pool_  = false;
-        region_bytes_ = 0;
-        return;
-    }
-    max_idle_ = region_bytes_;
-    max_out_  = region_bytes_;
-}
-
-bool cache_buf_pool::map_region_locked() {
-    if (region_base_ != nullptr) {
-        return true;
-    }
-    if (region_bytes_ == 0) {
-        return false;
-    }
 #if defined(_WIN32)
-    region_base_ = l2_aligned_alloc(region_bytes_);
+    region_base_ = l2_aligned_alloc(n * cache_pack_store::ALIGN);
 #else
-    void * m = mmap(nullptr, region_bytes_, PROT_READ | PROT_WRITE,
+    void * m = mmap(nullptr, n * cache_pack_store::ALIGN, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
     region_base_ = m == MAP_FAILED ? nullptr : static_cast<uint8_t *>(m);
     if (region_base_ != nullptr) {
-        mlock(region_base_, region_bytes_);
+        mlock(region_base_, n * cache_pack_store::ALIGN);
     }
 #endif
     if (region_base_ == nullptr) {
-        return false;
+        return;
     }
-    region_.init((uint32_t) (region_bytes_ / cache_pack_store::ALIGN));
-    c_.bytes_idle    = region_bytes_;
-    region_free_us_  = l2_pool_now_us();
+    region_bytes_ = n * cache_pack_store::ALIGN;
+    region_.init((uint32_t) n);
+    max_idle_     = region_bytes_;
+    max_out_      = region_bytes_;
+    c_.bytes_idle = region_bytes_;
     publish_counters();
-    return true;
-}
-
-size_t cache_buf_pool::release_idle(int64_t idle_ms) {
-    if (!region_pool_) {
-        return 0;
-    }
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (region_base_ == nullptr || c_.bytes_out != 0) {
-        return 0;
-    }
-    const int64_t now = l2_pool_now_us();
-    if (idle_ms > 0 && now - region_free_us_ < idle_ms * 1000) {
-        return 0;
-    }
-    const size_t bytes = region_bytes_;
-#if defined(_WIN32)
-    l2_aligned_free(region_base_);
-#else
-    munmap(region_base_, bytes);
-#endif
-    region_base_  = nullptr;
-    region_.init(0);
-    c_.bytes_idle = 0;
-    publish_counters();
-    return bytes;
 }
 
 cache_buf_pool::~cache_buf_pool() {
@@ -309,20 +261,12 @@ uint8_t * cache_buf_pool::acquire(size_t cap, size_t & got, bool * not_now) {
         return nullptr;
     }
 
-    if (region_pool_) {
+    if (region_base_ != nullptr) {
         const size_t want = (size_t) cache_pack_store::align_up(cap);
         if (want > region_bytes_) {
             return nullptr; // larger than the whole region: no give_back could make room
         }
         std::lock_guard<std::mutex> lk(mtx_);
-        // [mem-static] the region was released idle: map it again before anyone takes a run out of it
-        if (region_base_ == nullptr && !map_region_locked()) {
-            c_.n_not_now++;
-            if (not_now != nullptr) {
-                *not_now = true;
-            }
-            return nullptr;
-        }
         const int64_t i = region_.take((uint32_t) (want / cache_pack_store::ALIGN));
         if (i < 0) {
             c_.n_not_now++;
@@ -424,19 +368,13 @@ void cache_buf_pool::give_back(uint8_t * p, size_t cap) {
         return;
     }
 
-    if (region_pool_) {
+    if (region_base_ != nullptr) {
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (region_base_ == nullptr) {
-                return; // nothing can be out of a region no ask holds a pointer into
-            }
             const size_t len = (size_t) region_.give((uint32_t) ((p - region_base_) / cache_pack_store::ALIGN))
                              * cache_pack_store::ALIGN;
             c_.bytes_out  -= std::min(c_.bytes_out, len);
             c_.bytes_idle += len;
-            if (c_.bytes_out == 0) {
-                region_free_us_ = l2_pool_now_us();
-            }
             publish_counters();
             (void) cap;
         }

@@ -140,11 +140,6 @@ public:
     bool      wait_give_back(int64_t ms);
     void      give_back(uint8_t * p, size_t cap);
 
-    // [mem-static] a region is host memory whether or not anyone holds it. With nothing out of it for idle_ms the
-    // whole mapping goes back to the OS, and the next ask maps and locks it again before it serves anyone;
-    // returns the bytes released from the mapping, 0 for a heap pool or one still in use
-    size_t    release_idle(int64_t idle_ms);
-
     // what a fresh allocation is rounded to: 16 steps per power of two, so a class is within 1/16 of any request
     // in it and the reuse rule always finds it
     static size_t size_class(size_t n);
@@ -165,8 +160,6 @@ public:
     size_t   bytes_out_now() const { return pub_bytes_out_.load(std::memory_order_relaxed); }
     size_t   peak_out_now()  const { return pub_peak_out_.load(std::memory_order_relaxed); }
     size_t   bytes_idle_now() const { return pub_bytes_idle_.load(std::memory_order_relaxed); }
-    // [mem-pool-idle] what an ask may still take: the idle bytes, and the whole region when it was released idle
-    size_t   bytes_free_now() const { return pub_bytes_free_.load(std::memory_order_relaxed); }
     size_t   max_idle_bytes() const { return max_idle_; }
     size_t   max_out_bytes() const { return max_out_; }
     bool     fixed() const { return fixed_; }
@@ -198,28 +191,20 @@ private:
     std::vector<item>       idle_; // oldest first: an over-cap give_back frees from the front
     size_t                  max_idle_;
     size_t                  buf_cap_ = 0; // a fixed pool's one buffer's size
-    bool                    region_pool_     = false; // [mem-static] one mapping, not heap buffers
-    uint8_t *               region_base_     = nullptr;
-    size_t                  region_bytes_    = 0;     // kept across a release: the size the next map gets
-    int64_t                 region_free_us_  = 0;     // when the region last had nothing out of it
+    uint8_t *               region_base_  = nullptr;
+    size_t                  region_bytes_ = 0;
     granule_arena           region_;
-    // [mem-static] map and lock the region after a release; false when the mapping failed. Caller holds mtx_
-    bool map_region_locked();
     size_t                  max_out_ = 0; // 0 = no cap
     bool                    fixed_   = false; // [l2-reserve] the buffers made at construction are all there is
     counters                c_;
     std::atomic<size_t>     pub_bytes_out_{0};
     std::atomic<size_t>     pub_peak_out_{0};
     std::atomic<size_t>     pub_bytes_idle_{0};
-    std::atomic<size_t>     pub_bytes_free_{0};
     std::atomic<size_t>     n_readers_{0};
     void publish_counters() {
         pub_bytes_out_.store(c_.bytes_out, std::memory_order_relaxed);
         pub_peak_out_.store(c_.peak_out, std::memory_order_relaxed);
         pub_bytes_idle_.store(c_.bytes_idle, std::memory_order_relaxed);
-        // a released region is not resident, but the next ask gets all of it back
-        pub_bytes_free_.store(c_.bytes_idle + (region_pool_ && region_base_ == nullptr ? region_bytes_ : 0),
-                              std::memory_order_relaxed);
     }
 };
 
