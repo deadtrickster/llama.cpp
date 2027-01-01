@@ -1072,6 +1072,13 @@ bool ggml_cuda_op_scale_view_silu(ggml_backend_cuda_context & ctx, ggml_tensor *
     if (n_lo <= 0 || n_lo > 1024 || n_lo % QK8_1 != 0 || n_all < n_lo || n_all - n_lo > n_lo || n_tok <= 0 || n_tok > 65535) {
         return false;
     }
+    // the SILU output may sit in the dead SCALE input's buffer: the kernel reads a row before writing it, but
+    // only one block per token is safe, so a multi-token graph takes the unfused path
+    const char * xb = (const char *) x->data;
+    const char * ub = (const char *) unary->data;
+    if (n_tok > 1 && xb < ub + ggml_nbytes(unary) && ub < xb + ggml_nbytes(x)) {
+        return false;
+    }
     const int    yrb    = (int) (GGML_PAD(n_lo, MATRIX_ROW_PADDING) / QK8_1);
     const size_t nbytes = (size_t) n_tok * (size_t) yrb * sizeof(block_q8_1);
     ctx.q8_1_owned_put(unary, unary->data, n_lo, n_tok, ctx.curr_stream_no, nbytes);
