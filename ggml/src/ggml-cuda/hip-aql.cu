@@ -108,7 +108,7 @@ constexpr uint32_t kQueuePackets = 4096;
 constexpr uint32_t kKargSlot     = 1024;
 constexpr uint32_t kKargMax      = kKargSlot - 256;
 constexpr int      kMaxDevices   = 16;
-constexpr int      kPlayRing     = 64;
+constexpr int      kPlayRing     = 1024;
 constexpr int      kReserve      = 4;
 
 // ------------------------------------------------------------------ the HIP entry points we hook
@@ -314,6 +314,7 @@ bool env_host_stats() {
 struct HostStats {
     long    n_play = 0, n_put = 0, n_wait = 0, n_sleep = 0, n_ring = 0;
     int64_t t_play = 0, t_put = 0, t_wait = 0, t_ring = 0;
+    int64_t t_hdp = 0, t_widx = 0, t_door = 0;
 };
 
 HostStats& host_stats() {
@@ -662,14 +663,21 @@ void host_writes_out(Dev& d) {
 
 void ring(Dev& d) {
     if (d.ringed == d.wr) return;
-    const int64_t t0 = env_host_stats() ? host_now_ns() : 0;
+    const bool st = env_host_stats();
+    const int64_t t0 = st ? host_now_ns() : 0;
     d.ringed = d.wr;
     host_writes_out(d);
+    const int64_t t1 = st ? host_now_ns() : 0;
     hsa_queue_store_write_index_screlease(d.q, d.wr);
+    const int64_t t2 = st ? host_now_ns() : 0;
     hsa_signal_store_relaxed(d.q->doorbell_signal, (hsa_signal_value_t)(d.wr - 1));
-    if (env_host_stats()) {
+    if (st) {
         HostStats& h = host_stats();
-        h.t_ring += host_now_ns() - t0;
+        const int64_t t3 = host_now_ns();
+        h.t_ring += t3 - t0;
+        h.t_hdp  += t1 - t0;
+        h.t_widx += t2 - t1;
+        h.t_door += t3 - t2;
         h.n_ring++;
     }
 }
@@ -1222,9 +1230,9 @@ bool tape_play(void* tape_v, void* stream_v, int device) {
         if (++h.n_play % 64 == 0) {
             const double n = (double) h.n_play * 1e3;
             fprintf(stderr, "hip-aql-host: plays %ld | ms/play: play %.2f put %.2f (wait_room %.2f, %.1f sleeps) ring %.2f "
-                            "| nodes %.0f/play\n",
+                            "(hdp %.2f widx %.2f door %.2f) | nodes %.0f/play\n",
                     h.n_play, h.t_play / n, h.t_put / n, h.t_wait / n, (double) h.n_sleep / h.n_play, h.t_ring / n,
-                    (double) h.n_put / h.n_play);
+                    h.t_hdp / n, h.t_widx / n, h.t_door / n, (double) h.n_put / h.n_play);
         }
     }
     return true;
