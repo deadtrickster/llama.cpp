@@ -227,6 +227,9 @@ bool chainable_ident(const std::string& ident) {
         "ssm_conv_state",
         "concat_cont",
         "mul_mat_f",
+        "gated_delta_net_cuda",
+        "mm_ids_helper",
+        "shexp_tail_f32",
         nullptr,
     };
     for (const char* const* p = kChainable; *p; ++p)
@@ -306,6 +309,18 @@ bool nochained(const std::string& ident) {
     }();
     if (list.size() <= 2) return false;
     return list.find("," + ident + ",") != std::string::npos;
+}
+
+// A chained kernel pays its prologue in every block (the wait, the acquire fence, the scalar
+// invalidate) and saves one acquire for the whole packet, so it pays only when its grid is small.
+// Measured on qwen4 (2027-01-01): a 256-block limit is best at both stream counts, 64 loses the
+// 4-stream gain and 1024 gives back part of the 1-stream one. 0 disables chaining.
+uint64_t chain_max_blocks() {
+    static const uint64_t n = [] {
+        const char* e = std::getenv("GGML_HIP_AQL_CHAIN_MAX_BLOCKS");
+        return e && e[0] ? std::strtoull(e, nullptr, 10) : (uint64_t)256;
+    }();
+    return n;
 }
 
 std::string fmt(const char* f, ...) {
@@ -940,7 +955,7 @@ void* tape_build(void* graph_v, int device) {
         tn.k = k;
         for (int d = 0; d < 3; ++d) { tn.grid[d] = grid[d]; tn.block[d] = block[d]; }
         tn.shm = shm;
-        tn.chained = k->chained && !nochained(k->ident);
+        tn.chained = k->chained && !nochained(k->ident) && (uint64_t)grid[0] * grid[1] * grid[2] <= chain_max_blocks();
         tn.blocks = (uint64_t)grid[0] * grid[1] * grid[2];
         tn.karg_n = k->karg_n;
         tn.karg.assign(tn.karg_n, 0);

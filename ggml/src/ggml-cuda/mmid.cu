@@ -2,6 +2,7 @@
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "convert.cuh"
+#include "hip-aql-chain.cuh"
 #include "mmid.cuh"
 
 // To reduce shared memory use, store "it" and "iex_used" with 22/10 bits each.
@@ -123,8 +124,7 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
 //   so the tiles of each expert are next to each other. The tiles of the skipped slots (id -1) are empty and come first.
 // With tiles_by_col tile_spec instead has n_tokens*n_expert_used elements, element i is the tile that starts at column i or an empty tile.
 template <int n_expert_used_template, ggml_type type_dst, int n_exp>
-__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
-static __global__ void mm_ids_helper(
+static __device__ __forceinline__ void mm_ids_helper_body(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
@@ -380,6 +380,22 @@ static __global__ void mm_ids_helper(
         tile_spec[fastdiv(nex_prev[k] + n_dumped[k] + tile_width.z - 1, tile_width) + expert]
             = {expert, col_low, col_high, /*padding =*/ 0};
     }
+}
+
+template <int n_expert_used_template, ggml_type type_dst, int n_exp>
+__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mm_ids_helper(
+        const int32_t * __restrict__ ids,
+        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
+        const int si1, const int sis1, const bool write_inverse, const int ne_store, const bool tiles_by_col,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
+        const int64_t stride_col_dst) {
+    ggml_aql_chain_wait();
+    mm_ids_helper_body<n_expert_used_template, type_dst, n_exp>(ids, ids_src1, ids_dst, tile_spec, n_tokens,
+        n_expert_used_var, nchannels_y, tile_width, si1, sis1, write_inverse, ne_store, tiles_by_col, dst, n_experts,
+        nrows, stride_channel_dst, stride_col_dst);
+    ggml_aql_chain_done();
 }
 
 // Number of experts one warp scans in one pass over the ids tensor in the templated path.

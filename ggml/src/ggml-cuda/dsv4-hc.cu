@@ -1486,6 +1486,7 @@ static __global__ void __launch_bounds__(256) shexp_tail_f32(
         const float * __restrict__ wg, const float * __restrict__ x, int64_t sx1,
         const float * __restrict__ sh, int64_t ss1, const float * __restrict__ moe, int64_t sm1,
         float * __restrict__ dst, int64_t sd1, int n_in, int n_out) {
+    ggml_aql_chain_wait();
     __shared__ float s_sum[32];
     const int t = blockIdx.y;
     float acc = 0.0f;
@@ -1498,6 +1499,7 @@ static __global__ void __launch_bounds__(256) shexp_tail_f32(
     if (c < n_out) {
         dst[t*sd1 + c] = moe[t*sm1 + c] + sh[t*ss1 + c] * g;
     }
+    ggml_aql_chain_done();
 }
 
 bool ggml_cuda_op_shexp_tail(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_mm, const ggml_tensor * mul,
