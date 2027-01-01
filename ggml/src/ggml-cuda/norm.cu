@@ -1046,7 +1046,7 @@ template <int BLOCK_SIZE>
 static __global__ void gdn_tail_norm_f32(
         const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ z,
         float * __restrict__ dst, block_q8_1 * __restrict__ y,
-        int ncols, int nrows, int64_t sx1, int64_t sz1, int64_t sd1, float eps) {
+        int ncols, int nrows, int n_heads, int64_t sx1, int64_t sz1, int64_t sz2, int64_t sd1, float eps) {
     __shared__ float s_sum[32];
     const int     row    = blockIdx.x;
     const int     tid    = threadIdx.x;
@@ -1066,7 +1066,8 @@ static __global__ void gdn_tail_norm_f32(
     if (!active) {
         return;
     }
-    const float4 zv = ((const float4 *) (z + row*sz1))[tid];
+    // z is a view of the qkvz mat-vec: its head stride is ncols and its token stride is the qkvz row
+    const float4 zv = ((const float4 *) (z + (int64_t) (row / n_heads) * sz2 + (int64_t) (row % n_heads) * sz1))[tid];
     const float4 wv = ((const float4 *) w)[tid];
     const float  o0 = __fmul_rn(__fmul_rn(__fmul_rn(rms, r.x), wv.x), 1.0f / (1.0f + expf(-zv.x)));
     const float  o1 = __fmul_rn(__fmul_rn(__fmul_rn(rms, r.y), wv.y), 1.0f / (1.0f + expf(-zv.y)));
@@ -1105,7 +1106,9 @@ bool ggml_cuda_op_gdn_tail(ggml_backend_cuda_context & ctx, ggml_tensor * rms, g
     if (x->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32 ||
             w->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
             !ggml_is_contiguous(mul2) || !ggml_are_same_shape(x, z) || !ggml_are_same_shape(x, mul2) ||
-            z->nb[0] != sizeof(float) || x->nb[0] != sizeof(float) || mul2->nb[0] != sizeof(float)) {
+            z->nb[0] != sizeof(float) || x->nb[0] != sizeof(float) || mul2->nb[0] != sizeof(float) ||
+            x->ne[3] != 1 || z->ne[3] != 1 || z->nb[1] != ggml_row_size(z->type, x->ne[0]) ||
+            z->nb[2] % sizeof(float) != 0) {
         if (getenv("GGML_HIP_GDN_TAIL_DEBUG") != nullptr) {
             fprintf(stderr, "gdn_tail-op: no: types/contig/shape x %d z %d mul2 %d w %d cx %d cz %d cm %d sxz %d sxm %d\n",
                     (int) x->type, (int) z->type, (int) mul2->type, (int) w->type, (int) ggml_is_contiguous(x),
@@ -1136,12 +1139,13 @@ bool ggml_cuda_op_gdn_tail(ggml_backend_cuda_context & ctx, ggml_tensor * rms, g
     const dim3 grid_dims((unsigned) nrows, 1, 1);
     const int64_t sx1 = x->nb[1] / sizeof(float);
     const int64_t sz1 = z->nb[1] / sizeof(float);
+    const int64_t sz2 = z->nb[2] / sizeof(float);
     const int64_t sd1 = mul2->nb[1] / sizeof(float);
     const float   eps = ggml_get_op_params_f32(rms, 0);
 #define GGML_GDN_TAIL_LAUNCH(BS)                                                                                     \
     gdn_tail_norm_f32<BS><<<grid_dims, dim3(BS, 1, 1), 0, ctx.stream()>>>(                                            \
             (const float *) x->data, (const float *) w->data, (const float *) z->data,                               \
-            (float *) mul2->data, y, (int) ncols, (int) nrows, sx1, sz1, sd1, eps)
+            (float *) mul2->data, y, (int) ncols, (int) nrows, (int) x->ne[1], sx1, sz1, sz2, sd1, eps)
     switch ((int) block_dims.x) {
         case 32:   GGML_GDN_TAIL_LAUNCH(32);   break;
         case 128:  GGML_GDN_TAIL_LAUNCH(128);  break;
