@@ -1982,6 +1982,14 @@ static void mul_mat_vec_q_moe_launch(
         (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) &&
         get_device_table_id(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) == MMVQ_PARAMETERS_RDNA4;
     const dim3 block_dims(warp_size, pad_block ? 4 : ncols_dst);
+    static const bool moe_launch_stats = getenv("GGML_CUDA_MMVQ_MOE_STATS") != nullptr;
+    if (moe_launch_stats) {
+        static std::atomic<int> n_shown{0};
+        if (n_shown.fetch_add(1) < 24) {
+            fprintf(stderr, "[moe-launch] type %s ncols_dst %u ncols_x %u nrows_x %u nch %d pad %d\n",
+                    ggml_type_name(type), ncols_dst, ncols_x, nrows_x, nchannels_dst, (int) pad_block);
+        }
+    }
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = mmvq_has_fusion(fusion);
