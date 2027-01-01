@@ -5784,7 +5784,7 @@ bool server_prompt_cache::open_ckpt_store(std::string & err) {
 // content-addressed, so a state a record already wrote is named rather than written again. A state the store lacks
 // is staged on the writer thread (a job of its own, no record): the checkpoint stays resident until the write lands,
 // so a cut that arrives in between reads the resident bytes. Server thread only
-bool server_prompt_cache::tier_ckpt(const std::shared_ptr<const common_prompt_checkpoint> & cp) {
+bool server_prompt_cache::tier_ckpt(const std::shared_ptr<const common_prompt_checkpoint> & cp, bool allow_write) {
     if (!ckpt_tier_on() || !cp || cp->data_tgt.empty() || cp->tier_pending) {
         return false;
     }
@@ -5792,6 +5792,18 @@ bool server_prompt_cache::tier_ckpt(const std::shared_ptr<const common_prompt_ch
     const size_t n = c->data_tgt.size();
     if (n == 0) {
         return false;
+    }
+    // [ckpt-tier] a state the store lacks is a checkpoint-state write like any record's: the cadence of
+    // --cache-tier-ckpt-tokens decides whether one is due, and a disk over its budget keeps its records instead.
+    // Both are checked before the state is hashed, so a refused state costs nothing until it is due
+    if (!allow_write) {
+        return false;
+    }
+    if (limit_disk > 0) {
+        const size_t used = disk_size() + ckpt_tier_pending_bytes.load();
+        if (used + n > limit_disk) {
+            return false;
+        }
     }
     cache_group_id id;
     id.key.pos_lo   = (llama_pos) c->n_tokens;
@@ -5825,8 +5837,32 @@ bool server_prompt_cache::tier_ckpt(const std::shared_ptr<const common_prompt_ch
     job->new_ckpt_states.emplace_back(id, l2_bytes(c->data_tgt, 0, n));
     job->t_start     = ggml_time_us();
     c->tier_pending  = true;
+    ckpt_tier_pending_bytes += n;
     l2_enqueue(std::move(job));
     return true;
+}
+
+// [ckpt-tier] the deepest state of this prompt the checkpoint store holds, for the tier pass's write cadence: the
+// tiered descriptors carry their hash, so the lookup hashes no state bytes
+int server_prompt_cache::ckpt_stored_depth(const server_prompt & p, int hint) const {
+    int depth = hint;
+    if (packs_ckpt == nullptr) {
+        return depth;
+    }
+    for (const auto & c : p.checkpoints) {
+        if (!c->tiered_tgt() || (int) c->n_tokens <= depth) {
+            continue;
+        }
+        cache_group_id id;
+        id.key.pos_lo   = (llama_pos) c->n_tokens;
+        id.key.n_window = 1;
+        id.hash_hi      = c->tier_tgt.hi;
+        id.hash_lo      = c->tier_tgt.lo;
+        if (packs_ckpt->exists(id)) {
+            depth = (int) c->n_tokens;
+        }
+    }
+    return depth;
 }
 
 // [ckpt-tier] read a tiered checkpoint's target state back into an arena buffer. The hash is verified by the store;
@@ -8464,6 +8500,10 @@ void server_prompt_cache::poll_writes() {
         if (job->ckpt_only) {
             // [ckpt-tier] one checkpoint state's write: the checkpoint gives its arena slab back, and the store entry
             // stays pinned for as long as the checkpoint lives (the enqueue pin is kept, not dropped below)
+            {
+                const uint64_t cur = ckpt_tier_pending_bytes.load();
+                ckpt_tier_pending_bytes = cur > job->tier_n ? cur - job->tier_n : 0;
+            }
             auto cp = job->tier_ckpt;
             common_prompt_checkpoint * c = cp ? const_cast<common_prompt_checkpoint *>(cp.get()) : nullptr;
             if (job->status == 1) {

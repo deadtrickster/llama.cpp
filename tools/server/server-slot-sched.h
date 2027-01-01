@@ -1463,8 +1463,13 @@ struct server_prompt_cache {
     std::set<cache_group_id> ckpt_tier_pins;
     bool ckpt_tier_on() const { return ckpt_tier_enabled && packs_ckpt != nullptr && l2_ckpt_named_records(); }
     // move a checkpoint's target state to the store (write it if the store lacks it) and give its arena slab back
-    // when the bytes are there. Server thread only. False when nothing was done (no store, no resident state)
-    bool tier_ckpt(const std::shared_ptr<const common_prompt_checkpoint> & c);
+    // when the bytes are there. Server thread only. False when nothing was done (no store, no resident state).
+    // `allow_write` is the --cache-tier-ckpt-tokens cadence: a state the store lacks is written only when it is due
+    bool tier_ckpt(const std::shared_ptr<const common_prompt_checkpoint> & c, bool allow_write = true);
+    // the deepest checkpoint state of this prompt the store holds, for the tier pass's write cadence: the tiered
+    // descriptors are looked up by their hash and `hint` is the depth the record path last wrote, so no state
+    // bytes are hashed here (the pass runs once a second)
+    int ckpt_stored_depth(const server_prompt & p, int hint) const;
     // read a tiered checkpoint's target state back into an arena buffer, verifying the hash. Throws
     // common_state_buf_full when the arena has no room ("not now"): the caller skips or prefills, never a malloc
     bool ckpt_read_back(const common_prompt_checkpoint & c, common_state_buf & out, std::string & err);
@@ -1474,6 +1479,8 @@ struct server_prompt_cache {
     void ckpt_tier_sync(const std::vector<cache_group_id> & desired);
     // [ckpt-tier] what the tier did: states tiered (bytes), reads back (bytes, time), and the refusals by reason
     std::atomic<uint64_t> n_ckpt_tiered{0}, bytes_ckpt_tiered{0}, n_ckpt_tier_fail{0};
+    // the bytes of the tier writes queued or in flight, charged against the disk budget before they land
+    std::atomic<uint64_t> ckpt_tier_pending_bytes{0};
     std::atomic<uint64_t> n_ckpt_readback{0}, bytes_ckpt_readback{0}, n_ckpt_readback_refused{0}, n_ckpt_readback_fail{0};
     std::atomic<uint64_t> us_ckpt_readback{0};
 

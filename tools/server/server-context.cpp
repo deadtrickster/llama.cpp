@@ -14650,6 +14650,7 @@ private:
     // ids to pin. Cleared at the end of every pass, so no checkpoint outlives its prompt here. Members, not locals: a
     // pass runs on the decode loop, and the steady state allocates nothing
     std::vector<std::shared_ptr<const common_prompt_checkpoint>> ckpt_tier_live;
+    std::vector<bool>                                            ckpt_tier_live_allow;
     std::vector<const common_prompt_checkpoint *>                ckpt_tier_keep;
     std::vector<cache_group_id>                                  ckpt_tier_desired;
     size_t n_ckpt_live_resident = 0, bytes_ckpt_live_resident = 0;
@@ -14663,10 +14664,12 @@ private:
             return;
         }
         ckpt_tier_live.clear();
+        ckpt_tier_live_allow.clear();
         ckpt_tier_keep.clear();
         ckpt_tier_desired.clear();
+        const int ckpt_tokens = prompt_cache->ckpt_tokens;
 
-        const auto visit = [&](const server_prompt & p) {
+        const auto visit = [&](const server_prompt & p, int hint) {
             const common_prompt_checkpoint * newest = nullptr;
             for (const auto & c : p.checkpoints) {
                 if (newest == nullptr || c->n_tokens > newest->n_tokens) {
@@ -14677,25 +14680,53 @@ private:
             // kind of rung
             const int64_t pin = p.preamble_pin >= 0 ? p.preamble_pin
                 : (p.pinned_n_tokens.empty() ? -1 : *std::min_element(p.pinned_n_tokens.begin(), p.pinned_n_tokens.end()));
-            for (const auto & c : p.checkpoints) {
+            // [ckpt-tier] a state the store lacks is a checkpoint-state write like any record's, so the cadence of
+            // --cache-tier-ckpt-tokens decides which ones are due (0 = only at eviction)
+            int due = ckpt_tokens > 0 ? prompt_cache->ckpt_stored_depth(p, hint) : 0;
+            std::vector<std::shared_ptr<const common_prompt_checkpoint>> order(p.checkpoints.begin(), p.checkpoints.end());
+            std::sort(order.begin(), order.end(), [](const std::shared_ptr<const common_prompt_checkpoint> & a,
+                                                      const std::shared_ptr<const common_prompt_checkpoint> & b) {
+                return a->n_tokens < b->n_tokens;
+            });
+            for (const auto & c : order) {
                 ckpt_tier_live.push_back(c);
-                if (c.get() == newest || (pin >= 0 && c->n_tokens == pin)) {
+                const bool keep = c.get() == newest || (pin >= 0 && c->n_tokens == pin);
+                bool allow = true;
+                if (ckpt_tokens == 0) {
+                    allow = false;
+                } else if (ckpt_tokens > 0 && (int) c->n_tokens < due + ckpt_tokens) {
+                    allow = false;
+                }
+                if (allow && !keep) {
+                    due = (int) c->n_tokens;
+                }
+                ckpt_tier_live_allow.push_back(allow);
+                if (keep) {
                     ckpt_tier_keep.push_back(c.get());
                 }
             }
         };
         for (const auto & slot : slots) {
-            visit(slot.prompt);
+            visit(slot.prompt, slot.wt_ckpt_depth);
         }
         for (const auto & s : seqs) {
             if (s.slot == nullptr) {
-                visit(s.prompt);
+                visit(s.prompt, s.wt_ckpt_depth);
             }
         }
         for (const auto & st : prompt_cache->states) {
-            if (!st.dropped && !st.broken) {
-                visit(st.prompt);
+            if (st.dropped || st.broken) {
+                continue;
             }
+            int hint = 0;
+            for (const auto * ids : { &st.spilled_ckpt_named, &st.ckpt_groups, &st.ckpt_trail }) {
+                for (const auto & id : *ids) {
+                    if (id.hash_hi != 0 || id.hash_lo != 0) {
+                        hint = std::max<int>(hint, id.key.pos_lo);
+                    }
+                }
+            }
+            visit(st.prompt, hint);
         }
 
         // the store entries the live tiered checkpoints still need stay pinned before anything can punch them; a
@@ -14714,14 +14745,15 @@ private:
 
         // an older state goes to the store: a write if the store lacks it (the checkpoint stays resident until it
         // lands), or its arena slab back at once when the store holds it
-        for (const auto & c : ckpt_tier_live) {
+        for (size_t i = 0; i < ckpt_tier_live.size(); i++) {
+            const auto & c = ckpt_tier_live[i];
             if (c->data_tgt.empty() || c->tier_pending) {
                 continue;
             }
             if (std::find(ckpt_tier_keep.begin(), ckpt_tier_keep.end(), c.get()) != ckpt_tier_keep.end()) {
                 continue;
             }
-            prompt_cache->tier_ckpt(c);
+            prompt_cache->tier_ckpt(c, ckpt_tier_live_allow[i]);
         }
 
         // a pin that moved onto a tiered state brings it back into the arena: after the releases above, so the slab it
