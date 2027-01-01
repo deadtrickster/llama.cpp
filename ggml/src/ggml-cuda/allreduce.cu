@@ -8,11 +8,13 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // AllReduce for tensor-parallel inference across two GPUs (CUDA or
@@ -867,6 +869,27 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     return ok;
 }
 
+// [TAG_AR_TENSOR_DUMP] diagnostic: write a buffer to <prefix>.<tag>.bin
+static void ggml_cuda_ar_dump_buf(const char * prefix, const char * tag, const void * src, size_t nbytes, bool device) {
+    std::vector<char> buf(nbytes);
+    if (device) {
+        if (cudaMemcpy(buf.data(), src, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            GGML_LOG_ERROR("ar-dump: memcpy %s failed\n", tag);
+            return;
+        }
+    } else {
+        memcpy(buf.data(), src, nbytes);
+    }
+    char fn[1024];
+    snprintf(fn, sizeof fn, "%s.%s.bin", prefix, tag);
+    FILE * o = fopen(fn, "wb");
+    if (o) {
+        fwrite(buf.data(), 1, nbytes, o);
+        fclose(o);
+    }
+    GGML_LOG_WARN("ar-dump: %s %zu bytes -> %s\n", tag, nbytes, fn);
+}
+
 bool ggml_cuda_ar_allreduce(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
@@ -906,6 +929,19 @@ bool ggml_cuda_ar_allreduce(
     GGML_ASSERT(ne > 0);
 
     const size_t   input_nbytes = ggml_nbytes(tensors[0]);
+
+    if (const char * tdump = getenv("GGML_CUDA_AR_TENSOR_DUMP"); tdump != nullptr && ggml_nelements(tensors[0]) > 4096) {
+        static int n_dump = 0;
+        if (n_dump++ == 0) {
+            for (int i = 0; i < n; ++i) {
+                ggml_cuda_set_device(p->devices[i]);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                char tag[64];
+                snprintf(tag, sizeof tag, "ar.dev%d.in", i);
+                ggml_cuda_ar_dump_buf(tdump, tag, tensors[i]->data, input_nbytes, true);
+            }
+        }
+    }
 
     // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
     // the reduction (chunked or copy-engine), halving on-wire bytes. Matches
@@ -1102,6 +1138,19 @@ bool ggml_cuda_ar_allreduce(
                 if (last_chunk) {
                     CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
                 }
+            }
+        }
+    }
+
+    if (const char * tdump = getenv("GGML_CUDA_AR_TENSOR_DUMP"); ok && tdump != nullptr && ggml_nelements(tensors[0]) > 4096) {
+        static int n_dump2 = 0;
+        if (n_dump2++ == 0) {
+            for (int i = 0; i < n; ++i) {
+                ggml_cuda_set_device(p->devices[i]);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                char tag[64];
+                snprintf(tag, sizeof tag, "ar.dev%d.out", i);
+                ggml_cuda_ar_dump_buf(tdump, tag, tensors[i]->data, input_nbytes, true);
             }
         }
     }
@@ -1471,6 +1520,20 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
 
+    if (const char * tdump = getenv("GGML_HC_AR_TENSOR_DUMP"); tdump != nullptr && exchange && count > 4096) {
+        static int n_dump = 0;
+        if (n_dump++ == 0) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            char tag[64];
+            snprintf(tag, sizeof tag, "hc.dev%d.x", ctx.device);
+            ggml_cuda_ar_dump_buf(tdump, tag, x->data, (size_t) count * sizeof(float), true);
+            snprintf(tag, sizeof tag, "hc.dev%d.residual", ctx.device);
+            ggml_cuda_ar_dump_buf(tdump, tag, residual->data, (size_t) count * hc * sizeof(float), true);
+            snprintf(tag, sizeof tag, "hc.dev%d.post", ctx.device);
+            ggml_cuda_ar_dump_buf(tdump, tag, post->data, ggml_nbytes(post), true);
+        }
+    }
+
 #define LAUNCH_HC_POST_AR_KERNEL(T_wire) \
     ggml_cuda_hc_post_ar_kernel<T_wire><<<grid, block, shmem, stream>>>( \
         reinterpret_cast<const float *>(x->data), \
@@ -1496,6 +1559,17 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 #undef LAUNCH_HC_POST_AR_KERNEL
     CUDA_CHECK(cudaGetLastError());
+    if (const char * tdump = getenv("GGML_HC_AR_TENSOR_DUMP"); tdump != nullptr && exchange && count > 4096) {
+        static int n_dump2 = 0;
+        if (n_dump2++ == 0) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            char tag[64];
+            snprintf(tag, sizeof tag, "hc.dev%d.dst", ctx.device);
+            ggml_cuda_ar_dump_buf(tdump, tag, dst->data, (size_t) count * hc * sizeof(float), true);
+            snprintf(tag, sizeof tag, "hc.dev%d.wire", ctx.device);
+            ggml_cuda_ar_dump_buf(tdump, tag, st->wire[rank].host, st->buf_bytes * GGML_CUDA_HC_AR_POOL, false);
+        }
+    }
     return true;
 }
 
