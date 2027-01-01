@@ -1216,7 +1216,6 @@ static void bench() {
 static int test_bookkeeping_bytes() {
     const uint32_t n_cells = 4096;
     const size_t   bits    = ((size_t) n_cells + 63)/64 * sizeof(uint64_t);
-    const size_t   node    = 40; // one set node
 
     llama_kv_cells cells;
     cells.resize(n_cells);
@@ -1262,8 +1261,9 @@ static int test_bookkeeping_bytes() {
         return 1;
     }
 
-    // the seq_pos node slab: one node per cell for one sequence, a second chunk for shared cells, and both
-    // the extra chunk and every chunk go back once the cells are reset
+    // the seq_pos chunk pool: sized for the pool's cells (one entry each) plus slack, so the first sequence and a
+    // shared second one fit without a new block; enough shared sequences grow it in a block; reset returns the chunks
+    // to the pool and keeps the blocks (a reset of the cells is not a resize)
     llama_kv_cells c4;
     c4.resize(1024);
     for (uint32_t i = 0; i < 1024; ++i) {
@@ -1275,13 +1275,28 @@ static int test_bookkeeping_bytes() {
         c4.seq_add(i, 1);
     }
     const size_t shared = c4.bytes();
-    if (shared < one_seq + 1024*node) {
-        fprintf(stderr, "shared cells did not grow the node slab: %zu -> %zu\n", one_seq, shared);
+    if (shared > one_seq + 1024) {
+        fprintf(stderr, "a second sequence reallocated the seq_pos pool: %zu -> %zu\n", one_seq, shared);
+        return 1;
+    }
+    for (llama_seq_id s = 2; s < 12; ++s) {
+        for (uint32_t i = 0; i < 1024; ++i) {
+            c4.seq_add(i, s);
+        }
+    }
+    const size_t many = c4.bytes();
+    if (many < one_seq + 1024*8) {
+        fprintf(stderr, "shared cells did not grow the seq_pos pool: %zu -> %zu\n", one_seq, many);
         return 1;
     }
     c4.reset();
-    if (c4.bytes() + 1024*node > shared) {
-        fprintf(stderr, "reset kept the shared-cell node chunks: %zu (was %zu)\n", c4.bytes(), shared);
+    if (many - c4.bytes() > 12*128) { // the 12 seq_bits slabs go, the pool's blocks stay
+        fprintf(stderr, "reset dropped the seq_pos pool's blocks: %zu (was %zu)\n", c4.bytes(), many);
+        return 1;
+    }
+    c4.resize(1024);
+    if (c4.bytes() > many) {
+        fprintf(stderr, "a resize kept the grown seq_pos pool: %zu (was %zu)\n", c4.bytes(), many);
         return 1;
     }
 
