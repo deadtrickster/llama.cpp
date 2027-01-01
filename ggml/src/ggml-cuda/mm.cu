@@ -1144,15 +1144,19 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                     s1->name ? s1->name : "-", ggml_op_name(s1->op), (s2 != nullptr && s2->name != nullptr) ? s2->name : "-",
                     s2 != nullptr ? ggml_op_name(s2->op) : "-", (int) ggml_cuda_op_mul_mat_use_fwht(dst));
         }
-        const bool had = dst->src[1]->name != nullptr && strstr(dst->src[1]->name, "attn_pregate-39") != nullptr;
+        const ggml_tensor * hx = dst->src[1]->src[0];
+        const bool had = hx != nullptr && hx->name != nullptr && strstr(hx->name, "attn_pregate-39") != nullptr;
         const bool wo  = dst->name != nullptr && strstr(dst->name, "attn_output-39") != nullptr;
         if (had || wo) {
             static int n_a39 = 0;
             if (n_a39++ < 8) {
                 CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-                const ggml_tensor * ts[2] = { dst, dst->src[1] };
-                const char * tn[2] = { had ? "vrot_out" : "wo_out", had ? "vrot_in" : "wo_in" };
-                for (int i = 0; i < 2; i++) {
+                const ggml_tensor * s1 = dst->src[1];
+                const ggml_tensor * gate = (s1 != nullptr && s1->src[0] != nullptr) ? s1->src[0]->src[1] : nullptr;
+                const ggml_tensor * ts[3] = { dst, had ? hx : s1, wo ? gate : nullptr };
+                const char * tn[3] = { had ? "vrot_out" : "wo_out", had ? "vrot_in" : "wo_in", "gate_sigmoid" };
+                for (int i = 0; i < 3; i++) {
+                    if (ts[i] == nullptr) continue;
                     const size_t nb = ggml_nbytes(ts[i]);
                     std::vector<char> buf(nb);
                     if (cudaMemcpy(buf.data(), ts[i]->data, nb, cudaMemcpyDeviceToHost) == cudaSuccess) {
