@@ -2214,11 +2214,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_set_device(ctx.device);
 
     // [TAG_FA_SHAPE_DUMP] GGML_FA_SHAPE_DUMP=1 prints the attention inputs' shapes and the chosen path
-    if (getenv("GGML_FA_SHAPE_DUMP") != nullptr && dst->name != nullptr && strstr(dst->name, "kqv_out") != nullptr) {
+    if (getenv("GGML_FA_SHAPE_DUMP") != nullptr && dst->src[0] != nullptr && dst->src[0]->name != nullptr &&
+            (strstr(dst->src[0]->name, "q_qsa") != nullptr ||
+             (dst->src[3] != nullptr && dst->src[3]->name != nullptr && strstr(dst->src[3]->name, "kq_mask_qsa") != nullptr))) {
         const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mk = dst->src[3], * kr = dst->src[5];
         const best_fattn_kernel best = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
-        fprintf(stderr, "fa-shape: %s dev %d best %d ids_only %d | Q ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | K ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | V ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | mask ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld type %d flags %d | kv_rows ne %lld,%lld nb %lld,%lld | dst ne %lld,%lld,%lld,%lld\n",
-                dst->name, ggml_cuda_get_device(), (int) best,
+        fprintf(stderr, "fa-shape: dst %s q %s mask %s dev %d best %d ids_only %d | Q ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | K ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | V ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | mask ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld type %d flags %d | kv_rows ne %lld,%lld nb %lld,%lld | dst ne %lld,%lld,%lld,%lld\n",
+                dst->name ? dst->name : "-", dst->src[0]->name, (mk != nullptr && mk->name != nullptr) ? mk->name : "-", ggml_cuda_get_device(), (int) best,
                 mk != nullptr && (mk->flags & GGML_TENSOR_FLAG_IDS_ONLY) != 0,
                 (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3],
                 (long long) Q->nb[0], (long long) Q->nb[1], (long long) Q->nb[2], (long long) Q->nb[3],
