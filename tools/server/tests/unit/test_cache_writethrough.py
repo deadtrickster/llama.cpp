@@ -174,7 +174,8 @@ def test_evicting_a_written_through_conversation_writes_nothing(tmp_path):
 
         # the seat A held is what B needs, so A's entry is made room for here
         complete(server, PROMPT_B)
-        text = read_log(log)
+        # the line is logged by the server's log worker, which a loaded box can lag behind the response
+        text = wait_for_log(log, "adopted the write-through file")
     finally:
         server.stop()
 
