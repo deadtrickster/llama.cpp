@@ -68,11 +68,14 @@ def read_log(path: str) -> str:
 
 def settle(server: ServerProcess, log: str, done, seconds: float = 60.0) -> str:
     """the writer lands a record after the response, and the server only applies a write's result while a
-    request runs: keep the loop turning with one-token turns until `done(text)` holds, and return the text"""
+    request runs: keep the loop turning until `done(text)` holds, and return the text. The turn is a tokenize, which
+    needs no seat: a one-token completion takes the seat's conversation away from it, and the release that makes
+    writes a record at the tip, inside the cadence this file is about"""
     deadline = time.time() + seconds
     text = read_log(log)
     while not done(text) and time.time() < deadline:
-        complete(server, "tick", n_predict=1)
+        res = server.make_request("POST", "/tokenize", data={"content": "tick"})
+        assert res.status_code == 200, f"tokenize failed: {res.body}"
         time.sleep(0.1)
         text = read_log(log)
     return text
