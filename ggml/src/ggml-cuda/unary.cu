@@ -1081,8 +1081,15 @@ bool ggml_cuda_op_scale_view_silu(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
     const int    yrb    = (int) (GGML_PAD(n_lo, MATRIX_ROW_PADDING) / QK8_1);
     const size_t nbytes = (size_t) n_tok * (size_t) yrb * sizeof(block_q8_1);
-    ctx.q8_1_owned_put(unary, unary->data, n_lo, n_tok, ctx.curr_stream_no, nbytes);
-    block_q8_1 * y = (block_q8_1 *) ctx.q8_1_owned_get(unary, unary->data, n_lo, n_tok, ctx.curr_stream_no);
+    static const bool q81_off = [] {
+        const char * e = getenv("GGML_HIP_SCALE_SILU_Q81");
+        return e != nullptr && atoi(e) == 0;
+    }();
+    block_q8_1 * y = nullptr;
+    if (!q81_off) {
+        ctx.q8_1_owned_put(unary, unary->data, n_lo, n_tok, ctx.curr_stream_no, nbytes);
+        y = (block_q8_1 *) ctx.q8_1_owned_get(unary, unary->data, n_lo, n_tok, ctx.curr_stream_no);
+    }
 
     const dim3  grid_dims((unsigned) n_tok, 1, 1);
     const dim3  block_dims((unsigned) n_lo, 1, 1);
