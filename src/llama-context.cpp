@@ -1665,7 +1665,7 @@ bool llama_context::set_n_seq_max(uint32_t n_seq_max_new) {
     }
 
     // the MTP draft reads one h row per sequence at n_batch + seq_id; the rows are rewritten each round
-    if (h_nextn_dev && h_nextn_dev->ne[1] < (int64_t) (cparams.n_batch + cparams.n_seq_max)) {
+    if (h_nextn_dev && h_nextn_dev->ne[1] < h_nextn_dev_rows()) {
         h_nextn_dev_alloc();
     }
 
@@ -2656,7 +2656,7 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), h_nextn_dev_rows());
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     // the accept kernel writes the state and copies the h_nextn row in one pass, so both are in this buffer
@@ -2684,8 +2684,10 @@ bool llama_context::h_nextn_dev_alloc() {
         ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
         ev_h_nextn_read.reset(ggml_backend_event_new(h_nextn_dev_dev));
     }
+    // a backend without events (the CPU) runs synchronously: the reads and writes of the buffer synchronize instead
     if (!ev_h_nextn_written || !ev_h_nextn_read) {
-        return fail("the device has no events");
+        ev_h_nextn_written.reset();
+        ev_h_nextn_read.reset();
     }
 
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
@@ -4365,12 +4367,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
     }
-    if (write_h_nextn) {
+    if (write_h_nextn && ev_h_nextn_written) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
     }
     if (state_src) {
-        if (state_backend) {
+        if (state_backend && state_src->ev_h_nextn_read) {
             ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
             state_src->ev_h_nextn_read_recorded = true;
         } else {
@@ -4995,6 +4997,8 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.spec_state    =*/ spec_state,
         /*.spec_eog      =*/ spec_eog,
+        /*.spec_draft_rows =*/ cparams.ctx_state_src != nullptr && cparams.ctx_state_src->get_spec_accept_dev(),
+        /*.spec_draft_base =*/ spec_draft_base(),
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
@@ -5031,6 +5035,8 @@ void llama_context::graph_params_fill(
     out.h_nextn_src   = supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
     out.spec_state    = spec_state;
     out.spec_eog      = spec_eog;
+    out.spec_draft_rows = cparams.ctx_state_src != nullptr && cparams.ctx_state_src->get_spec_accept_dev();
+    out.spec_draft_base = spec_draft_base();
     out.w_scales      = &model.w_scales;
     out.samplers      = sampling.samplers;
     out.n_outputs     = n_outputs;

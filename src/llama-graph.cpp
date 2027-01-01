@@ -302,6 +302,22 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
+void llm_graph_input_spec_rows::set_input(const llama_ubatch * ubatch) {
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    GGML_ASSERT(rows->ne[0] == n_tokens);
+    GGML_ASSERT(ggml_backend_buffer_is_host(rows->buffer));
+
+    int64_t * data = (int64_t *) rows->data;
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        data[i] = base + ubatch->seq_id[i][0];
+    }
+}
+
+bool llm_graph_input_spec_rows::can_reuse(const llm_graph_params & params) {
+    return rows->ne[0] == params.ubatch.n_tokens;
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -2059,6 +2075,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     spec_state       (params.spec_state),
     spec_eog         (params.spec_eog),
+    spec_draft_rows  (params.spec_draft_rows),
+    spec_draft_base  (params.spec_draft_base),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -5677,6 +5695,33 @@ void llm_graph_context::build_spec_accept() const {
     }
 
     res->t_spec_accept = last;
+}
+
+// The draft graph writes its own h_nextn rows to the scratch region of the target's h_nextn buffer, so the second
+// draft round reads a device row like the first and both rounds build the same graph.
+void llm_graph_context::build_spec_draft_h() const {
+    ggml_tensor * src = res->t_h_nextn;
+    if (!spec_draft_rows || h_nextn_src == nullptr || src == nullptr) {
+        return;
+    }
+
+    // only a draft round has a row per token; a catch-up batch has no outputs and writes nothing
+    if (n_outputs != n_tokens) {
+        return;
+    }
+
+    const int64_t n_rows = ggml_nrows(src);
+    GGML_ASSERT(src->ne[0] == h_nextn_src->ne[0] && n_rows == n_tokens);
+    GGML_ASSERT(spec_draft_base + (int64_t) ubatch.n_seqs <= h_nextn_src->ne[1]);
+
+    auto inp = std::make_unique<llm_graph_input_spec_rows>(spec_draft_base);
+
+    inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_rows);
+    ggml_set_input(inp->rows);
+
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_src, ggml_reshape_2d(ctx0, src, src->ne[0], n_rows), inp->rows));
+
+    res->add_input(std::move(inp));
 }
 
 void llm_graph_context::build_sampling() const {

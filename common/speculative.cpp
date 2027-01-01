@@ -2253,6 +2253,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // copies the accepted h row to the scratch row itself, so pending_h never comes to the host between rounds
     bool    dev_accept  = false;
     int32_t n_batch_tgt = 0;
+    int32_t n_seq_max_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h
 
     // [mtp-fold] LLAMA_MTP_FOLD=1: a decode/verify batch's catch-up waits for the next draft(), whose round-1 pass
@@ -2357,6 +2358,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h.assign(n_seq, {});
 
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
+        n_seq_max_tgt = (int32_t) llama_n_seq_max(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
         // shared memory and chained heads keep the host rows
@@ -2643,6 +2645,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // the device accept copies the accepted h row to the scratch row itself; when its node did not take
         // this batch (a mixed batch, an unbound sampler) the row is uploaded from pending_h as before
         const bool dev_scratch = dev_accept && llama_spec_accept_ran(ctx_tgt);
+        if (dev_accept) {
+            static bool accept_ran_logged = false;
+            if (!accept_ran_logged && dev_scratch) {
+                accept_ran_logged = true;
+                SPC_INF("%s", "[spec-accept] the verify graph decides the round on the device\n");
+            }
+        }
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
@@ -3110,7 +3119,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     i_last[seq_id] = idx;
                 } else {
                     const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
-                    batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                    if (dev_accept) {
+                        // round 2 reads the row the round-1 draft graph wrote into the target's h_nextn buffer
+                        batch.set_embd_state_row(idx, n_batch_tgt + n_seq_max_tgt + seq_id);
+                    } else {
+                        batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                    }
                     i_last[seq_id] = idx;
                 }
             }

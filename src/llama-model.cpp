@@ -3545,6 +3545,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     llm->build_spec_accept();
 
+    llm->build_spec_draft_h();
+
     llm->res->set_outputs(params);
 
     return llm->res->get_gf();

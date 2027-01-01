@@ -177,6 +177,21 @@ public:
     const int64_t n_embd_state = 0;
 };
 
+// rows of the target's h_nextn buffer that the draft graph writes its own h rows to, one per output row
+class llm_graph_input_spec_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_spec_rows(int64_t base) : base(base) {}
+    virtual ~llm_graph_input_spec_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * rows = nullptr; // I64 [n_outputs]
+
+    const int64_t base;
+};
+
 // original batch index of each ubatch token, used as set_rows destination rows
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
 public:
@@ -936,6 +951,8 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     ggml_tensor * spec_state    = nullptr; // the device accept's state slots, I32 [16, n_seq_max]
     ggml_tensor * spec_eog      = nullptr; // the EOG bitmap, I8 [n_vocab]
+    bool spec_draft_rows = false;          // write the draft's h rows into h_nextn_src (see build_spec_draft_h())
+    int64_t spec_draft_base = 0;           // row of the first draft scratch row in h_nextn_src
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1047,6 +1064,8 @@ struct llm_graph_params {
             h_nextn_src   == other.h_nextn_src   &&
             spec_state    == other.spec_state    &&
             spec_eog      == other.spec_eog      &&
+            spec_draft_rows == other.spec_draft_rows &&
+            spec_draft_base == other.spec_draft_base &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1241,6 +1260,8 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_src;
     ggml_tensor * spec_state;
     ggml_tensor * spec_eog;
+    bool          spec_draft_rows;
+    const int64_t spec_draft_base;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1724,6 +1745,10 @@ struct llm_graph_context {
 
     // decide the greedy speculative accept on the device: state slot and h row copy per sequence
     void build_spec_accept() const;
+
+    // the draft graph writes its own h rows into the target's h_nextn buffer, so round 2 reads a device row too
+    // and both draft rounds share one input shape (see build_inp_embd_state())
+    void build_spec_draft_h() const;
 
     //
     // dense (out)
