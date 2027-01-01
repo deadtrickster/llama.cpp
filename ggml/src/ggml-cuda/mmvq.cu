@@ -944,6 +944,11 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 return 1;
         }
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA4 && small_k && ncols_dst >= 2 && ncols_dst <= 4) {
+        // the dispatch sets small_k at ncols 2-4 for a short row with many rows (2048x512): one warp
+        // per block otherwise, and 4 rows a block turns 2048 blocks into 512
+        return 4;
+    }
     return 1;
 }
 
@@ -2516,6 +2521,23 @@ static void mul_mat_vec_q_switch_ncols_dst(
             launch(one{}, std::false_type{}, std::false_type{});
         }
         return;
+    }
+
+    // RDNA4 ncols 2-4 is one warp per block; a short row (<= 32 K blocks) with many rows launches
+    // one block per row, so give a block 4 rows (calc_rows_per_block) and cut the block count 4x.
+    const bool rdna4_wide = table_id == MMVQ_PARAMETERS_RDNA4 &&
+        (ncols_x / ggml_cuda_type_traits<type>::qk) <= 32 && nrows_x >= 512;
+
+    if (rdna4_wide) {
+        switch (ncols_dst) {
+            case 2: launch(std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{}); break;
+            case 3: launch(std::integral_constant<int, 3>{}, std::true_type{}, std::false_type{}); break;
+            case 4: launch(std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{}); break;
+            default: break;
+        }
+        if (ncols_dst >= 2 && ncols_dst <= 4) {
+            return;
+        }
     }
 
     switch (ncols_dst) {
