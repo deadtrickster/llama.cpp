@@ -1401,7 +1401,7 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
                     float s = sum * p;
                     s += res[idst * hc_stride];
                     out[idst * hc_stride] = s;
-                    if (dst_dump != nullptr && count > 4096) {
+                    if (dst_dump != nullptr && exchange && count > 4096) {
                         dst_dump[((size_t) (token - 41) * (size_t) count + (size_t) (it * n_embd + i0)) * (size_t) hc + (size_t) idst] = s;
                     }
                 }
@@ -1429,7 +1429,7 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
                 float s = sum * p;
                 s += res[idst * hc_stride];
                 out[idst * hc_stride] = s;
-                if (dst_dump != nullptr && count > 4096) {
+                if (dst_dump != nullptr && exchange && count > 4096) {
                     dst_dump[((size_t) (token - 41) * (size_t) count + (size_t) (it * n_embd + i0)) * (size_t) hc + (size_t) idst] = s;
                 }
             }
