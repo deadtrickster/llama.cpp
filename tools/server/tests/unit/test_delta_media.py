@@ -64,6 +64,37 @@ def _server(cache_dir: str | None = None, reply_end: str | None = None, groups: 
     return s
 
 
+def _draft_server(cache_dir: str | None = None, reply_end: str | None = None, groups: bool = False,
+                  embd_mib: int = 64):
+    s = ServerPreset.small_test()
+    s.n_gpu_layer = 0
+    s.n_slots = 1
+    s.n_ctx = 4096
+    s.n_batch = 2048
+    s.n_ubatch = 512
+    s.n_predict = 24
+    s.n_threads = 2
+    s.temperature = 0.0
+    s.seed = 42
+    s.server_metrics = True
+    s.spec_type = "draft-mtp"
+    s.spec_draft_n_max = 3
+    s.extra_args = ["--delta-turns"]
+    s.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_INGEST": "1", "LLAMA_DELTA_VERIFY": "1",
+             "LLAMA_SERVER_TOKEN_CACHE_MIB": "64",
+             "LLAMA_ARG_DELTA_DURABLE_MS": "0",
+             "LLAMA_ARG_MEDIA_EMBD_MIB": str(embd_mib)}
+    if cache_dir is not None:
+        s.slot_save_path = cache_dir
+        s.cache_tier_disk_mib = 256
+    if reply_end is not None:
+        s.cache_write_at_reply_end = reply_end
+    if groups:
+        s.cache_wt_tokens = 256
+        s.cache_group_tokens = 256
+    return s
+
+
 def text_history() -> list:
     return [SYSTEM, {"role": "user", "content": "Name three rivers."}]
 
@@ -77,6 +108,32 @@ def image_history(seed: int) -> list:
                                      {"type": "image_url", "image_url": {"url": image_of(seed)}}]},
         {"role": "assistant", "content": "Blue."},
         {"role": "user", "content": "And the sky?"},
+    ]
+
+
+def draft_text_history() -> list:
+    """small-test's template takes no system turn: a long user turn makes the group write land before the image"""
+    return [{"role": "user", "content": "Rivers run to the sea and the sea is never full. " * 40 + "Name three rivers."}]
+
+
+def draft_image_history(seed: int) -> list:
+    return draft_text_history() + [
+        {"role": "assistant", "content": "Nile, Amazon, Danube."},
+        {"role": "user", "content": [{"type": "text", "text": "What colour is this?"},
+                                     {"type": "image_url", "image_url": {"url": image_of(seed)}}]},
+        {"role": "assistant", "content": "Blue."},
+        {"role": "user", "content": "And the sky?"},
+    ]
+
+
+def two_image_history(seed1: int, seed2: int) -> list:
+    """the first image is in the state a restart restores; the second is past it"""
+    return image_history(seed1) + [
+        {"role": "assistant", "content": "Blue."},
+        {"role": "user", "content": [{"type": "text", "text": "What colour is this?"},
+                                     {"type": "image_url", "image_url": {"url": image_of(seed2)}}]},
+        {"role": "assistant", "content": "Red."},
+        {"role": "user", "content": "And the sea?"},
     ]
 
 
@@ -218,6 +275,110 @@ def test_an_eviction_between_admission_and_prefill_keeps_the_pinned_rows(tmp_pat
         assert m["media_embd_evicted_total"] == 0, f"the pinned rows were evicted: {m}"
     finally:
         s.stop()
+
+
+def test_a_lost_chunk_below_the_restore_does_not_leave_the_chunks_past_it_unpinned(tmp_path):
+    """the first image is below the restored depth and has no rows or bytes; the second is past it and has rows.
+    Admission must pin the second even though the first has no supply, or the eviction takes its rows"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _server(cache, reply_end="on", embd_mib=0)
+    s.start(timeout_seconds=300)
+    try:
+        b1, _ = _delta_body(image_history(61))
+        r1 = _post(s, b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 1 and m["media_embd_entries"] == 0, m
+    finally:
+        s.stop()
+
+    s = _server(cache, reply_end="off", embd_mib=1)
+    s.start(timeout_seconds=300)
+    try:
+        b2, h2 = _delta_body(two_image_history(61, 62))
+        r2 = _post(s, b2, SESSION)
+        assert r2.status_code == 200, r2.text
+        st2 = r2.json()["delta_state"]
+        assert st2["response_id"], st2
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 1, f"only the second image should be encoded: {m}"
+        assert m["media_embd_entries"] == 1, f"only the second image's rows should be stored: {m}"
+        assert m["media_embd_evicted_total"] == 0, f"the second image's rows were evicted: {m}"
+        assert stubs(cache), f"no stub for the two-image turn: {os.listdir(cache)}"
+    finally:
+        kill(s)
+
+    s = _server(cache, reply_end="off", embd_mib=1)
+    s.env["LLAMA_SERVER_TEST_EMBD_EVICT_ADMIT"] = "1"
+    s.start(timeout_seconds=300)
+    try:
+        tail = [{"role": "assistant", "content": "Red."}, {"role": "user", "content": "And the mountains?"}]
+        b3, _ = _delta_body(tail, previous_response_id=st2["response_id"], conversation_hash=h2)
+        r3 = _post(s, b3, SESSION)
+        assert r3.status_code == 200, r3.text[:400]
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 0, f"the tower ran for the second image whose pinned rows were held: {m}"
+        assert m["media_embd_hits_total"] >= 1, f"the second image's pinned rows were not decoded: {m}"
+        assert m["media_embd_pins_total"] >= 1, f"the admission did not pin the second image: {m}"
+        assert m["media_embd_pin_skips_total"] >= 1, f"the test eviction did not meet the pin: {m}"
+        assert m["media_embd_evicted_total"] == 0, f"the pinned rows were evicted: {m}"
+    finally:
+        s.stop()
+
+
+def test_a_delta_with_a_draft_decodes_the_stored_rows_like_the_bytes_path(tmp_path):
+    """stored rows beside an MTP draft: no tower run, no bytes, the draft mirrors the same rows, and the greedy
+    tokens match the bytes path"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _draft_server(cache, reply_end="off", groups=True)
+    s.start(timeout_seconds=300)
+    try:
+        b1, _ = _delta_body(draft_text_history())
+        r1 = _post(s, b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        b2, h2 = _delta_body(draft_image_history(71))
+        r2 = _post(s, b2, SESSION)
+        assert r2.status_code == 200, r2.text
+        st2 = r2.json()["delta_state"]
+        assert st2["response_id"], st2
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 1 and m["media_embd_entries"] == 1, m
+        assert stubs(cache), f"no stub for the image turn: {os.listdir(cache)}"
+    finally:
+        kill(s)
+
+    s = _draft_server(cache, reply_end="off", groups=True)
+    s.start(timeout_seconds=300)
+    try:
+        b3, _ = _delta_body(TAIL, previous_response_id=st2["response_id"], conversation_hash=h2,
+                            max_tokens=24, logprobs=True, top_logprobs=1)
+        r3 = _post(s, b3, SESSION)
+        assert r3.status_code == 200, r3.text[:400]
+        stored = [t["token"] for t in r3.json()["choices"][0]["logprobs"]["content"]]
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 0, f"the tower ran for stored rows: {m}"
+        assert m["media_embd_hits_total"] >= 1, f"the stored rows were not decoded: {m}"
+        assert m["spec_decode_num_draft_tokens_total"] > 0 and m["spec_decode_num_accepted_tokens_total"] > 0, m
+    finally:
+        s.stop()
+
+    bytes_cache = str(tmp_path / "bytes")
+    os.makedirs(bytes_cache)
+    s = _draft_server(bytes_cache, reply_end="off", groups=True, embd_mib=0)
+    s.start(timeout_seconds=300)
+    try:
+        b4, _ = _delta_body(draft_image_history(71) + TAIL, max_tokens=24, logprobs=True, top_logprobs=1)
+        r4 = _post(s, b4, "mtmd-delta-bytes")
+        assert r4.status_code == 200, r4.text[:400]
+        bytes_tokens = [t["token"] for t in r4.json()["choices"][0]["logprobs"]["content"]]
+        m = metrics(s)
+        assert m["spec_decode_num_draft_tokens_total"] > 0 and m["spec_decode_num_accepted_tokens_total"] > 0, m
+    finally:
+        s.stop()
+
+    assert stored == bytes_tokens, f"the stored rows changed the greedy tokens: {stored} != {bytes_tokens}"
 
 
 def test_rows_are_evicted_with_the_stub_that_names_them(tmp_path):

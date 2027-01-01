@@ -52,6 +52,7 @@
 #include <cinttypes>
 #include <chrono>
 #include <deque>
+#include <unordered_map>
 #include <unordered_set>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -2902,10 +2903,9 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
-    // [media-embd] the rows the vision tower made for this image before: no tower run, and no bytes needed. Not
-    // beside a draft: the draft's rows are mirrored from the embeddings as they are decoded, which this path does
-    // not walk, so a chunk the store holds is encoded again while a draft rides this slot
-    if (server_embd_enabled() && slot.spec == nullptr &&
+    // [media-embd] the rows the vision tower made for this image before: no tower run, and no bytes needed. The
+    // stored rows are decoded into the target and mirrored to the draft by the same callback the bytes path uses
+    if (server_embd_enabled() &&
             mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE && !chunk.key_empty()) {
         const size_t n_tok  = mtmd_input_chunk_get_n_tokens(chunk.get());
         const size_t n_embd = llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
@@ -2994,6 +2994,27 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     return 0;
 }
 
+// [media-embd] the draft's rows are mirrored from the embeddings the decode walks: feed the stored rows to the
+// speculative process with the positions the target decoded them at
+static int32_t stored_rows_post_decode(const mtmd_helper_embd_batch * view, void * user_data) {
+    const server_slot & slot = *static_cast<const server_slot *>(user_data);
+    common_batch batch(slot.ctx_tgt);
+    for (int32_t i = 0; i < view->n_tokens; ++i) {
+        llama_pos positions[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
+        for (int32_t j = 0; j < view->n_pos; ++j) {
+            positions[j] = view->pos[(size_t) j * (size_t) view->n_tokens + (size_t) i];
+        }
+        batch.add_embd({ view->embd + (size_t) i * view->n_embd, 1, (size_t) view->n_embd },
+                       positions, view->seq_id, false);
+    }
+    try {
+        return common_speculative_process(slot.spec, batch) ? 0 : 1;
+    } catch (const std::exception & e) {
+        SLT_ERR(slot, "failed to process speculative batch: %s\n", e.what());
+        return -1;
+    }
+}
+
 // returns 0 on success
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
@@ -3014,7 +3035,8 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
         // [media-embd] the rows the tower made before, decoded as this chunk's rows: no encode, no bytes
         llama_pos new_n_past = pos;
         return mtmd_helper_decode_image_chunk(mctx, slot.ctx_tgt, chunk.get(), mbatch.embd.data(), pos, slot.seq_id,
-                llama_n_batch(slot.ctx_tgt), &new_n_past, nullptr, nullptr);
+                llama_n_batch(slot.ctx_tgt), &new_n_past, slot.spec ? stored_rows_post_decode : nullptr,
+                const_cast<server_slot *>(&slot));
     }
     struct cb_data_t {
         const server_slot & slot;
@@ -3180,6 +3202,14 @@ public:
     }
 
     server_decision_context decision;
+
+    // [delta] the checkpoint state a delta turn's probe found at its depth, pinned from admission until the turn
+    // restores it. Server thread only: the pin task, the restore and the release all run on the loop
+    struct delta_ckpt_pin {
+        int64_t n_tokens = 0;
+        std::shared_ptr<const common_prompt_checkpoint> ckpt;
+    };
+    std::unordered_map<uint64_t, delta_ckpt_pin> delta_ckpt_pins;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -7180,6 +7210,114 @@ private:
         return out;
     }
 
+    // [delta] pin the checkpoint state at `depth` of this token list until the turn restores it: checkpoint
+    // tiering, thinning, cache eviction and seat reuse leave a pinned depth alone
+    json delta_pin_state(const server_tokens & tokens, int depth, uint64_t pin_id, const server_lora_id & lora) {
+        int n_prompts = 0;
+        int n_ckpts   = 0;
+        std::shared_ptr<const common_prompt_checkpoint> ckpt;
+
+        const auto add = [&](server_prompt & p) {
+            if (std::find_if(p.delta_pins.begin(), p.delta_pins.end(),
+                    [&](const server_prompt_delta_pin & pin) { return pin.id == pin_id; }) == p.delta_pins.end()) {
+                p.delta_pins.push_back({ depth, pin_id });
+            }
+            n_prompts++;
+            for (const auto & c : p.checkpoints) {
+                if ((int) c->n_tokens == depth && c->has_tgt()) {
+                    n_ckpts++;
+                    if (!ckpt || c->data_tgt.size() > ckpt->data_tgt.size()) {
+                        ckpt = c;
+                    }
+                }
+            }
+        };
+
+        for (auto & slot : slots) {
+            auto & p = slot.prompt;
+            if (p.tokens.empty() || lora_should_clear_cache(p.lora, lora)) {
+                continue;
+            }
+            if ((int) p.tokens.get_common_prefix(tokens) >= depth) {
+                add(p);
+            }
+        }
+        for (auto & s : seqs) {
+            auto & p = const_cast<server_prompt &>(seq_prompt(s));
+            if (p.tokens.empty() || lora_should_clear_cache(p.lora, lora)) {
+                continue;
+            }
+            if ((int) p.tokens.get_common_prefix(tokens) >= depth) {
+                add(p);
+            }
+        }
+        if (prompt_cache) {
+            for (auto & st : prompt_cache->states) {
+                if (st.dropped || st.broken || lora_should_clear_cache(st.prompt.lora, lora)) {
+                    continue;
+                }
+                if (prompt_cache->entry_lcp(st, tokens) < depth) {
+                    continue;
+                }
+                add(st.prompt);
+                for (const auto & c : st.spilled_checkpoints) {
+                    if ((int) c.n_tokens == depth) {
+                        n_ckpts++;
+                    }
+                }
+            }
+        }
+
+        delta_ckpt_pins[pin_id] = { depth, ckpt };
+
+        if (ckpt && ckpt->tiered_tgt() && prompt_cache) {
+            std::string err;
+            try {
+                if (prompt_cache->ckpt_make_resident(ckpt, err)) {
+                    SRV_INF("[delta] pinned the tiered checkpoint at %d tokens (pin %llu): read back resident\n",
+                            depth, (unsigned long long) pin_id);
+                } else if (!err.empty()) {
+                    SRV_WRN("[delta] the pinned checkpoint at %d tokens (pin %llu) did not read back (%s): it stays in the store\n",
+                            depth, (unsigned long long) pin_id, err.c_str());
+                }
+            } catch (const common_state_buf_full &) {
+                SRV_WRN("[delta] no room in the state arena for the pinned checkpoint at %d tokens (pin %llu): it stays in the store\n",
+                        depth, (unsigned long long) pin_id);
+            }
+        }
+
+        // keep the pinned checkpoints resident and their checkpoint-store entries pinned before anything can punch them
+        ckpt_tier_pass();
+
+        SRV_INF("[delta] pinned the state at %d tokens (pin %llu): %d prompt(s), %d checkpoint(s)%s\n",
+                depth, (unsigned long long) pin_id, n_prompts, n_ckpts, ckpt ? "" : " (live prefix only)");
+        return json { { "depth", depth }, { "prompts", n_prompts }, { "checkpoints", n_ckpts },
+                      { "ckpt", ckpt != nullptr } };
+    }
+
+    // [delta] release a pin once the turn has restored (or left the loop without restoring)
+    void delta_unpin(uint64_t pin_id) {
+        if (pin_id == 0) {
+            return;
+        }
+        const auto drop = [&](server_prompt & p) {
+            p.delta_pins.erase(std::remove_if(p.delta_pins.begin(), p.delta_pins.end(),
+                    [&](const server_prompt_delta_pin & pin) { return pin.id == pin_id; }), p.delta_pins.end());
+        };
+        for (auto & slot : slots) {
+            drop(slot.prompt);
+        }
+        for (auto & s : seqs) {
+            drop(const_cast<server_prompt &>(seq_prompt(s)));
+        }
+        if (prompt_cache) {
+            for (auto & st : prompt_cache->states) {
+                drop(st.prompt);
+            }
+        }
+        delta_ckpt_pins.erase(pin_id);
+    }
+
     // [pool-suspend] the host bytes the suspended generations hold: the copies the registry keeps for conversations
     // off their seat. This is the figure the [mem] line prints as `sequence copies`, and the one --pool-suspend-host-max-mib caps
     size_t seq_copies_bytes() const {
@@ -11069,7 +11207,7 @@ private:
     // [media-embd] the rows the vision tower made for the chunk at idx are in the store: the chunk can be decoded
     // from them, whatever happened to its bytes
     bool media_embd_ready(const server_slot & slot, size_t idx) const {
-        if (!server_embd_enabled() || slot.spec != nullptr) {
+        if (!server_embd_enabled()) {
             return false;
         }
         const server_tokens & tokens = slot.task->tokens;
@@ -14707,7 +14845,9 @@ private:
             });
             for (const auto & c : order) {
                 ckpt_tier_live.push_back(c);
-                const bool keep = c.get() == newest || (pin >= 0 && c->n_tokens == pin);
+                const bool delta_pinned = std::any_of(p.delta_pins.begin(), p.delta_pins.end(),
+                        [&](const server_prompt_delta_pin & dp) { return dp.n_tokens == c->n_tokens; });
+                const bool keep = c.get() == newest || (pin >= 0 && c->n_tokens == pin) || delta_pinned;
                 bool allow = true;
                 if (ckpt_tokens == 0) {
                     allow = false;
@@ -14885,13 +15025,15 @@ private:
                 const bool gap_floor = max_gap > 0 && keep_dist > 0 && (dist - keep_dist) + step > max_gap;
 
                 const bool pinned = std::find(slot.prompt.pinned_n_tokens.begin(), slot.prompt.pinned_n_tokens.end(), (*it)->n_tokens) != slot.prompt.pinned_n_tokens.end();
+                const bool delta_pinned = std::any_of(slot.prompt.delta_pins.begin(), slot.prompt.delta_pins.end(),
+                        [&](const server_prompt_delta_pin & dp) { return dp.n_tokens == (*it)->n_tokens; });
                 const bool turn_start = std::find(slot.prompt.turn_start_n_tokens.begin(), slot.prompt.turn_start_n_tokens.end(), (*it)->n_tokens) != slot.prompt.turn_start_n_tokens.end();
 
                 // retention is log-spaced from the tip: the span between two kept states doubles, and there is
                 // no min-step floor here - that floor governs when a NEW state is taken (is_checkpoint_due), not
                 // which of the ones the seat already has survives. With the floor the rule kept the newest and
                 // took everything else: a restored trail sits 30..1000 tokens from the tip and all of it went
-                if ((*it)->id_task == id_task || pinned || turn_start || keep_dist == 0 || dist >= keep_dist*CHECKPOINT_EXP_FACTOR || gap_floor) {
+                if ((*it)->id_task == id_task || pinned || delta_pinned || turn_start || keep_dist == 0 || dist >= keep_dist*CHECKPOINT_EXP_FACTOR || gap_floor) {
                     if ((*it)->id_task != id_task) {
                         keep_dist = dist;
                     }
@@ -14942,7 +15084,9 @@ private:
                 const auto & pins  = slot.prompt.pinned_n_tokens;
                 const auto & turns = slot.prompt.turn_start_n_tokens;
                 return std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ||
-                       std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end();
+                       std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end() ||
+                       std::any_of(slot.prompt.delta_pins.begin(), slot.prompt.delta_pins.end(),
+                               [&](const server_prompt_delta_pin & dp) { return dp.n_tokens == c->n_tokens; });
             };
             auto victim = std::prev(slot.prompt.checkpoints.end());
             if (marked(*victim) && std::prev(victim) != slot.prompt.checkpoints.begin() && !marked(*std::prev(victim))) {
@@ -15929,6 +16073,9 @@ private:
                             res->delta    = delta_find(task.delta_lookup_id, &res->delta_lora);
                             res->req_lora = get_task_lora_id(task);
                             res->data     = json{ { "refused", std::move(refused) } };
+                        } else if (task.delta_pin_id != 0 && task.delta_pin_depth > 0) {
+                            res->data = delta_pin_state(task.tokens, task.delta_pin_depth, task.delta_pin_id,
+                                    task.cache_probe_lora_set ? task.cache_probe_lora : get_task_lora_id(task));
                         } else {
                             res->data = cache_probe(task.tokens, task.cache_probe_media,
                                                     task.cache_probe_lora_set ? task.cache_probe_lora : get_task_lora_id(task));
@@ -21385,6 +21532,36 @@ private:
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
+                                // [delta] the probe found a state at this depth and the turn must resume at or above it:
+                                // if the seat's own checkpoints no longer hold it, put the pinned state back
+                                if (slot.task->delta_pin_id != 0 && slot.task->delta_depth >= 0 &&
+                                        (reuse.ckpt == nullptr || (int) reuse.ckpt->n_tokens < slot.task->delta_depth)) {
+                                    auto pit = delta_ckpt_pins.find(slot.task->delta_pin_id);
+                                    if (pit != delta_ckpt_pins.end() && pit->second.ckpt != nullptr) {
+                                        const auto & pinned = pit->second.ckpt;
+                                        if ((int) pinned->n_tokens >= slot.task->delta_depth && (int) pinned->n_tokens <= n_prefix &&
+                                                pinned->pos_max <= slot.prompt.tokens.pos_next(n_prefix)) {
+                                            auto at = slot.prompt.checkpoints.begin();
+                                            while (at != slot.prompt.checkpoints.end() && (*at)->n_tokens < pinned->n_tokens) {
+                                                ++at;
+                                            }
+                                            if (at == slot.prompt.checkpoints.end() || *at != pinned) {
+                                                if (at != slot.prompt.checkpoints.end() && (*at)->n_tokens == pinned->n_tokens) {
+                                                    *at = pinned;
+                                                } else {
+                                                    slot.prompt.checkpoints.insert(at, pinned);
+                                                }
+                                            }
+                                            auto reuse_pin = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                            if (reuse_pin.ckpt != nullptr && (int) reuse_pin.ckpt->n_tokens >= slot.task->delta_depth) {
+                                                reuse = reuse_pin;
+                                                SLT_INF(slot, "[delta] using the pinned checkpoint at n_tokens = %" PRId64 " (pin %llu)\n",
+                                                        pinned->n_tokens, (unsigned long long) slot.task->delta_pin_id);
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // the seat's own resume point when it is a checkpoint below the divergence
                                 const int own_depth = reuse.ckpt ? (int) reuse.ckpt->n_tokens : 0;
 
@@ -21484,6 +21661,13 @@ private:
                                     auto ckpt = reuse.ckpt;
                                     const auto & cur = *ckpt;
 
+                                    if (slot.task->delta_depth >= 0 && (int) cur.n_tokens < slot.task->delta_depth) {
+                                        SLT_ERR(slot, "[delta] refusing the checkpoint at n_tokens = %" PRId64 ", below the probed depth %d\n",
+                                                cur.n_tokens, slot.task->delta_depth);
+                                        reuse = {};
+                                        break;
+                                    }
+
                                     // restore the context checkpoint
                                     // n_past is the length of the prefix shared with the cached prompt; whatever is restored
                                     // from lies below it and the tokens between are re-prefilled (measured on a day of traffic:
@@ -21559,7 +21743,15 @@ private:
                                     if (tiered || cur.data_tgt.empty()) {
                                         // a state the store no longer holds, one the arena could not take, or a
                                         // checkpoint with no state at all: the cut takes the next lower candidate
-                                        reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, cur.n_tokens);
+                                        auto next_reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, cur.n_tokens);
+                                        if (slot.task->delta_depth >= 0 &&
+                                                (next_reuse.ckpt == nullptr || (int) next_reuse.ckpt->n_tokens < slot.task->delta_depth)) {
+                                            SLT_ERR(slot, "[delta] the pinned checkpoint at n_tokens = %" PRId64 " could not be restored; "
+                                                    "not falling below the probed depth %d\n", cur.n_tokens, slot.task->delta_depth);
+                                            reuse = {};
+                                            break;
+                                        }
+                                        reuse = next_reuse;
                                         continue;
                                     }
                                     if (cur.id_task != -1) {
@@ -21642,6 +21834,18 @@ private:
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
+                        }
+
+                        if (slot.task->delta_pin_id != 0) {
+                            if (slot.task->delta_depth >= 0 && n_past < slot.task->delta_depth) {
+                                SLT_ERR(slot, "[delta] restore landed at %d tokens, below the probed depth %d\n",
+                                        n_past, slot.task->delta_depth);
+                            } else if (slot.task->delta_depth >= 0) {
+                                SLT_INF(slot, "[delta] restore landed at %d tokens, at or above the probed depth %d\n",
+                                        n_past, slot.task->delta_depth);
+                            }
+                            delta_unpin(slot.task->delta_pin_id);
+                            slot.task->delta_pin_id = 0;
                         }
 
                         slot.stats.n_prompt_cached    = n_past;
@@ -24946,6 +25150,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 task.delta_hit   = delta->hit;
                 task.delta_depth = delta->depth;
                 task.delta_gap   = delta->gap;
+                task.delta_pin_id = delta->pin_id;
             }
 
             tasks.push_back(std::move(task));
@@ -27380,6 +27585,28 @@ json server_routes::delta_probe(const server_http_req & req, server_tokens token
     return result->to_json();
 }
 
+// [delta] pin the state the probe found at `depth` until the delta turn restores it
+json server_routes::delta_pin(const server_http_req & req, const server_tokens & tokens, int depth, uint64_t pin_id,
+                              const server_lora_id * lora) {
+    auto res = create_response();
+    server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
+    task.id                = res->rd.get_new_id();
+    task.cache_probe_media = tokens.has_media();
+    if (lora != nullptr) {
+        task.cache_probe_lora_set = true;
+        task.cache_probe_lora     = *lora;
+    }
+    task.delta_pin_depth = depth;
+    task.delta_pin_id    = pin_id;
+    task.tokens          = tokens.clone();
+    res->rd.post_task(std::move(task), true);
+    auto result = res->rd.next(req.should_stop);
+    if (!result || result->is_error()) {
+        return json();
+    }
+    return result->to_json();
+}
+
 // [delta] a record's prompt as the server tokenizes it: with its media chunks when it has any
 static server_tokens delta_record_tokens(const server_delta_record & rec, bool has_mtmd) {
     // [token-share] over the record's own list, not a copy of it
@@ -28231,13 +28458,30 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 SRV_WRN("[delta] %s: chunk %s of the prompt has no supply at admission (no bytes, no tower rows, no file): "
                         "the prefill fails only if the restore lands below it\n", prev_id.c_str(), id != nullptr ? id : "?");
             }
-            if (getenv("LLAMA_SERVER_TEST_EMBD_EVICT_ADMIT") != nullptr) {
+            static const bool test_evict_admit = getenv("LLAMA_SERVER_TEST_EMBD_EVICT_ADMIT") != nullptr;
+            if (test_evict_admit) {
                 const size_t n = server_embd_test_evict_unpinned();
                 SRV_WRN("[delta] test: evicted %zu unpinned tower-row entries between admission and prefill\n", n);
             }
         }
+
+        // [delta] pin the checkpoint state at the probed depth from admission until the seat restores it: checkpoint
+        // tiering, cache eviction and seat reuse leave it alone, and a restore that would land below it is refused
+        uint64_t pin_id = 0;
+        if (depth > 0) {
+            static std::atomic<uint64_t> pin_seq{1};
+            pin_id = pin_seq.fetch_add(1, std::memory_order_relaxed);
+            const json pin = delta_pin(req, dtoks, depth, pin_id, &dlora.req);
+            if (!pin.is_object()) {
+                SRV_WRN("[delta] %s: the state at depth %d could not be pinned; the restore is not held to it\n",
+                        prev_id.c_str(), depth);
+                pin_id = 0;
+            }
+        }
+
         hit = tier;
-        dreq.depth = depth;
+        dreq.depth  = depth;
+        dreq.pin_id = pin_id;
         dreq.gap   = std::max(0, (int) comp.tokens->size() - depth);
         prev->t_used_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();

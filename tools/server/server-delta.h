@@ -275,4 +275,5 @@ struct server_delta_req {
     std::string hit;
     int32_t     depth = -1;
     int32_t     gap   = -1;
+    uint64_t    pin_id = 0;
 };

@@ -1582,6 +1582,11 @@ static bool l2_prefix_at(const server_prompt & prompt, int n_tokens, server_prom
             out.pinned_n_tokens.push_back(n);
         }
     }
+    for (const auto & pin : prompt.delta_pins) {
+        if (pin.n_tokens <= n_tokens) {
+            out.delta_pins.push_back(pin);
+        }
+    }
     for (const auto n : prompt.turn_start_n_tokens) {
         if (n <= n_tokens) {
             out.turn_start_n_tokens.push_back(n);
@@ -1856,7 +1861,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 1: the LRU resident entry that is already inactive
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (&*it == keep || it->loading || !it->resident || it->writing ||
+        if (&*it == keep || it->loading || !it->resident || it->writing || !it->prompt.delta_pins.empty() ||
                 (active_seconds > 0 && now - it->t_last_used <= threshold)) {
             continue;
         }
@@ -1871,7 +1876,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
     // pass 2: the LRU resident entry, active or not. An entry a restore is installing is not a candidate: spilling
     // it clears the buffers the install is still reading groups out of ([restore-slice])
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (&*it == keep || !it->resident || it->writing || it->loading) {
+        if (&*it == keep || !it->resident || it->writing || it->loading || !it->prompt.delta_pins.empty()) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -3658,7 +3663,7 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
 bool server_prompt_cache::degrade_one() {
     auto best = states.end();
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->can_degrade() || is_keep(*it)) {
+        if (!it->can_degrade() || is_keep(*it) || !it->prompt.delta_pins.empty()) {
             continue;
         }
         const bool better =
@@ -3694,7 +3699,9 @@ bool server_prompt_cache::shed_checkpoints() {
 
         size_t n = 0;
         for (const auto & c : it->prompt.checkpoints) {
-            n += l2_ckpt_is_carried(*it, c->n_tokens) ? 1 : 0;
+            const bool pinned = std::any_of(it->prompt.delta_pins.begin(), it->prompt.delta_pins.end(),
+                    [&](const server_prompt_delta_pin & pin) { return pin.n_tokens == c->n_tokens; });
+            n += !pinned && l2_ckpt_is_carried(*it, c->n_tokens) ? 1 : 0;
         }
 
         if (n == 0) {
@@ -3738,7 +3745,9 @@ bool server_prompt_cache::shed_checkpoints() {
     // store it names) into this same list, so the entry keeps the depths it offers and loses only the wait. A depth
     // the record does not carry is not touched: that one is the only copy of a resume point
     l2_drop_carried_ckpts(best->prompt, [&](size_t, const std::shared_ptr<const common_prompt_checkpoint> & c) {
-        return l2_ckpt_is_carried(*best, c->n_tokens);
+        const bool pinned = std::any_of(best->prompt.delta_pins.begin(), best->prompt.delta_pins.end(),
+                [&](const server_prompt_delta_pin & pin) { return pin.n_tokens == c->n_tokens; });
+        return !pinned && l2_ckpt_is_carried(*best, c->n_tokens);
     });
 
     return true;
@@ -3765,7 +3774,9 @@ bool server_prompt_cache::shed_unwritten_ckpt() {
         size_t n = 0;
         size_t bytes = 0;
         for (const auto & c : it->prompt.checkpoints) {
-            if (l2_ckpt_is_carried(*it, c->n_tokens)) {
+            const bool pinned = std::any_of(it->prompt.delta_pins.begin(), it->prompt.delta_pins.end(),
+                    [&](const server_prompt_delta_pin & pin) { return pin.n_tokens == c->n_tokens; });
+            if (pinned || l2_ckpt_is_carried(*it, c->n_tokens)) {
                 continue;
             }
             n++;
@@ -3790,7 +3801,9 @@ bool server_prompt_cache::shed_unwritten_ckpt() {
             best_n, best_bytes / (1024.0 * 1024.0), (int) best->prompt.n_tokens());
 
     l2_drop_carried_ckpts(best->prompt, [&](size_t, const std::shared_ptr<const common_prompt_checkpoint> & c) {
-        return !l2_ckpt_is_carried(*best, c->n_tokens);
+        const bool pinned = std::any_of(best->prompt.delta_pins.begin(), best->prompt.delta_pins.end(),
+                [&](const server_prompt_delta_pin & pin) { return pin.n_tokens == c->n_tokens; });
+        return !pinned && !l2_ckpt_is_carried(*best, c->n_tokens);
     });
 
     return true;
@@ -3806,7 +3819,7 @@ size_t server_prompt_cache::shed_recorded(size_t want) {
         // a partial entry's `main` is the state a span does not carry and its record names no sections: dropping
         // those buffers would leave an entry with nothing to read back
         if (is_keep(state) || !state.resident || !state.spilled() || state.writing || state.loading || state.dropped ||
-                state.main_is_partial) {
+                state.main_is_partial || !state.prompt.delta_pins.empty()) {
             continue;
         }
         picked.push_back(&state);
@@ -3859,7 +3872,7 @@ bool server_prompt_cache::evict_batch_one() {
 
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (is_keep(*it) || !it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble ||
-                entry_held_by_sequence(it->uid)) {
+                entry_held_by_sequence(it->uid) || !it->prompt.delta_pins.empty()) {
             continue;
         }
         const bool idle = batch_active_ms <= 0 || now - it->t_last_used > batch_active_ms * 1000;
@@ -4492,6 +4505,22 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
     const int64_t newest_depth = ckpts.empty() ? 0 : (int64_t) ckpts[order.front()]->n_tokens;
     int64_t last_dist = 0;
 
+    // [delta] the end-of-turn checkpoint is the state the next delta continues from: a record that leaves it
+    // out makes the next turn rebuild from an older state (production: seat 0 held 86275, the 88163-token
+    // record named 85056). Carry the newest state even when the interval gate only names states the store
+    // already holds, so a state the store lacks is written rather than dropped from the record.
+    if (l2_tip_resume && !l2_tip_resume_skip && ckpt_tokens != 0 && !order.empty()) {
+        const size_t i = order.front();
+        const size_t n = ckpts[i]->bytes_tgt();
+        if (sizes[i] == 0 && n > 0 && ckpts[i]->has_tgt() &&
+                !(ckpts[i]->tiered_tgt() && !l2_ckpt_in_store(*ckpts[i], store)) &&
+                (int) carried < max_ckpt && used + n <= budget) {
+            sizes[i] = n;
+            used     += n;
+            carried++;
+        }
+    }
+
     // [fold-lineage] the rung a fold of this conversation resumes from, reserved before the band and the ladder
     // spend the budget near the tip. A pin is a depth the thinning may never take, and a record that carries no
     // state there loses it when the conversation leaves RAM - a restored conversation has no pin of its own, so
@@ -4499,7 +4528,7 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
     // against prompts that shared 25788, which is 512 MiB / 125.3 MiB a state spent inside the newest band).
     // Naming a state the store holds writes no bytes, so the reservation costs the conversation its states' bytes
     // once, and every later record pays budget for a rung it writes nothing for.
-    if (!prompt.pinned_n_tokens.empty()) {
+    if (!prompt.pinned_n_tokens.empty() || !prompt.delta_pins.empty()) {
         const auto named = [&](size_t i) {
             if (store == nullptr) {
                 return false;
@@ -4511,51 +4540,59 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
 
         // the shared prefix moves by a few hundred tokens between folds, so the rung at the pin and the one under
         // it are both kept: a rung above a divergence is no resume point
-        const int64_t band = *std::min_element(prompt.pinned_n_tokens.begin(), prompt.pinned_n_tokens.end());
-
-        size_t pay  = ckpts.size();   // the deepest rung at or below the pin: worth its bytes, once
-        size_t name = ckpts.size();   // the one under that, as a name only
-
-        for (size_t i = 0; i < ckpts.size(); i++) {
-            if (!ckpts[i]->has_tgt()) {
-                continue;
-            }
-            if (ckpts[i]->n_tokens <= band && (pay == ckpts.size() || ckpts[i]->n_tokens > ckpts[pay]->n_tokens)) {
-                pay = i;
-            }
+        std::vector<int64_t> bands;
+        if (!prompt.pinned_n_tokens.empty()) {
+            bands.push_back(*std::min_element(prompt.pinned_n_tokens.begin(), prompt.pinned_n_tokens.end()));
         }
-        for (size_t i = 0; pay != ckpts.size() && i < ckpts.size(); i++) {
-            if (!ckpts[i]->has_tgt() || ckpts[i]->n_tokens >= ckpts[pay]->n_tokens) {
-                continue;
-            }
-            if (name == ckpts.size() || ckpts[i]->n_tokens > ckpts[name]->n_tokens) {
-                name = i;
-            }
+        for (const auto & pin : prompt.delta_pins) {
+            bands.push_back(pin.n_tokens);
         }
 
-        for (const size_t i : { pay, name }) {
-            if (i == ckpts.size() || sizes[i] != 0) {
-                continue;
-            }
-            if (ckpts[i]->tiered_tgt() && !l2_ckpt_in_store(*ckpts[i], store)) {
-                continue;
-            }
-            const size_t n = ckpts[i]->bytes_tgt();
+        for (const int64_t band : bands) {
+            size_t pay  = ckpts.size();   // the deepest rung at or below the pin: worth its bytes, once
+            size_t name = ckpts.size();   // the one under that, as a name only
 
-            // a reserved rung spends the budget and takes a slot like any rung the record carries: the record
-            // stays inside --cache-tier-spill-checkpoint-mib, and what the fold costs is one state near the tip
-            if ((int) carried >= max_ckpt || used + n > budget) {
-                continue;
+            for (size_t i = 0; i < ckpts.size(); i++) {
+                if (!ckpts[i]->has_tgt()) {
+                    continue;
+                }
+                if (ckpts[i]->n_tokens <= band && (pay == ckpts.size() || ckpts[i]->n_tokens > ckpts[pay]->n_tokens)) {
+                    pay = i;
+                }
+            }
+            for (size_t i = 0; pay != ckpts.size() && i < ckpts.size(); i++) {
+                if (!ckpts[i]->has_tgt() || ckpts[i]->n_tokens >= ckpts[pay]->n_tokens) {
+                    continue;
+                }
+                if (name == ckpts.size() || ckpts[i]->n_tokens > ckpts[name]->n_tokens) {
+                    name = i;
+                }
             }
 
-            // the rung under the pin is taken only where the store already holds it, never written for its own
-            // sake; the pinned one is written where this pass writes states at all
-            if (!named(i) && (i == name || naming_only || (store != nullptr && !carry))) {
-                continue;
+            for (const size_t i : { pay, name }) {
+                if (i == ckpts.size() || sizes[i] != 0) {
+                    continue;
+                }
+                if (ckpts[i]->tiered_tgt() && !l2_ckpt_in_store(*ckpts[i], store)) {
+                    continue;
+                }
+                const size_t n = ckpts[i]->bytes_tgt();
+
+                // a reserved rung spends the budget and takes a slot like any rung the record carries: the record
+                // stays inside --cache-tier-spill-checkpoint-mib, and what the fold costs is one state near the tip
+                if ((int) carried >= max_ckpt || used + n > budget) {
+                    continue;
+                }
+
+                // the rung under the pin is taken only where the store already holds it, never written for its own
+                // sake; the pinned one is written where this pass writes states at all
+                if (!named(i) && (i == name || naming_only || (store != nullptr && !carry))) {
+                    continue;
+                }
+                sizes[i]  = n;
+                used     += n;
+                carried++;
             }
-            sizes[i]  = n;
-            used     += n;
-            carried++;
         }
     }
 
@@ -8984,7 +9021,7 @@ void server_prompt_cache::poll_writes() {
     bool to_view = false;
     for (auto & st : states) {
         if (!st.from_peer && !st.resident && st.spilled() && !st.writing && !st.dropped && !st.loading &&
-                !st.prompt.tokens.empty()) {
+                !st.prompt.tokens.empty() && st.prompt.delta_pins.empty()) {
             l2_settle_view(st);
             to_view = true;
         }
@@ -9211,7 +9248,7 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
     // and the one its shutdown spill makes for the same tokens do occur, and the survivor would lose that path
     for (auto it = states.begin(); it != states.end();) {
         if (&*it == &state || it->resident || !it->spilled() || it->writing || it->from_peer || it->preamble ||
-                entry_held_by_sequence(it->uid) ||
+                entry_held_by_sequence(it->uid) || !it->prompt.delta_pins.empty() ||
                 it->n_tokens_indexed() >= (int) state.prompt.tokens.size()) {
             ++it;
             continue;
@@ -10922,6 +10959,8 @@ static void l2_prompt_trim_to(server_prompt & p, int covered) {
 
     drop_above(p.pinned_n_tokens);
     drop_above(p.turn_start_n_tokens);
+    p.delta_pins.erase(std::remove_if(p.delta_pins.begin(), p.delta_pins.end(),
+            [covered](const server_prompt_delta_pin & pin) { return pin.n_tokens > covered; }), p.delta_pins.end());
 
     if (p.preamble_pin >= covered) {
         p.preamble_pin = -1;
@@ -13062,7 +13101,7 @@ void server_prompt_cache::trim_disk() {
 // last two minutes holds it even under the disk-full guard: that is a read in flight
 bool server_prompt_cache::trim_candidate(const server_prompt_cache_state & st, bool hard) const {
     if (!st.spilled() || st.resident || st.from_peer || st.preamble || st.writing || st.loading > 0 || st.dropped ||
-            entry_held_by_sequence(st.uid)) {
+            entry_held_by_sequence(st.uid) || !st.prompt.delta_pins.empty()) {
         return false;
     }
     const int64_t idle_s = (ggml_time_us() - st.t_last_used) / 1000000;
@@ -14284,7 +14323,7 @@ void server_prompt_cache::trim_peer_index() {
         auto victim = states.end();
 
         for (auto it = states.begin(); it != states.end(); ++it) {
-            if (!it->from_peer || it->loading || it->dropped) {
+            if (!it->from_peer || it->loading || it->dropped || !it->prompt.delta_pins.empty()) {
                 continue;
             }
 
@@ -14333,7 +14372,8 @@ void server_prompt_cache::trim_own_index() {
 
         for (auto it = states.begin(); it != states.end(); ++it) {
             if (it->from_peer || !it->view_indexed() || it->resident || it->loading || it->writing || it->dropped ||
-                    it->preamble || entry_held_by_sequence(it->uid) || !it->prompt.tokens.empty()) {
+                    it->preamble || entry_held_by_sequence(it->uid) || !it->prompt.tokens.empty() ||
+                    !it->prompt.delta_pins.empty()) {
                 continue;   // a materialized view is a restore in flight: not a view the cap may take
             }
 
@@ -14933,6 +14973,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.checkpoints         =*/ prompt.checkpoints,
             /*.lora                =*/ prompt.lora,
             /*.pinned_n_tokens     =*/ prompt.pinned_n_tokens,
+            /*.delta_pins          =*/ prompt.delta_pins,
             /*.preamble_pin        =*/ prompt.preamble_pin,
             /*.turn_start_n_tokens =*/ prompt.turn_start_n_tokens,
             /*.deep_reuse          =*/ prompt.deep_reuse,
@@ -15016,7 +15057,7 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt, std:
         }
 
         // the entry a restore is about to read stays whatever this save contains (#34873)
-        if (is_keep(*it)) {
+        if (is_keep(*it) || !it->prompt.delta_pins.empty()) {
             ++it;
             continue;
         }
@@ -15056,6 +15097,7 @@ void server_prompt_cache::supersede_contained(const server_prompt & prompt, std:
                 it->data = {};
                 it->prompt.checkpoints.clear();
                 it->prompt.pinned_n_tokens.clear();
+                it->prompt.delta_pins.clear();
                 it->prompt.turn_start_n_tokens.clear();
                 it->resident = false;
                 // [index-view] a restore in flight still reads the tokens; otherwise the file is the state
@@ -15096,6 +15138,7 @@ server_prompt_cache_state * server_prompt_cache::adopt(const server_prompt & pro
             /*.checkpoints         =*/ prompt.checkpoints,
             /*.lora                =*/ prompt.lora,
             /*.pinned_n_tokens     =*/ prompt.pinned_n_tokens,
+            /*.delta_pins          =*/ prompt.delta_pins,
             /*.preamble_pin        =*/ prompt.preamble_pin,
             /*.turn_start_n_tokens =*/ prompt.turn_start_n_tokens,
             /*.deep_reuse          =*/ prompt.deep_reuse,

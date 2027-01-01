@@ -942,6 +942,7 @@ static std::string media_supply_missing(const server_media_ref & ref) {
 // [media-pin] hold what the prefill will need for every chunk: tower rows pinned in the embd store (preferred),
 // bytes held from the media store, or the file the prompt already holds
 bool server_tokens::pin_media(const server_media_ref ** lost) const {
+    bool all = true;
     for (const auto & [idx, ref] : map_idx_to_media) {
         bool ok = ref.has_data();
         if (!ref.key_empty()) {
@@ -964,14 +965,14 @@ bool server_tokens::pin_media(const server_media_ref ** lost) const {
             ok = true;
         }
         if (!ok) {
-            if (lost != nullptr) {
+            if (lost != nullptr && *lost == nullptr) {
                 *lost = &ref;
             }
             SRV_WRN("[media-store] chunk %zu cannot be pinned: %s\n", idx, media_supply_missing(ref).c_str());
-            return false;
+            all = false;
         }
     }
-    return true;
+    return all;
 }
 
 void server_tokens::push_back_placeholder(const server_media_ref & ref) {

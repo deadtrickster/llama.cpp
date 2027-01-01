@@ -284,6 +284,10 @@ struct server_task {
 
     // [delta] SERVER_TASK_TYPE_CACHE_PROBE: find the record of this response id in every tier instead of probing
     std::string delta_lookup_id;
+    // [delta] SERVER_TASK_TYPE_CACHE_PROBE: pin the checkpoint at this depth of this token list until the delta
+    // turn restores it (delta_pin_id names the pin in the server's registry)
+    int32_t  delta_pin_depth = 0;
+    uint64_t delta_pin_id    = 0;
     // [delta-peer] list the peers before the lookup, past their rate limit
     bool        delta_lookup_refresh = false;
     // [delta-peer] record files a peer named in its flush (its "dir" and "name"): read and indexed before the lookup,

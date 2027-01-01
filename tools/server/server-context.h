@@ -210,6 +210,9 @@ private:
   private:
     // lora: probe under this adapter config, nullptr = the server's default
     json delta_probe(const server_http_req & req, server_tokens tokens, const server_lora_id * lora = nullptr);
+    // [delta] pin the state at `depth` of this token list until pin_id is released
+    json delta_pin(const server_http_req & req, const server_tokens & tokens, int depth, uint64_t pin_id,
+                   const server_lora_id * lora = nullptr);
     // the record of a response id, from whichever tier holds its state (seat, RAM, disk, peer); nullptr when none does
     // [delta-peer] `from`: record files a peer's flush named, read and indexed here before the lookup; `refused`: what of
     // those could not be indexed, and why

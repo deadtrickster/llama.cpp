@@ -36,6 +36,12 @@ struct server_prompt_reuse {
 
 struct server_delta_link;
 
+// [delta] a depth a delta turn's probe found: the checkpoint state there is pinned until the turn restores it
+struct server_prompt_delta_pin {
+    int64_t  n_tokens = 0;
+    uint64_t id       = 0;
+};
+
 struct server_prompt {
     server_tokens tokens;
 
@@ -50,6 +56,10 @@ struct server_prompt {
     // the cached one with no checkpoint at or below the divergence, so the next prompt sharing that prefix
     // lands on it. kept here because checkpoints themselves are shared and immutable
     std::vector<int64_t> pinned_n_tokens;
+
+    // [delta] checkpoints a delta turn's probe found and must restore at or above: tiering, thinning and seat
+    // reuse leave a pinned depth alone until the turn restores (the pin is released at restore)
+    std::vector<server_prompt_delta_pin> delta_pins;
 
     // the one preamble pin (--cache-tier-pin-preamble): a pinned depth is a state the thinning may never take, so a
     // conversation that took one per turn would hold one full state per turn. Replaced only by a strictly
@@ -99,6 +109,7 @@ struct server_prompt {
         n_system = -1;
         last_user_pos = -1;
         delta.reset();
+        delta_pins.clear();
         sessions.clear();
     }
 
@@ -112,6 +123,7 @@ struct server_prompt {
             checkpoints,
             lora,
             pinned_n_tokens,
+            delta_pins,
             preamble_pin,
             turn_start_n_tokens,
             deep_reuse,
@@ -135,6 +147,7 @@ struct server_prompt {
         checkpoints         = o.checkpoints;
         lora                = o.lora;
         pinned_n_tokens     = o.pinned_n_tokens;
+        delta_pins          = o.delta_pins;
         preamble_pin        = o.preamble_pin;
         turn_start_n_tokens = o.turn_start_n_tokens;
         deep_reuse          = o.deep_reuse;
