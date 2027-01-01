@@ -1253,6 +1253,7 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
         const float * __restrict__ residual,
         const float * __restrict__ post,
         float * __restrict__ dst,
+        float * __restrict__ dst_dump,
         const T_wire * __restrict__ wire_mine_base,
         const T_wire * __restrict__ wire_other_base,
         size_t wire_elems,
@@ -1400,6 +1401,9 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
                     float s = sum * p;
                     s += res[idst * hc_stride];
                     out[idst * hc_stride] = s;
+                    if (dst_dump != nullptr && count > 4096) {
+                        dst_dump[((size_t) (token - 41) * (size_t) count + (size_t) (it * n_embd + i0)) * (size_t) hc + (size_t) idst] = s;
+                    }
                 }
             }
         }
@@ -1425,6 +1429,9 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
                 float s = sum * p;
                 s += res[idst * hc_stride];
                 out[idst * hc_stride] = s;
+                if (dst_dump != nullptr && count > 4096) {
+                    dst_dump[((size_t) (token - 41) * (size_t) count + (size_t) (it * n_embd + i0)) * (size_t) hc + (size_t) idst] = s;
+                }
             }
         }
     }
@@ -1439,6 +1446,35 @@ static __global__ void ggml_cuda_hc_post_ar_kernel(
         // the next call's token, once every block of this call is past its reads
         if (bid == 0 && tid == 0) {
             *(volatile int *) seq_dev = token + 1;
+        }
+    }
+}
+
+// [TAG_AR_TENSOR_DUMP] device-side per-call dst dump: the kernel copies each big call's dst into its token's slot
+// (no host sync, so the exchange is not perturbed); the host writes the buffer at exit.
+static float * g_hc_dst_dump[GGML_CUDA_MAX_DEVICES] = {};
+static size_t  g_hc_dst_dump_slot[GGML_CUDA_MAX_DEVICES] = {};
+static bool    g_hc_dst_dump_registered = false;
+static void ggml_cuda_hc_dst_dump_at_exit(void) {
+    const char * prefix = getenv("GGML_HC_AR_TENSOR_DUMP");
+    if (prefix == nullptr) {
+        return;
+    }
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+        if (g_hc_dst_dump[d] == nullptr) {
+            continue;
+        }
+        const size_t nbytes = 80 * g_hc_dst_dump_slot[d] * sizeof(float);
+        std::vector<char> buf(nbytes);
+        if (cudaMemcpy(buf.data(), g_hc_dst_dump[d], nbytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            char fn[1024];
+            snprintf(fn, sizeof fn, "%s.dev%d.dst.bin", prefix, d);
+            FILE * o = fopen(fn, "wb");
+            if (o) {
+                fwrite(buf.data(), 1, nbytes, o);
+                fclose(o);
+            }
+            GGML_LOG_WARN("hc-dst-dump: dev %d %zu bytes -> %s\n", d, nbytes, fn);
         }
     }
 }
@@ -1521,18 +1557,20 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
     if (const char * tdump = getenv("GGML_HC_AR_TENSOR_DUMP"); tdump != nullptr && exchange && count > 4096) {
-        static int n_dump = 0;
-        if (n_dump++ < 200) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            char tag[64];
-            snprintf(tag, sizeof tag, "hc.dev%d.x.%03d", ctx.device, n_dump - 1);
-            ggml_cuda_ar_dump_buf(tdump, tag, x->data, (size_t) count * sizeof(float), true);
-            snprintf(tag, sizeof tag, "hc.dev%d.residual.%03d", ctx.device, n_dump - 1);
-            ggml_cuda_ar_dump_buf(tdump, tag, residual->data, (size_t) count * hc * sizeof(float), true);
-            snprintf(tag, sizeof tag, "hc.dev%d.post.%03d", ctx.device, n_dump - 1);
-            ggml_cuda_ar_dump_buf(tdump, tag, post->data, ggml_nbytes(post), true);
+        const size_t slot = (size_t) count * (size_t) hc;
+        if (g_hc_dst_dump[ctx.device] == nullptr || g_hc_dst_dump_slot[ctx.device] < slot) {
+            if (g_hc_dst_dump[ctx.device] != nullptr) {
+                CUDA_CHECK(cudaFree(g_hc_dst_dump[ctx.device]));
+            }
+            CUDA_CHECK(cudaMalloc(&g_hc_dst_dump[ctx.device], 80 * slot * sizeof(float)));
+            g_hc_dst_dump_slot[ctx.device] = slot;
+        }
+        if (!g_hc_dst_dump_registered) {
+            atexit(ggml_cuda_hc_dst_dump_at_exit);
+            g_hc_dst_dump_registered = true;
         }
     }
+    float * dst_dump = g_hc_dst_dump[ctx.device];
 
 #define LAUNCH_HC_POST_AR_KERNEL(T_wire) \
     ggml_cuda_hc_post_ar_kernel<T_wire><<<grid, block, shmem, stream>>>( \
@@ -1540,6 +1578,7 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         reinterpret_cast<const float *>(residual->data), \
         reinterpret_cast<const float *>(post->data), \
         reinterpret_cast<float *>(dst->data), \
+        dst_dump, \
         reinterpret_cast<const T_wire *>(wire_mine), \
         reinterpret_cast<const T_wire *>(wire_other), \
         wire_elems / sizeof(T_wire), \
@@ -1559,19 +1598,6 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 #undef LAUNCH_HC_POST_AR_KERNEL
     CUDA_CHECK(cudaGetLastError());
-    if (const char * tdump = getenv("GGML_HC_AR_TENSOR_DUMP"); tdump != nullptr && exchange && count > 4096) {
-        static int n_dump2 = 0;
-        if (n_dump2++ < 200) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            char tag[64];
-            snprintf(tag, sizeof tag, "hc.dev%d.dst.%03d", ctx.device, n_dump2 - 1);
-            ggml_cuda_ar_dump_buf(tdump, tag, dst->data, (size_t) count * hc * sizeof(float), true);
-            snprintf(tag, sizeof tag, "hc.dev%d.wire.%03d", ctx.device, n_dump2 - 1);
-            ggml_cuda_ar_dump_buf(tdump, tag, st->wire[rank].host, st->buf_bytes * GGML_CUDA_HC_AR_POOL, false);
-            snprintf(tag, sizeof tag, "hc.dev%d.wire_peer.%03d", ctx.device, n_dump2 - 1);
-            ggml_cuda_ar_dump_buf(tdump, tag, st->wire[peer].host, st->buf_bytes * GGML_CUDA_HC_AR_POOL, false);
-        }
-    }
     return true;
 }
 
