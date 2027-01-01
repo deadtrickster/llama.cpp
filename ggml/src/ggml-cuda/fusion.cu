@@ -5015,15 +5015,17 @@ static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) 
     return src1;
 }
 
-// the q8_1 rows of the producer serve src1 when src1 has the producer's shape, or when src1 is the one row that
-// flattens the producer's rows (qwen4 hc_norm: 4 rows of n_embd read as one row of hc*n_embd): the blocks are the
-// same only while the rows are unpadded, i.e. n_embd is a multiple of MATRIX_ROW_PADDING
+// the q8_1 rows of the producer serve src1 when src1 has the producer's shape, or when each row of src1 is the
+// flatten of k rows of the producer (qwen4 hc_norm: hc rows of n_embd read as one row of hc*n_embd): the blocks are
+// the same only while the rows are unpadded, i.e. n_embd is a multiple of MATRIX_ROW_PADDING
 static bool ggml_cuda_convert_shape_ok(const ggml_tensor * producer, const ggml_tensor * src1) {
     if (producer->ne[0] == src1->ne[0]) {
         return true;
     }
-    return ggml_nrows(src1) == 1 && ggml_nrows(producer) > 1 &&
-           src1->ne[0] == producer->ne[0] * ggml_nrows(producer) &&
+    const int64_t n_prod = ggml_nrows(producer);
+    const int64_t n_src1 = ggml_nrows(src1);
+    return n_src1 > 0 && n_prod > n_src1 && n_prod % n_src1 == 0 &&
+           src1->ne[0] == producer->ne[0] * (n_prod / n_src1) &&
            GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING) == producer->ne[0];
 }
 
@@ -5042,7 +5044,7 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
         if (scratch != nullptr) {
             n_shape += producer->type == src1->type && producer->data == src1->data &&
                        ggml_nelements(producer) == ggml_nelements(src1) && ggml_cuda_convert_shape_ok(producer, src1);
-            const int64_t want = ggml_nrows(src1) == 1 && ggml_nrows(producer) > 1 ? ggml_nrows(producer) : ggml_nrows(src1);
+            const int64_t want = std::max(ggml_nrows(producer), ggml_nrows(src1));
             n_rows += ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) == want &&
                       ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) == type;
         }
@@ -5056,7 +5058,7 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
     }
 
     // written in the current graph_compute call, for all the producer's rows
-    const int64_t want_rows = ggml_nrows(src1) == 1 && ggml_nrows(producer) > 1 ? ggml_nrows(producer) : ggml_nrows(src1);
+    const int64_t want_rows = std::max(ggml_nrows(producer), ggml_nrows(src1));
     if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != want_rows ||
             ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
         return nullptr;
