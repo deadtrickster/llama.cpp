@@ -1178,6 +1178,9 @@ static ggml_cuda_hc_post_ar_state * ggml_cuda_hc_post_ar_state_get(ggml_cuda_ar_
     }
     if (need > st.buf_bytes) {
         const size_t bytes = (size_t) GGML_CUDA_HC_AR_POOL * need;
+        if (getenv("GGML_HC_AR_OP_LOG")) {
+            fprintf(stderr, "hc-ar-state: realloc wire %zu -> %zu bytes per slot (need %zu)\n", st.buf_bytes, need, bytes);
+        }
         for (int i = 0; i < 2; i++) {
             ggml_cuda_set_device(st.devices[i]);
             ggml_cuda_ar_host_mapping fresh;
@@ -1457,6 +1460,16 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     int * consumed_mine = st != nullptr ? ggml_cuda_hc_ar_block_int(st->consumed, 0, rank, 0) : nullptr;
     int * consumed_other = st != nullptr ? ggml_cuda_hc_ar_block_int(st->consumed, 0, peer, 0) : nullptr;
     int * seq_dev = st != nullptr ? st->seq[rank] : nullptr;
+
+    if (getenv("GGML_HC_AR_OP_LOG")) {
+        static int n_log = 0;
+        if (n_log++ < 24) {
+            fprintf(stderr, "hc-ar-op: dev %d rank %d exchange %d zero_local %d count %d n_tokens %lld n_embd %lld hc %lld x_compute %d wire_mine %p wire_other %p wire_elems %zu buf_bytes %zu\n",
+                    ctx.device, rank, (int) exchange, (int) zero_local, count, (long long) n_tokens,
+                    (long long) n_embd, (long long) hc, (int) ((x->flags & GGML_TENSOR_FLAG_COMPUTE) != 0),
+                    wire_mine, wire_other, wire_elems, st != nullptr ? st->buf_bytes : 0);
+        }
+    }
 
 #define LAUNCH_HC_POST_AR_KERNEL(T_wire) \
     ggml_cuda_hc_post_ar_kernel<T_wire><<<grid, block, shmem, stream>>>( \
