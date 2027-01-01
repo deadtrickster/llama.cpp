@@ -151,10 +151,9 @@ CELLS_LINE = re.compile(r"\[mem-plan\]  - KV cells' bookkeeping, host +([\d.]+) 
 
 
 def test_plan_counts_the_cells_bookkeeping(tmp_path):
-    """the heap the KV cells' bookkeeping holds (position, extra, shift, the sequence set and the position sets'
-    chunks: tens of bytes per cell, the sequence set a byte while the pool holds at most 8 ids) is a line of the
-    plan, measured by the dry runs with the cells they were given: so many bytes per cell and a fixed part, and the
-    per-cell figure times the cells is what the line says"""
+    """the heap the KV cells' bookkeeping holds (position, sequence set, the position sets' slab: tens of bytes per
+    cell) is a line of the plan, measured by the dry runs with the cells they were given: so many bytes per cell and
+    a fixed part, and the per-cell figure times the cells is what the line says"""
     avail = _mem_available_mib()
     log = str(tmp_path / "cells.log")
     sp = _mk(log, ["--mem-plan", "--mem-plan-margin-mib", str(max(0, avail - 6144)), "--state-arena-mib", "16",
@@ -169,8 +168,7 @@ def test_plan_counts_the_cells_bookkeeping(tmp_path):
     assert line, "no line for the KV cells' bookkeeping"
     total, per_cell, fixed = float(line.group(1)), int(line.group(2)), float(line.group(3))
     cells = int(c.group(1))
-    assert 20 <= per_cell <= 40, f"{per_cell} B per cell of bookkeeping: a position, the cell's extra and shift, a " \
-        f"sequence byte and the position sets' chunks are about 29"
+    assert per_cell >= 32, f"{per_cell} B per cell of bookkeeping: less than a position, a sequence set and a node"
     assert abs(per_cell * cells / 1048576.0 + fixed - total) <= 1.0, line.group(0)
 
 
