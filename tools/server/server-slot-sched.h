@@ -737,6 +737,7 @@ struct server_prompt_cache {
     std::condition_variable                     l2_cv;
     std::deque<std::shared_ptr<l2_write_job>>   l2_queue;
     std::vector<std::shared_ptr<l2_write_job>>  l2_done;
+    std::shared_ptr<l2_write_job>               l2_current;  // the job the writer thread holds, for the stop's log
     size_t                                      l2_in_flight = 0;
     // [pipeline-memory] the inline checkpoint bytes of jobs queued, in flight or waiting to be polled: a deep
     // copy of the entry's checkpoint states when the checkpoint store is absent. Counted with the RAM that
@@ -912,6 +913,9 @@ struct server_prompt_cache {
     bool    shutdown_flush        = false;
     int64_t shutdown_deadline_us  = 0;   // 0 = no bound
     bool    shutdown_out_of_time() const { return shutdown_deadline_us != 0 && ggml_time_us() > shutdown_deadline_us; }
+    // [shutdown-bound] the stop's own deadline, set when the stop begins: the write drain and the writer's join at
+    // exit are bounded by it, and what they leave in flight is logged
+    int64_t stop_deadline_us      = 0;   // 0 = no bound
 
     // [shutdown-flush] no reap, budget trim, supersession or release may unlink the entry a sequence's uid names: it is
     // a parked task's only copy, and a longer record of its prefix does not hold a hybrid model's state at that depth
@@ -1047,7 +1051,9 @@ struct server_prompt_cache {
     bool wait_write(server_prompt_cache_state & state);
     // drop the entries an erase() had to leave in the list. run where nothing holds one
     void sweep_dropped();
-    void wait_writes();                                   // block until nothing is in flight
+    bool wait_writes(int64_t deadline_us = 0);           // block until nothing is in flight; false past the bound
+    // [shutdown-bound] what is still queued, in flight or waiting to be applied, for the stop's log
+    std::string writes_in_flight_report() const;
     size_t pending_release_bytes()  const;                // RAM that in-flight spills will release
     size_t pending_release_tokens() const;
 

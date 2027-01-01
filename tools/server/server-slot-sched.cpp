@@ -1,5 +1,6 @@
 #include "server-slot-sched.h"
 #include "server-delta.h"
+#include "server-http.h"
 #include "cache-vfs.h"
 #include "server-sched-observe.h"
 
@@ -7804,6 +7805,7 @@ void server_prompt_cache::l2_worker() {
                 }
                 job = std::move(l2_queue.front());
                 l2_queue.pop_front();
+                l2_current = job;   // [shutdown-bound] what a stop past its bound names as still being written
             }
         }
 
@@ -7929,6 +7931,7 @@ void server_prompt_cache::l2_worker() {
         {
             std::lock_guard<std::mutex> lk(l2_mtx);
             l2_done.push_back(std::move(job));
+            l2_current.reset();
             l2_in_flight--;
         }
         l2_cv.notify_all();
@@ -8557,6 +8560,9 @@ void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
         l2_in_flight++;
     }
     l2_cv.notify_all();
+    if (server_shutdown_begun()) {
+        server_shutdown_set_writes(writes_in_flight_report());
+    }
 }
 
 void server_prompt_cache::poll_writes() {
@@ -9172,16 +9178,56 @@ bool server_prompt_cache::writes_in_flight() const {
     return !l2_queue.empty() || l2_in_flight > 0 || !l2_done.empty();
 }
 
-void server_prompt_cache::wait_writes() {
+// [shutdown-bound] what the stop leaves behind when the drain runs out of time: one entry per job with what it was
+// writing, so the log names the record a restart will not find
+std::string server_prompt_cache::writes_in_flight_report() const {
+    std::lock_guard<std::mutex> lk(l2_mtx);
+    const auto one = [](const l2_write_job & j) {
+        const char * kind = j.ckpt_only ? "checkpoint" : j.groups_only ? "rows" : j.through ? "write-through" : "record";
+        const size_t held = j.bytes + j.bytes_groups + j.bytes_ckpt + j.bytes_drft_tail + j.ckpt.size();
+        return string_format("%s seq %d %.1f MiB %d tokens%s%s", kind, j.seq, held / 1048576.0, j.n_tokens,
+                             j.forward.empty() ? "" : " forwarded to ", j.forward.c_str());
+    };
+    std::string out = string_format("%zu in flight, %zu queued, %zu waiting to be applied", l2_in_flight,
+                                    l2_queue.size(), l2_done.size());
+    if (l2_current) {
+        out += "; writing " + one(*l2_current);
+    }
+    for (const auto & job : l2_queue) {
+        out += "; queued " + one(*job);
+    }
+    return out;
+}
+
+bool server_prompt_cache::wait_writes(int64_t deadline_us) {
+    const int64_t t0 = ggml_time_us();
     for (;;) {
+        bool idle = false;
         {
             std::unique_lock<std::mutex> lk(l2_mtx);
-            l2_cv.wait(lk, [&] { return !l2_done.empty() || (l2_queue.empty() && l2_in_flight == 0); });
+            const auto done = [&] { return !l2_done.empty() || (l2_queue.empty() && l2_in_flight == 0); };
+            if (deadline_us == 0) {
+                l2_cv.wait(lk, done);
+            } else {
+                const int64_t left = deadline_us - ggml_time_us();
+                if (left <= 0 || !l2_cv.wait_for(lk, std::chrono::microseconds(left), done)) {
+                    lk.unlock();
+                    // [shutdown-bound] a write that does not land in the stop's time is abandoned, and named
+                    const std::string report = writes_in_flight_report();
+                    SRV_WRN("shutdown: abandoning the write drain after %.1f s: %s\n", (ggml_time_us() - t0) / 1e6,
+                            report.c_str());
+                    server_shutdown_set_writes(report);
+                    return false;
+                }
+            }
+            idle = l2_queue.empty() && l2_in_flight == 0;
         }
         poll_writes();
-        std::lock_guard<std::mutex> lk(l2_mtx);
-        if (l2_queue.empty() && l2_in_flight == 0 && l2_done.empty()) {
-            return;
+        if (idle) {
+            std::lock_guard<std::mutex> lk(l2_mtx);
+            if (l2_queue.empty() && l2_in_flight == 0 && l2_done.empty()) {
+                return true;
+            }
         }
     }
 }
@@ -14782,9 +14828,9 @@ server_prompt_cache::~server_prompt_cache() {
         release_retry_cv.notify_all();
         release_retry_thr.join();
     }
-    // let the writes in flight land, then stop the writer
+    // let the writes in flight land, then stop the writer: a stop past its bound abandons the write it still holds
     if (l2_thread.joinable()) {
-        wait_writes();
+        wait_writes(stop_deadline_us);
         {
             std::lock_guard<std::mutex> lk(l2_mtx);
             l2_stop = true;

@@ -83,12 +83,14 @@ struct server_http_req {
     std::string query_string; // query parameters string (e.g. "action=save")
     std::string body;
     std::map<std::string, uploaded_file> files; // used for file uploads (form data)
-    const std::function<bool()> & should_stop;
+    // [shutdown-bound] the client gone, or the server stopping: owned, so the stop test outlives the handler
+    std::function<bool()> should_stop;
     mutable server_http_admit admit; // [admit] the request's place at the gate, given back once its work is posted
     mutable struct ingest_slot * ingest = nullptr; // [ingest] the body is in this slot's ring, not in `body`
     uint64_t ingest_lease = 0;
     int64_t t_arrive_us = 0; // [admit] when the request reached the server, before the gate; 0 = not known
     int64_t t_gate_us   = 0; // [admit] time it waited at the gate
+    std::shared_ptr<void> shutdown_watch; // [shutdown-bound] names this request while it is in flight
 
     // the handler has parsed the body and posted its tasks: the gate's place and the receive ring go now, not when
     // the tasks are seated or answered
@@ -110,6 +112,23 @@ void server_http_admit_peaks(size_t & admit_peak_bytes, size_t & wait_peak_bytes
                              size_t & admit_cap_bytes, size_t & wait_cap_bytes);
 // [queue-pos] how many requests wait for a seat inside the server, ahead of those at the gate
 void server_http_set_queue_waiting(std::function<int()> fn);
+
+// [shutdown-bound] the stop's clock, and what it is waiting on when the clock runs out: the watchdog logs the
+// stage, the requests and the writes it abandons, then exits instead of the supervisor's SIGKILL minutes later
+void    server_shutdown_begin(int64_t budget_ms);
+void    server_shutdown_stage(const char * stage);
+void    server_shutdown_finished();
+bool    server_shutdown_done();
+bool    server_shutdown_begun();
+int64_t server_shutdown_deadline_us();   // 0 = no bound
+int64_t server_shutdown_remaining_ms();  // 0 = no bound, <= 0 = the bound passed
+void    server_shutdown_set_writes(const std::string & report);
+std::string server_shutdown_report();
+// the stop is real (not a drain): a handler waiting on a peer or on room gives up at once
+void    server_shutdown_stop_requests();
+bool    server_shutdown_stopping();
+// marks one request in flight until the shared_ptr is released (the stream's end, or the response written)
+std::shared_ptr<void> server_shutdown_request_begin(const std::string & path);
 
 struct server_http_context {
     class Impl;
