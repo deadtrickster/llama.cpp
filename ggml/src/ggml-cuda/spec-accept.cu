@@ -13,7 +13,7 @@ static __global__ void spec_accept_kernel(
         const int32_t * __restrict__ pos,
         const char    * __restrict__ h_nextn,
         int32_t       * __restrict__ state,
-        const int64_t W, const int64_t row0, const int64_t dst_row,
+        const int64_t W, const int64_t row0, const int64_t dst_row, const int64_t prev_row,
         const int64_t n_embd, const int64_t n_vocab, const size_t nb_h1) {
     __shared__ int64_t k_sh;
 
@@ -48,8 +48,15 @@ static __global__ void spec_accept_kernel(
     }
 
     const int64_t k   = k_sh;
+    float * dst = (float *) (h_nextn + dst_row*nb_h1);
+    // the catch-up decode after this round reads the row the round before left here
+    const float * prev = (const float *) (h_nextn + prev_row*nb_h1);
+    for (int64_t i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        ((float *) prev)[i] = dst[i];
+    }
+    __syncthreads();
+
     const float * src = (const float *) (h_nextn + (row0 + k)*nb_h1);
-    float       * dst = (float *)       (h_nextn + dst_row*nb_h1);
     for (int64_t i = threadIdx.x; i < n_embd; i += blockDim.x) {
         dst[i] = src[i];
     }
@@ -66,10 +73,11 @@ void ggml_cuda_op_spec_accept(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int32_t * p = (const int32_t *) dst->op_params;
     const int64_t W         = p[0];
     const int64_t row0      = p[1];
-    const int64_t dst_row   = p[2];
-    const int64_t n_embd    = p[3];
+    const int64_t dst_row  = p[2];
+    const int64_t n_embd   = p[3];
     const int64_t state_off = p[4];
-    const int64_t n_vocab   = p[5];
+    const int64_t n_vocab  = p[5];
+    const int64_t prev_row = p[6];
 
     GGML_ASSERT(picks->type == GGML_TYPE_I32 && picks->ne[0] == W && picks->nb[0] == sizeof(int32_t));
     GGML_ASSERT(tokens->type == GGML_TYPE_I32 && row0 + W <= tokens->ne[0]);
@@ -85,5 +93,5 @@ void ggml_cuda_op_spec_accept(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     spec_accept_kernel<<<1, CUDA_SPEC_ACCEPT_BLOCK_SIZE, 0, stream>>>(
             (const int32_t *) picks->data, (const int32_t *) tokens->data, (const int8_t *) eog->data,
             (const int32_t *) pos->data, h, (int32_t *) state->data + state_off,
-            W, row0, dst_row, n_embd, n_vocab, nb_h1);
+            W, row0, dst_row, prev_row, n_embd, n_vocab, nb_h1);
 }

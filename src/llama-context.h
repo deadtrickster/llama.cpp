@@ -179,14 +179,15 @@ struct llama_context {
     bool get_spec_accept_last()    const { return spec_accept_last; }
     bool get_spec_accept_dev()     const { return cparams.spec_accept_dev; }
     // rows of the h_nextn device buffer: [n_batch] batch rows, [n_batch + seq_id] the accepted row, and with the
-    // device accept [n_batch + n_seq_max + seq_id] the draft's own h row (see build_spec_draft_h())
+    // device accept [n_batch + n_seq_max + seq_id] the accepted row of the round before (the draft catch-up reads
+    // it) and [n_batch + 2*n_seq_max + seq_id] the draft's own h row (see build_spec_draft_h())
     int64_t h_nextn_dev_rows() const {
-        return (int64_t) cparams.n_batch + (int64_t) cparams.n_seq_max*(cparams.spec_accept_dev ? 2 : 1);
+        return (int64_t) cparams.n_batch + (int64_t) cparams.n_seq_max*(cparams.spec_accept_dev ? 3 : 1);
     }
     // the draft scratch rows of ctx_state_src's h_nextn buffer, after its batch and accepted rows
     int64_t spec_draft_base() const {
         return cparams.ctx_state_src ? (int64_t) cparams.ctx_state_src->cparams.n_batch +
-            cparams.ctx_state_src->cparams.n_seq_max : 0;
+            (cparams.ctx_state_src->cparams.spec_accept_dev ? 2 : 1)*cparams.ctx_state_src->cparams.n_seq_max : 0;
     }
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()

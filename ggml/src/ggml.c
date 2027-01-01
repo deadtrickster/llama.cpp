@@ -7005,10 +7005,11 @@ struct ggml_tensor * ggml_spec_accept(
     GGML_ASSERT(state->type == GGML_TYPE_I32 && state->ne[0] == 16 && state->nb[0] == sizeof(int32_t));
     GGML_ASSERT(params[0] == picks->ne[0] && params[0] <= tokens->ne[0]);
     GGML_ASSERT(params[4] >= 0 && params[4] + 16 <= ggml_nelements(state));
+    GGML_ASSERT(params[6] >= 0 && params[6] != params[2]);
     GGML_ASSERT(state->nb[0] == sizeof(int32_t));
 
     struct ggml_tensor * result = ggml_view_tensor(ctx, state);
-    ggml_set_op_params(result, params, 6*sizeof(int32_t));
+    ggml_set_op_params(result, params, 7*sizeof(int32_t));
 
     result->op     = GGML_OP_SPEC_ACCEPT;
     result->src[0] = picks;

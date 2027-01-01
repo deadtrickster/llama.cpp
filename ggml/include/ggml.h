@@ -2665,7 +2665,8 @@ extern "C" {
     //   pos:    [n_tokens] i32, the batch positions
     //   h_nextn: [n_embd, n_rows_h] f32, the target's h_nextn rows, can be NULL
     //   state:  [16] i32, the sequence's slot in the state tensor, written in place
-    // params: [n_rows, row0, dst_row, n_embd, state_off, n_pos_per_embd]
+    // params: [n_rows, row0, dst_row, n_embd, state_off, n_vocab, prev_row]
+    // dst_row takes the accepted row (row0+k), and prev_row takes dst_row's value from the round before it
     // state: [0] n_acc, [1] k (accepted row), [2] rollback (n_rows-1-k), [3] next token, [4] next pos,
     //        [5] next h row (row0+k), [6] dst row, [7] eog stop, [8..13] accepted tokens
     GGML_API struct ggml_tensor * ggml_spec_accept(

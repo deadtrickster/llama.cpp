@@ -2693,7 +2693,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 if (dev_rows) {
-                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
+                    // with the device accept the catch-up's first token reads the accepted row of the round before
+                    // (the accept node kept it in the second scratch row), else the one the host uploaded
+                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id]
+                            ? n_batch_tgt + (dev_scratch ? n_seq_max_tgt : 0) + seq_id : k - 1);
                     continue;
                 }
 
@@ -3122,7 +3125,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
                     if (dev_accept) {
                         // round 2 reads the row the round-1 draft graph wrote into the target's h_nextn buffer
-                        batch.set_embd_state_row(idx, n_batch_tgt + n_seq_max_tgt + seq_id);
+                        batch.set_embd_state_row(idx, n_batch_tgt + 2*n_seq_max_tgt + seq_id);
                     } else {
                         batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
                     }

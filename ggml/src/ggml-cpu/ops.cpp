@@ -12139,7 +12139,8 @@ void ggml_compute_forward_lim_mask(
 // ggml_compute_forward_spec_accept
 
 // The greedy accept of one verify round, the same arithmetic as spec-accept.cu: thread 0 decides the
-// accepted prefix and writes the state slot, then every thread copies the accepted token's h row.
+// accepted prefix and writes the state slot, then every thread copies the accepted token's h row and
+// keeps the row the round before had left in dst_row for the catch-up decode.
 void ggml_compute_forward_spec_accept(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12157,6 +12158,7 @@ void ggml_compute_forward_spec_accept(
     const int64_t n_embd    = p[3];
     const int64_t state_off = p[4];
     const int64_t n_vocab   = p[5];
+    const int64_t prev_row  = p[6];
 
     const int32_t * pk = (const int32_t *) picks->data;
     const int32_t * tk = (const int32_t *) tokens->data;
@@ -12195,8 +12197,15 @@ void ggml_compute_forward_spec_accept(
     ggml_barrier(params->threadpool);
 
     const int64_t k = st[0];
+    float * d = (float *) ((char *) h_nextn->data + dst_row*h_nextn->nb[1]);
+    float * pv = (float *) ((char *) h_nextn->data + prev_row*h_nextn->nb[1]);
+    for (int64_t i = params->ith; i < n_embd; i += params->nth) {
+        pv[i] = d[i];
+    }
+
+    ggml_barrier(params->threadpool);
+
     const float * src = (const float *) ((const char *) h_nextn->data + (row0 + k)*h_nextn->nb[1]);
-    float       * d   = (float *)       ((char *) h_nextn->data + dst_row*h_nextn->nb[1]);
     for (int64_t i = params->ith; i < n_embd; i += params->nth) {
         d[i] = src[i];
     }

@@ -5700,9 +5700,10 @@ void llm_graph_context::build_spec_accept() const {
         }
         ggml_format_name(picks, "spec_picks_%d", seq_id);
 
-        const int32_t params[6] = {
+        const int32_t params[7] = {
             (int32_t) W, (int32_t) row0, (int32_t) (cparams.n_batch + seq_id),
             (int32_t) n_embd, (int32_t) (seq_id*16), (int32_t) n_vocab,
+            (int32_t) (cparams.n_batch + cparams.n_seq_max + seq_id),
         };
         last = ggml_spec_accept(ctx0, picks, res->t_inp_tokens, spec_eog, res->t_inp_pos, res->t_h_nextn_dev, spec_state, params);
         ggml_format_name(last, "spec_accept_%d", seq_id);
