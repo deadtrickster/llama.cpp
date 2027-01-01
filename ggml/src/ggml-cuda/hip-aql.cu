@@ -301,6 +301,32 @@ bool env_stats() {
     return on;
 }
 
+// GGML_HIP_AQL_HOST_STATS=1: the host side of a replay every 64 replays -- how much of the launch is
+// the queue being full (wait_room: the device is behind), the packet writes, and the doorbell.
+bool env_host_stats() {
+    static const bool on = [] {
+        const char* e = std::getenv("GGML_HIP_AQL_HOST_STATS");
+        return e && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+struct HostStats {
+    long    n_play = 0, n_put = 0, n_wait = 0, n_sleep = 0, n_ring = 0;
+    int64_t t_play = 0, t_put = 0, t_wait = 0, t_ring = 0;
+};
+
+HostStats& host_stats() {
+    static HostStats h;
+    return h;
+}
+
+static inline int64_t host_now_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec*1000000000 + ts.tv_nsec;
+}
+
 // GGML_HIP_AQL_NOCHAIN=ident,ident: treat those kernels as plain (bisect aid)
 bool nochained(const std::string& ident) {
     static const std::string list = [] {
@@ -636,19 +662,44 @@ void host_writes_out(Dev& d) {
 
 void ring(Dev& d) {
     if (d.ringed == d.wr) return;
+    const int64_t t0 = env_host_stats() ? host_now_ns() : 0;
     d.ringed = d.wr;
     host_writes_out(d);
     hsa_queue_store_write_index_screlease(d.q, d.wr);
     hsa_signal_store_relaxed(d.q->doorbell_signal, (hsa_signal_value_t)(d.wr - 1));
+    if (env_host_stats()) {
+        HostStats& h = host_stats();
+        h.t_ring += host_now_ns() - t0;
+        h.n_ring++;
+    }
 }
 
 void wait_room(Dev& d) {
+    if (!env_host_stats()) {
+        while (d.wr + kReserve - d.rd > d.mask + 1) {
+            d.rd = hsa_queue_load_read_index_scacquire(d.q);
+            if (d.wr + kReserve - d.rd > d.mask + 1) {
+                const timespec ts{0, 100000};
+                nanosleep(&ts, nullptr);
+            }
+        }
+        return;
+    }
+    const int64_t t0 = host_now_ns();
+    long sleeps = 0;
     while (d.wr + kReserve - d.rd > d.mask + 1) {
         d.rd = hsa_queue_load_read_index_scacquire(d.q);
         if (d.wr + kReserve - d.rd > d.mask + 1) {
             const timespec ts{0, 100000};
             nanosleep(&ts, nullptr);
+            sleeps++;
         }
+    }
+    if (sleeps > 0) {
+        HostStats& h = host_stats();
+        h.t_wait += host_now_ns() - t0;
+        h.n_wait++;
+        h.n_sleep += sleeps;
     }
 }
 
@@ -760,6 +811,7 @@ void pack_karg(const Kernel& k, const uint32_t grid[3], const uint32_t block[3],
 // Write one kernel-dispatch packet (and its chain record when chained); returns the packet index.
 uint64_t put_kernel(Dev& d, const Kernel& k, const uint32_t grid[3], const uint32_t block[3], uint32_t shm,
                     const unsigned char* karg, uint32_t karg_n, bool chained, bool first, int* unrung) {
+    const int64_t t0 = env_host_stats() ? host_now_ns() : 0;
     wait_room(d);
     const uint64_t idx = d.wr;
     char* slot = d.karg + (size_t)(idx & d.mask) * kKargSlot;
@@ -808,6 +860,11 @@ uint64_t put_kernel(Dev& d, const Kernel& k, const uint32_t grid[3], const uint3
     if (unrung && ++*unrung >= kPlayRing) {
         ring(d);
         *unrung = 0;
+    }
+    if (env_host_stats()) {
+        HostStats& h = host_stats();
+        h.t_put += host_now_ns() - t0;
+        h.n_put++;
     }
     return idx;
 }
@@ -1106,6 +1163,7 @@ bool tape_play(void* tape_v, void* stream_v, int device) {
     hipStream_t stream = (hipStream_t)stream_v;
 
     std::lock_guard<std::mutex> lk(d.mu);
+    const int64_t t_play0 = env_host_stats() ? host_now_ns() : 0;
     unsigned long long g_in = ++d.gen;    // the stream's "earlier work is done" word for the open segment
     unsigned long long g_out = ++d.gen;   // the queue's "this segment is done" word
     if (env_stats()) {
@@ -1158,6 +1216,17 @@ bool tape_play(void* tape_v, void* stream_v, int device) {
     }
     close_segment();
     S().n_replay.fetch_add(1);
+    if (env_host_stats()) {
+        HostStats& h = host_stats();
+        h.t_play += host_now_ns() - t_play0;
+        if (++h.n_play % 64 == 0) {
+            const double n = (double) h.n_play * 1e3;
+            fprintf(stderr, "hip-aql-host: plays %ld | ms/play: play %.2f put %.2f (wait_room %.2f, %.1f sleeps) ring %.2f "
+                            "| nodes %.0f/play\n",
+                    h.n_play, h.t_play / n, h.t_put / n, h.t_wait / n, (double) h.n_sleep / h.n_play, h.t_ring / n,
+                    (double) h.n_put / h.n_play);
+        }
+    }
     return true;
 }
 
