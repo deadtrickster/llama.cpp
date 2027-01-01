@@ -1152,10 +1152,13 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             if (n_a39++ < 8) {
                 CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
                 const ggml_tensor * s1 = dst->src[1];
-                const ggml_tensor * gate = (s1 != nullptr && s1->src[0] != nullptr) ? s1->src[0]->src[1] : nullptr;
-                const ggml_tensor * ts[3] = { dst, had ? hx : s1, wo ? gate : nullptr };
-                const char * tn[3] = { had ? "vrot_out" : "wo_out", had ? "vrot_in" : "wo_in", "gate_sigmoid" };
-                for (int i = 0; i < 3; i++) {
+                const ggml_tensor * gate_sig = (s1 != nullptr && s1->src[0] != nullptr) ? s1->src[0]->src[1] : nullptr;
+                const ggml_tensor * gate = (gate_sig != nullptr) ? gate_sig->src[0] : nullptr;
+                const ggml_tensor * qfull = (gate != nullptr) ? gate->src[0] : nullptr;
+                const ggml_tensor * lin = (qfull != nullptr) ? qfull->src[1] : nullptr;
+                const ggml_tensor * ts[5] = { dst, had ? hx : s1, wo ? gate_sig : nullptr, wo ? gate : nullptr, wo ? qfull : nullptr };
+                const char * tn[5] = { had ? "vrot_out" : "wo_out", had ? "vrot_in" : "wo_in", "gate_sigmoid", "gate_view", "qcur_full" };
+                for (int i = 0; i < 5; i++) {
                     if (ts[i] == nullptr) continue;
                     const size_t nb = ggml_nbytes(ts[i]);
                     std::vector<char> buf(nb);
@@ -1164,9 +1167,22 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         snprintf(fn, sizeof fn, "%s.dev%d.%s.bin", a39, ctx.device, tn[i]);
                         FILE * o = fopen(fn, "wb");
                         if (o) { fwrite(buf.data(), 1, nb, o); fclose(o); }
-                        GGML_LOG_WARN("attn39: dev %d %s (%s) ne %lld,%lld,%lld,%lld %s %zu bytes -> %s\n", ctx.device, tn[i],
+                        GGML_LOG_WARN("attn39: dev %d %s (%s) ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld offs %lld %s %zu bytes -> %s\n", ctx.device, tn[i],
                                 ts[i]->name ? ts[i]->name : "-", (long long) ts[i]->ne[0], (long long) ts[i]->ne[1],
-                                (long long) ts[i]->ne[2], (long long) ts[i]->ne[3], ggml_type_name(ts[i]->type), nb, fn);
+                                (long long) ts[i]->ne[2], (long long) ts[i]->ne[3],
+                                (long long) ts[i]->nb[0], (long long) ts[i]->nb[1], (long long) ts[i]->nb[2], (long long) ts[i]->nb[3],
+                                (long long) ts[i]->view_offs, ggml_type_name(ts[i]->type), nb, fn);
+                    }
+                }
+                if (wo && lin != nullptr) {
+                    const size_t nb = ggml_nbytes(lin);
+                    std::vector<char> buf(nb);
+                    if (cudaMemcpy(buf.data(), lin->data, nb, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        char fn[1024];
+                        snprintf(fn, sizeof fn, "%s.dev%d.layer_in.bin", a39, ctx.device);
+                        FILE * o = fopen(fn, "wb");
+                        if (o) { fwrite(buf.data(), 1, nb, o); fclose(o); }
+                        GGML_LOG_WARN("attn39: dev %d layer_in (%s) %zu bytes -> %s\n", ctx.device, lin->name ? lin->name : "-", nb, fn);
                     }
                 }
             }
