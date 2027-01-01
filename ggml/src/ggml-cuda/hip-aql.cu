@@ -108,7 +108,7 @@ constexpr uint32_t kQueuePackets = 4096;
 constexpr uint32_t kKargSlot     = 1024;
 constexpr uint32_t kKargMax      = kKargSlot - 256;
 constexpr int      kMaxDevices   = 16;
-constexpr int      kPlayRing     = 16;
+constexpr int      kPlayRing     = 64;
 constexpr int      kReserve      = 4;
 
 // ------------------------------------------------------------------ the HIP entry points we hook
