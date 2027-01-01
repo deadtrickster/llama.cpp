@@ -1972,12 +1972,12 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    // GGML_CUDA_MOE_MMVQ_ROWS=<2|4|8>: rows per block at ncols 2 (the model's MoE batch), an A/B knob
+    // GGML_CUDA_MOE_MMVQ_ROWS=<2|4|8>: rows per block, an A/B knob (the model's MoE batch is ncols_dst 3)
     static const int rows_knob = [] {
         const char * e = getenv("GGML_CUDA_MOE_MMVQ_ROWS");
         return e != nullptr ? atoi(e) : 2;
     }();
-    const int rows_per_block = ncols_dst == 2 && rows_knob > 0 ? rows_knob : 2;
+    const int rows_per_block = rows_knob > 0 ? rows_knob : 2;
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
