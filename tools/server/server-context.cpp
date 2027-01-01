@@ -3210,6 +3210,9 @@ public:
         std::shared_ptr<const common_prompt_checkpoint> ckpt;
     };
     std::unordered_map<uint64_t, delta_ckpt_pin> delta_ckpt_pins;
+    // [delta] pins of queued tasks cancelled before launch: the queue reports them here, the loop releases them
+    std::mutex delta_cancel_mtx;
+    std::vector<uint64_t> delta_cancel_pins;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -6036,6 +6039,7 @@ private:
         // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
         queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
         queue_tasks.wait_ready  = [this](const server_task & t) { return wait_changed(t); };
+        queue_tasks.on_delta_pin_cancel = [this](uint64_t pin_id) { delta_note_cancelled(pin_id); };
         // [drain] the queue's hooks, all on the loop thread
         queue_tasks.on_drain_begin = [this]() { drain_begin_pass(); };
         queue_tasks.on_drain_poll  = [this]() { return drain_work_left(); };
@@ -7224,6 +7228,7 @@ private:
     json delta_pin_state(const server_tokens & tokens, int depth, uint64_t pin_id, const server_lora_id & lora) {
         int n_prompts = 0;
         int n_ckpts   = 0;
+        int n_peer    = 0;
         std::shared_ptr<const common_prompt_checkpoint> ckpt;
 
         const auto add = [&](server_prompt & p) {
@@ -7268,6 +7273,11 @@ private:
                 if (prompt_cache->entry_lcp(st, tokens) < depth) {
                     continue;
                 }
+                if (st.from_peer) {
+                    // a peer's live prefix can move and its record can be punched; pinning this view holds nothing
+                    n_peer++;
+                    continue;
+                }
                 add(st.prompt);
                 for (const auto & c : st.spilled_checkpoints) {
                     if ((int) c.n_tokens == depth) {
@@ -7298,8 +7308,9 @@ private:
         // keep the pinned checkpoints resident and their checkpoint-store entries pinned before anything can punch them
         ckpt_tier_pass();
 
-        SRV_INF("[delta] pinned the state at %d tokens (pin %llu): %d prompt(s), %d checkpoint(s)%s\n",
-                depth, (unsigned long long) pin_id, n_prompts, n_ckpts, ckpt ? "" : " (live prefix only)");
+        SRV_INF("[delta] pinned the state at %d tokens (pin %llu): %d prompt(s), %d checkpoint(s)%s%s\n",
+                depth, (unsigned long long) pin_id, n_prompts, n_ckpts, ckpt ? "" : " (live prefix only)",
+                n_peer > 0 ? " (peer live prefix not pinned: a peer's record can move)" : "");
         return json { { "depth", depth }, { "prompts", n_prompts }, { "checkpoints", n_ckpts },
                       { "ckpt", ckpt != nullptr } };
     }
@@ -7325,6 +7336,27 @@ private:
             }
         }
         delta_ckpt_pins.erase(pin_id);
+    }
+
+    // [delta] a queued task that held a pin left the queue before restoring: release it on the loop
+    void delta_note_cancelled(uint64_t pin_id) {
+        if (pin_id == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(delta_cancel_mtx);
+        delta_cancel_pins.push_back(pin_id);
+    }
+
+    void delta_drain_cancelled() {
+        std::vector<uint64_t> ids;
+        {
+            std::lock_guard<std::mutex> lk(delta_cancel_mtx);
+            ids.swap(delta_cancel_pins);
+        }
+        for (const uint64_t id : ids) {
+            SRV_INF("[delta] releasing pin %llu: its task left the queue before restore\n", (unsigned long long) id);
+            delta_unpin(id);
+        }
     }
 
     // [pool-suspend] the host bytes the suspended generations hold: the copies the registry keeps for conversations
@@ -13124,12 +13156,22 @@ private:
                 }
             }
 
+            // [delta] a pinned peer state that could not be read falls back to the prefill rather than waiting
+            bool delta_peer_fallback = false;
+            if (prompt_cache && task.delta_pin_id != 0 && (prompt_cache->load_peer_failed || prompt_cache->load_peer_down)) {
+                delta_peer_fallback = true;
+                SLT_WRN(slot, "[delta] pinned peer state at depth %d could not be read; falling back to prefill\n",
+                        task.delta_depth);
+                delta_unpin(task.delta_pin_id);
+                task.delta_pin_id = 0;
+            }
+
             // [arena] the record found no room in the state arena: the task waits for a landing or a release to give
             // room back, bounded by the restore wait from the first refusal. Only past the bound does it prefill
             // [peer-wait] the record's peer did not answer: the same wait, for the peer instead of for room, capped
             // by --restore-peer-wait-ms. The loop asks again when a down window ends (the [hol] epoch)
             const bool peer_down = prompt_cache->load_peer_down;
-            if (load_now && !not_ready && (prompt_cache->load_arena_refused || peer_down) &&
+            if (load_now && !not_ready && (prompt_cache->load_arena_refused || (peer_down && !delta_peer_fallback)) &&
                     params_base.pool_restore_wait_ms > 0) {
                 const int64_t now = ggml_time_ms();
                 // [restore-priced-exit] the same price the cell wait is given: this wait too exists for the prefill
@@ -15914,6 +15956,10 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+                            if (slot.task->delta_pin_id != 0) {
+                                delta_unpin(slot.task->delta_pin_id);
+                                slot.task->delta_pin_id = 0;
+                            }
                             slot.release();
                             break;
                         }
@@ -15924,6 +15970,10 @@ private:
                     // keeps its prompt; an offloaded one has nothing to keep.
                     for (auto & s : seqs) {
                         if (s.mid_flight() && s.task->id == task.id_target) {
+                            if (s.task->delta_pin_id != 0) {
+                                delta_unpin(s.task->delta_pin_id);
+                                s.task->delta_pin_id = 0;
+                            }
                             SRV_INF("cancel: dropping suspended task %d (%d tokens in)\n",
                                     task.id_target, s.n_decoded_at_suspend);
                             if (s.offloaded()) {
@@ -18875,6 +18925,7 @@ private:
 
     void update_slots() {
         loop_pass++;
+        delta_drain_cancelled();
         cache_vfs_mark_loop_thread();
         // [session-release] a release that waited for its turns is looked at once the pass is over
         struct session_release_guard {
@@ -21671,8 +21722,12 @@ private:
                                     const auto & cur = *ckpt;
 
                                     if (slot.task->delta_depth >= 0 && (int) cur.n_tokens < slot.task->delta_depth) {
-                                        SLT_ERR(slot, "[delta] refusing the checkpoint at n_tokens = %" PRId64 ", below the probed depth %d\n",
+                                        SLT_WRN(slot, "[delta] checkpoint at n_tokens = %" PRId64 " is below the probed depth %d; falling back to prefill\n",
                                                 cur.n_tokens, slot.task->delta_depth);
+                                        if (slot.task->delta_pin_id != 0) {
+                                            delta_unpin(slot.task->delta_pin_id);
+                                            slot.task->delta_pin_id = 0;
+                                        }
                                         reuse = {};
                                         break;
                                     }
@@ -21755,8 +21810,12 @@ private:
                                         auto next_reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, cur.n_tokens);
                                         if (slot.task->delta_depth >= 0 &&
                                                 (next_reuse.ckpt == nullptr || (int) next_reuse.ckpt->n_tokens < slot.task->delta_depth)) {
-                                            SLT_ERR(slot, "[delta] the pinned checkpoint at n_tokens = %" PRId64 " could not be restored; "
-                                                    "not falling below the probed depth %d\n", cur.n_tokens, slot.task->delta_depth);
+                                            SLT_WRN(slot, "[delta] pinned checkpoint at n_tokens = %" PRId64 " could not be restored; falling back to prefill\n",
+                                                    cur.n_tokens);
+                                            if (slot.task->delta_pin_id != 0) {
+                                                delta_unpin(slot.task->delta_pin_id);
+                                                slot.task->delta_pin_id = 0;
+                                            }
                                             reuse = {};
                                             break;
                                         }
@@ -21766,6 +21825,14 @@ private:
                                     if (cur.id_task != -1) {
                                         SLT_ERR(slot, "failed to load the context checkpoint at n_tokens = %" PRId64 ", pos %d..%d, %zu B resident, tiered = %d\n",
                                                 cur.n_tokens, cur.pos_min, cur.pos_max, cur.data_tgt.size(), (int) cur.tiered_tgt());
+                                        if (slot.task->delta_pin_id != 0) {
+                                            SLT_WRN(slot, "[delta] pinned checkpoint at n_tokens = %" PRId64 " could not be restored; falling back to prefill\n",
+                                                    cur.n_tokens);
+                                            delta_unpin(slot.task->delta_pin_id);
+                                            slot.task->delta_pin_id = 0;
+                                            reuse = {};
+                                            break;
+                                        }
                                         GGML_ABORT("failed to restore context checkpoint\n");
                                     }
                                     // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
@@ -28485,6 +28552,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 SRV_WRN("[delta] %s: the state at depth %d could not be pinned; the restore is not held to it\n",
                         prev_id.c_str(), depth);
                 pin_id = 0;
+            }
+            // [test] LLAMA_SERVER_TEST_DELTA_PIN_HOLD_MS: hold the handler after the pin so a test can make the peer
+            // record unreadable before the task restores it
+            static const int64_t test_pin_hold_ms = [] {
+                const char * e = getenv("LLAMA_SERVER_TEST_DELTA_PIN_HOLD_MS");
+                return e != nullptr ? (int64_t) std::max(0, std::atoi(e)) : (int64_t) 0;
+            }();
+            if (pin_id != 0 && test_pin_hold_ms > 0) {
+                SRV_WRN("[delta] test: holding the delta after pin %llu for %lld ms\n",
+                        (unsigned long long) pin_id, (long long) test_pin_hold_ms);
+                std::this_thread::sleep_for(std::chrono::milliseconds(test_pin_hold_ms));
             }
         }
 

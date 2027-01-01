@@ -1815,6 +1815,7 @@ struct server_prompt_cache {
     // [arena] the last load() read nothing because the state arena had no room: the launch waits for room instead
     bool load_arena_refused = false;
     bool load_peer_down     = false;   // [peer-wait] the record's peer did not answer: the caller waits for it
+    bool load_peer_failed   = false;   // [delta] a peer record could not be read: a pinned delta falls back to prefill
     bool load_ladder_retry  = false;   // [ladder] a claim failed on a group answered no for: load() asks again, cut before it
     // [ladder] the retry a resumed install asked for goes back to the caller's room check: time passed since its grant
     bool load_ladder_relaunch = false;
