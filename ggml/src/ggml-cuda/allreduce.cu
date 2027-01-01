@@ -1461,9 +1461,9 @@ bool ggml_cuda_ar_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     int * consumed_other = st != nullptr ? ggml_cuda_hc_ar_block_int(st->consumed, 0, peer, 0) : nullptr;
     int * seq_dev = st != nullptr ? st->seq[rank] : nullptr;
 
-    if (getenv("GGML_HC_AR_OP_LOG")) {
+    if (getenv("GGML_HC_AR_OP_LOG") && count > 4096) {
         static int n_log = 0;
-        if (n_log++ < 24) {
+        if (n_log++ < 8) {
             fprintf(stderr, "hc-ar-op: dev %d rank %d exchange %d zero_local %d count %d n_tokens %lld n_embd %lld hc %lld x_compute %d wire_mine %p wire_other %p wire_elems %zu buf_bytes %zu\n",
                     ctx.device, rank, (int) exchange, (int) zero_local, count, (long long) n_tokens,
                     (long long) n_embd, (long long) hc, (int) ((x->flags & GGML_TENSOR_FLAG_COMPUTE) != 0),
