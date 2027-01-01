@@ -4393,16 +4393,17 @@ static thread_local bool l2_tip_resume_skip = false;
 
 static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens, int recorded_depth, int * chosen_depth, bool carry_missing,
-        int band_tokens, bool interval_names);
+        int band_tokens, bool interval_names, bool carry_tip_ckpt);
 
 // the selection below, then one resume point under the tip whatever the interval gate decided: the newest state
 // below the record's last token, carried when the store lacks it. A request that ends at the tip (an identical
 // resend, a prefill-only extension asked again) resumes there and computes only the tokens above it
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr,
-        bool carry_missing = false, int band_tokens = 0, bool interval_names = false) {
+        bool carry_missing = false, int band_tokens = 0, bool interval_names = false, bool carry_tip_ckpt = false) {
     std::vector<uint64_t> sizes = l2_select_ckpt_state_gated(prompt, budget, max_ckpt, store, ckpt_tokens, recorded_depth,
-                                                             chosen_depth, carry_missing, band_tokens, interval_names);
+                                                             chosen_depth, carry_missing, band_tokens, interval_names,
+                                                             carry_tip_ckpt);
     if (!l2_tip_resume || l2_tip_resume_skip || budget == 0 || max_ckpt <= 0 || sizes.empty()) {
         return sizes;
     }
@@ -4441,7 +4442,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
 static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens, int recorded_depth, int * chosen_depth, bool carry_missing,
-        int band_tokens, bool interval_names) {
+        int band_tokens, bool interval_names, bool carry_tip_ckpt) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
     std::vector<const common_prompt_checkpoint *> ckpts;
@@ -4505,9 +4506,9 @@ static std::vector<uint64_t> l2_select_ckpt_state_gated(const server_prompt & pr
     const int64_t newest_depth = ckpts.empty() ? 0 : (int64_t) ckpts[order.front()]->n_tokens;
     int64_t last_dist = 0;
 
-    // [delta] the end-of-turn checkpoint is the state the next delta continues from: carry the newest state
-    // even when the interval gate only names states the store holds, so a state the store lacks is written.
-    if (l2_tip_resume && !l2_tip_resume_skip && ckpt_tokens != 0 && !order.empty()) {
+    // [delta] carry the end-of-turn checkpoint when its last resident copy is leaving RAM, but never past a
+    // closed checkpoint interval: the wear design caps a new state per record.
+    if (carry_tip_ckpt && !naming_only && l2_tip_resume && !l2_tip_resume_skip && ckpt_tokens != 0 && !order.empty()) {
         const size_t i = order.front();
         const size_t n = ckpts[i]->bytes_tgt();
         if (sizes[i] == 0 && n > 0 && ckpts[i]->has_tgt() &&
@@ -5331,7 +5332,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
                                                   ckpt_dedup, ckpt_gate,
                                                   ckpt_gate > 0 ? stored_ckpt_depth(state.prompt) : 0,
                                                   nullptr, carry_ckpt_trail, ckpt_band_tokens,
-                                                  ckpt_interval_names);
+                                                  ckpt_interval_names, release_ram);
     // [shutdown-flush] a record larger than the whole disk tier can never be kept: writing it would only have
     // trim_disk drop it again, so say why it is not written instead of spending the shutdown on it
     if (shutdown_flush && limit_disk > 0 && bytes + l2_sum(ckpt_bytes) > limit_disk) {
