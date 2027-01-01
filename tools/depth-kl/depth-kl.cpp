@@ -4,15 +4,19 @@
 // DKL_REF compares against such a file: KL(ref || this), top-1 agreement, next-token log-prob deltas.
 // Env: DKL_TEXT (corpus), DKL_OFFSET (chars), DKL_DEPTHS (comma list), DKL_SCORE, DKL_SAVE / DKL_REF (prefix,
 // ".<depth>" appended). Other arguments are the usual common ones (model, layout, -c, -b, -ub).
+// DKL_LAYER_DUMP=<prefix>: also dump every l_out-N residual and result_output of the last ubatch of each depth
+// to <prefix>.<depth>.<name>.bin (the eval callback cuts the graph at each of them, so keep the depth small).
 
 #include "arg.h"
 #include "common.h"
+#include "ggml-backend.h"
 #include "llama.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -23,6 +27,39 @@
 static std::string env_s(const char * k, const char * d) {
     const char * v = getenv(k);
     return v ? v : d;
+}
+
+static std::string g_dump_prefix;
+static int g_dump_depth = 0;
+static int g_dump_n = 0;
+
+static bool layer_dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    (void) user_data;
+    const char * name = t->name;
+    if (!name || !(strncmp(name, "ffn_out-", 8) == 0 || strncmp(name, "hc_combine-", 11) == 0 ||
+                   strcmp(name, "result_norm") == 0 || strcmp(name, "result_output") == 0)) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+    std::vector<char> buf(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+    char fn[1024];
+    snprintf(fn, sizeof fn, "%s.%d.%s.bin", g_dump_prefix.c_str(), g_dump_depth, name);
+    FILE * o = fopen(fn, "wb");
+    if (!o || fwrite(buf.data(), 1, buf.size(), o) != buf.size()) {
+        fprintf(stderr, "layer-dump: write %s failed\n", fn);
+        if (o) fclose(o);
+        return true;
+    }
+    fclose(o);
+    if (g_dump_n++ < 200) {
+        fprintf(stderr, "layer-dump: %s %lldx%lldx%lldx%lld %s %zu bytes\n", name,
+                (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                ggml_type_name(t->type), buf.size());
+    }
+    return true;
 }
 
 static void log_softmax(const float * x, int n, std::vector<float> & out) {
@@ -73,6 +110,11 @@ int main(int argc, char ** argv) {
     common_init();
     llama_backend_init();
     llama_numa_init(params.numa);
+    g_dump_prefix = env_s("DKL_LAYER_DUMP", "");
+    if (!g_dump_prefix.empty()) {
+        params.cb_eval = layer_dump_cb;
+        params.cb_eval_user_data = nullptr;
+    }
     auto init = common_init_from_params(params);
     llama_model * model = init->model();
     llama_context * ctx = init->context();
@@ -106,6 +148,7 @@ int main(int argc, char ** argv) {
     }
 
     for (int depth : depths) {
+        g_dump_depth = depth;
         llama_memory_clear(llama_get_memory(ctx), true);
         std::vector<float> logits;
         logits.reserve((size_t) n_score * n_vocab);
