@@ -4118,7 +4118,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            // [spec-ahead] the wait is on this context's own stream, not on the host: the graph runs as soon as
+            // the target's h_nextn rows are written, so a draft decode enqueued behind a verify the host has not
+            // waited for yet still reads the rows the verify wrote. A host reader of those rows syncs for itself
+            ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
         } else {
             state_src->synchronize();
         }

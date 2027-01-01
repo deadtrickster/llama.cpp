@@ -22304,11 +22304,20 @@ private:
         spec_round_lap(__LINE__);
         request_snap_checkpoints(off, batch.view.size());
         spec_round_lap(__LINE__);
+        // [spec-ahead] the catch-up is enqueued before the verify is waited for: with the device accept its graph
+        // reads the target's h_nextn rows on the card and waits on the verify's event there, so the draft runs
+        // while the host waits for the verify instead of after it (its time is inside the sync lap of round-prof)
+        bool spec_ahead_ok = true;
+        bool spec_ahead    = false;
         // [layer-yield] the steps inside a pause change the slots, which the queue worker reads while yielded
         auto run_tgt = [&]() {
             const int64_t t_l0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             const int64_t t_l1 = ggml_time_us();
+            if (ret == 0 && spec && llama_spec_accept_ran(ctx_tgt)) {
+                spec_ahead    = true;
+                spec_ahead_ok = common_speculative_process(spec.get(), batch.view);
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -22392,7 +22401,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !spec_ahead) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 const int64_t t_p0 = ggml_time_us();
@@ -22403,17 +22412,19 @@ private:
                 spec_round_prof().cur_proc += ggml_time_us() - t_p0;
             });
 
-            if (!ok) {
-                // the TARGET decode has already succeeded - this is the success
-                // branch, metrics_post_decode() ran just above. everything the
-                // client asked for has been computed correctly. all that failed
-                // is maintaining the draft's shadow of that state.
-                //
-                // speculation is an optimization: the target verifies every
-                // drafted token before it is emitted, so a stale or empty draft
-                // costs acceptance rate and nothing else.
-                SRV_WRN("%s", "failed to process speculative batch - continuing without speculation for this batch\n");
-            }
+            spec_ahead_ok = ok;
+        }
+
+        if (spec && !spec_ahead_ok) {
+            // the TARGET decode has already succeeded - this is the success
+            // branch, metrics_post_decode() ran just above. everything the
+            // client asked for has been computed correctly. all that failed
+            // is maintaining the draft's shadow of that state.
+            //
+            // speculation is an optimization: the target verifies every
+            // drafted token before it is emitted, so a stale or empty draft
+            // costs acceptance rate and nothing else.
+            SRV_WRN("%s", "failed to process speculative batch - continuing without speculation for this batch\n");
         }
 
         // the draft read its rows of this batch above; the checkpoints inside it read theirs before the next decode
