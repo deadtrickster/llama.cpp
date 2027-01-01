@@ -1,10 +1,11 @@
 #include "common-context.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "convert.cuh"
+#include "hip-aql-chain.cuh"
 
 // T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
 template <typename T>
-static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
+static __device__ __forceinline__ void moe_weighted_reduction_body(const T *     __restrict__ experts,
                                               const float * __restrict__ expert_scale,
                                               const float * __restrict__ weights,
                                               T *           __restrict__ dst,
@@ -26,6 +27,19 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
         sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
     }
     dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
+}
+
+template <typename T>
+static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
+                                              const float * __restrict__ expert_scale,
+                                              const float * __restrict__ weights,
+                                              T *           __restrict__ dst,
+                                              const int64_t n_embd,
+                                              const int     n_expert_used,
+                                              const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
+    moe_weighted_reduction_body<T>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+    ggml_aql_chain_done(aql_rec);
 }
 
 // GGML_HIP_MOE_REDUCE_VEC (default off): F32 float4 form, all expert loads of a thread issued together.
@@ -110,7 +124,7 @@ static void launch_moe_weighted_reduction(const T *     experts,
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
     moe_weighted_reduction<T>
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, ggml_aql_chain_rec{});
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,

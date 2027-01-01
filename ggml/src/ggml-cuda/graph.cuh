@@ -4,6 +4,9 @@
 
 #include "common-context.cuh"
 #include "graph-cache.h"
+#ifdef GGML_USE_HIP
+#include "hip-aql.h"
+#endif
 
 #include <algorithm>
 #include <unordered_map>
@@ -36,6 +39,10 @@ struct ggml_cuda_graph_instance {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters;
 #endif
+#ifdef GGML_USE_HIP
+    // the AQL tape of this graph (hip-aql.h), null when the graph replays through HIP
+    void * aql = nullptr;
+#endif
 
     operator cudaGraphExec_t() const { return handle; }
 };
@@ -44,8 +51,12 @@ struct ggml_cuda_graph_instance {
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
-        for (cudaGraphExec_t instance : instances) {
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
+        for (ggml_cuda_graph_instance & instance : instances) {
+#ifdef GGML_USE_HIP
+            ggml_hip_aql::tape_free(instance.aql);
+            instance.aql = nullptr;
+#endif
+            CUDA_CHECK(cudaGraphExecDestroy(instance.handle));
         }
     }
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued

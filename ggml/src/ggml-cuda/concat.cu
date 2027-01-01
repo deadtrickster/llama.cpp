@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
 #include "concat.cuh"
+#include "hip-aql-chain.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -22,7 +23,9 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
                                                                              int64_t   ne3,
                                                                              size_t    stride_x,
                                                                              size_t    stride_y,
-                                                                             size_t    stride_dst) {
+                                                                             size_t    stride_dst,
+                                                                             const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     static_assert(dim >= 0 && dim <= 2, "dim must be in [0, 2]");
 
     const int64_t n = ne0 * ne1 * ne2;
@@ -66,6 +69,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
             }
         }
     }
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <typename T>
@@ -100,11 +104,11 @@ static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1,
     }
     if (dim == 1) {
         concat_cont<T, 1><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
-                                                                     stride_x, stride_y, stride_dst);
+                                                                     stride_x, stride_y, stride_dst, ggml_aql_chain_rec{});
         return;
     }
     concat_cont<T, 2><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
-                                                                 stride_x, stride_y, stride_dst);
+                                                                 stride_x, stride_y, stride_dst, ggml_aql_chain_rec{});
 }
 
 template <typename T, int dim>

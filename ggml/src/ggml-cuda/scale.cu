@@ -3,12 +3,13 @@
 #include "common-fastdiv.cuh"
 #include "scale.cuh"
 #include "convert.cuh"
+#include "hip-aql-chain.cuh"
 
 #define MAX_GRIDDIM_X 0x7FFFFFFF
 
 // src and dst may be views: rows are contiguous, dims 1..3 follow the strides (in elements).
 template <typename T>
-static __global__ void scale_f32(const T * x, T * dst, const float scale, const float bias, const uint32_t k,
+static __device__ __forceinline__ void scale_f32_body(const T * x, T * dst, const float scale, const float bias, const uint32_t k,
                                  const uint3 ne0, const uint3 ne1, const uint3 ne2,
                                  const uint32_t s01, const uint32_t s02, const uint32_t s03,
                                  const uint32_t s1,  const uint32_t s2,  const uint32_t s3) {
@@ -28,6 +29,17 @@ static __global__ void scale_f32(const T * x, T * dst, const float scale, const 
     const size_t i_dst = d0.y + size_t(d1.y)*s1  + size_t(d2.y)*s2  + size_t(d2.x)*s3;
 
     dst[i_dst] = ggml_cuda_cast<T>(scale * ggml_cuda_cast<float>(x[i_src]) + bias);
+}
+
+template <typename T>
+static __global__ void scale_f32(const T * x, T * dst, const float scale, const float bias, const uint32_t k,
+                                 const uint3 ne0, const uint3 ne1, const uint3 ne2,
+                                 const uint32_t s01, const uint32_t s02, const uint32_t s03,
+                                 const uint32_t s1,  const uint32_t s2,  const uint32_t s3,
+                                 const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
+    scale_f32_body<T>(x, dst, scale, bias, k, ne0, ne1, ne2, s01, s02, s03, s1, s2, s3);
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <typename T>

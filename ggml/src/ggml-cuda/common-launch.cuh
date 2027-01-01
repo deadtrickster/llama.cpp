@@ -1,7 +1,10 @@
 #pragma once
 
 #include "common.cuh"
+#include "hip-aql-chain.cuh"
 
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
 static __device__ __forceinline__ void ggml_cuda_pdl_sync() {
@@ -61,8 +64,21 @@ bool ggml_cuda_kernel_can_use_pdl(const void * kernel);
 
 #endif //defined(GGML_CUDA_USE_PDL)
 
+template <typename F> struct ggml_cuda_kernel_arity { static constexpr size_t n = 0; static constexpr bool rec = false; };
+
+template <typename... T> struct ggml_cuda_last_arg { using type = void; };
+template <typename T> struct ggml_cuda_last_arg<T> { using type = T; };
+template <typename T, typename... R> struct ggml_cuda_last_arg<T, R...> { using type = typename ggml_cuda_last_arg<R...>::type; };
+
+template <typename R, typename... KArgs> struct ggml_cuda_kernel_arity<R (*)(KArgs...)> {
+    static constexpr size_t n = sizeof...(KArgs);
+    // a kernel that brackets its body with the AQL chain prologue takes the 32-byte record as its
+    // last argument (hip-aql-chain.cuh); a HIP launch passes the zero record, which does nothing
+    static constexpr bool rec = std::is_same_v<typename ggml_cuda_last_arg<KArgs...>::type, ggml_aql_chain_rec>;
+};
+
 template<typename Kernel, typename... Args>
-static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
+static __inline__ void ggml_cuda_kernel_launch_raw(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
 #if defined(GGML_CUDA_USE_PDL)
     if (ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void *>(kernel))) {
         auto pdl_cfg = ggml_cuda_pdl_config(launch_params);
@@ -74,4 +90,14 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
 
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
+}
+
+template<typename Kernel, typename... Args>
+static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
+    using A = ggml_cuda_kernel_arity<Kernel>;
+    if constexpr (A::rec && sizeof...(Args) + 1 == A::n) {
+        ggml_cuda_kernel_launch_raw(kernel, launch_params, std::forward<Args>(args)..., ggml_aql_chain_rec{});
+    } else {
+        ggml_cuda_kernel_launch_raw(kernel, launch_params, std::forward<Args>(args)...);
+    }
 }

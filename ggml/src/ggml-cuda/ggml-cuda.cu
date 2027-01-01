@@ -3514,6 +3514,10 @@ static void ggml_cuda_graph_destroy(ggml_cuda_graph_instance & instance) {
         CUDA_CHECK(cudaGraphExecDestroy(instance.handle));
         instance.handle = nullptr;
     }
+#ifdef GGML_USE_HIP
+    ggml_hip_aql::tape_free(instance.aql);
+    instance.aql = nullptr;
+#endif
 }
 
 static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
@@ -3567,6 +3571,11 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     constexpr ggml_graph_exec_traits traits = ggml_graph_exec_cuda;
 #endif
     ggml_graph_exec_recapture(traits, instance, cuda_graph, update, make, drop);
+#ifdef GGML_USE_HIP
+    // the AQL tape of this graph, rebuilt from the graph just captured (hip-aql.h)
+    ggml_hip_aql::tape_free(instance.aql);
+    instance.aql = ggml_hip_aql::tape_build(cuda_graph, device);
+#endif
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -3592,10 +3601,19 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+#ifdef GGML_USE_HIP
+        graph->instances[idx].aql = ggml_hip_aql::tape_build(cuda_graph, cuda_ctx->device);
+#endif
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
+#ifdef GGML_USE_HIP
+    if (!ggml_hip_aql::tape_play(graph->instances[idx].aql, cuda_ctx->stream(), cuda_ctx->device)) {
+        CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+    }
+#else
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+#endif
 
     // the next chunk is instantiated after the host calls of this one: the runtime does not instantiate a graph while a host function waits
     ggml_cuda_internal_async_serve(*cuda_ctx);
@@ -4144,7 +4162,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
-                CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
+                ggml_cuda_graph_destroy(graph->instances[i]);
             }
             graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
@@ -4163,8 +4181,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
-        for (cudaGraphExec_t instance : graph->instances) {
-            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+        for (ggml_cuda_graph_instance & instance : graph->instances) {
+#ifdef GGML_USE_HIP
+            if (ggml_hip_aql::tape_play(instance.aql, cuda_ctx->stream(), cuda_ctx->device)) {
+                continue;
+            }
+#endif
+            CUDA_CHECK(cudaGraphLaunch(instance.handle, cuda_ctx->stream()));
         }
 #else
         GGML_UNUSED(graph_key);

@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "argsort.cuh"
+#include "hip-aql-chain.cuh"
 #include "top-k.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
@@ -113,7 +114,9 @@ static __global__ void top_k_radix_histogram(
         int ncols,
         int block_cols,
         int blocks_per_row,
-        int shift) {
+        int shift,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     constexpr int NBINS = 1 << RADIX_BITS;
 
     const int row = blockIdx.x / blocks_per_row;
@@ -139,6 +142,7 @@ static __global__ void top_k_radix_histogram(
     const size_t histogram_offset =
         ((size_t) row * blocks_per_row + row_block) * NBINS;
     block_histograms[histogram_offset + tid] = histogram[tid];
+    ggml_aql_chain_done(aql_rec);
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>
@@ -146,7 +150,9 @@ static __global__ void top_k_radix_select(
         const int * __restrict__ block_histograms,
         top_k_radix_state * __restrict__ states,
         int blocks_per_row,
-        int shift) {
+        int shift,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     constexpr int NBINS = 1 << RADIX_BITS;
 
     const int row = blockIdx.x;
@@ -171,6 +177,7 @@ static __global__ void top_k_radix_select(
         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
         states[row] = state;
     }
+    ggml_aql_chain_done(aql_rec);
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>
@@ -277,9 +284,9 @@ static void top_k_radix_cuda(
         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                    src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+                    src, states, histograms, ncols, block_cols, blocks_per_row, shift, ggml_aql_chain_rec{});
             top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
-                <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
+                <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift, ggml_aql_chain_rec{});
         }
 
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>

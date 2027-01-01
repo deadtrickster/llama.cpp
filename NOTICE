@@ -1,0 +1,31 @@
+llama.cpp fork: Radiance notices
+
+Parts of this tree are ported from Radiance (https://codeberg.org/StillDeadcode/radiance),
+pinned at commit fdf733d9307ee462d1ac270973b7b7c18fde8609 (v2.13.0), and are licensed under the
+Apache License, Version 2.0 (licenses/Apache-2.0.txt). The ported files carry a header that names
+Radiance, the pinned commit, the licence and the changes we made:
+
+  ggml/src/ggml-cuda/hip-aql-code.h   code-object bundle and metadata reader
+  ggml/src/ggml-cuda/hip-aql.cu       AQL queue, kernarg ring, dispatch, fence policy
+  ggml/src/ggml-cuda/hip-aql-chain.cuh  chained-kernel prologue and completion
+  bench/aql-code.h                    the same reader, for the standalone bench
+
+The attributions below are carried from Radiance's NOTICE for the work those files follow.
+
+radiance
+Copyright 2026 Deadcode and the radiance contributors
+
+- Code000: ... and the HDP flush before every doorbell and the scalar-cache
+  invalidate behind a chained wait, chained launches without the packet processor's acquire, the
+  prefetch stream's half-lap acquire, the queue scratch charged to the VRAM budget, the pinned
+  staging ring sized for sixteen builds ...
+- impish0: AQL predecessor kernel and chain reporting in dump_queues, RADIANCE_AQL_CHAIN=0 and
+  effective chain state reporting
+- jbox5: AQL compatibility with rocprofv3 --pmc and --kernel-trace
+- nbljsph: clamping cached HSA_VMEM ranges to their reservation in AQL locate()
+- zinserjan: AQL HDP flush register readback before doorbell ring
+- sodre90: dropping occupancy bounds on chained AQL launches
+- elestril: gfx10/gfx11 chained-kernel scalar GL1 coherence
+- LazySaintDaniel: guarding chained kernel resolution when AQL chaining is disabled
+
+The full Radiance NOTICE is at the pinned commit above.

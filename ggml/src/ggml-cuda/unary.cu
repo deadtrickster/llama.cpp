@@ -2,6 +2,7 @@
 #include "ctx-state.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
+#include "hip-aql-chain.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 #include "binbcast.cuh"   // the debug comparator reruns the incumbent add
@@ -123,7 +124,7 @@ static __device__ __forceinline__ float op_trunc(float x) {
 }
 
 template <float (*op)(float), typename T>
-static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
+static __device__ __forceinline__ void unary_op_kernel_body(const T * x, T * dst, const int k) {
     ggml_cuda_pdl_lc();
     const int i = blockDim.x*blockIdx.x + threadIdx.x;
 
@@ -133,6 +134,14 @@ static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
 
     ggml_cuda_pdl_sync();
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[i])));
+}
+
+template <float (*op)(float), typename T>
+static __global__ void unary_op_kernel(const T * x, T * dst, const int k,
+                                       const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
+    unary_op_kernel_body<op, T>(x, dst, k);
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <float (*op)(float), typename T>
@@ -194,7 +203,7 @@ void ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * sca
 }
 
 template <float (*op)(float), typename T>
-static __global__ void unary_op_kernel_strided(
+static __device__ __forceinline__ void unary_op_kernel_strided_body(
         const T * x, T * dst, const int k,
         const int64_t ne00, const int64_t ne01, const int64_t ne02,
         const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
@@ -218,6 +227,18 @@ static __global__ void unary_op_kernel_strided(
 
     ggml_cuda_pdl_sync();
     *dst_ptr = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(*src_ptr)));
+}
+
+template <float (*op)(float), typename T>
+static __global__ void unary_op_kernel_strided(
+        const T * x, T * dst, const int k,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
+    unary_op_kernel_strided_body<op, T>(x, dst, k, ne00, ne01, ne02, nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3);
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <float (*op)(float), typename T>
@@ -379,7 +400,7 @@ void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 /* gated ops */
 
 template <float (*op)(float), typename T>
-static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+static __device__ __forceinline__ void unary_gated_op_kernel_body(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
     ggml_cuda_pdl_lc();
     const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
 
@@ -393,6 +414,14 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
 
     ggml_cuda_pdl_sync();
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
+}
+
+template <float (*op)(float), typename T>
+static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1,
+                                             const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
+    unary_gated_op_kernel_body<op, T>(x, g, dst, k, n, o0, o1);
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <float (*op)(float), typename T>
