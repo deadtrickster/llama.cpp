@@ -298,6 +298,16 @@ bool env_stats() {
     return on;
 }
 
+// GGML_HIP_AQL_NOCHAIN=ident,ident: treat those kernels as plain (bisect aid)
+bool nochained(const std::string& ident) {
+    static const std::string list = [] {
+        const char* e = std::getenv("GGML_HIP_AQL_NOCHAIN");
+        return e ? std::string(",") + e + "," : std::string();
+    }();
+    if (list.size() <= 2) return false;
+    return list.find("," + ident + ",") != std::string::npos;
+}
+
 std::string fmt(const char* f, ...) {
     char b[512];
     va_list ap;
@@ -748,6 +758,10 @@ uint64_t put_kernel(Dev& d, const Kernel& k, const uint32_t grid[3], const uint3
         uint64_t rec[4] = { GGML_AQL_CHAIN_MAGIC, d.chain_issued, (uint64_t)(uintptr_t)d.chain_ctr, 0 };
         rec[3] = rec[0] ^ rec[1] ^ rec[2] ^ GGML_AQL_CHAIN_CHECK;
         std::memcpy(slot + GGML_AQL_CHAIN_KARG_OFF, rec, sizeof rec);
+    } else {
+        // The slot is reused: a kernel that carries the prologue but is dispatched plain must not
+        // read a record left behind by an earlier chained packet in this slot.
+        std::memset(slot + GGML_AQL_CHAIN_KARG_OFF, 0, GGML_AQL_CHAIN_REC_BYTES);
     }
     const bool lap = (int64_t)idx - d.last_sys_acq >= (int64_t)(kQueuePackets / 2);
     bool asked = first || lap;
@@ -926,7 +940,7 @@ void* tape_build(void* graph_v, int device) {
         tn.k = k;
         for (int d = 0; d < 3; ++d) { tn.grid[d] = grid[d]; tn.block[d] = block[d]; }
         tn.shm = shm;
-        tn.chained = k->chained;
+        tn.chained = k->chained && !nochained(k->ident);
         tn.blocks = (uint64_t)grid[0] * grid[1] * grid[2];
         tn.karg_n = k->karg_n;
         tn.karg.assign(tn.karg_n, 0);
@@ -1049,6 +1063,14 @@ void* tape_build(void* graph_v, int device) {
             GGML_LOG_WARN("hip-aql: tape on device %d: %zu nodes, first %s, last %s\n", device, t->nodes.size(),
                           t->nodes.empty() ? "-" : t->nodes.front().k->name.c_str(),
                           t->nodes.empty() ? "-" : t->nodes.back().k->name.c_str());
+        if (std::getenv("GGML_HIP_AQL_DUMP") && n.load() <= 3) {
+            std::string line;
+            for (const TapeNode& tn : t->nodes) {
+                if (tn.kind == NodeKind::Hip) { line += " [hip]"; continue; }
+                line += fmt(" %s%s:%ux%u", tn.chained ? "*" : "", tn.k->ident.c_str(), tn.grid[0], tn.grid[1]);
+            }
+            GGML_LOG_WARN("hip-aql: dump%s\n", line.c_str());
+        }
     }
     S().n_tape.fetch_add(1);
     return t;
