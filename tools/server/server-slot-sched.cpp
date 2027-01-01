@@ -7411,9 +7411,26 @@ void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) 
     note_mover_live();
 }
 
+// [row-prefetch] how many read-aheads share the arena, and how long one may hold its bytes without being claimed
+static size_t row_prefetch_max() {
+    static const size_t n = [] {
+        const char * env = std::getenv("LLAMA_SERVER_ROW_PREFETCH_MAX");
+        return env != nullptr && *env != '\0' ? (size_t) std::max(1LL, std::min(64LL, std::atoll(env))) : (size_t) 8;
+    }();
+    return n;
+}
+
+static int64_t row_prefetch_ttl_ms() {
+    static const int64_t ms = [] {
+        const char * env = std::getenv("LLAMA_SERVER_ROW_PREFETCH_TTL_MS");
+        return env != nullptr && *env != '\0' ? std::max<int64_t>(0, std::atoll(env)) : (int64_t) 120000;
+    }();
+    return ms;
+}
+
 // [row-prefetch] start reading a deferred restore's rows now. The arena is made once, at the first prefetch, from
 // the size of the record's groups, and never grows: a stream that finds it full waits for a buffer to come back
-bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
+bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st, int task_id) {
     if (restore_prefetch_bytes == 0 || st.groups.empty() || st.resident) {
         return false;
     }
@@ -7424,11 +7441,15 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
     for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
         if (it->groups == st.groups) {
             it->uid = st.uid; // the entry this read is for now
+            if (task_id != 0 && (it->task_id == 0 || !task_waiting_id || !task_waiting_id(it->task_id))) {
+                it->task_id = task_id;
+            }
             return true;
         }
     }
+    // [row-prefetch] an index view has no uid (0): only a named entry can be the one a live read is for
     for (auto it = row_prefetches.begin(); it != row_prefetches.end(); ++it) {
-        if (it->uid == st.uid) {
+        if (st.uid != 0 && it->uid == st.uid) {
             it->s->cancel();
             row_prefetches.erase(it);
             note_row_prefetches();
@@ -7459,17 +7480,37 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
         SRV_INF(" - L2: [row-prefetch] arena of %zu buffers of %.3f MiB\n", n, cap / (1024.0 * 1024.0));
     }
 
+    // [row-prefetch] each read-ahead reserves a full share of the arena for as long as it is live: at most
+    // row_prefetch_max() share the arena, and one that cannot get its share does not start (lu2 01-01: the first
+    // took the whole arena and the next read waited 387 s for a buffer with the disk idle)
+    const size_t cap   = prefetch_pool->max_buf_bytes();
+    const size_t arena = prefetch_pool->max_idle_bytes();
+    if (cap == 0) {
+        return false;
+    }
+    const size_t share = std::min(arena, std::max<size_t>(cap, arena / row_prefetch_max()));
+    size_t reserved = 0;
+    size_t in_use   = 0;
+    for (const auto & p : row_prefetches) {
+        reserved += p.budget;
+        in_use   += p.s ? p.s->held_bytes() : 0;
+    }
+    const size_t idle = prefetch_pool->bytes_idle_now();
+    // free for a new read-ahead: the idle buffers plus what the live ones hold past their own reservations
+    if (idle + in_use < reserved + share) {
+        return false;
+    }
+    const size_t budget = share;
+
     row_prefetch pf;
-    pf.uid    = st.uid;
-    pf.groups = st.groups;
-    pf.t_ms   = ggml_time_ms();
+    pf.uid     = st.uid;
+    pf.groups  = st.groups;
+    pf.task_id = task_id;
+    pf.budget  = budget;
+    pf.t_ms    = ggml_time_ms();
     pf.s      = std::make_unique<cache_pack_store::stream>();
 
-    // [row-prefetch] a stream's read-ahead is a fair share of the arena: every deferred restore reads ahead, and
-    // one stream that took the whole arena left the rest waiting on it (lu3: 37 deferred restores, one arena)
-    const size_t share = std::max<size_t>(1, prefetch_pool->max_idle_bytes() / (row_prefetches.size() + 1));
-
-    if (!pf.s->begin(*store, st.groups, st.groups.size(), prefetch_pool.get(), /*no_wait =*/ false, share)) {
+    if (!pf.s->begin(*store, st.groups, st.groups.size(), prefetch_pool.get(), /*no_wait =*/ false, budget)) {
         return false;
     }
 
@@ -7484,17 +7525,18 @@ bool server_prompt_cache::prefetch_rows(const server_prompt_cache_state & st) {
 }
 
 std::unique_ptr<cache_pack_store::stream> server_prompt_cache::take_row_prefetch(const server_prompt_cache_state & st) {
-    auto it = std::find_if(row_prefetches.begin(), row_prefetches.end(), [&](const row_prefetch & p) {
-        return p.uid == st.uid;
-    });
+    auto it = row_prefetches.end();
+    if (st.uid != 0) {
+        it = std::find_if(row_prefetches.begin(), row_prefetches.end(), [&](const row_prefetch & p) {
+            return p.uid == st.uid;
+        });
+    }
     if (it == row_prefetches.end() || it->groups != st.groups) {
-        // [row-prefetch] a read of these exact groups serves the entry whatever uid the peer refresh gave it
-        auto it_g = std::find_if(row_prefetches.begin(), row_prefetches.end(), [&](const row_prefetch & p) {
+        // [row-prefetch] a read of these exact groups serves the entry whatever uid the peer refresh gave it, and
+        // an index view has no uid to match on: a read for other groups is another record's and is left alone
+        it = std::find_if(row_prefetches.begin(), row_prefetches.end(), [&](const row_prefetch & p) {
             return p.groups == st.groups;
         });
-        if (it_g != row_prefetches.end()) {
-            it = it_g;
-        }
     }
     if (it == row_prefetches.end()) {
         return nullptr;
@@ -7521,19 +7563,23 @@ std::unique_ptr<cache_pack_store::stream> server_prompt_cache::take_row_prefetch
     return s;
 }
 
-// a prefetch whose entry is gone, or that nobody claimed within the restore wait, gives its arena back
+// a prefetch whose entry is gone, whose task stopped waiting, or that nobody claimed within the TTL gives its arena
+// back
 void server_prompt_cache::prune_row_prefetches() {
     if (row_prefetches.empty()) {
         return;
     }
     const int64_t now = ggml_time_ms();
+    const int64_t ttl = row_prefetch_ttl_ms();
     for (auto it = row_prefetches.begin(); it != row_prefetches.end();) {
         // [row-prefetch] alive by its groups as well as its uid: a peer refresh re-indexes the record under a new
         // uid, and the read-ahead of the same bytes is not dropped and restarted for it
         const bool alive = std::any_of(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
-            return st.uid == it->uid || st.groups == it->groups;
+            return (st.uid != 0 && st.uid == it->uid) || st.groups == it->groups;
         });
-        if (!alive || now - it->t_ms > 30 * 60 * 1000) {
+        // a cancelled, answered or relaunched task wants nothing from it: the arena goes to the next restore now
+        const bool wanted = it->task_id == 0 || !task_waiting_id || task_waiting_id(it->task_id);
+        if (!alive || !wanted || (ttl > 0 && now - it->t_ms > ttl)) {
             it->s->cancel();
             it = row_prefetches.erase(it);
             note_row_prefetches();
