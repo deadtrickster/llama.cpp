@@ -2319,6 +2319,17 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 10, false, 2048, 1, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 10, false, 512,  1, 2048));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 10, false, 512,  1, 2048));
+        // the verify step's own batch: the trace shows the dense matvecs at ncols_dst 3 and the MoE at 2,
+        // which are other kernel instantiations than n=1 (nwarps 1 against 8 on RDNA4)
+        for (const int64_t n_tok : {2, 3}) {
+            for (const auto & mk : dense) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], n_tok, mk[1], {1, 1}, {1, 1}));
+            }
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512,  n_tok, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 512,  n_tok, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, n_tok, 512));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 2048, n_tok, 512));
+        }
     }
 
     if (getenv("GGML_TEST_MOE_DARWIN")) {
