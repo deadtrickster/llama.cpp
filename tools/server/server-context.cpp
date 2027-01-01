@@ -5606,6 +5606,9 @@ private:
             // from sleep and builds a new cache, which would otherwise have no idea what the queue is waiting for
             prompt_cache->task_waiting     = [this](uint64_t key) { return queue_tasks.deferred_with_fetch(key); };
             prompt_cache->task_cancelled   = [this](uint64_t key) { return queue_tasks.fetch_cancelled(key); };
+            // [row-prefetch] a read-ahead whose task was cancelled, answered or launched elsewhere gives its arena
+            // back at once: only a task still in the queue wants it
+            prompt_cache->task_waiting_id  = [this](int id) { return queue_tasks.has_task(id); };
             // [restore-slice] the budget one pass of the loop spends installing a restore. With it the install runs
             // between decode steps instead of holding the loop; 0 is the one blocking call it has always been
             prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
@@ -15403,7 +15406,7 @@ private:
                 }
             }
             if (worth) {
-                prompt_cache->prefetch_rows(*st);
+                prompt_cache->prefetch_rows(*st, task.id);
             }
         }
         return true;
@@ -18790,6 +18793,19 @@ private:
         // [l2-async] apply the disk writes that landed since the last tick (paths, RAM releases, log lines)
         if (prompt_cache) {
             prompt_cache->poll_writes();
+
+            // [stall] a restore reading its rows is progress even when no seat decodes: the read-ahead filling the
+            // arena or the install pulling its next group moves the disk for it
+            {
+                static uint64_t seen_bytes = 0;
+                const uint64_t read_bytes = cache_pack_store::read_stats_get().bytes;
+                if (read_bytes != seen_bytes &&
+                        (prompt_cache->install_in_flight() ||
+                         prompt_cache->row_prefetch_in_flight.load(std::memory_order_relaxed) > 0)) {
+                    progress_mark();
+                }
+                seen_bytes = read_bytes;
+            }
 
             // [session-release] a record of a released session that just landed goes before anything restores it
             session_release_poll();

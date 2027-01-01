@@ -155,6 +155,20 @@ public:
         return false;
     }
 
+    // [row-prefetch] is this task still queued at all (deferred, or waiting for the loop)? A read-ahead whose task
+    // was cancelled or answered is dropped at once
+    bool has_task(int id) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        for (const auto * q : { &queue_tasks, &queue_tasks_unhandled, &queue_tasks_deferred }) {
+            for (const auto & t : *q) {
+                if (t.id == id) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // [pool-restore-wait] has a deferred launch that waits for pool cells passed its bound? The loop asks on
     // its 1 s wake and once per update pass, so an expired wait runs its prefill fallback without waiting
     // for a seat to free. The earliest bound is kept as a member so the ask is O(1)

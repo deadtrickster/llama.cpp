@@ -1080,6 +1080,9 @@ struct server_prompt_cache {
     // does a deferred task still carry this read's key? The queue answers; without it a finished read is kept
     // until its record leaves the index, which a cancelled task never does
     std::function<bool(uint64_t)> task_waiting;
+    // [row-prefetch] is the task this read-ahead was started for still waiting? A cancelled or answered task's
+    // read-ahead gives the arena back at once instead of at the TTL
+    std::function<bool(int)> task_waiting_id;
     // [queue-pos] did the task that asked for this key go because its client cancelled? Not a lost restore then
     std::function<bool(uint64_t)> task_cancelled;
     // [mover] a finished read has to bring the loop back: a deferred task waits for it, and with every seat
@@ -1922,6 +1925,8 @@ struct server_prompt_cache {
     struct row_prefetch {
         uint64_t                                  uid = 0;
         std::vector<cache_group_id>               groups;
+        int                                       task_id = 0; // the deferred task it was started for (0: taken at once)
+        size_t                                    budget = 0;  // the arena bytes this read-ahead may hold
         int64_t                                   t_ms = 0;
         std::unique_ptr<cache_pack_store::stream> s;
     };
@@ -1949,7 +1954,7 @@ struct server_prompt_cache {
     }
     std::atomic<uint64_t>           n_row_prefetch_started{0};
     std::atomic<uint64_t>           n_row_prefetch_used{0};
-    bool prefetch_rows(const server_prompt_cache_state & st);
+    bool prefetch_rows(const server_prompt_cache_state & st, int task_id = 0);
     std::unique_ptr<cache_pack_store::stream> take_row_prefetch(const server_prompt_cache_state & st);
     void prune_row_prefetches();
     std::atomic<uint64_t> n_peer_waits{0};

@@ -209,6 +209,19 @@ bool cache_buf_pool::make_shared_static(size_t bytes) {
     return made;
 }
 
+size_t cache_buf_pool::fair_bytes() const {
+    // the reserve and the row-prefetch arena have their own budgets; only the shared readers' pool splits its cap
+    if (max_out_ <= 1) {
+        return SIZE_MAX;
+    }
+    const size_t n = n_readers_.load(std::memory_order_relaxed);
+    if (n <= 1) {
+        return max_out_;
+    }
+    // +2: room for the run in flight and the size-class rounding, so the streams' holds fit under the cap
+    return max_out_ / (n + 2);
+}
+
 size_t cache_buf_pool::ring_bytes() {
     static const size_t bytes = [] {
         size_t mib = 64;
@@ -3337,6 +3350,12 @@ void cache_pack_store::stream::finish() {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         stop_ = true;
+        if (registered_) {
+            if (cache_buf_pool * p = pool_.load()) {
+                p->remove_reader();
+            }
+            registered_ = false;
+        }
     }
     cv_.notify_all();
 
@@ -3377,8 +3396,9 @@ void cache_pack_store::stream::release_held() {
     {
         std::lock_guard<std::mutex> lk(mtx_);
         // a fixed pool (the reserve) has one buffer: the next run takes it, so keeping it is a not-now every run
+        const size_t limit = std::min(ring_bytes_, pool_.load()->fair_bytes());
         const bool keep = pool_.load()->max_idle_bytes() > 0 && !pool_.load()->fixed() && next_run < runs_.size() &&
-                          buf_fits(sl.bytes, need_run_[next_run]) && held_bytes_ <= ring_bytes_;
+                          buf_fits(sl.bytes, need_run_[next_run]) && held_bytes_ <= limit;
         if (!keep) {
             sl.buf.release();
             held_bytes_ -= std::min(held_bytes_, sl.bytes);
@@ -3593,6 +3613,8 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
 
     const size_t per_job = std::max<size_t>(1, std::min<size_t>(depth, 32 / std::max<size_t>(1, jobs_.size())));
 
+    pool_.load()->add_reader();
+    registered_ = true;
     started_ = true;
     claim_   = 0;
 
@@ -3735,7 +3757,14 @@ void cache_pack_store::stream::use_pool(cache_buf_pool * pool) {
     }
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        cache_buf_pool * old = pool_.load();
         pool_.store(pool);
+        if (registered_ && old != pool) {
+            if (old != nullptr) {
+                old->remove_reader();
+            }
+            pool->add_reader();
+        }
         no_wait_ = false;
         // the claimed read-ahead is an install now: it reads ahead a restore ring's bytes, not the arena share
         ring_bytes_ = std::max(ring_bytes_, cache_buf_pool::ring_bytes());
@@ -3748,9 +3777,10 @@ void cache_pack_store::stream::use_pool(cache_buf_pool * pool) {
 // read alone
 bool cache_pack_store::stream::admit_ok_locked(size_t run) const {
     const size_t s = run % slots_.size();
+    const size_t limit = std::min(ring_bytes_, pool_.load()->fair_bytes());
 
     return run == admitted_ && run < delivered_runs_ + slots_.size() &&
-           (run == delivered_runs_ || held_bytes_ - std::min(held_bytes_, slots_[s].bytes) + need_run_[run] <= ring_bytes_);
+           (run == delivered_runs_ || held_bytes_ - std::min(held_bytes_, slots_[s].bytes) + need_run_[run] <= limit);
 }
 
 bool cache_pack_store::stream::read_run(size_t run, int fd, bool direct) {

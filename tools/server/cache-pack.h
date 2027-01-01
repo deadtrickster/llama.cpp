@@ -174,6 +174,12 @@ public:
     // the readers' cap in bytes, 0 = none: for tests, which cannot set it per pool through the environment
     void     set_max_out_bytes(size_t n) { std::lock_guard<std::mutex> lk(mtx_); max_out_ = n; }
 
+    // [l2-ring] the readers' cap split among the streams reading now: a stream's ring is at most this, so
+    // concurrent restores do not hold more than the cap between them and wait on one another's rings
+    void   add_reader()    { n_readers_.fetch_add(1, std::memory_order_relaxed); }
+    void   remove_reader() { n_readers_.fetch_sub(1, std::memory_order_relaxed); }
+    size_t fair_bytes() const;
+
 private:
     struct item {
         uint8_t * p;
@@ -194,6 +200,7 @@ private:
     std::atomic<size_t>     pub_bytes_out_{0};
     std::atomic<size_t>     pub_peak_out_{0};
     std::atomic<size_t>     pub_bytes_idle_{0};
+    std::atomic<size_t>     n_readers_{0};
     void publish_counters() {
         pub_bytes_out_.store(c_.bytes_out, std::memory_order_relaxed);
         pub_peak_out_.store(c_.peak_out, std::memory_order_relaxed);
@@ -558,6 +565,8 @@ public:
         // in the arena until it is installed, the rest is read through the shared pool like any restore
         void use_pool(cache_buf_pool * pool);
 
+        // [row-prefetch] the bytes of pool buffers this stream holds now, read ahead and not installed yet
+        size_t held_bytes() { std::lock_guard<std::mutex> lk(mtx_); return held_bytes_; }
         // [row-prefetch] the read stopped on an error: a stream kept for later is not handed to an install then
         bool   failed_now() { std::lock_guard<std::mutex> lk(mtx_); return failed_; }
         // the largest group this stream reads, in bytes as read (ALIGN rounded)
@@ -607,6 +616,7 @@ public:
 
         std::atomic<cache_buf_pool *> pool_ {nullptr};   // [row-prefetch] swapped once when an install claims a read-ahead
         cache_pack_store *         store_ = nullptr; // [copies] told which copy failed, so the next read skips it
+        bool                       registered_ = false; // counted on the pool's reader list
         bool                       no_wait_ = false;
         bool                       held_      = false;
         size_t                     held_slot_ = 0;
