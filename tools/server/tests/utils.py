@@ -896,6 +896,10 @@ class ServerProcess:
                 pass
             # Check if process died
             if self.process.poll() is not None:
+                # a port another process took between the free check and the server's bind is not this test's
+                # failure: take another port, as for a port held when the server was launched
+                if self._log_says_bind_failed():
+                    raise _PortTaken(f"port {self.server_port} was taken before the server bound it")
                 raise RuntimeError(f"Server process died with return code {self.process.returncode}")
 
             if time.time() - last_print_time >= 1.0:
@@ -903,6 +907,17 @@ class ServerProcess:
                 last_print_time = time.time()
             time.sleep(0.01)
         raise TimeoutError(f"Server did not start within {timeout_seconds} seconds")
+
+    def _log_says_bind_failed(self) -> bool:
+        # the server's own words when it could not take its port: its log is the file it was started with
+        path = getattr(self, "log_path", None)
+        if not path:
+            return False
+        try:
+            with open(path, errors="replace") as f:
+                return "couldn't bind HTTP server socket" in f.read()
+        except OSError:
+            return False
 
     def _wait_port_free(self, timeout_s: float = 2.0) -> None:
         import socket
