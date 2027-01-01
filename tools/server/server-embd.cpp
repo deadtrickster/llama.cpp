@@ -510,6 +510,12 @@ bool server_embd_put(const server_embd_key & key, const float * embd, size_t n_t
         return false;
     }
     const std::string path = path_of(s, key);
+    // [wear] the rows of an image are written once: an entry this box already holds is not written again
+    const uint64_t padded = (entry + EMB_ALIGN - 1) / EMB_ALIGN * EMB_ALIGN;
+    std::error_code ec;
+    if (std::filesystem::file_size(path, ec) == padded && !ec) {
+        return true;
+    }
     const bool written = write_all(path, encode_entry(s, embd, n_tokens, n_embd, image_id));
     if (!written) {
         s.st.failed++;
@@ -596,6 +602,19 @@ bool server_embd_key_from_hex(const std::string & hex, server_embd_key & chunk_k
         chunk_key[i] = (uint8_t) ((hi << 4) | lo);
     }
     return true;
+}
+
+std::string server_embd_entry_name(const server_embd_key & chunk_key) {
+    const server_embd_key key = server_embd_key_of(chunk_key);
+    if (key == server_embd_key{}) {
+        return std::string();
+    }
+    em_store & s = store();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    if (!s.on) {
+        return std::string();
+    }
+    return std::filesystem::path(path_of(s, key)).filename().string();
 }
 
 // [media-embd] the entry this box holds for a chunk, as the file it keeps it in, for a peer that has no rows of its

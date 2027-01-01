@@ -141,15 +141,6 @@ json format_error_response(const std::string & message, const enum error_type ty
             type_str = "exceed_context_size_error";
             code = 400;
             break;
-        case ERROR_TYPE_DELTA_RESEND:
-            // [delta-media] the same answer a delta miss gives before the task is posted: the client resends the
-            // whole conversation, which carries the media bytes and can be prefilled
-            return json {
-                {"code",    "resend_full"},
-                {"type",    "delta_miss"},
-                {"reason",  "no_restore"},
-                {"message", message},
-            };
     }
     return json {
         {"code", code},

@@ -71,7 +71,6 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
-    ERROR_TYPE_DELTA_RESEND, // custom error: a delta turn the server cannot serve; the client sends it whole
 };
 
 // [queue-cap] the task queue is full: the request is refused with 503 instead of being queued

@@ -6,11 +6,13 @@ from utils import *
 
 from test_ingest_mtmd import _delta_body, _post
 from test_delta_media import SESSION, TAIL, _server, image_history, metrics
+from test_delta_peer import Pool
 
 # [delta-media] a delta turn whose prompt holds a media chunk this box has no supply for (no bytes, no tower rows, no
-# file) cannot be prefilled: the record's state is the only way to serve it. The restore wait for it therefore never
-# switches to a prefill - the price of the prefill it would replace does not apply - it waits for room (a generation
-# paused for it, an arena write landing) and restores.
+# file) is served from the record's state: the restore wait for it never switches to a prefill - the price of the
+# prefill it would replace does not apply - it waits for room (a generation paused for it, an arena write landing) and
+# restores. A chunk with no supply is never a reason to fail the turn: the rows travel in the record, so the prefill
+# can run from them.
 #
 # [media-embd] the rows the tower made for an image are the projector's output: a restart on another build decodes the
 # rows the previous build stored (LLAMA_CACHE_KEY_BUILD names records, not the tower's floats).
@@ -66,43 +68,57 @@ def test_a_delta_whose_image_has_no_supply_waits_for_its_restore(tmp_path):
         s.stop()
 
 
-def test_a_delta_that_cannot_reach_its_image_answers_resend_not_a_failed_prefill(tmp_path):
-    """the pool cannot hold the restore and no wait is armed: the prefill the refusal would fall back to cannot
-    encode the image, so the turn answers the resend a delta miss gives instead of a 500 from the prefill"""
+def test_the_rows_of_an_image_are_written_once_across_records(tmp_path):
+    """[wear] the rows are named by the image's content and the projector's identity: the same image in a later
+    record is not written again, so a record set that covers one image holds one copy of its rows"""
     cache = str(tmp_path / "cache")
     os.makedirs(cache)
-    log = str(tmp_path / "server.log")
-    s = _server(cache, reply_end="on", embd_mib=0)
-    s.n_slots = 2
-    s.kv_unified = True
-    s.pool_static = True
-    s.n_ctx = 1200
-    s.n_predict = 200
-    s.pool_restore_wait_ms = 0
-    s.log_path = log
+    s = _server(cache, reply_end="on", groups=True)
     s.start(timeout_seconds=300)
     try:
-        b1, h1 = _delta_body(image_history(73))
+        b1, h1 = _delta_body(image_history(75))
         r1 = _post(s, b1, SESSION)
         assert r1.status_code == 200, r1.text
         st1 = r1.json()["delta_state"]
+        m1 = metrics(s)
+        assert m1["media_embd_entries"] == 1 and m1["media_embd_puts_total"] == 1, m1
 
-        # another conversation holds the pool's cells while the delta turn asks for the record's
-        holder = threading.Thread(target=lambda: _post(s, _delta_body(OTHER_LONG, max_tokens=400)[0], SESSION + "-other"),
-                                   daemon=True)
-        holder.start()
-        time.sleep(0.5)
-
+        # a second record over the same image: its rows are already in the store
         b2, _ = _delta_body(TAIL, previous_response_id=st1["response_id"], conversation_hash=h1)
         r2 = _post(s, b2, SESSION)
-        assert r2.status_code == 409, f"expected the resend a delta miss gives, got {r2.status_code}: {r2.text[:600]}"
-        err = r2.json()["error"]
-        assert err["code"] == "resend_full" and err["reason"] == "no_restore", err
-        text = open(log, errors="replace").read()
-        assert "cannot be served" in text, text[-3000:]
-        assert "failed to process mtmd chunk" not in text, "the turn fell into a prefill it cannot run:\n" + text[-3000:]
+        assert r2.status_code == 200, r2.text[:600]
+        m2 = metrics(s)
+        assert m2["media_embd_entries"] == 1, m2
+        assert m2["media_embd_puts_total"] == 1, \
+            f"the rows of one image were written again for a second record: {m2}"
+        assert m2["media_tower_runs_total"] == 1, f"the tower ran again for the same image: {m2}"
     finally:
         s.stop()
+
+
+def test_the_rows_of_a_record_come_from_the_peer_that_holds_them(tmp_path):
+    """[media-embd] box x encodes the image and keeps its rows; y holds neither the image's bytes nor its rows, and
+    its delta turn gets the record from x: the rows are read from x's tier directory, beside the records, so y's
+    tower does not run"""
+    pool = Pool(tmp_path, ["x", "y"], factory=lambda tmp, env: _server(str(tmp / "cache"), reply_end="off", groups=True))
+    try:
+        b1, h1 = _delta_body(image_history(74))
+        r1 = _post(pool.srv("x"), b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        st1 = r1.json()["delta_state"]
+        assert st1["response_id"], st1
+        mx = metrics(pool.srv("x"))
+        assert mx["media_tower_runs_total"] == 1 and mx["media_embd_entries"] == 1, mx
+
+        # a prefill on y: the record's restore is not used, so y's prompt has to encode the image from the rows
+        b2, _ = _delta_body(TAIL, previous_response_id=st1["response_id"], conversation_hash=h1, cache_prompt=False)
+        r2 = _post(pool.srv("y"), b2, SESSION)
+        assert r2.status_code == 200, r2.text[:600]
+        my = metrics(pool.srv("y"))
+        assert my["media_tower_runs_total"] == 0, f"y ran the tower for rows x holds: {my}"
+        assert my["media_embd_entries"] == 1, f"x's rows did not land on y: {my}"
+    finally:
+        pool.stop()
 
 
 def test_the_stored_rows_are_read_under_a_new_build_identity(tmp_path):

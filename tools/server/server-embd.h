@@ -42,6 +42,9 @@ bool server_embd_get(const server_embd_key & key, size_t n_tokens, size_t n_embd
 // [media-embd] a chunk's own key as a peer names its rows by: 64 hex digits, not this box's store key
 std::string server_embd_key_hex(const server_embd_key & chunk_key);
 bool        server_embd_key_from_hex(const std::string & hex, server_embd_key & chunk_key);
+// [media-embd] the file this box keeps a chunk's rows in, named so a peer that serves the tier directory serves them
+// beside the records; empty when the store is off
+std::string server_embd_entry_name(const server_embd_key & chunk_key);
 // [media-embd] the entry this box holds for a chunk, as the file it keeps it in, for a peer that has no rows of its
 // own; false when this box has none
 bool server_embd_export(const server_embd_key & chunk_key, std::vector<uint8_t> & out);
