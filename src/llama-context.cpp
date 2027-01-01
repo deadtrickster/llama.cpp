@@ -3728,6 +3728,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         int     ctx_type;
         bool    on   = false;
         int64_t t[5] = {};
+        size_t  last_tokens = 0;
         static int64_t (&acc(int ct))[6] {
             static int64_t a[2][6] = {};
             return a[ct];
@@ -3751,12 +3752,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (++a[5] % every == 0) {
                 const double n = (double) a[5] * 1e3;
                 // stderr: the server's log level drops llama's INFO lines
-                fprintf(stderr, "decode-timing: ctx_type %d calls %" PRId64 " | per call ms: prep %.3f wait %.3f ubatch %.3f post %.3f total %.3f\n",
-                        ctx_type, a[5], a[0] / n, a[1] / n, a[2] / n, a[3] / n, a[4] / n);
+                fprintf(stderr, "decode-timing: ctx_type %d calls %" PRId64 " | per call ms: prep %.3f wait %.3f ubatch %.3f post %.3f total %.3f"
+                                " | last call ms: prep %.3f wait %.3f ubatch %.3f post %.3f total %.3f (%zu tokens)\n",
+                        ctx_type, a[5], a[0] / n, a[1] / n, a[2] / n, a[3] / n, a[4] / n,
+                        (t[1] - t[0]) / 1e3, (t[2] - t[1]) / 1e3, (t[3] - t[2]) / 1e3, (t_end - t[3]) / 1e3, (t_end - t[0]) / 1e3,
+                        (size_t) last_tokens);
             }
         }
     } dtime { decode_timing, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 1 : 0 };
     dtime.on = decode_timing > 0 && batch_inp.tokens.size() <= 64;
+    dtime.last_tokens = batch_inp.tokens.size();
     dtime.mark(0);
 
     if (batch_inp.tokens.empty()) {
