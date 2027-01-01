@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "ctx-state.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "hip-aql-chain.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
@@ -1046,4 +1047,85 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
     } else {
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
     }
+}
+
+// GGML_HIP_SCALE_SILU: the hc_mix chain SCALE (1/hc) -> VIEW (the n_lo rows) -> SILU in one kernel. The
+// scaled rows the view drops go to the SCALE output (the inject view reads them), and the q8_1 rows of
+// the SILU output go to the context's owned buffer for the hc_up mat-vec (rows padded to MATRIX_ROW_PADDING).
+// x and dst_silu may be the same buffer (see the __syncthreads below), so neither is __restrict__
+static __global__ void scale_view_silu_f32(
+        const float * x, float * dst_silu, float * dst_scale,
+        block_q8_1 * __restrict__ y, int n_all, int n_lo, int y_row_blocks, float s) {
+    const int     row    = blockIdx.x;
+    const int     tid    = threadIdx.x;
+    const float * xr     = x + (int64_t) row * n_all;
+    const int     n_tail = n_all - n_lo;
+    const float   vt     = tid < n_tail ? xr[n_lo + tid] * s : 0.0f;
+    const float   v      = tid < n_lo   ? xr[tid] * s       : 0.0f;
+    // the SILU output may sit in the buffer of x (dead after the SCALE), so every read is done before any write
+    __syncthreads();
+
+    if (tid < n_tail) {
+        dst_scale[(int64_t) row * n_all + n_lo + tid] = vt;
+    }
+    if (tid >= n_lo) {
+        return;
+    }
+    const float o = v / (1.0f + expf(-v));
+    dst_silu[(int64_t) row * n_lo + tid] = o;
+    if (y == nullptr) {
+        return;
+    }
+    const float   amax = warp_reduce_max<32>(fabsf(o));
+    const float   d    = amax / 127.0f;
+    const int     q    = amax == 0.0f ? 0 : (int) roundf(o / d);
+    const int     isum = warp_reduce_sum<32>(q);
+    const int64_t ib   = (int64_t) row * y_row_blocks + tid / QK8_1;
+    y[ib].qs[tid % QK8_1] = (int8_t) q;
+    if ((tid & (QK8_1 - 1)) == 0) {
+        y[ib].ds = make_half2(d, d * (float) isum);
+    }
+}
+
+bool ggml_cuda_op_scale_view_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale, ggml_tensor * view, ggml_tensor * unary) {
+    const ggml_tensor * x = scale->src[0];
+    if (x->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(unary) || x->ne[2] != 1 || x->ne[3] != 1 ||
+            ggml_get_op_params_f32(scale, 1) != 0.0f || view->view_src != scale || view->view_offs != 0 ||
+            view->nb[1] != x->nb[1] || unary->ne[0] != view->ne[0] || unary->ne[1] != x->ne[1]) {
+        return false;
+    }
+    const int64_t n_all = x->ne[0];
+    const int64_t n_lo  = unary->ne[0];
+    const int64_t n_tok = x->ne[1];
+    if (n_lo <= 0 || n_lo > 1024 || n_lo % QK8_1 != 0 || n_all < n_lo || n_all - n_lo > n_lo || n_tok <= 0 || n_tok > 65535) {
+        return false;
+    }
+    // the SILU output may sit in the dead SCALE input's buffer: the kernel reads a row before writing it, but
+    // only one block per token is safe, so a multi-token graph takes the unfused path
+    const char * xb = (const char *) x->data;
+    const char * ub = (const char *) unary->data;
+    if (n_tok > 1 && xb < ub + ggml_nbytes(unary) && ub < xb + ggml_nbytes(x)) {
+        return false;
+    }
+    const int    yrb    = (int) (GGML_PAD(n_lo, MATRIX_ROW_PADDING) / QK8_1);
+    const size_t nbytes = (size_t) n_tok * (size_t) yrb * sizeof(block_q8_1);
+    static const bool q81_off = [] {
+        const char * e = getenv("GGML_HIP_SCALE_SILU_Q81");
+        return e != nullptr && atoi(e) == 0;
+    }();
+    block_q8_1 * y = nullptr;
+    if (!q81_off) {
+        ctx.q8_1_owned_put(unary, unary->data, n_lo, n_tok, ctx.curr_stream_no, nbytes);
+        y = (block_q8_1 *) ctx.q8_1_owned_get(unary, unary->data, n_lo, n_tok, ctx.curr_stream_no);
+    }
+
+    const dim3  grid_dims((unsigned) n_tok, 1, 1);
+    const dim3  block_dims((unsigned) n_lo, 1, 1);
+    const float s = ggml_get_op_params_f32(scale, 0);
+    scale_view_silu_f32<<<grid_dims, block_dims, 0, ctx.stream()>>>(
+            (const float *) x->data, (float *) unary->data, (float *) scale->data, y,
+            (int) n_all, (int) n_lo, yrb, s);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
