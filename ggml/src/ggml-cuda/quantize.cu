@@ -212,10 +212,11 @@ __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const src_t * x_ptr, void * vy_ptr,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
-    ggml_aql_chain_wait();
+        const int64_t ne0, const uint32_t ne1, const uint3 ne2,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     quantize_q8_1_body<src_t>(x_ptr, vy_ptr, ne00, s01, s02, s03, ne0, ne1, ne2);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
@@ -699,10 +700,11 @@ template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter>
 static __global__ void quantize_mmq_q8_1(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
-    ggml_aql_chain_wait();
+        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     quantize_mmq_q8_1_body<src_t, ds_layout, scatter>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, n_expert_used);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 // calls launch with x as const float * or const nv_bfloat16 *, the src1 types that the quantize kernels read
@@ -1392,11 +1394,13 @@ static void quantize_scatter_mmq_q8_1_cuda(
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used,
+                ggml_aql_chain_rec{});
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used,
+                ggml_aql_chain_rec{});
             break;
         default:
             GGML_ABORT("fatal error");

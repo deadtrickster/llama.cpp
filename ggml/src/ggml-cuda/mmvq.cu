@@ -1361,12 +1361,10 @@ static __global__ void mul_mat_vec_q(
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const uint32_t ids_stride, const uint32_t split_len, group_t... group) {
-    ggml_aql_chain_wait();
     mul_mat_vec_q_body<type, ncols_dst, has_fusion, small_k, halve_iters, split_k, group_t...>(
         vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y,
         stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
         stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, split_len, group...);
-    ggml_aql_chain_done();
 }
 
 // sums the split_k partial slabs, one thread per output element, slabs in index order so the
@@ -1589,12 +1587,13 @@ static __global__ void mul_mat_vec_q_moe(
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
-        const uint32_t ncols_dst, const uint32_t ids_stride) {
-    ggml_aql_chain_wait();
+        const uint32_t ncols_dst, const uint32_t ids_stride,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     mul_mat_vec_q_moe_body<type, c_rows_per_block, has_fusion, type_dst>(
         vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
         stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_stride);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {

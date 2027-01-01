@@ -152,8 +152,9 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
                                     const float   scale_out            = 1.0f,
-                                    const rms_norm_convert_dst<T_convert> convert = {}) {
-    ggml_aql_chain_wait();
+                                    const rms_norm_convert_dst<T_convert> convert = {},
+                                    const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     constexpr bool do_convert = !std::is_void_v<T_convert>;
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
@@ -326,7 +327,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
             }
         }
     }
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <int block_size>

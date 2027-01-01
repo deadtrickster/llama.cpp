@@ -479,13 +479,13 @@ static __global__ void mul_mat_vec_f(
         const int ncols2, const uint3 nchannels_y, const int stride_row, const int stride_col_y2, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride) {
-    ggml_aql_chain_wait();
+        const int ids_stride, const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     mul_mat_vec_f_body<T, type_acc, ncols_dst, block_size, has_fusion, is_multi_token_id, T_y, T_dst>(
         x_ptr, y_ptr, ids_ptr, fusion, dst_ptr, ncols2, nchannels_y, stride_row, stride_col_y2, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
         stride_sample_y, stride_sample_dst, ids_stride);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 #if !defined(GGML_USE_HIP)

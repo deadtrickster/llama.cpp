@@ -35,10 +35,11 @@ template <typename T>
 static __global__ void scale_f32(const T * x, T * dst, const float scale, const float bias, const uint32_t k,
                                  const uint3 ne0, const uint3 ne1, const uint3 ne2,
                                  const uint32_t s01, const uint32_t s02, const uint32_t s03,
-                                 const uint32_t s1,  const uint32_t s2,  const uint32_t s3) {
-    ggml_aql_chain_wait();
+                                 const uint32_t s1,  const uint32_t s2,  const uint32_t s3,
+                                 const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     scale_f32_body<T>(x, dst, scale, bias, k, ne0, ne1, ne2, s01, s02, s03, s1, s2, s3);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <typename T>

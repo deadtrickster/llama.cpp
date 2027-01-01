@@ -15,10 +15,11 @@ static __device__ __forceinline__ void fill_kernel_body(T * dst, const int64_t k
 }
 
 template <typename T>
-static __global__ void fill_kernel(T * dst, const int64_t k, const T value) {
-    ggml_aql_chain_wait();
+static __global__ void fill_kernel(T * dst, const int64_t k, const T value,
+                                   const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     fill_kernel_body<T>(dst, k, value);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -35,13 +36,13 @@ void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     switch (dst->type) {
         case GGML_TYPE_F32:
-            fill_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((float *)dst_d, k, value);
+            fill_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((float *)dst_d, k, value, ggml_aql_chain_rec{});
             break;
         case GGML_TYPE_F16:
-            fill_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((half *)dst_d, k, ggml_cuda_cast<half>(value));
+            fill_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((half *)dst_d, k, ggml_cuda_cast<half>(value), ggml_aql_chain_rec{});
             break;
         case GGML_TYPE_BF16:
-            fill_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((nv_bfloat16 *)dst_d, k, ggml_cuda_cast<nv_bfloat16>(value));
+            fill_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((nv_bfloat16 *)dst_d, k, ggml_cuda_cast<nv_bfloat16>(value), ggml_aql_chain_rec{});
             break;
         default:
             GGML_ABORT("unsupported type");

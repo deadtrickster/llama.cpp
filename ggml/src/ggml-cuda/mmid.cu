@@ -390,12 +390,12 @@ static __global__ void mm_ids_helper(
         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
         const int si1, const int sis1, const bool write_inverse, const int ne_store, const bool tiles_by_col,
         ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
-        const int64_t stride_col_dst) {
-    ggml_aql_chain_wait();
+        const int64_t stride_col_dst, const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     mm_ids_helper_body<n_expert_used_template, type_dst, n_exp>(ids, ids_src1, ids_dst, tile_spec, n_tokens,
         n_expert_used_var, nchannels_y, tile_width, si1, sis1, write_inverse, ne_store, tiles_by_col, dst, n_experts,
         nrows, stride_channel_dst, stride_col_dst);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 // Number of experts one warp scans in one pass over the ids tensor in the templated path.
@@ -446,7 +446,7 @@ static void launch_mm_ids_helper(
     const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
     mm_ids_helper<n_expert_used_template, type_dst, n_exp><<<num_blocks, block_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, (int) ne_store, tiles_by_col,
-         dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
+         dst, n_experts, nrows, stride_channel_dst, stride_col_dst, ggml_aql_chain_rec{});
 }
 
 template <int n_expert_used_template, ggml_type type_dst>

@@ -213,11 +213,12 @@ static __global__ void dsv4_hc_pre(
         const float * w_base,
         float w_scale_out,
         float w_bias_out,
-        block_q8_1 * y) {
-    ggml_aql_chain_wait();
+        block_q8_1 * y,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     dsv4_hc_pre_body<gated, affine, T, exact>(x, weights, dst, n_embd, hc, n_tokens, sx0, sx1, sx2, sw0, sw1, sw2,
                                               sd0, sd1, scale, w_scale_in, w_base, w_scale_out, w_bias_out, y);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -301,11 +302,12 @@ static __global__ void dsv4_hc_post(
         int64_t sd1,
         int64_t sd2,
         float gate_scale_in,
-        float gate_scale_out) {
-    ggml_aql_chain_wait();
+        float gate_scale_out,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     dsv4_hc_post_body<has_comb, gated, T>(x, residual, post, comb, dst, n_embd, hc, n_tokens, sx0, sx1, sr0, sr1, sr2,
                                           sp0, sp1, sc0, sc1, sc2, sd0, sd1, sd2, gate_scale_in, gate_scale_out);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 // GGML_HIP_HC_VEC (default off): float4 paths for contiguous F32 HC_PRE (gated) and HC_POST (no comb),
@@ -1528,8 +1530,9 @@ bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor
 static __global__ void __launch_bounds__(256) shexp_tail_f32(
         const float * __restrict__ wg, const float * __restrict__ x, int64_t sx1,
         const float * __restrict__ sh, int64_t ss1, const float * __restrict__ moe, int64_t sm1,
-        float * __restrict__ dst, int64_t sd1, int n_in, int n_out) {
-    ggml_aql_chain_wait();
+        float * __restrict__ dst, int64_t sd1, int n_in, int n_out,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     __shared__ float s_sum[32];
     const int t = blockIdx.y;
     float acc = 0.0f;
@@ -1542,7 +1545,7 @@ static __global__ void __launch_bounds__(256) shexp_tail_f32(
     if (c < n_out) {
         dst[t*sd1 + c] = moe[t*sm1 + c] + sh[t*ss1 + c] * g;
     }
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 bool ggml_cuda_op_shexp_tail(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_mm, const ggml_tensor * mul,
@@ -1572,7 +1575,7 @@ bool ggml_cuda_op_shexp_tail(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const dim3 grid((unsigned) ((n_out + 255)/256), (unsigned) nt, 1);
     shexp_tail_f32<<<grid, 256, 0, ctx.stream()>>>((const float *) wg->data, (const float *) x->data, x->nb[1]/4,
             (const float *) sh->data, sh->nb[1]/4, (const float *) moe->data, moe->nb[1]/4,
-            (float *) add->data, add->nb[1]/4, (int) n_in, (int) n_out);
+            (float *) add->data, add->nb[1]/4, (int) n_in, (int) n_out, ggml_aql_chain_rec{});
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

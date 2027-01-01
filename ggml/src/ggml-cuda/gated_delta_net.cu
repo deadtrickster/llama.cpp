@@ -351,12 +351,13 @@ gated_delta_net_cuda(const T * q, const T * k, const T * v, const float * g, con
                      float * dst, float * state, int64_t H, int64_t n_tokens, int64_t n_seqs,
                      int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
                      int64_t sb1, int64_t sb2, int64_t sb3, const uint3 neqk1_magic, const uint3 rq3_magic,
-                     float scale, int64_t state_slot_stride, int K, const gdn_replay_args rep) {
-    ggml_aql_chain_wait();
+                     float scale, int64_t state_slot_stride, int K, const gdn_replay_args rep,
+                     const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     gated_delta_net_cuda_body<T, S_v, KDA, keep_rs_t, replay, cols_per_warp, prologue>(
         q, k, v, g, beta, curr_state, dst, state, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
         sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <typename T, bool KDA, bool keep_rs_t, bool replay = false>

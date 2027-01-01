@@ -228,12 +228,13 @@ static __global__ void mul_mat_f(
         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
         const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
         const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
-        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
-    ggml_aql_chain_wait();
+        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     mul_mat_f_body<T, rows_per_block, cols_per_block, nwarps>(x, y, dst, ncols, stride_row, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 //This kernel is for larger batch sizes of mul_mat_id
@@ -550,7 +551,7 @@ static inline void mul_mat_f_switch_ids(
         mul_mat_f<T, rows_per_block, cols_per_block, nwarps><<<block_nums, block_dims, nbytes_shared_total, stream>>>
             (x, y, dst, ncols_x, stride_row, stride_col_y, stride_col_dst,
              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ggml_aql_chain_rec{});
     }
 }
 

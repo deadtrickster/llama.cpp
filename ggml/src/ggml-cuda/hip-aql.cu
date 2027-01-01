@@ -40,8 +40,8 @@ __global__ void ggml_aql_spin_kernel(const unsigned long long* w, unsigned long 
 // kernel. `height` rows of `width` bytes, each side's row at its own pitch.
 __global__ void ggml_aql_blit_kernel(const char* src, char* dst, unsigned long long width,
                                      unsigned long long height, unsigned long long spitch,
-                                     unsigned long long dpitch) {
-    ggml_aql_chain_wait();
+                                     unsigned long long dpitch, const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     const unsigned long long n = width * height;
     const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
     const bool fast = (height == 1 || (spitch == width && dpitch == width)) &&
@@ -57,12 +57,13 @@ __global__ void ggml_aql_blit_kernel(const char* src, char* dst, unsigned long l
             dst[y * dpitch + x] = src[y * spitch + x];
         }
     }
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 __global__ void ggml_aql_fill_kernel(char* dst, unsigned long long width, unsigned long long height,
-                                     unsigned long long pitch, unsigned pattern) {
-    ggml_aql_chain_wait();
+                                     unsigned long long pitch, unsigned pattern,
+                                     const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     const unsigned long long n = width * height;
     const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
     const bool word = (width & 3u) == 0 && (pitch & 3u) == 0 && ((uintptr_t)dst & 3u) == 0;
@@ -73,7 +74,7 @@ __global__ void ggml_aql_fill_kernel(char* dst, unsigned long long width, unsign
         if (word) reinterpret_cast<unsigned*>(d)[x >> 2] = pattern;
         else d[x] = (char)((pattern >> ((x & 3u) * 8u)) & 0xffu);
     }
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 #ifndef GGML_IS_DEVICE_COMPILE
@@ -157,6 +158,7 @@ struct Kernel {
     std::vector<uint32_t> ex_off, ex_size;
     int32_t hid[16];
     uint8_t hid_size[16];
+    uint32_t rec_off = 0;   // where the chain record sits: the kernel's own trailing argument
     bool chained = false;
     std::string name, ident;
 };
@@ -204,7 +206,6 @@ bool chainable_ident(const std::string& ident) {
         // ggml-cuda kernels that bracket their body with ggml_aql_chain_wait/done
         "quantize_q8_1",
         "quantize_mmq_q8_1",
-        "mul_mat_vec_q",
         "mul_mat_vec_q_moe",
         "mul_mat_vec_f",
         "rms_norm_f32",
@@ -214,7 +215,6 @@ bool chainable_ident(const std::string& ident) {
         "dsv4_hc_post",
         "topk_moe_cuda",
         "mul_mat_q",
-        "k_bin_bcast",
         "scale_f32",
         "unary_op_kernel",
         "unary_gated_op_kernel",
@@ -587,6 +587,15 @@ Kernel* resolve(Func* fn, int ord) {
         }
     }
     k->karg_n = (k->kernarg_size + 15u) & ~15u;
+    // A chainable kernel takes the 32-byte record as its last argument; a kernel without one
+    // (k_bin_bcast, whose last parameter is a variadic pack) stays plain.
+    if (!k->chained) {
+        // plain kernel
+    } else if (k->ex_size.empty() || k->ex_size.back() != GGML_AQL_CHAIN_REC_BYTES) {
+        k->chained = false;
+    } else {
+        k->rec_off = k->ex_off.back();
+    }
     Kernel* out = k.release();
     fn->rec[ord].store(out, std::memory_order_release);
     return out;
@@ -668,18 +677,6 @@ bool dev_up(int ord) {
     d.karg = static_cast<char*>(ka);
     d.chain_ctr = reinterpret_cast<uint64_t*>(d.karg + (size_t)(d.mask + 1) * kKargSlot);
     *d.chain_ctr = 0;
-    {
-        // the kernels check that their kernarg segment sits in this ring before reading the chain
-        // record (hip-aql-chain.cuh); without the publication no kernel may chain
-        const unsigned long long ring[2] = { (unsigned long long)(uintptr_t)d.karg,
-                                             (unsigned long long)(d.mask + 1) * kKargSlot };
-        void* sym = nullptr;
-        if (hipGetSymbolAddress(&sym, HIP_SYMBOL(ggml_aql_ring)) != hipSuccess || !sym ||
-            hipMemcpy(sym, ring, sizeof ring, hipMemcpyHostToDevice) != hipSuccess) {
-            d.why = "the kernarg ring could not be published to the device";
-            return false;
-        }
-    }
     void* gates = nullptr;
     if (hsa_amd_memory_pool_allocate(pool, 64, 0, &gates) != HSA_STATUS_SUCCESS ||
         hsa_amd_agents_allow_access(1, &peer, nullptr, gates) != HSA_STATUS_SUCCESS) {
@@ -782,13 +779,11 @@ uint64_t put_kernel(Dev& d, const Kernel& k, const uint32_t grid[3], const uint3
     p->reserved2 = 0;
     p->completion_signal.handle = 0;
     if (chained) {
+        // the record is the kernel's own last argument (hip-aql-chain.cuh): a HIP launch passes the
+        // zero default and does nothing
         uint64_t rec[4] = { GGML_AQL_CHAIN_MAGIC, d.chain_issued, (uint64_t)(uintptr_t)d.chain_ctr, 0 };
         rec[3] = rec[0] ^ rec[1] ^ rec[2] ^ GGML_AQL_CHAIN_CHECK;
-        std::memcpy(slot + GGML_AQL_CHAIN_KARG_OFF, rec, sizeof rec);
-    } else {
-        // The slot is reused: a kernel that carries the prologue but is dispatched plain must not
-        // read a record left behind by an earlier chained packet in this slot.
-        std::memset(slot + GGML_AQL_CHAIN_KARG_OFF, 0, GGML_AQL_CHAIN_REC_BYTES);
+        std::memcpy(slot + k.rec_off, rec, sizeof rec);
     }
     const bool lap = (int64_t)idx - d.last_sys_acq >= (int64_t)(kQueuePackets / 2);
     bool asked = first || lap;

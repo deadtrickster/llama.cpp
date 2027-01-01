@@ -136,10 +136,11 @@ static __device__ __forceinline__ void unary_op_kernel_body(const T * x, T * dst
 }
 
 template <float (*op)(float), typename T>
-static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
-    ggml_aql_chain_wait();
+static __global__ void unary_op_kernel(const T * x, T * dst, const int k,
+                                       const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     unary_op_kernel_body<op, T>(x, dst, k);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <float (*op)(float), typename T>
@@ -232,10 +233,11 @@ static __global__ void unary_op_kernel_strided(
         const T * x, T * dst, const int k,
         const int64_t ne00, const int64_t ne01, const int64_t ne02,
         const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
-        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3) {
-    ggml_aql_chain_wait();
+        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
+        const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     unary_op_kernel_strided_body<op, T>(x, dst, k, ne00, ne01, ne02, nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <float (*op)(float), typename T>
@@ -414,10 +416,11 @@ static __device__ __forceinline__ void unary_gated_op_kernel_body(const T * x, c
 }
 
 template <float (*op)(float), typename T>
-static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
-    ggml_aql_chain_wait();
+static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1,
+                                             const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     unary_gated_op_kernel_body<op, T>(x, g, dst, k, n, o0, o1);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <float (*op)(float), typename T>

@@ -338,10 +338,11 @@ static __device__ __forceinline__ void ssm_conv_state_body(const ggml_cuda_ssm_c
 
 template <typename T, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, const float * w_ptr, const int src1_nb1,
-                                      T * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
-    ggml_aql_chain_wait();
+                                      T * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t,
+                                      const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     ssm_conv_state_body<T, split_d_inner, d_conv>(args, w_ptr, src1_nb1, dst, dst_nb1, dst_nb2, n_t);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template <typename T>

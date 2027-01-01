@@ -78,10 +78,11 @@ __global__ void topk_moe_cuda(const float *         logits,
                               const int             n_expert_used,
                               const float           clamp_val,
                               const float           scale_val,
-                              const topk_moe_config config) {
-    ggml_aql_chain_wait();
+                              const topk_moe_config config,
+                              const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     topk_moe_cuda_body<n_experts, has_bias>(logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template<bool has_bias>

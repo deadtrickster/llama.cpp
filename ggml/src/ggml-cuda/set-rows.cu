@@ -196,11 +196,12 @@ static __global__ void k_set_rows(const src_t * src0_ptr, const idx_t * src1_ptr
                                   const int64_t s01, const int64_t s02, const int64_t s03,
                                   const int64_t s10, const int64_t s11, const int64_t s12,
                                   const int64_t s1, const int64_t s2, const int64_t s3,
-                                  const uint3 ne00, const uint3 ne01, const uint3 ne02, const uint3 ne11_fd, const uint3 ne12_fd) {
-    ggml_aql_chain_wait();
+                                  const uint3 ne00, const uint3 ne01, const uint3 ne02, const uint3 ne11_fd, const uint3 ne12_fd,
+                                  const ggml_aql_chain_rec aql_rec = ggml_aql_chain_rec{}) {
+    ggml_aql_chain_wait(aql_rec);
     k_set_rows_body<src_t, idx_t, dst_t>(src0_ptr, src1_ptr, dst_ptr, ne_total, ne10, ne11, ne12, ne13,
         s01, s02, s03, s10, s11, s12, s1, s2, s3, ne00, ne01, ne02, ne11_fd, ne12_fd);
-    ggml_aql_chain_done();
+    ggml_aql_chain_done(aql_rec);
 }
 
 template<typename src_t, typename idx_t, typename dst_t>
