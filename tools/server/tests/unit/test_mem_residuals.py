@@ -135,25 +135,46 @@ def _heap_free(sp: ServerProcess) -> int:
     pytest.skip("no glibc_heap_free_bytes gauge")
 
 
+def _tokenize_big(sp: ServerProcess, text: str, concurrency: int):
+    """a wave of /tokenize of one long body each, `concurrency` at a time, keeping no answer (make_request prints it)"""
+    import concurrent.futures
+    import requests
+    url = sp.make_url("/tokenize")
+    body = {"content": text, "add_special": True}
+
+    def one(_):
+        r = requests.post(url, json=body, timeout=900)
+        assert r.status_code == 200, r.text[:200]
+        return len(r.json()["tokens"])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+        return list(ex.map(one, range(concurrency)))
+
+
 def test_big_bodies_leave_no_heap_free(tmp_path):
-    """[malloc-mmap] the body of a 200k-token POST, the JSON of it and the tokenizer's work are transients. glibc
-    lifts its mmap threshold to a block it just freed and keeps the trimmed size above it, so a block freed once is
-    cut out of an arena from then on and the arena keeps its top. Pinned, they are mappings of their own and the
-    heap keeps nothing free"""
-    text = _text(200000, 11)
+    """[malloc-mmap] the body of a long POST, the JSON of it and the tokenizer's work are transients. glibc lifts
+    its mmap threshold to a block it just freed and keeps the trim size above it, so a block freed once is cut out
+    of an arena from then on and the arena keeps its top. Pinned, they are mappings of their own: the heap keeps
+    nothing free"""
+    text = _text(500000, 11)
     seen = {}
-    for name, extra, bound in (("pinned", ["--mem-static", "--state-arena-mib", "64", "--read-buf-mib", "16"], 12 << 20),
-                               ("glibc", ["--mem-static", "--state-arena-mib", "64", "--read-buf-mib", "16",
-                                          "--malloc-mmap-kib", "0"], 1 << 40)):
+    for name, extra in (("pinned", ["--mem-static", "--state-arena-mib", "64", "--read-buf-mib", "16"]),
+                        ("glibc", ["--mem-static", "--state-arena-mib", "64", "--read-buf-mib", "16",
+                                    "--malloc-mmap-kib", "0"])):
         log = str(tmp_path / f"{name}.log")
         sp = _mk(log, extra)
         sp.env = dict(sp.env, LLAMA_SERVER_MEM_LOG_MS="500")
         sp.server_metrics = True
         sp.start(timeout_seconds=300)
         try:
-            for _ in range(12):
-                _tokenize(sp, text, concurrency=12)
-            time.sleep(1.5)
+            for _ in range(2):
+                _tokenize_big(sp, text, 12)
+            time.sleep(0.6)
+            # the [mem] tick, and so the gauges, run in the loop a task goes through: /tokenize never reaches it
+            r = sp.make_request("POST", "/v1/chat/completions", data={
+                "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": 0.0})
+            assert r.status_code == 200, r.body
+            time.sleep(1.2)
             seen[name] = _heap_free(sp)
         finally:
             sp.stop()
@@ -161,6 +182,6 @@ def test_big_bodies_leave_no_heap_free(tmp_path):
         if name == "pinned":
             m = re.search(r"glibc mmap threshold: (\d+) KiB", text_log)
             assert m and int(m.group(1)) == 256, "the server does not say its mmap threshold"
-        assert seen[name] <= bound, f"{seen[name] >> 20} MiB free in the glibc arenas after 144 /tokenize of 200000 words, at most {bound >> 20}"
     print(f"heap free: { {k: v >> 20 for k, v in seen.items()} }")
+    assert seen["pinned"] <= 12 << 20, f"{seen['pinned'] >> 20} MiB free in the glibc arenas after 24 /tokenize of 500000 words"
     assert seen["pinned"] < seen["glibc"] // 4, f"the pin freed nothing: {seen}"
