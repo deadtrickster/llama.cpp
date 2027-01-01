@@ -2434,6 +2434,36 @@ static int ggml_cuda_try_fuse_gdn_tail(ggml_backend_cuda_context * cuda_ctx, ggm
     return 5;
 }
 
+// GGML_HIP_SCALE_SILU: the hc_mix chain SCALE (1/hc) -> VIEW (the n_lo rows) -> SILU in one kernel. The
+// SCALE output is also an output of the fusion: its tail rows are the inject the hc_post gate reads.
+static int ggml_cuda_try_fuse_scale_view_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = [] {
+        const char * e = getenv("GGML_HIP_SCALE_SILU");
+        return e != nullptr && atoi(e) == 0;
+    }();
+    ggml_tensor * sc = cgraph->nodes[i];
+    if (off || sc->op != GGML_OP_SCALE || sc->type != GGML_TYPE_F32 || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * vw = cgraph->nodes[i + 1];
+    ggml_tensor * un = cgraph->nodes[i + 2];
+    if (vw->op != GGML_OP_VIEW || un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SILU ||
+            vw->src[0] != sc || un->src[0] != vw) {
+        return 0;
+    }
+    const ggml_op ops[3] = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+    const int idxs[3] = { i, i + 1, i + 2 };
+    const int outs[2] = { i, i + 2 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outs, 2)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_scale_view_silu(*cuda_ctx, sc, vw, un)) {
+        return 0;
+    }
+    return 3;
+}
+
 static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int entry) {
     // the gathers sit right before the prologue run (ggml_cuda_gather_gdn_prologue moves it to the gdn)
     int i = entry;
@@ -4167,6 +4197,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             return n;
         }
         if (int n = ggml_cuda_try_fuse_gdn_tail(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_scale_view_silu(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
