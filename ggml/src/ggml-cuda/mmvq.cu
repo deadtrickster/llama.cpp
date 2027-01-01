@@ -944,6 +944,11 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 return 1;
         }
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA4 && ncols_dst == 1 && small_k) {
+        // The row fits in one K iteration, so the block's warps beyond the first would sit idle and
+        // every row would pay a cross-warp reduction. Give each row a block's worth of rows instead.
+        return nwarps;
+    }
     return 1;
 }
 
