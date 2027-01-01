@@ -5734,16 +5734,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MALLOC_ARENA_MAX"));
     add_opt(common_arg(
-        {"--malloc-mmap-kib"}, "N",
-        "[malloc-mmap] glibc raises its mmap threshold to the size of every big block freed (up to 32 MiB) and never "
-        "lowers it, so a block freed once is cut out of an arena from then on, and an arena only gives back its top. "
-        "N pins the threshold (mallopt M_MMAP_THRESHOLD, before any thread exists): a block over N KiB is a mapping of "
-        "its own and its free returns the pages. -1 = 256 under --mem-static, glibc's own otherwise, 0 = glibc's own",
-        [](common_params & params, int value) {
-            params.malloc_mmap_kib = value;
-        }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MALLOC_MMAP_KIB"));
-    add_opt(common_arg(
         {"--http-admit"}, "N",
         string_format("[admit] POSTs of 64 KiB or more are parsed, rendered and tokenized only once admitted against "
             "--http-admit-mib; the rest wait holding their raw body. A request leaves the count once its work is posted. "
