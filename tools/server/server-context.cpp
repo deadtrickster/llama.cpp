@@ -27765,9 +27765,9 @@ bool server_routes::delta_check(const server_http_req & req, const json & body, 
         message = "a delta request needs the new messages in 'messages'";
         return false;
     }
-    if (server_delta_has_media(body.at("messages"))) {
+    if (server_delta_has_media(body.at("messages")) && ctx_server.mctx == nullptr) {
         reason  = "media";
-        message = "media in a delta tail is not supported";
+        message = "media in a delta tail needs a projector loaded";
         return false;
     }
     const bool text_only_server = ctx_server.mctx == nullptr || token_cache_enabled();
@@ -27929,32 +27929,53 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     double t_render_ms = 0.0, t_tokenize_ms = 0.0, t_probe_ms = 0.0;
 
     // a prompt with media in its history is tokenized inside the completion path: the record takes its tokens there,
-    // with the chunks, and counts its seam from the end of the prompt, which is text. A delta on it keeps the prefix
-    // with the chunks and appends the tail as text
+    // with the chunks, and counts its seam and cuts with each marker standing for its chunk
     auto record_with_media = [&](std::shared_ptr<const json> messages) {
         auto mtoks = std::make_shared<std::shared_ptr<const server_tokens>>();
-        dreq.on_tokens = [mtoks](const server_tokens & t) {
-            if (t.has_media()) {
-                *mtoks = std::make_shared<const server_tokens>(t.clone());
+        auto mview = std::make_shared<server_delta_media_view>();
+        dreq.on_tokens = [&, mtoks, mview](const server_tokens & t) {
+            if (!t.has_media()) {
+                return;
             }
+            *mtoks = std::make_shared<const server_tokens>(t.clone());
+            const common_chat_prompt prompt = server_delta_chat_prompt(session, params.chat_input_special);
+            mview->marker      = session.media_marker();
+            mview->marker_ntok = server_delta_marker_ntok(vocab, t, prompt, mview->marker);
+            if (mview->marker_ntok.empty()) {
+                return;
+            }
+            // [delta-media] the spans are counted against the tokens the prompt really made: a marker stands for its
+            // chunk, not for the text the marker spells
+            session.recount_message_spans([&](size_t chars) -> int32_t {
+                size_t next = 0, n = 0;
+                server_delta_media_tokens(vocab, prompt, 0, chars, mview->marker, mview->marker_ntok, next, n);
+                return (int32_t) n;
+            });
         };
-        dreq.after_post = [&, mtoks, messages]() {
+        dreq.after_post = [&, mtoks, messages, mview]() {
             std::string why = "not_text_only";
             server_delta_record_ptr rec;
-            if (*mtoks && messages && messages->is_array() && !messages->empty() && !server_delta_has_media(json::array({ messages->back() }))) {
-                auto view = std::make_shared<const llama_tokens>(delta_token_view(**mtoks));
-                const json marked = server_delta_media_to_markers(*messages, session.media_marker());
-                rec = server_delta_record_full(vocab, session, server_delta_chat_prompt(session, params.chat_input_special),
-                                               params.chat_input_special, server_delta_select_window(marked),
-                                               messages->size(), view, nullptr, session.message_spans(), why);
-                if (rec) {
-                    rec->media = *mtoks;
-                    if (delta_verify()) {
-                        rec->history = *messages;
+            if (*mtoks && messages && messages->is_array() && !messages->empty()) {
+                const common_chat_prompt prompt = server_delta_chat_prompt(session, params.chat_input_special);
+                std::vector<size_t> part_ntok;
+                if (mview->marker_ntok.empty() ||
+                        !server_delta_part_ntok(vocab, prompt, mview->marker, mview->marker_ntok, part_ntok)) {
+                    why = "media_mismatch";
+                } else {
+                    auto view = std::make_shared<const llama_tokens>(delta_token_view(**mtoks));
+                    const json marked = server_delta_media_to_markers(*messages, session.media_marker());
+                    rec = server_delta_record_full(vocab, session, prompt, params.chat_input_special,
+                                                   server_delta_select_window(marked), messages->size(), view,
+                                                   &part_ntok, session.message_spans(), why, mview.get());
+                    if (rec) {
+                        rec->media = *mtoks;
+                        if (delta_verify()) {
+                            rec->history = *messages;
+                        }
                     }
                 }
             } else if (*mtoks) {
-                why = "media_at_the_seam";
+                why = "no_messages";
             }
             finish(rec, why);
         };
@@ -28076,7 +28097,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (server_delta_params_key(tin) != prev->params_key && server_delta_params_key(tin, true) != prev->params_key) {
             return miss("params_changed", "tools, template kwargs or reasoning settings differ from the previous request");
         }
-        auto comp = server_delta_compose_prompt(vocab, *prev, session, tail);
+        auto comp = server_delta_compose_prompt(vocab, *prev, session, tail, ctx_server.mctx, files, ctx_server.init_opt);
         if (!comp.refuse.empty()) {
             return miss(comp.refuse, comp.detail);
         }
@@ -28084,21 +28105,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         t_render_ms   = (t1 - t0) / 1000.0 - comp.t_tokenize_ms;
         t_tokenize_ms = comp.t_tokenize_ms;
 
-        // the prompt the task runs: the record's prefix, with its media chunks when it has any, then the tail as text
+        // the prompt the task runs: the record's prefix, with its media chunks when it has any, then the seam and the
+        // tail as the compose rendered them
         server_tokens dtoks;
-        if (prev->media) {
-            dtoks = prev->media->clone();
-            dtoks.keep_first(prev->n_stable);
-            dtoks.insert(comp.tokens->data() + prev->n_stable, comp.tokens->size() - prev->n_stable);
+        if (comp.prompt_media) {
+            dtoks = comp.prompt_media->clone(/* with_data */ true);
             if (comp.next) {
-                comp.next->media = std::make_shared<const server_tokens>(dtoks.clone());
+                comp.next->media = comp.media;
             }
         } else {
             // [token-share] the composed prompt, its record and this seat's prompt are one list
             dtoks = server_tokens(comp.tokens, ctx_server.mctx != nullptr);
         }
 
-        if (delta_verify() && !prev->history.is_null() && prev->media) {
+        if (delta_verify() && !prev->history.is_null() && ctx_server.mctx != nullptr && dtoks.has_media()) {
             json body3 = body;
             body3.erase("previous_response_id");
             body3.erase("conversation_hash");

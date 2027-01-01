@@ -859,6 +859,15 @@ const server_media_ref * server_tokens::find_chunk_at(size_t idx) const {
     return it != map_idx_to_media.end() ? &it->second : nullptr;
 }
 
+std::vector<std::pair<size_t, server_media_ref>> server_tokens::media_chunks() const {
+    std::vector<std::pair<size_t, server_media_ref>> out;
+    out.reserve(map_idx_to_media.size());
+    for (const auto & [idx, ref] : map_idx_to_media) {
+        out.emplace_back(idx, ref);
+    }
+    return out;
+}
+
 std::pair<const server_media_ref *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
     auto it = map_idx_to_media.upper_bound(idx);
     if (it != map_idx_to_media.end()) {
@@ -1965,7 +1974,7 @@ static server_tokens process_mtmd_prompt_impl(
 // [media-store] a chunk its header made that its decoded file does not match is tokenized again from the decoded
 // files, the way it was before the store
 template <typename F>
-static server_tokens media_tokenize_or_decode(F && run) {
+static auto media_tokenize_or_decode(F && run) -> decltype(run(true)) {
     if (server_media_enabled()) {
         try {
             return run(true);
@@ -2093,6 +2102,89 @@ llama_tokens tokenize_chat_parts(const llama_vocab * vocab, const common_chat_pr
         tokens.push_back(llama_vocab_eos(vocab));
     }
     return tokens;
+}
+
+static server_tokens server_media_tokenize_prompt_impl(
+        const llama_vocab * vocab, mtmd_context * mctx, const common_chat_prompt & prompt,
+        const std::vector<raw_buffer> & files, const std::string & marker, const mtmd_helper_init_opt & init_opt,
+        bool header) {
+    struct segment {
+        std::string text;
+        bool        is_input;
+        bool        is_media;
+    };
+    std::vector<segment> segs;
+    for (const auto & part : prompt.parts) {
+        size_t start = 0;
+        if (!marker.empty()) {
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    segs.push_back({ part.text.substr(start, pos - start), part.is_input(), false });
+                }
+                segs.push_back({ "", false, true });
+                start = pos + marker.size();
+            }
+        }
+        if (start < part.text.size()) {
+            segs.push_back({ part.text.substr(start), part.is_input(), false });
+        }
+    }
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+    if (files.empty()) {
+        llama_tokens tokens;
+        for (const auto & s : segs) {
+            if (s.is_media) {
+                continue;
+            }
+            auto tmp = tokenize_part_cached(vocab, s.text, !s.is_input);
+            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        }
+        return server_tokens(tokens, mctx != nullptr);
+    }
+    if (mctx == nullptr) {
+        throw std::invalid_argument("media needs a projector");
+    }
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    std::vector<bool> from_header;
+    header = header && server_media_enabled();
+    load_mtmd_bitmaps(mctx, files, init_opt, /* is_placeholder */ false, bitmaps, videos,
+                      header ? &from_header : nullptr);
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ false) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    server_tokens result(chunks, true);
+    result.bind_media(mctx, files, from_header);
+    return result;
+}
+
+server_tokens server_media_tokenize_prompt(
+        const llama_vocab * vocab, mtmd_context * mctx, const common_chat_prompt & prompt,
+        const std::vector<raw_buffer> & files, const std::string & marker, const mtmd_helper_init_opt & init_opt) {
+    if (files.empty() || mctx == nullptr) {
+        return server_media_tokenize_prompt_impl(vocab, mctx, prompt, files, marker, init_opt, false);
+    }
+    return media_tokenize_or_decode([&](bool header) {
+        return server_media_tokenize_prompt_impl(vocab, mctx, prompt, files, marker, init_opt, header);
+    });
 }
 
 bool tokenize_chat_text_only(const mtmd_context * mctx, const common_chat_session & session, const std::vector<raw_buffer> & files, bool chat_input_special) {

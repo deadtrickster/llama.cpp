@@ -2256,6 +2256,12 @@ void common_chat_session::finish_message_spans(const std::function<int32_t(size_
     }
 }
 
+void common_chat_session::recount_message_spans(const std::function<int32_t(size_t chars)> & count) {
+    if (span_vocab != nullptr) {
+        count_spans(count);
+    }
+}
+
 common_chat_session::common_chat_session(const common_chat_templates *        tmpls,
                                          const llama_vocab *                  vocab,
                                          const common_chat_templates_inputs & inputs,
