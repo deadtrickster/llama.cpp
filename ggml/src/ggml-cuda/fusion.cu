@@ -2395,6 +2395,17 @@ static int ggml_cuda_try_fuse_gdn_tail(ggml_backend_cuda_context * cuda_ctx, ggm
         return e != nullptr && atoi(e) == 0;
     }();
     ggml_tensor * rms = cgraph->nodes[i];
+    static const bool dbg = getenv("GGML_HIP_GDN_TAIL_DEBUG") != nullptr;
+    if (dbg && rms->op == GGML_OP_RMS_NORM) {
+        static int n_dbg = 0;
+        if (n_dbg++ < 6) {
+            std::string seq;
+            for (int q = i; q < std::min(cgraph->n_nodes, i + 7); ++q) {
+                seq += std::string(ggml_op_desc(cgraph->nodes[q])) + "(" + cgraph->nodes[q]->name + ") ";
+            }
+            fprintf(stderr, "gdn_tail: i %d %s\n", i, seq.c_str());
+        }
+    }
     if (off || rms->op != GGML_OP_RMS_NORM || rms->type != GGML_TYPE_F32 || i + 5 >= cgraph->n_nodes) {
         return 0;
     }
