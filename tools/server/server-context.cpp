@@ -3167,6 +3167,65 @@ struct eta_jb {
     }
 };
 
+// [media-embd] the chunk keys the records on this box's tier still name: a row a record names is not evicted while
+// it is there, and a row no record names is nobody's. Each record file is read once, and again only when its size
+// or its mtime changes, so a pass over the tier costs the files that appeared or changed
+static std::shared_ptr<const std::set<std::string>> live_row_keys(server_prompt_cache * pc) {
+    struct cached {
+        uint64_t size = 0;
+        std::filesystem::file_time_type t{};
+        std::vector<std::string> keys;
+    };
+    static std::mutex m;
+    static std::map<std::string, cached> seen;
+    auto live = std::make_shared<std::set<std::string>>();
+    std::set<std::string> on_disk;
+    for (const auto & dir : pc->own_dirs()) {
+        std::error_code ec;
+        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fn = e.path().filename().string();
+            const auto ends = [&](const char * suf) {
+                const size_t n = strlen(suf);
+                return fn.size() > n && fn.compare(fn.size() - n, n, suf) == 0;
+            };
+            const bool stub = fn.rfind("dls-", 0) == 0 && ends(".bin");
+            const bool rec  = fn.rfind("l2p-", 0) == 0 && ends(".spill");
+            if (!stub && !rec) {
+                continue;
+            }
+            std::error_code ec2;
+            const uint64_t size = e.file_size(ec2);
+            const auto t = e.last_write_time(ec2);
+            if (ec2) {
+                continue;
+            }
+            const std::string path = e.path().string();
+            on_disk.insert(path);
+            std::lock_guard<std::mutex> lk(m);
+            auto it = seen.find(path);
+            if (it == seen.end() || it->second.size != size || it->second.t != t) {
+                std::vector<std::string> keys;
+                if (stub) {
+                    std::ifstream f(path, std::ios::binary);
+                    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    server_delta_stub_row_keys(bytes, keys);
+                } else {
+                    pc->record_row_keys(path, keys);
+                }
+                it = seen.insert_or_assign(path, cached{ size, t, std::move(keys) }).first;
+            }
+            live->insert(it->second.keys.begin(), it->second.keys.end());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(m);
+        for (auto it = seen.begin(); it != seen.end();) {
+            it = on_disk.count(it->first) == 0 ? seen.erase(it) : std::next(it);
+        }
+    }
+    return live;
+}
+
 static double eta_num(double x) {
     return std::isfinite(x) ? x : -1.0;
 }
@@ -5340,13 +5399,12 @@ private:
                 char nsbuf[17];
                 snprintf(nsbuf, sizeof(nsbuf), "%016llx", (unsigned long long) h);
                 const std::string embd_dir = prompt_cache->disk_dir;
-                const std::string embd_key = prompt_cache->model_key;
                 server_embd_init(embd_dir, nsbuf,
                                  (size_t) params_base.media_embd_mib << 20,
                                  (size_t) params_base.media_embd_hot_mib << 20);
-                server_embd_set_evict_cb([embd_dir, embd_key](const server_embd_key &, const std::string & image_id) {
-                    server_embd_note_evicted_records((uint64_t) server_delta_stub_evict_image(embd_dir, embd_key, image_id));
-                });
+                // [media-embd] the records keep their rows alive: the store evicts only what no record on this tier
+                // names any more, and the tier's own record cap is what ends a record and then its rows
+                server_embd_set_live_cb([pc = prompt_cache.get()]() { return live_row_keys(pc); });
                 SRV_INF("[media-embd] %.1f MiB on disk in %s for the vision tower's rows (%d floats a row), %.1f MiB hot "
                         "in RAM, projector %s\n", (double) params_base.media_embd_mib,
                         prompt_cache->disk_dir.c_str(), n_embd_inp, (double) params_base.media_embd_hot_mib, nsbuf);
@@ -27835,6 +27893,7 @@ int server_routes::delta_stub_drop_session(const std::string & session) const {
     }
     if (dropped > 0) {
         SRV_INF("[delta-stub] session %s released: %d stubs dropped\n", session.c_str(), dropped);
+        server_embd_drop_unreferenced();
     }
     return dropped;
 }

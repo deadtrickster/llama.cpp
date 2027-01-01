@@ -14,6 +14,7 @@
 #include "hash/xxhash/xxhash.h"
 #include "cache-vfs.h"
 #include "log.h"
+#include "server-embd.h"
 
 #include <algorithm>
 #include <cmath>
@@ -497,6 +498,9 @@ static void delta_stub_trim(const std::string & dir, const std::string & key) {
     }
     LOG_INF("srv  %12.*s: [delta-stub] trimmed %zu files, %.1f MiB left\n", 12, __func__, removed,
             total / 1048576.0);
+    if (removed > 0) {
+        server_embd_drop_unreferenced();
+    }
 }
 
 bool server_delta_stub_write(const std::string & dir, const std::string & key, const server_delta_record & rec,
@@ -538,45 +542,58 @@ bool server_delta_stub_write(const std::string & dir, const std::string & key, c
     return true;
 }
 
-// [media-embd] the rows an image was encoded into are kept by the image's own SHA-256, and a stub names the image
-// by it: the stubs that name a row set which was evicted cannot be continued, so they go with it
-int server_delta_stub_evict_image(const std::string & dir, const std::string & key, const std::string & image_id) {
-    if (dir.empty() || image_id.empty()) {
-        return 0;
+// [media-embd] the chunk keys a stub names: the rows its record needs are not evicted while the stub is there, so a
+// record never outlives an image of its own
+bool server_delta_stub_row_keys(const std::string & bytes, std::vector<std::string> & keys) {
+    if (server_delta_stub_window_hash(bytes).empty()) {
+        return false;
     }
-    const std::string lead = "dls-" + key + "-";
-    int removed = 0;
-    std::error_code ec;
-    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
-        const std::string fn = e.path().filename().string();
-        if (fn.rfind(lead, 0) != 0 || fn.size() < 4 || fn.compare(fn.size() - 4, 4, ".bin") != 0) {
-            continue;
+    const size_t at = 37 + (uint8_t) bytes[36];
+    size_t used = 0;
+    auto rec = delta_deserialize_impl(bytes.data() + at, bytes.size() - at, &used);
+    if (!rec || rec->n_tokens_rec != 0) {
+        return false;
+    }
+    const size_t rest = at + used;
+    if (rest + 8 > bytes.size() || memcmp(bytes.data() + rest, &DELTA_STUB_MEDIA_MAGIC, 4) != 0) {
+        return true; // a text-only record names no image
+    }
+    delta_reader r { bytes.data() + rest + 4, bytes.data() + bytes.size() };
+    uint32_t n_chunks = 0;
+    if (!r.get(n_chunks)) {
+        return false;
+    }
+    std::string prev_id;
+    uint32_t    part = 0;
+    for (uint32_t i = 0; i < n_chunks; i++) {
+        uint64_t start = 0, len = 0;
+        if (!r.get(start) || !r.get(len) || (uint64_t) (r.end - r.p) < len) {
+            return false;
         }
-        std::string bytes;
-        {
-            uint64_t size = 0;
-            std::string err;
-            if (!cache_vfs_stat(e.path().string(), size) || size == 0 || size > (256u << 20)) {
-                continue;
+        const char * const blob = r.p;
+        mtmd_input_chunk * ch = mtmd_input_chunk_load(r.p, (size_t) len);
+        r.p += len;
+        if (ch == nullptr) {
+            return false;
+        }
+        // a run of chunks sharing one id are slices of one file, as the tokenizer counts them
+        const char * id_c = mtmd_input_chunk_get_id(ch);
+        const std::string id = id_c != nullptr ? id_c : "";
+        part = !id.empty() && id == prev_id ? part + 1 : 0;
+        prev_id = id;
+        mtmd_input_chunk_free(ch);
+        // the key the store names the chunk by is the hash of its saved metadata and its part, which is the blob the
+        // stub carries: hashing the bytes as they are keeps it the key the tower's rows were stored under
+        if (server_media_enabled()) {
+            std::string buf(blob, (size_t) len);
+            buf.append((const char *) &part, sizeof(part));
+            const std::string hex = server_embd_store_key_hex(hash_sha256(buf.data(), buf.size()));
+            if (!hex.empty()) {
+                keys.push_back(hex);
             }
-            bytes.resize(size);
-            if (!cache_vfs_pread(e.path().string(), 0, size, bytes.data(), err)) {
-                continue;
-            }
-        }
-        if (bytes.find(image_id) == std::string::npos) {
-            continue;
-        }
-        std::error_code ec2;
-        if (std::filesystem::remove(e.path(), ec2)) {
-            removed++;
         }
     }
-    if (removed > 0) {
-        LOG_INF("srv  %12.*s: [media-embd] %s: %d stub(s) evicted with the rows of the image they name\n", 12, __func__,
-                dir.c_str(), removed);
-    }
-    return removed;
+    return true;
 }
 
 std::string server_delta_stub_window_hash(const std::string & bytes) {

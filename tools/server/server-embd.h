@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,8 @@ bool server_embd_get(const server_embd_key & key, size_t n_tokens, size_t n_embd
 
 // [media-embd] a chunk's own key as a peer names its rows by: 64 hex digits, not this box's store key
 std::string server_embd_key_hex(const server_embd_key & chunk_key);
+// [media-embd] the hex the store's own file name carries for a chunk's rows: what the live set is compared against
+std::string server_embd_store_key_hex(const server_embd_key & chunk_key);
 bool        server_embd_key_from_hex(const std::string & hex, server_embd_key & chunk_key);
 // [media-embd] the file this box keeps a chunk's rows in, named so a peer that serves the tier directory serves them
 // beside the records; empty when the store is off
@@ -52,11 +55,15 @@ bool server_embd_export(const server_embd_key & chunk_key, std::vector<uint8_t> 
 // entry carries that box's projector identity in its header and the rows are the same floats
 bool server_embd_import(const server_embd_key & chunk_key, const uint8_t * entry, size_t n);
 
-// called with every entry that leaves the disk: its key and the image it was made from, for the records that name
-// it to go with it
-void server_embd_set_evict_cb(std::function<void(const server_embd_key & key, const std::string & image_id)> fn);
-// what the callback removed, for the log and the counters
-void server_embd_note_evicted_records(uint64_t n);
+// [media-embd] the chunk keys the records on this tier still name, as the server reads them off its records: a row a
+// record names is not evicted, whatever the disk cap says, and a row no record names is nobody's
+using server_embd_live_fn = std::function<std::shared_ptr<const std::set<std::string>>()>;
+void server_embd_set_live_cb(server_embd_live_fn fn);
+// [media-embd] the keys the entries held in RAM name, published by the server thread: an entry not yet on the disk
+// keeps its rows alive too
+void server_embd_set_ram_live(std::shared_ptr<const std::set<std::string>> keys);
+// [media-embd] drop every row no live record names: a record that went takes its rows with it. Returns how many
+size_t server_embd_drop_unreferenced();
 
 struct server_embd_counters {
     uint64_t puts           = 0;

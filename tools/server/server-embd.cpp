@@ -51,7 +51,8 @@ struct em_store {
     size_t hot_bytes = 0;
     size_t hot_peak  = 0;
 
-    std::function<void(const server_embd_key &, const std::string &)> on_evict;
+    server_embd_live_fn live_fn;
+    std::shared_ptr<const std::set<std::string>> ram_live;
     std::map<server_embd_key, uint32_t> pins;
     struct drop_note {
         server_embd_key key = {};
@@ -287,8 +288,30 @@ void hot_add_locked(em_store & s, const server_embd_key & key, std::shared_ptr<c
     }
 }
 
-// the entries a cap or a test asks to leave, oldest first; pinned keys stay and are counted
-std::vector<std::pair<server_embd_key, std::string>> evict_locked(em_store & s, bool force, const char * why) {
+// [media-embd] the chunk keys the records on this tier still name, taken without the store's lock held: the reader
+// reads record headers and takes its own
+std::shared_ptr<const std::set<std::string>> live_keys(em_store & s) {
+    server_embd_live_fn fn;
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        fn = s.live_fn;
+    }
+    auto out = fn ? fn() : std::make_shared<const std::set<std::string>>();
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        if (s.ram_live && !s.ram_live->empty()) {
+            auto merged = std::make_shared<std::set<std::string>>(*out);
+            merged->insert(s.ram_live->begin(), s.ram_live->end());
+            out = std::move(merged);
+        }
+    }
+    return out;
+}
+
+// the entries a cap or a test asks to leave, oldest first; pinned keys stay and are counted, and so do the rows a
+// record still names: a record outlives no image of its own, so its rows never go while it is there
+std::vector<std::pair<server_embd_key, std::string>> evict_locked(em_store & s, bool force, const char * why,
+                                                                  const std::set<std::string> * live = nullptr) {
     std::vector<std::pair<server_embd_key, std::string>> evicted;
     uint64_t total = 0;
     auto rows_on_disk = list_entries(s, total);
@@ -298,6 +321,10 @@ std::vector<std::pair<server_embd_key, std::string>> evict_locked(em_store & s, 
             break;
         }
         if (s.pins.find(r.key) != s.pins.end()) {
+            s.st.pin_skips++;
+            continue;
+        }
+        if (!force && live != nullptr && live->find(key_hex(r.key)) != live->end()) {
             s.st.pin_skips++;
             continue;
         }
@@ -318,21 +345,12 @@ std::vector<std::pair<server_embd_key, std::string>> evict_locked(em_store & s, 
     return evicted;
 }
 
-void notify_evicted(const std::vector<std::pair<server_embd_key, std::string>> & evicted,
-                    const std::function<void(const server_embd_key &, const std::string &)> & cb) {
-    if (cb) {
-        for (const auto & [k, image] : evicted) {
-            cb(k, image);
-        }
-    }
-}
-
 void embd_unpin(const server_embd_key & key) {
     em_store & s = store();
     std::vector<std::pair<server_embd_key, std::string>> evicted;
-    std::function<void(const server_embd_key &, const std::string &)> cb;
     uint64_t total = 0;
     size_t   cap   = 0;
+    auto live = live_keys(s);
     {
         std::lock_guard<std::mutex> lk(s.mtx);
         if (!s.on) {
@@ -343,12 +361,10 @@ void embd_unpin(const server_embd_key & key) {
             s.pins.erase(it);
         }
         s.st.pinned = s.pins.size();
-        evicted = evict_locked(s, false, "the disk cap after a pin let go");
+        evicted = evict_locked(s, false, "the disk cap after a pin let go", live.get());
         total   = s.st.bytes;
         cap     = s.cap;
-        cb      = s.on_evict;
     }
-    notify_evicted(evicted, cb);
     if (!evicted.empty()) {
         LOG_INF("srv  %12.*s: [media-embd] evicted %zu entr%s, %.1f MiB left of a %.1f MiB cap\n", 12, __func__,
                 evicted.size(), evicted.size() == 1 ? "y" : "ies", total / 1048576.0, cap / 1048576.0);
@@ -414,16 +430,53 @@ server_embd_key server_embd_key_of(const server_embd_key & chunk_key) {
     return out;
 }
 
-void server_embd_set_evict_cb(std::function<void(const server_embd_key &, const std::string &)> fn) {
+void server_embd_set_live_cb(server_embd_live_fn fn) {
     em_store & s = store();
     std::lock_guard<std::mutex> lk(s.mtx);
-    s.on_evict = std::move(fn);
+    s.live_fn = std::move(fn);
 }
 
-void server_embd_note_evicted_records(uint64_t n) {
+void server_embd_set_ram_live(std::shared_ptr<const std::set<std::string>> keys) {
     em_store & s = store();
     std::lock_guard<std::mutex> lk(s.mtx);
-    s.st.evicted_records += n;
+    s.ram_live = std::move(keys);
+}
+
+// [media-embd] a record that went takes its rows with it: every row no record on the tier names is dropped here
+size_t server_embd_drop_unreferenced() {
+    em_store & s = store();
+    if (!s.on) {
+        return 0;
+    }
+    auto live = live_keys(s);
+    size_t removed = 0;
+    uint64_t total = 0;
+    {
+        std::lock_guard<std::mutex> lk(s.mtx);
+        auto rows_on_disk = list_entries(s, total);
+        for (const auto & r : rows_on_disk) {
+            if (live->find(key_hex(r.key)) != live->end() || s.pins.find(r.key) != s.pins.end()) {
+                continue;
+            }
+            std::error_code ec;
+            if (!std::filesystem::remove(r.path, ec)) {
+                continue;
+            }
+            total -= r.bytes;
+            removed++;
+            s.st.evicted++;
+            s.drop_notes[s.drop_next % em_store::N_DROP_NOTES] = { r.key, "no record names it any more" };
+            s.drop_next++;
+            hot_drop_locked(s, r.key);
+        }
+        s.st.bytes     = total;
+        s.st.n_entries = rows_on_disk.size() - removed;
+    }
+    if (removed > 0) {
+        LOG_INF("srv  %12.*s: [media-embd] dropped %zu row%s no record names any more, %.1f MiB left\n", 12, __func__,
+                removed, removed == 1 ? "" : "s", total / 1048576.0);
+    }
+    return removed;
 }
 
 bool server_embd_has(const server_embd_key & key) {
@@ -481,16 +534,14 @@ std::string server_embd_last_drop(const server_embd_key & key) {
 size_t server_embd_test_evict_unpinned() {
     em_store & s = store();
     std::vector<std::pair<server_embd_key, std::string>> evicted;
-    std::function<void(const server_embd_key &, const std::string &)> cb;
     {
         std::lock_guard<std::mutex> lk(s.mtx);
         if (!s.on) {
             return 0;
         }
+        // a test hook: a zero cap, so the rows a record names go too
         evicted = evict_locked(s, true, "the test eviction between admission and prefill");
-        cb = s.on_evict;
     }
-    notify_evicted(evicted, cb);
     return evicted.size();
 }
 
@@ -527,15 +578,18 @@ bool server_embd_put(const server_embd_key & key, const float * embd, size_t n_t
     std::vector<float> rows(embd, embd + n_tokens * n_embd);
     hot_add_locked(s, key, std::make_shared<const std::vector<float>>(std::move(rows)));
     lk.unlock();
-    // the cap, and the records that name what it takes: outside the lock, the callback reads the disk
+    // the cap, over the rows no record names: the live set is taken outside the lock, the reader reads the disk
     {
+        // the rows just written belong to the prompt that is being prefilled: they stay, and so does every row a
+        // record names
+        auto live   = live_keys(s);
+        auto guarded = std::make_shared<std::set<std::string>>(live ? *live : std::set<std::string>{});
+        guarded->insert(key_hex(key));
         std::unique_lock<std::mutex> lk2(s.mtx);
-        auto evicted = evict_locked(s, false, "the disk cap on a tower write");
-        auto cb      = s.on_evict;
+        auto evicted = evict_locked(s, false, "the disk cap on a tower write", guarded.get());
         const uint64_t total = s.st.bytes;
         const size_t   cap   = s.cap;
         lk2.unlock();
-        notify_evicted(evicted, cb);
         if (!evicted.empty()) {
             LOG_INF("srv  %12.*s: [media-embd] evicted %zu entr%s, %.1f MiB left of a %.1f MiB cap\n", 12, __func__,
                     evicted.size(), evicted.size() == 1 ? "y" : "ies", total / 1048576.0, cap / 1048576.0);
@@ -581,6 +635,11 @@ bool server_embd_get(const server_embd_key & key, size_t n_tokens, size_t n_embd
 
 std::string server_embd_key_hex(const server_embd_key & chunk_key) {
     return key_hex(chunk_key);
+}
+
+std::string server_embd_store_key_hex(const server_embd_key & chunk_key) {
+    const server_embd_key key = server_embd_key_of(chunk_key);
+    return key == server_embd_key{} ? std::string() : key_hex(key);
 }
 
 bool server_embd_key_from_hex(const std::string & hex, server_embd_key & chunk_key) {

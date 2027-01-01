@@ -654,6 +654,9 @@ struct server_prompt_cache {
     bool reclaim_deferred_ = false;
 
     std::vector<std::string> own_dirs() const;
+    // [media-embd] the chunk keys a record's header names: the rows it needs are not evicted while the record is
+    // there, and they go with it when it is erased
+    bool record_row_keys(const std::string & path, std::vector<std::string> & keys) const;
     // the peers that are not one of our own directories and not given twice: opened once, read once
     std::vector<std::string> peer_dirs() const;
     std::string record_dir();
