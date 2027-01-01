@@ -123,3 +123,44 @@ def test_arena_count_is_bounded_under_mem_static(tmp_path):
         assert seen[name] <= bound, f"{seen[name]} glibc arenas after 36 /tokenize of 30000 words on 16 HTTP threads, at most {bound}"
         assert m and int(m.group(1)) == bound, "the server does not say its arena bound"
     print(f"arenas: {seen}")
+
+
+def _heap_free(sp: ServerProcess) -> int:
+    """glibc's bytes free but held, from the gauge the [mem] line prints"""
+    res = sp.make_request("GET", "/metrics")
+    assert res.status_code == 200, f"/metrics failed: {res.body}"
+    for line in res.body.splitlines():
+        if line.startswith("llamacpp:glibc_heap_free_bytes "):
+            return int(float(line.rsplit(" ", 1)[1]))
+    pytest.skip("no glibc_heap_free_bytes gauge")
+
+
+def test_big_bodies_leave_no_heap_free(tmp_path):
+    """[malloc-mmap] the body of a 200k-token POST, the JSON of it and the tokenizer's work are transients. glibc
+    lifts its mmap threshold to a block it just freed and keeps the trimmed size above it, so a block freed once is
+    cut out of an arena from then on and the arena keeps its top. Pinned, they are mappings of their own and the
+    heap keeps nothing free"""
+    text = _text(200000, 11)
+    seen = {}
+    for name, extra, bound in (("pinned", ["--mem-static", "--state-arena-mib", "64", "--read-buf-mib", "16"], 12 << 20),
+                               ("glibc", ["--mem-static", "--state-arena-mib", "64", "--read-buf-mib", "16",
+                                          "--malloc-mmap-kib", "0"], 1 << 40)):
+        log = str(tmp_path / f"{name}.log")
+        sp = _mk(log, extra)
+        sp.env = dict(sp.env, LLAMA_SERVER_MEM_LOG_MS="500")
+        sp.server_metrics = True
+        sp.start(timeout_seconds=300)
+        try:
+            for _ in range(12):
+                _tokenize(sp, text, concurrency=12)
+            time.sleep(1.5)
+            seen[name] = _heap_free(sp)
+        finally:
+            sp.stop()
+        text_log = open(log, errors="replace").read()
+        if name == "pinned":
+            m = re.search(r"glibc mmap threshold: (\d+) KiB", text_log)
+            assert m and int(m.group(1)) == 256, "the server does not say its mmap threshold"
+        assert seen[name] <= bound, f"{seen[name] >> 20} MiB free in the glibc arenas after 144 /tokenize of 200000 words, at most {bound >> 20}"
+    print(f"heap free: { {k: v >> 20 for k, v in seen.items()} }")
+    assert seen["pinned"] < seen["glibc"] // 4, f"the pin freed nothing: {seen}"

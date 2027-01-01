@@ -141,10 +141,35 @@ now"). So the 512 MiB can come back at the cost of restores that wait, not of co
 The `[mem]` block prints `glibc heap in use, free, mmapped (trimmed)` and calls `malloc_trim(0)` whenever
 `mallinfo2().fordblks` is above `LLAMA_SERVER_MALLOC_TRIM_MIB` (default 512 MiB). `--malloc-arena-max 8` under
 `--mem-static` (63ef3cab5e) bounds the number of arenas, not each arena's high-water mark; the 0.8 GiB is that mark.
-`malloc_trim(0)` at idle should return whole free pages (glibc's `mtrim` madvises them `MADV_DONTNEED`), so most of
-the 0.8 GiB should come back once the free half is over the threshold or the threshold is lowered with
-`LLAMA_SERVER_MALLOC_TRIM_MIB=64`. Reasoned from the code and from glibc's rule, not measured on a halo: on the CPU
-small model a trim at 64 MiB changed nothing (nothing was left to trim there), and the halos were not touched.
+
+What fills an arena is the request path's transients: the body of a long POST, the JSON of it, the rendered chat
+prompt, the tokenizer's work and the JSON of a long `/tokenize` answer. glibc decides per block whether it is a
+mapping or arena memory by `M_MMAP_THRESHOLD`, and it **raises that threshold to the size of every block it just
+freed** (up to 32 MiB), then never lowers it, and with it `M_TRIM_THRESHOLD` to twice that. So the first long
+request's buffers are mappings that free returns, and every later one comes out of an arena: the arena grows, and
+its top, up to `M_TRIM_THRESHOLD`, is never given back. `malloc_trim(0)` only runs at the `[mem]` cadence into
+the middle of the same churn, and it can only return what is free at that instant.
+
+Measured on lab1x1 (small model, CPU, 200k-token `/tokenize` bodies 12 at a time and 8 conversations x 3 turns x
+2000 tokens, production-shaped pools, `LLAMA_SERVER_MALLOC_TRIM_MIB=0`, `malloc_info` per arena at the [mem] tick):
+
+| `--malloc-mmap-kib` | arenas `current` | of it free | free not in any bin (arena tops) | live in arenas | RssAnon after the traffic |
+|---|---|---|---|---|---|
+| 0 (glibc's own) | 187.25 MiB | 121.17 MiB | 112.64 MiB | 66.08 MiB | 11092.9 MiB |
+| 256 (the new default under `--mem-static`) | 17.68 MiB | 5.07 MiB | 1.01 MiB | 12.61 MiB | 10974.8 MiB |
+
+116 MiB of retained free and 118 MiB of RSS come back; the run's own wall clock is not compared, the box was at
+load 90-160 from other work while both ran. The live blocks that were cut out of the arenas (54 MiB, the graph
+outputs and the seats' own buffers) are mappings now, so `glibc_heap_mmapped_bytes` carries them: it is not a leak.
+
+`--malloc-mmap-kib 256` (mallopt `M_MMAP_THRESHOLD` 256 KiB and `M_TRIM_THRESHOLD` 128 KiB, both before any thread
+exists) is the fix: a block over the threshold is a mapping of its own, so its free returns the pages, and an arena
+top over 128 KiB is trimmed on the free that reaches it. The transients do not change size or count, they change
+where they live. Two consequences for the plan: the `mmapped` column is not a leak, and the `free` column is no
+longer the request path's high-water mark.
+
+What is left of the retention is `malloc_trim`'s job only as the last resort: with the pin the free half measures
+5 MiB, so the 512 MiB default never fires. Nothing in this branch moves `malloc_trim`'s threshold.
 
 ## Not verified
 
