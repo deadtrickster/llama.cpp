@@ -4276,15 +4276,20 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
     }
 }
 
-// GGML_CUDA_DEV_TIMING=1: device time of each graph compute, per device, from an event pair read one call
-// later (a graph launch is async, so the pair is queried when the device is next used). Two buckets:
-// big (a target verify half, >= 512 nodes) and small (the draft and the rest). Prints per 64 samples.
+// GGML_CUDA_DEV_TIMING=1: device time of each graph compute, per device, from an event pair read when it
+// completes (a graph launch is async and the host submits the next graph at once, so a small ring of pairs
+// is kept per device and drained in stream order). Two buckets: big (a target verify half, >= 512 nodes)
+// and small (the draft and the rest). Prints per 64 samples.
+static constexpr int GGML_CUDA_DEV_TIMING_RING = 8;
 struct ggml_cuda_dev_timing_state {
-    cudaEvent_t ev[2][16] = {};
-    bool        pending[16] = {};
-    int         bucket[16] = {};
+    cudaEvent_t ev[2][16][GGML_CUDA_DEV_TIMING_RING] = {};
+    int         bucket[16][GGML_CUDA_DEV_TIMING_RING] = {};
+    int         nodes[16][GGML_CUDA_DEV_TIMING_RING] = {};
+    int         head[16] = {}, tail[16] = {}, n[16] = {};
+    bool        recording[16] = {};
     double      acc_ms[2][16] = {};
-    long        n[2][16] = {};
+    long        cnt[2][16] = {};
+    long        acc_nodes[2][16] = {};
 };
 
 static ggml_cuda_dev_timing_state & ggml_cuda_dev_timing() {
@@ -4300,36 +4305,41 @@ static bool ggml_cuda_dev_timing_on() {
     return on;
 }
 
-static void ggml_cuda_dev_timing_read(int dev) {
+static void ggml_cuda_dev_timing_drain(int dev) {
     auto & s = ggml_cuda_dev_timing();
-    if (dev < 0 || dev >= 16 || !s.pending[dev] || s.ev[0][dev] == nullptr || s.ev[1][dev] == nullptr) {
-        return;
-    }
+    while (s.n[dev] > 0) {
+        const int i = s.head[dev];
+        if (s.ev[1][dev][i] == nullptr) {
+            break;
+        }
 #if defined(__HIP_PLATFORM_AMD__)
-    if (hipEventQuery(s.ev[1][dev]) != hipSuccess) {
+        if (hipEventQuery(s.ev[1][dev][i]) != hipSuccess) {
 #else
-    if (cudaEventQuery(s.ev[1][dev]) != cudaSuccess) {
+        if (cudaEventQuery(s.ev[1][dev][i]) != cudaSuccess) {
 #endif
-        return;
-    }
-    float ms = 0.0f;
+            break;
+        }
+        float ms = 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
-    if (hipEventElapsedTime(&ms, s.ev[0][dev], s.ev[1][dev]) != hipSuccess) {
+        const bool ok = hipEventElapsedTime(&ms, s.ev[0][dev][i], s.ev[1][dev][i]) == hipSuccess;
 #else
-    if (cudaEventElapsedTime(&ms, s.ev[0][dev], s.ev[1][dev]) != cudaSuccess) {
+        const bool ok = cudaEventElapsedTime(&ms, s.ev[0][dev][i], s.ev[1][dev][i]) == cudaSuccess;
 #endif
-        s.pending[dev] = false;
-        return;
-    }
-    const int b = s.bucket[dev];
-    s.acc_ms[b][dev] += ms;
-    s.n[b][dev]++;
-    s.pending[dev] = false;
-    if (s.n[b][dev] % 64 == 0) {
-        const long n_other = s.n[1 - b][dev] ? s.n[1 - b][dev] : 1;
-        fprintf(stderr, "[dev-timing] dev %d %s: %.2f ms/graph (n=%ld) | %s %.2f ms/graph (n=%ld)\n", dev,
-                b == 0 ? "big" : "small", s.acc_ms[b][dev] / s.n[b][dev], s.n[b][dev],
-                b == 0 ? "small" : "big", s.acc_ms[1 - b][dev] / n_other, s.n[1 - b][dev]);
+        s.head[dev] = (i + 1) % GGML_CUDA_DEV_TIMING_RING;
+        s.n[dev]--;
+        if (!ok) {
+            continue;
+        }
+        const int b = s.bucket[dev][i];
+        s.acc_ms[b][dev] += ms;
+        s.cnt[b][dev]++;
+        s.acc_nodes[b][dev] += s.nodes[dev][i];
+        if (s.cnt[b][dev] % 64 == 0) {
+            const long n_other = s.cnt[1 - b][dev] ? s.cnt[1 - b][dev] : 1;
+            fprintf(stderr, "[dev-timing] dev %d %s: %.2f ms/graph, %.0f nodes (n=%ld) | %s %.2f ms/graph (n=%ld)\n", dev,
+                    b == 0 ? "big" : "small", s.acc_ms[b][dev] / s.cnt[b][dev], (double) s.acc_nodes[b][dev] / s.cnt[b][dev], s.cnt[b][dev],
+                    b == 0 ? "small" : "big", s.acc_ms[1 - b][dev] / n_other, s.cnt[1 - b][dev]);
+        }
     }
 }
 
@@ -4338,16 +4348,22 @@ static void ggml_cuda_dev_timing_start(int dev, const ggml_cgraph * cgraph, cuda
         return;
     }
     auto & s = ggml_cuda_dev_timing();
-    ggml_cuda_dev_timing_read(dev);
-    if (s.ev[0][dev] == nullptr) {
-        if (cudaEventCreateWithFlags(&s.ev[0][dev], 0) != cudaSuccess ||
-            cudaEventCreateWithFlags(&s.ev[1][dev], 0) != cudaSuccess) {
+    s.recording[dev] = false;
+    ggml_cuda_dev_timing_drain(dev);
+    if (s.n[dev] >= GGML_CUDA_DEV_TIMING_RING) {
+        return;
+    }
+    const int i = s.tail[dev];
+    if (s.ev[0][dev][i] == nullptr) {
+        if (cudaEventCreateWithFlags(&s.ev[0][dev][i], 0) != cudaSuccess ||
+            cudaEventCreateWithFlags(&s.ev[1][dev][i], 0) != cudaSuccess) {
             return;
         }
     }
-    s.bucket[dev] = cgraph->n_nodes >= 512 ? 0 : 1;
-    CUDA_CHECK(cudaEventRecord(s.ev[0][dev], stream));
-    s.pending[dev] = true;
+    s.bucket[dev][i] = cgraph->n_nodes >= 256 ? 0 : 1;
+    s.nodes[dev][i] = cgraph->n_nodes;
+    CUDA_CHECK(cudaEventRecord(s.ev[0][dev][i], stream));
+    s.recording[dev] = true;
 }
 
 static void ggml_cuda_dev_timing_end(int dev, cudaStream_t stream) {
@@ -4355,10 +4371,14 @@ static void ggml_cuda_dev_timing_end(int dev, cudaStream_t stream) {
         return;
     }
     auto & s = ggml_cuda_dev_timing();
-    if (!s.pending[dev] || s.ev[1][dev] == nullptr) {
+    if (!s.recording[dev]) {
         return;
     }
-    CUDA_CHECK(cudaEventRecord(s.ev[1][dev], stream));
+    s.recording[dev] = false;
+    const int i = s.tail[dev];
+    CUDA_CHECK(cudaEventRecord(s.ev[1][dev][i], stream));
+    s.tail[dev] = (i + 1) % GGML_CUDA_DEV_TIMING_RING;
+    s.n[dev]++;
 }
 
 static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
