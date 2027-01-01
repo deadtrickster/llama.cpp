@@ -1923,6 +1923,7 @@ struct server_slot {
         std::shared_ptr<common_prompt_checkpoint> ckpt;
         llama_pos pos; // the position of the checkpoint's last token
         int32_t   row; // that token's index in the batch
+        int32_t   req = -1; // its column in the decode's snapshot request, -1 = not asked of this decode
     };
     std::vector<snap_pending_t> snap_pending;
 
@@ -3406,6 +3407,11 @@ private:
     // ask the decode of [off, off + n) for the snapshots its checkpoints need
     void request_snap_checkpoints(int32_t off, int32_t n) {
         snap_asked = 0;
+        for (auto & slot : slots) {
+            for (auto & e : slot.snap_pending) {
+                e.req = -1;
+            }
+        }
         if (!snap_locked) {
             return; // the batch was built without in-pass snapshots: no decode of it is a checkpoint
         }
@@ -3415,7 +3421,7 @@ private:
             if (slot.snap_pending.empty()) {
                 continue;
             }
-            for (const auto & e : slot.snap_pending) {
+            for (auto & e : slot.snap_pending) {
                 if (e.row < off || e.row >= off + n) {
                     continue;
                 }
@@ -3424,6 +3430,7 @@ private:
                 if (std::none_of(cks.begin(), cks.end(), [&](const auto & c) { return c.get() == e.ckpt.get(); })) {
                     continue;
                 }
+                e.req = (int32_t) pos.size();
                 pos.push_back(e.pos);
                 seq = slot.seq_id;
             }
@@ -3438,19 +3445,19 @@ private:
     void fill_snap_checkpoints(int32_t off, int32_t n, bool ok) {
         const auto flags = state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         for (auto & slot : slots) {
-            int32_t i = 0;
             for (auto it = slot.snap_pending.begin(); it != slot.snap_pending.end(); ) {
                 if (ok && (it->row < off || it->row >= off + n)) {
                     ++it;
                     continue; // a later view
                 }
                 auto & cur = *it->ckpt;
-                const bool taken = ok && llama_snapshot_taken(ctx_tgt, i++);
+                const int32_t req = it->req;
+                const bool taken = ok && req >= 0 && llama_snapshot_taken(ctx_tgt, req);
                 bool filled = false;
                 if (taken) {
                     // [arena] no room for the copy now: the checkpoint is dropped like one the decode did not take
                     try {
-                        llama_snapshot_select(ctx_tgt, i - 1);
+                        llama_snapshot_select(ctx_tgt, req);
                         cur.update_tgt(ctx_tgt, slot.seq_id, flags);
                         llama_snapshot_select(ctx_tgt, -1);
                         if (ctx_dft != nullptr) {
