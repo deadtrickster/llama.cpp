@@ -2265,7 +2265,9 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     // the host. The runtime pools are a line of their own (pools above), off the backend's own counter, so a graph
     // is counted here whatever the warm-up ran it for
     const int64_t map_max   = common_mem_plan_env("GGML_CUDA_GRAPH_MAX", 64);
-    const int64_t map_spare = common_mem_plan_env("GGML_CUDA_GRAPH_SPARE_MB", 64) << 20;
+    // the default matches ggml_graph_cache_limits_env(): the spares are a reuse cache of small node property
+    // vectors, and the plan prices every map's at this cap
+    const int64_t map_spare = common_mem_plan_env("GGML_CUDA_GRAPH_SPARE_MB", 8) << 20;
     const bool    map_meas  = params.mem_plan_graph_map_mib < 0 && have_meas && meas.dev_graph > 0;
     const int64_t map_per   = params.mem_plan_graph_map_mib >= 0 ? (int64_t) params.mem_plan_graph_map_mib << 20
                             : map_meas ? meas.dev_graph : (int64_t) 11 << 20;

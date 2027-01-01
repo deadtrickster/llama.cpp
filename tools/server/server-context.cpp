@@ -3345,6 +3345,7 @@ private:
     // being built holds a slot that takes them
     int32_t snap_max_n = -1;
     size_t  snap_planes_logged = 0; // [in-pass checkpoint] the snapshot plane bytes last named in the log
+    int32_t snap_asked = 0;         // columns asked of the decode now running (0 = it takes no snapshot)
     bool    snap_locked = false;
 
     // [chunk] the smallest capped prefill chunk: n_ubatch, because the near-end checkpoint 4 + n_ubatch tokens from
@@ -3404,25 +3405,32 @@ private:
 
     // ask the decode of [off, off + n) for the snapshots its checkpoints need
     void request_snap_checkpoints(int32_t off, int32_t n) {
+        snap_asked = 0;
+        if (!snap_locked) {
+            return; // the batch was built without in-pass snapshots: no decode of it is a checkpoint
+        }
         std::vector<llama_pos> pos;
         llama_seq_id seq = -1;
         for (auto & slot : slots) {
+            if (slot.snap_pending.empty()) {
+                continue;
+            }
             for (const auto & e : slot.snap_pending) {
-                if (e.row >= off && e.row < off + n) {
-                    pos.push_back(e.pos);
-                    seq = slot.seq_id;
+                if (e.row < off || e.row >= off + n) {
+                    continue;
                 }
+                // a checkpoint its prompt no longer holds (superseded, or dropped by the cap) takes no column
+                const auto & cks = slot.prompt.checkpoints;
+                if (std::none_of(cks.begin(), cks.end(), [&](const auto & c) { return c.get() == e.ckpt.get(); })) {
+                    continue;
+                }
+                pos.push_back(e.pos);
+                seq = slot.seq_id;
             }
         }
         if (!pos.empty()) {
             llama_snapshot_request(ctx_tgt, seq, pos.data(), (int32_t) pos.size());
-            // the planes are lazy: they grow to the columns a decode asks for, and this names what they hold now
-            const size_t bytes = llama_snapshot_bytes(ctx_tgt);
-            if (bytes != snap_planes_logged) {
-                SRV_INF("[in-pass checkpoint] %d column(s) asked, snapshot planes %.2f MiB (%d slot(s) the model allows)\n",
-                        (int) pos.size(), bytes / (1024.0 * 1024.0), snap_max());
-                snap_planes_logged = bytes;
-            }
+            snap_asked = (int32_t) pos.size();
         }
     }
 
@@ -3470,6 +3478,20 @@ private:
                 }
                 it = slot.snap_pending.erase(it);
             }
+        }
+        if (snap_asked > 0) {
+            // the planes hold the columns this decode took (`snapshot_plan` allocates them) and are freed below
+            const size_t bytes = llama_snapshot_bytes(ctx_tgt);
+            SRV_INF("[in-pass checkpoint] %d column(s) asked, snapshot planes %.2f MiB (%d slot(s) the model allows)\n",
+                    snap_asked, bytes / (1024.0 * 1024.0), snap_max());
+            snap_planes_logged = bytes;
+            snap_asked          = 0;
+        }
+        // the checkpoint copies are in the arena: with no checkpoint pending the planes hold nothing a checkpoint uses
+        const bool any_pending = std::any_of(slots.begin(), slots.end(),
+                [](const auto & s) { return !s.snap_pending.empty(); });
+        if (!any_pending) {
+            llama_snapshot_release(ctx_tgt);
         }
         // [ckpt-tier] a snapshot-filled checkpoint is the newest of its prompt: the one it superseded goes to the store
         if (ok) {

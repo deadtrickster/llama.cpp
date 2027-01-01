@@ -161,13 +161,15 @@ struct ggml_graph_cache_spares {
 // makes room before an entry grows past it, and an entry whose properties alone exceed the cap is not kept (its
 // graph runs without a cached instance). node_props and the execs scale with the nodes; the execs are ~20x the 16 B
 // per node of node_props, so capping the properties caps the map
-// GGML_CUDA_GRAPH_SPARE_MB (default 64): node property buffers of evicted entries kept for reuse
+// GGML_CUDA_GRAPH_SPARE_MB (default 8): node property buffers of evicted entries kept for reuse. The plan
+// prices each map's spares at this cap, so it stays small: one entry's properties are a few kB and a capture
+// allocates them again when they do not fit
 inline ggml_graph_cache_limits ggml_graph_cache_limits_env() {
     return {
         /*.keep_us        =*/ ggml_graph_cache_env("GGML_CUDA_GRAPH_KEEP_S", 10) * 1'000'000,
         /*.max_entries    =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_MAX", 64),
         /*.max_uncaptured =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_MAX_UNCAPTURED", 16),
-        /*.spare_bytes    =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_SPARE_MB", 64) << 20,
+        /*.spare_bytes    =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_SPARE_MB", 8) << 20,
         /*.max_bytes      =*/ (size_t) ggml_graph_cache_env("GGML_CUDA_GRAPH_MAX_MB", 64) << 20,
     };
 }
