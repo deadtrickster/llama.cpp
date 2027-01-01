@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "ctx-state.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 #include "binbcast.cuh"   // the debug comparator reruns the incumbent add
