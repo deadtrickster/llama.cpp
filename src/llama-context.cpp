@@ -2842,7 +2842,7 @@ bool llama_context::snapshot_taken(int32_t i) const {
 void llama_context::snapshot_select(int32_t i) {
     if (auto * mem = snap_mem()) {
         // the planes hold the columns a ubatch took, from 0: the request's index is offset by the first it took
-        mem->snap_sel = snapshot_taken(i) ? i - snap_cur_base : -1;
+        mem->snap_sel = snapshot_taken(i) && i >= snap_cur_base ? i - snap_cur_base : -1;
     }
 }
 
