@@ -2303,6 +2303,24 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // qwen4's decode graph (the 6763-node T=1 dump): the dense MUL_MAT shapes at one token, in
+    // the types the checkpoint has, and the MoE's three expert GEMMs at 10 of 256 experts. Opt-in:
+    // the perf run is minutes.
+    if (getenv("GGML_TEST_QWEN4_DECODE")) {
+        const int64_t dense[][2] = { {12288, 2048}, {2048, 4096}, {260, 8192}, {8192, 256}, {8192, 2048},
+                                     {512, 2048}, {2048, 512}, {64, 2048}, {256, 8192} };
+        for (const auto & mk : dense) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, 1, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 256,    1, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512,    1, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 8192,   1, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 10, false, 2048, 1, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 10, false, 512,  1, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 10, false, 512,  1, 2048));
+    }
+
     if (getenv("GGML_TEST_MOE_DARWIN")) {
         // the single GEMMs of the chain at the production types: q4_K gate/up, q5_1 down
         for (const int64_t n_tok : { 2048, 4096, 8192 }) {
