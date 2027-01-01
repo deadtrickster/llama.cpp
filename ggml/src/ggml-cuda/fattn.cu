@@ -2213,6 +2213,26 @@ bool ggml_cuda_flash_attn_ext_qsa_union_gated(ggml_backend_cuda_context & ctx, g
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
 
+    // [TAG_FA_SHAPE_DUMP] GGML_FA_SHAPE_DUMP=1 prints the attention inputs' shapes and the chosen path
+    if (getenv("GGML_FA_SHAPE_DUMP") != nullptr && dst->name != nullptr && strstr(dst->name, "kqv_out") != nullptr) {
+        const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mk = dst->src[3], * kr = dst->src[5];
+        const best_fattn_kernel best = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+        fprintf(stderr, "fa-shape: %s dev %d best %d ids_only %d | Q ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | K ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | V ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld | mask ne %lld,%lld,%lld,%lld nb %lld,%lld,%lld,%lld type %d flags %d | kv_rows ne %lld,%lld nb %lld,%lld | dst ne %lld,%lld,%lld,%lld\n",
+                dst->name, ggml_cuda_get_device(), (int) best,
+                mk != nullptr && (mk->flags & GGML_TENSOR_FLAG_IDS_ONLY) != 0,
+                (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3],
+                (long long) Q->nb[0], (long long) Q->nb[1], (long long) Q->nb[2], (long long) Q->nb[3],
+                (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (long long) K->ne[3],
+                (long long) K->nb[0], (long long) K->nb[1], (long long) K->nb[2], (long long) K->nb[3],
+                (long long) V->ne[0], (long long) V->ne[1], (long long) V->ne[2], (long long) V->ne[3],
+                (long long) V->nb[0], (long long) V->nb[1], (long long) V->nb[2], (long long) V->nb[3],
+                mk ? (long long) mk->ne[0] : -1, mk ? (long long) mk->ne[1] : -1, mk ? (long long) mk->ne[2] : -1, mk ? (long long) mk->ne[3] : -1,
+                mk ? (long long) mk->nb[0] : -1, mk ? (long long) mk->nb[1] : -1, mk ? (long long) mk->nb[2] : -1, mk ? (long long) mk->nb[3] : -1,
+                mk ? (int) mk->type : -1, mk ? (int) mk->flags : -1,
+                kr ? (long long) kr->ne[0] : -1, kr ? (long long) kr->ne[1] : -1, kr ? (long long) kr->nb[0] : -1, kr ? (long long) kr->nb[1] : -1,
+                (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2], (long long) dst->ne[3]);
+    }
+
     // a marked selection mask was never written: whatever reads its rows needs them first
     const ggml_tensor * mask = dst->src[3];
     if (ggml_cuda_qsa_mask_pending(mask) && !ggml_cuda_qsa_ids_will_run(ggml_cuda_get_device(), dst)) {
