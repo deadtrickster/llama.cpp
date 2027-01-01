@@ -390,7 +390,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
     // [TAG_ATTN39_DUMP] GGML_ATTN39_DUMP=<prefix>: dump the layer-39 hc_mixed output and its inputs
     const char * a39 = getenv("GGML_ATTN39_DUMP");
-    if (a39 != nullptr && dst->name != nullptr && strstr(dst->name, "hc_mixed-39") != nullptr) {
+    if (a39 != nullptr && dst->name != nullptr && strstr(dst->name, "hc_mixed-39") != nullptr && dst->ne[1] == 256) {
         static int n_hc = 0;
         if (n_hc++ < 4) {
             CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
