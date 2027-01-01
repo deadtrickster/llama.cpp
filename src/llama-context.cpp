@@ -579,8 +579,8 @@ llama_context::llama_context(
         if (gf_res_width_cap == 1) {
             gf_res_width_cap = 2;
         }
-        // LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB: host bytes of the kept graphs (meta buffers and child schedulers), LRU
-        // eviction past it; an entry is evicted only by the next one, so the total is the cap plus the graph in use
+        // LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB: host bytes of the kept graphs (meta buffers and child schedulers);
+        // eviction makes room before a graph is admitted, and a graph larger than the cap is not kept
         const char * max_mib = getenv("LLAMA_GRAPH_WIDTH_CACHE_MAX_MIB");
         const long long mib = max_mib ? strtoll(max_mib, nullptr, 10) : 64;
         gf_res_width_bytes_max = mib > 0 ? (size_t) mib << 20 : 0;
@@ -3047,6 +3047,12 @@ void llama_context::graph_width_evict_lru(uint64_t keep_key) {
     graph_width_note_peak();
 }
 
+size_t llama_context::graph_kept_meta_bytes() const {
+    // the meta arena llm_graph_result::reset() holds and the result object itself
+    const size_t max_nodes = graph_max_nodes();
+    return ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false) + sizeof(llm_graph_result);
+}
+
 size_t llama_context::graph_kept_bytes(const llama_graph_kept & kept) const {
     if (!kept.res) {
         return 0;
@@ -3060,6 +3066,24 @@ size_t llama_context::graph_kept_bytes(const llama_graph_kept & kept) const {
         bytes += ggml_backend_sched_bytes(kept.sched.get());
     }
     return bytes;
+}
+
+void llama_context::graph_width_drop_pending() {
+    for (auto it = gf_res_width.begin(); it != gf_res_width.end(); ) {
+        if (!it->second.dropped) {
+            ++it;
+            continue;
+        }
+        llama_graph_kept & kept = it->second;
+        ggml_backend_sched_synchronize(kept.sched.get());
+        if (sampling_res == kept.res.get()) {
+            sampling_res = nullptr;
+        }
+        if (sched_active == kept.sched.get()) {
+            sched_active = nullptr;
+        }
+        it = gf_res_width.erase(it);
+    }
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -3078,13 +3102,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    graph_width_drop_pending();
     auto * res = get_gf_res_prev();
     ggml_backend_sched_t sched_use = sched.get();
     // the key of the kept graph this ubatch builds or reuses, 0 when it keeps none
     uint64_t keep_key = 0;
     // [layer-yield] inside a pause the paused graph holds sched's buffers
     const bool lane = yield_depth > 0;
-    const bool keep = !lane && gf_res_width_max > 0 && !graph_reuse_disable && !moe_cache && ubatch.n_tokens <= gf_res_width_max;
+    bool keep = !lane && gf_res_width_max > 0 && !graph_reuse_disable && !moe_cache && ubatch.n_tokens <= gf_res_width_max;
     if (lane) {
         if (!sched_lane) {
             sched_lane.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
@@ -3124,32 +3149,52 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             mix(0x9e3779b97f4a7c15ull);
         }
         keep_key = key;
-        // evict past the entry cap, and while the kept bytes exceed their cap (the entry being built stays)
-        while (gf_res_width.find(key) == gf_res_width.end() && !gf_res_width.empty() &&
-                ((gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap) ||
-                 (gf_res_width_bytes_max > 0 && gf_res_width_bytes > gf_res_width_bytes_max))) {
-            const size_t before = gf_res_width.size();
-            graph_width_evict_lru();
-            if (gf_res_width.size() == before) {
-                break;
+        auto it = gf_res_width.find(key);
+        if (it == gf_res_width.end()) {
+            // the entry's own bytes before it builds: the meta arena, the result object and a fresh child scheduler
+            size_t need = graph_kept_meta_bytes();
+            ggml_backend_sched_ptr cand_sched;
+            bool over = gf_res_width_bytes_max > 0 && need > gf_res_width_bytes_max;
+            if (!over) {
+                // a small hash set to start: the scheduler grows it to the graphs this key holds
+                cand_sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(),
+                        backend_ptrs.size(), 256, false, cparams.op_offload));
+                ggml_backend_sched_set_copy_callback(cand_sched.get(), sched_copy_experts, this);
+                ggml_backend_sched_set_realloc_callback(cand_sched.get(), sched_graph_realloc, this);
+                need += ggml_backend_sched_bytes(cand_sched.get());
+                over = gf_res_width_bytes_max > 0 && need > gf_res_width_bytes_max;
             }
+            if (over) {
+                // one graph larger than the cap: build it on the parent scheduler and keep none
+                keep = false;
+                gf_res_width_dropped++;
+            } else {
+                // evict before inserting: the entry cap, and room for the new entry's bytes
+                while (!gf_res_width.empty() &&
+                        ((gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap) ||
+                         (gf_res_width_bytes_max > 0 && gf_res_width_bytes + need > gf_res_width_bytes_max))) {
+                    const size_t before = gf_res_width.size();
+                    graph_width_evict_lru(key);
+                    if (gf_res_width.size() == before) {
+                        break;
+                    }
+                }
+                llama_graph_kept & kept = gf_res_width[key];
+                kept.res = std::make_unique<llm_graph_result>(graph_max_nodes());
+                kept.sched = std::move(cand_sched);
+                kept.last_used = ++gf_res_width_tick;
+                // counted from the start, so a build that throws out of process_ubatch leaves no uncounted entry
+                kept.bytes = need;
+                gf_res_width_bytes += kept.bytes;
+                graph_width_note_peak();
+                res = kept.res.get();
+                sched_use = kept.sched.get();
+            }
+        } else {
+            it->second.last_used = ++gf_res_width_tick;
+            res       = it->second.res.get();
+            sched_use = it->second.sched.get();
         }
-        llama_graph_kept & kept = gf_res_width[key];
-        kept.last_used = ++gf_res_width_tick;
-        if (!kept.res) {
-            kept.res = std::make_unique<llm_graph_result>(graph_max_nodes());
-            // a small hash set to start: the scheduler grows it to the graphs this key holds
-            kept.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-                    256, false, cparams.op_offload));
-            ggml_backend_sched_set_copy_callback(kept.sched.get(), sched_copy_experts, this);
-            ggml_backend_sched_set_realloc_callback(kept.sched.get(), sched_graph_realloc, this);
-            // counted from the start, so a build that throws out of process_ubatch leaves no uncounted entry
-            kept.bytes = graph_kept_bytes(kept);
-            gf_res_width_bytes += kept.bytes;
-            graph_width_note_peak();
-        }
-        res       = kept.res.get();
-        sched_use = kept.sched.get();
     }
     sched_active = sched_use;
     auto * gf  = res->get_gf();
@@ -3315,24 +3360,35 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
     hp_lap(5);
     if (keep) {
-        // the graph result or its child scheduler may have grown while building: recount, then hold the byte cap
-        // by evicting the least recently used kept graphs, never the one being used
+        // the graph result or its child scheduler may have grown while building: make room before counting it, and
+        // a graph that alone exceeds the cap is used for this ubatch and dropped at the next call
         auto it = gf_res_width.find(keep_key);
         if (it != gf_res_width.end()) {
             const size_t bytes = graph_kept_bytes(it->second);
-            if (bytes >= it->second.bytes) {
-                gf_res_width_bytes += bytes - it->second.bytes;
+            if (gf_res_width_bytes_max > 0 && bytes > gf_res_width_bytes_max) {
+                gf_res_width_bytes -= it->second.bytes;
+                it->second.bytes = 0;
+                it->second.dropped = true;
+                gf_res_width_dropped++;
+                graph_width_note_peak();
             } else {
-                gf_res_width_bytes -= it->second.bytes - bytes;
-            }
-            it->second.bytes = bytes;
-            graph_width_note_peak();
-            while (gf_res_width_bytes_max > 0 && gf_res_width_bytes > gf_res_width_bytes_max && gf_res_width.size() > 1) {
-                const size_t before = gf_res_width.size();
-                graph_width_evict_lru(keep_key);
-                if (gf_res_width.size() == before) {
-                    break;
+                if (gf_res_width_bytes_max > 0) {
+                    while (gf_res_width.size() > 1 &&
+                            gf_res_width_bytes - it->second.bytes + bytes > gf_res_width_bytes_max) {
+                        const size_t before = gf_res_width.size();
+                        graph_width_evict_lru(keep_key);
+                        if (gf_res_width.size() == before) {
+                            break;
+                        }
+                    }
                 }
+                if (bytes >= it->second.bytes) {
+                    gf_res_width_bytes += bytes - it->second.bytes;
+                } else {
+                    gf_res_width_bytes -= it->second.bytes - bytes;
+                }
+                it->second.bytes = bytes;
+                graph_width_note_peak();
             }
         }
     }
@@ -4665,7 +4721,7 @@ llama_graph_keep_info llama_context::graph_keep_info() const {
             // no entry cap: every kept graph holds at least its meta buffer, so the byte cap bounds the count
             info.capped     = true;
             info.n_keep_max = (uint32_t) std::min<size_t>(UINT32_MAX,
-                    gf_res_width_bytes_max / std::max<size_t>(1, info.meta_bytes) + 1);
+                    gf_res_width_bytes_max / std::max<size_t>(1, info.meta_bytes));
         } else {
             info.capped     = false;
             info.n_keep_max = gf_res_width_max * (gf_res_width_max + 3) / 2;
@@ -4675,6 +4731,7 @@ llama_graph_keep_info llama_context::graph_keep_info() const {
     info.kept_bytes = gf_res_width_bytes;
     info.kept_bytes_peak = gf_res_width_bytes_peak;
     info.n_kept_peak     = gf_res_width_n_peak;
+    info.n_dropped       = gf_res_width_dropped;
     return info;
 }
 

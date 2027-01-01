@@ -1847,6 +1847,7 @@ int64_t common_mem_device_used() {
 extern "C" int64_t ggml_cuda_runtime_bytes(void) __attribute__((weak));
 extern "C" int64_t ggml_cuda_pool_bytes(void) __attribute__((weak));
 extern "C" void    ggml_cuda_graph_map_stats(int64_t *, int64_t *, int64_t *, int64_t *, int64_t *, int64_t *) __attribute__((weak));
+extern "C" int64_t ggml_cuda_graph_map_dropped(void) __attribute__((weak));
 #endif
 
 int64_t common_mem_device_runtime_bytes() {
@@ -1884,6 +1885,13 @@ bool common_mem_graph_map_stats(common_graph_map_stats & out) {
     }
     if (fn != nullptr) {
         fn(&out.entries, &out.entries_peak, &out.cap_entries, &out.bytes, &out.bytes_peak, &out.cap_bytes);
+        int64_t (*dropped)(void) = ggml_cuda_graph_map_dropped;
+        if (dropped == nullptr) {
+            dropped = (decltype(dropped)) dlsym(RTLD_DEFAULT, "ggml_cuda_graph_map_dropped");
+        }
+        if (dropped != nullptr) {
+            out.dropped = dropped();
+        }
         return true;
     }
 #endif

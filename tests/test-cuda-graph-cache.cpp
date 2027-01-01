@@ -33,6 +33,10 @@ struct ctx {
 static void compute(ctx & c, uint64_t key, int64_t now, size_t props, const ggml_graph_cache_limits & lim, bool stable) {
     fake_graph * g = ggml_graph_cache_get(c.graphs, key, now, c.next_sweep, c.last_use, lim);
     if (g->node_props.empty()) {
+        if (!ggml_graph_cache_fit_bytes(c.graphs, key, props, lim)) {
+            c.graphs.erase(key);
+            return;
+        }
         g->node_props.resize(props);
         memset(g->node_props.data(), 1, props);
     }

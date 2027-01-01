@@ -3576,6 +3576,7 @@ public:
         std::atomic<uint32_t> cap_count{0};
         std::atomic<uint32_t> count{0};
         std::atomic<uint32_t> peak_count{0};
+        std::atomic<uint64_t> dropped{0};
     };
     graph_pool_gauge gauge_graphs[2]; // target, draft
     std::atomic<size_t> gauge_row_prefetch_cap{0};
@@ -3607,6 +3608,7 @@ public:
             g.cap_count.store(info.n_keep_max, std::memory_order_relaxed);
             g.count.store(info.n_kept, std::memory_order_relaxed);
             g.peak_count.store(info.n_kept_peak, std::memory_order_relaxed);
+            g.dropped.store(info.n_dropped, std::memory_order_relaxed);
         }
         size_t pf_cap = 0, pf_bytes = 0, pf_peak = 0;
         size_t pf_now = 0, pf_peak_now = 0;
@@ -3756,15 +3758,22 @@ public:
             out += string_format("llamacpp:graph_kept_peak_count{context=\"%s\"} %u\n", i == 0 ? "target" : "draft",
                                  gauge_graphs[i].peak_count.load(std::memory_order_relaxed));
         }
+        out += "# HELP llamacpp:graph_kept_dropped_total Graphs not kept because one alone exceeds the byte cap\n"
+               "# TYPE llamacpp:graph_kept_dropped_total counter\n";
+        for (int i = 0; i < 2; ++i) {
+            out += string_format("llamacpp:graph_kept_dropped_total{context=\"%s\"} %llu\n", i == 0 ? "target" : "draft",
+                                 (unsigned long long) gauge_graphs[i].dropped.load(std::memory_order_relaxed));
+        }
         {
             common_graph_map_stats gm;
             common_mem_graph_map_stats(gm);
-            row("graph_map_entries", "CUDA graph map entries now, over all devices", "gauge", gm.entries);
-            row("graph_map_entries_peak", "High-water mark of CUDA graph map entries since start", "gauge", gm.entries_peak);
-            row("graph_map_cap_entries", "Entry cap of the CUDA graph map (GGML_CUDA_GRAPH_MAX, 0 = uncapped)", "gauge", gm.cap_entries);
-            row("graph_map_bytes", "Node property bytes held by the CUDA graph map entries now", "gauge", gm.bytes);
-            row("graph_map_peak_bytes", "High-water mark of CUDA graph map node property bytes since start", "gauge", gm.bytes_peak);
-            row("graph_map_cap_bytes", "Byte cap of the CUDA graph map node properties (GGML_CUDA_GRAPH_MAX_MB, 0 = uncapped)", "gauge", gm.cap_bytes);
+            row("graph_map_entries", "Entries now in the fullest CUDA graph map (one map per backend context)", "gauge", gm.entries);
+            row("graph_map_entries_peak", "High-water mark of any one CUDA graph map's entries since start", "gauge", gm.entries_peak);
+            row("graph_map_cap_entries", "Entry cap of each CUDA graph map (GGML_CUDA_GRAPH_MAX, 0 = uncapped)", "gauge", gm.cap_entries);
+            row("graph_map_bytes", "Node property bytes now in the fullest CUDA graph map", "gauge", gm.bytes);
+            row("graph_map_peak_bytes", "High-water mark of any one CUDA graph map's node property bytes since start", "gauge", gm.bytes_peak);
+            row("graph_map_cap_bytes", "Byte cap of each CUDA graph map's node properties (GGML_CUDA_GRAPH_MAX_MB, 0 = uncapped)", "gauge", gm.cap_bytes);
+            row("graph_map_dropped_total", "Graphs not cached because one alone exceeds the graph map byte cap", "counter", gm.dropped);
         }
         row("glibc_heap_in_use_bytes", "glibc heap bytes in use (mallinfo2 uordblks), sampled at the [mem] cadence", "gauge", g_heap_in_use_bytes.load(std::memory_order_relaxed));
         row("glibc_heap_free_bytes", "glibc heap bytes free but held (mallinfo2 fordblks), sampled at the [mem] cadence", "gauge", g_heap_free_bytes.load(std::memory_order_relaxed));
