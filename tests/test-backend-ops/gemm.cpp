@@ -2182,6 +2182,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 96, 77, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 2048, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 333, 2560, {1, 1}, {1, 1}));
+    // qwen4's decode shapes at the verify batch (ncols_dst 2-4): the same list the perf block runs, so the
+    // nwarps / rows-per-block decisions at ncols 2-4 are gated numerically and not only timed.
+    if (getenv("GGML_TEST_QWEN4_DECODE")) {
+        const int64_t dense[][2] = { {12288, 2048}, {2048, 4096}, {260, 8192}, {8192, 256}, {8192, 2048},
+                                     {512, 2048}, {2048, 512}, {64, 2048}, {256, 8192} };
+        for (const int64_t n_tok : {2, 3}) {
+            for (const auto & mk : dense) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], n_tok, mk[1], {1, 1}, {1, 1}));
+            }
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, n_tok, 2048, {1, 1}, {1, 1}));
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2325,8 +2337,6 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             for (const auto & mk : dense) {
                 test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], n_tok, mk[1], {1, 1}, {1, 1}));
             }
-            // the lm-head at the verify batch: Q6_K, one K iteration over 8 blocks, 4 rows a block (small_k)
-            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, n_tok, 2048, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512,  n_tok, 2048));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 512,  n_tok, 2048));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, n_tok, 512));
