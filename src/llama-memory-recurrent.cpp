@@ -1303,23 +1303,16 @@ bool llama_memory_recurrent::find_slot_impl(const llama_ubatch & ubatch, const s
             }
         }
 
-        bool any_new = false;
         for (int i = min; i <= max; ++i) {
             if (cells[i].src < 0) {
                 GGML_ASSERT(rs_z >= 0);
                 cells[i].src0 = rs_z;
-                any_new       = true;
             } else {
                 // Stage the source ids for all used cells to allow correct seq_* behavior
                 // and still make these values available when setting the inputs
                 cells[i].src0 = cells[i].src;
             }
             cells[i].src = i; // avoid moving or clearing twice
-        }
-        // [TAG_RS_ZERO] the zeroed cell is only the source of a new sequence: with none in this batch the graph
-        // does not fill it (a state-sized zeroing per recurrent layer and step)
-        if (!any_new) {
-            rs_z = -1;
         }
     }
 
