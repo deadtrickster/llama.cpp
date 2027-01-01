@@ -5878,6 +5878,45 @@ bool server_prompt_cache::ckpt_tier_holds(const common_prompt_checkpoint & c) co
     return packs_ckpt->exists(id);
 }
 
+// [shutdown] the checkpoint-tier writes still queued are arena relief, and the arena is freed with the process: the
+// flush writes the states its records need out of the bytes still resident, so a queued state copy is dropped
+// rather than waited for. Server thread only, before the flush starts
+void server_prompt_cache::drop_queued_tier_writes() {
+    std::vector<std::shared_ptr<l2_write_job>> dropped;
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        for (auto it = l2_queue.begin(); it != l2_queue.end(); ) {
+            if ((*it)->ckpt_only) {
+                dropped.push_back(std::move(*it));
+                it = l2_queue.erase(it);
+                l2_in_flight--;
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (dropped.empty()) {
+        return;
+    }
+    std::vector<cache_group_id> unpin;
+    for (auto & job : dropped) {
+        const uint64_t cur = ckpt_tier_pending_bytes.load();
+        ckpt_tier_pending_bytes = cur > job->tier_n ? cur - job->tier_n : 0;
+        if (packs_ckpt != nullptr) {
+            unpin.insert(unpin.end(), job->ckpt_named.begin(), job->ckpt_named.end());
+        }
+        if (auto cp = job->tier_ckpt) {
+            // the bytes are still in the arena: the state is resident again for the flush's record to carry
+            const_cast<common_prompt_checkpoint *>(cp.get())->tier_pending = false;
+        }
+    }
+    if (packs_ckpt != nullptr) {
+        packs_ckpt->unpin(unpin);
+    }
+    l2_cv.notify_all();
+    SRV_INF(" - L2: [ckpt-tier] dropped %zu queued checkpoint-state write(s) at shutdown\n", dropped.size());
+}
+
 // [ckpt-tier] read a tiered checkpoint's target state back into an arena buffer. The hash is verified by the store;
 // an arena with no room throws common_state_buf_full before a byte is read, and nothing here falls back to malloc
 bool server_prompt_cache::ckpt_read_back(const common_prompt_checkpoint & c, common_state_buf & out, std::string & err) {

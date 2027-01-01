@@ -1472,6 +1472,9 @@ struct server_prompt_cache {
     int ckpt_stored_depth(const server_prompt & p, int hint) const;
     // [ckpt-tier] whether the store still holds this tiered state's bytes (the disk budget may have dropped them)
     bool ckpt_tier_holds(const common_prompt_checkpoint & c) const;
+    // [shutdown] drop the checkpoint-tier writes still queued: the arena goes with the process and the flush writes
+    // the states its records need, so a queued state copy must not hold the shutdown behind it
+    void drop_queued_tier_writes();
     // read a tiered checkpoint's target state back into an arena buffer, verifying the hash. Throws
     // common_state_buf_full when the arena has no room ("not now"): the caller skips or prefills, never a malloc
     bool ckpt_read_back(const common_prompt_checkpoint & c, common_state_buf & out, std::string & err);

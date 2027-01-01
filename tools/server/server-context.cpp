@@ -3980,6 +3980,13 @@ private:
             }
         } shutdown_guard(*prompt_cache, exiting);
 
+        // [shutdown] the checkpoint tier's queued state writes are arena relief and the arena goes with the process:
+        // they are dropped so the flush's own writes start without waiting behind them, and their states stay
+        // resident for the flush's records to carry
+        if (exiting) {
+            prompt_cache->drop_queued_tier_writes();
+        }
+
         // [seq] one walk over the registry, whatever state each sequence is in. An offloaded generation's
         // state is already a byte blob in exactly the shape the cache stores and needs no context; the rest
         // is read out of the contexts, so it is skipped when the context is gone (a shutdown while sleeping:
@@ -14660,7 +14667,7 @@ private:
     // the arena: an older state goes to the checkpoint store the records already name their states in, and its slab is
     // given back. A cut below the newest reads the state back on demand. Server thread only
     void ckpt_tier_pass() {
-        if (!prompt_cache || !prompt_cache->ckpt_tier_on()) {
+        if (!prompt_cache || !prompt_cache->ckpt_tier_on() || prompt_cache->shutdown_flush || prompt_cache->shutdown_keep) {
             return;
         }
         ckpt_tier_live.clear();
