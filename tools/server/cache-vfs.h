@@ -158,6 +158,11 @@ std::string cache_vfs_path_summary();
 // pass it waits on its own thread; reads of a header or a listing (under 1 MiB) are never held
 void cache_vfs_set_rate(double mb_per_s);
 
+// [media-embd] the vision tower's rows a peer holds for an image chunk, asked by the chunk's own key (64 hex
+// digits): the entry as that peer keeps it, 404 when it has no rows for that chunk
+bool cache_vfs_embd_get(const std::string & base, const std::string & chunk_key_hex, std::vector<uint8_t> & out,
+                        int & status, std::string & err);
+
 //
 // the owner's side: a read-only listener over this box's cache directories, one per --cache-tier-serve address
 //
@@ -175,8 +180,12 @@ public:
     // [delta-peer] POST /cache/v1/flush: the body is a delta response id; the owner writes the state that carries it
     using flush_fn    = std::function<int(const std::string & id, std::string & reply)>;
 
+    // [media-embd] GET /cache/v1/embd/<chunk key hex>: the tower's rows this box holds for that chunk, empty when it
+    // has none
+    using embd_fn     = std::function<void(const std::string & chunk_key_hex, std::vector<uint8_t> & out)>;
+
     cache_vfs_server(std::vector<std::string> dirs, accept_fn accept, ingest_fn ingest, release_fn release = nullptr,
-                     flush_fn flush = nullptr);
+                     flush_fn flush = nullptr, embd_fn embd = nullptr);
     ~cache_vfs_server();
 
     // listen on HOST:PORT on a thread of its own. false when the address could not be bound

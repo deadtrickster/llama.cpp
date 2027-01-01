@@ -1,5 +1,6 @@
 #include "server-slot-sched.h"
 #include "server-delta.h"
+#include "server-embd.h"
 #include "server-http.h"
 #include "cache-vfs.h"
 #include "server-sched-observe.h"
@@ -3549,6 +3550,8 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
             // [l2-wear] the file is going and no restore ever read it: the bytes the write bought nothing with.
             // The share above is the one case where the figure would be counted twice, once per entry naming it
             wear_record_erased(it->read_by_restore, it->spill_bytes);
+            // [media-embd] the record is gone, so the rows it named are nobody's unless another record names them
+            server_embd_drop_unreferenced();
         }
     }
 
@@ -12752,6 +12755,28 @@ std::vector<std::string> server_prompt_cache::own_dirs() const {
     return disk_dirs;
 }
 
+// [media-embd] the chunk keys a record's header names: the header carries the prompt's tokens, whose media chunks
+// are the images the record covers. The rows of those images are not evicted while the record is there
+bool server_prompt_cache::record_row_keys(const std::string & path, std::vector<std::string> & keys) const {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        return false;
+    }
+    l2_spill_index_entry idx;
+    if (!l2_read_header(f, path, /*has_mtmd*/ true, &idx, nullptr, nullptr, /*lazy_delta*/ false) || idx.tokens.empty()) {
+        return false;
+    }
+    for (const auto & [i, ref] : idx.tokens.media_chunks()) {
+        if (!ref.key_empty()) {
+            const std::string hex = server_embd_store_key_hex(ref.key);
+            if (!hex.empty()) {
+                keys.push_back(hex);
+            }
+        }
+    }
+    return true;
+}
+
 // the peer directories that are not this replica's own: a peer that names a directory this replica already reads -
 // its own, or the same peer given twice - would be opened again as a second store, and every group in it read under
 // two names. One list, for the scan at startup and for the store a restore reads through
@@ -16044,6 +16069,36 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
 void server_prompt_cache::update() {
     poll_writes();
 
+    // [media-embd] the images the entries in RAM name, published for the row store: an entry whose record is not on
+    // the disk yet keeps its rows alive just the same, so a row never goes out from under a record that will name it
+    {
+        auto keys = std::make_shared<std::set<std::string>>();
+        const auto add = [&](const server_tokens & toks) {
+            for (const auto & [idx, ref] : toks.media_chunks()) {
+                if (!ref.key_empty()) {
+                    const std::string hex = server_embd_store_key_hex(ref.key);
+                    if (!hex.empty()) {
+                        keys->insert(hex);
+                    }
+                }
+            }
+        };
+        for (const auto & state : states) {
+            if (state.dropped || state.broken) {
+                continue;
+            }
+            add(state.prompt.tokens);
+            if (state.prompt.delta) {
+                for (const auto & r : { state.prompt.delta->get(), state.prompt.delta->parent() }) {
+                    if (r && r->media) {
+                        add(*r->media);
+                    }
+                }
+            }
+        }
+        server_embd_set_ram_live(std::move(keys));
+    }
+
     // [l2-spill] move the oldest resident entry to disk rather than destroying it; spilled entries stay in `states`
     // (their token list is the index) but stop counting toward the RAM limit once their file lands. Measured as the
     // slabs the tier maps, with the entries waiting for the disk bounded as in alloc(). Unconditional: with the RAM
@@ -17704,6 +17759,10 @@ void server_prompt_cache::side_drain() {
                 SRV_WRN(" - L2: the record of a released session could not be removed: %s\n", path.c_str());
             }
         }
+    }
+    if (!unlinks.empty()) {
+        // [media-embd] a record that went takes the rows it named with it, unless another record still names them
+        server_embd_drop_unreferenced();
     }
 
     // [pipeline-memory] past its cap the log is rewritten from the live entries, written whole and renamed

@@ -223,6 +223,9 @@ private:
     // [delta-peer] an id no tier here holds: the peers are asked to write it, and its record is waited for
     std::shared_ptr<server_delta_record> delta_from_peers(const server_http_req & req, const std::string & id,
                                                           json & extra, delta_lora_info * lora = nullptr) const;
+    // [media-embd] the tower's rows for the chunks a delta prompt holds and this box has none of: the box that encoded
+    // the image serves them by the chunk's key. How many chunks got their rows
+    size_t delta_media_rows_from_peers(const server_tokens & toks) const;
     std::unique_ptr<server_res_generator> handle_session_release(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);

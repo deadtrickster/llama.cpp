@@ -445,6 +445,24 @@ int cache_vfs_dirs(const std::string & base, std::string & err) {
     return std::max(0, std::atoi(body.c_str()));
 }
 
+// [media-embd] the tower's rows a peer holds for an image chunk, asked by the chunk's own key
+bool cache_vfs_embd_get(const std::string & base, const std::string & chunk_key_hex, std::vector<uint8_t> & out,
+                        int & status, std::string & err) {
+    if (chunk_key_hex.size() != 64) {
+        err = "a chunk key is 64 hex digits";
+        return false;
+    }
+    std::string body;
+    status = 0;
+    if (!vfs_get(base, "/cache/v1/embd/" + chunk_key_hex, body, status, err)) {
+        return false;
+    }
+    if (status == 200) {
+        out.assign(body.begin(), body.end());
+    }
+    return true;
+}
+
 static bool vfs_parse_entries(const std::string & body, std::vector<cache_vfs_entry> & out) {
     std::istringstream ss(body);
     std::string        line;
@@ -1493,6 +1511,7 @@ struct cache_vfs_server::impl {
     ingest_fn                                    ingest;
     release_fn                                   release;
     flush_fn                                     flush;
+    embd_fn                                      embd;
     std::vector<std::unique_ptr<vfs_http_server>> servers;
     std::vector<std::thread>                     threads;
 
@@ -1823,14 +1842,27 @@ struct cache_vfs_server::impl {
                 res.set_content(reply, "text/plain");
             });
         }
+
+        if (embd) {
+            s.Get(R"(/cache/v1/embd/([0-9a-f]{64}))", [this](const httplib::Request & req, httplib::Response & res) {
+                std::vector<uint8_t> out;
+                embd(req.matches[1], out);
+                if (out.empty()) {
+                    res.status = 404;
+                    return;
+                }
+                res.set_content((const char *) out.data(), out.size(), "application/octet-stream");
+            });
+        }
     }
 };
 
 cache_vfs_server::cache_vfs_server(std::vector<std::string> dirs, accept_fn accept, ingest_fn ingest,
-                                   release_fn release, flush_fn flush)
+                                   release_fn release, flush_fn flush, embd_fn embd)
     : p(std::make_unique<impl>()) {
     p->release = std::move(release);
     p->flush   = std::move(flush);
+    p->embd    = std::move(embd);
     p->dirs   = std::move(dirs);
     p->accept = std::move(accept);
     p->ingest = std::move(ingest);

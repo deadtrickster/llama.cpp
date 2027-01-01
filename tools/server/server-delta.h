@@ -134,9 +134,9 @@ server_delta_record_ptr server_delta_stub_decode(const std::string & bytes, cons
 // random, after "chatcmpl-". An unknown id is then told apart: another backend's, an earlier process's, or ours
 std::string server_delta_new_id(const std::string & backend);
 
-// [media-embd] the stubs in `dir` that name `image_id` go with the rows whose eviction named it: they can no
-// longer be continued from the tower output they expected to find. Returns how many files were removed
-int server_delta_stub_evict_image(const std::string & dir, const std::string & key, const std::string & image_id);
+// [media-embd] the chunk keys a stub names: the rows its record needs are not evicted while the stub is there, so a
+// record never outlives an image of its own
+bool server_delta_stub_row_keys(const std::string & bytes, std::vector<std::string> & keys);
 
 // the ids of this process's responses that reached their final result (the last 64k), so an unknown id of ours is
 // told apart: its state left every tier, or the response never finished
@@ -276,4 +276,9 @@ struct server_delta_req {
     int32_t     depth = -1;
     int32_t     gap   = -1;
     uint64_t    pin_id = 0;
+    // [delta-media] a chunk of the prompt has no supply (no bytes, no tower rows, no file): the prompt cannot be
+    // prefilled, so the record must be restored and a wait for it never switches to a prefill. `restore_floor`: the
+    // token index a restore must reach to have every such chunk in the KV
+    bool        must_restore = false;
+    int32_t     restore_floor = 0;
 };

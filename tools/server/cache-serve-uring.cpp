@@ -305,6 +305,10 @@ void shuffle(const char * src, char * dst, size_t n, size_t w) {
 } // namespace
 
 bool cache_serve_stub_name(const char * s, size_t n, const std::vector<std::string> & keys) {
+    // [media-embd] the tower rows of an image: named by the projector's identity, not the model key
+    if (starts(s, n, "me-") && ends(s, n, ".emb") && n > 4 + 64 + 4) {
+        return true;
+    }
     const auto one = [&](const char * key, size_t kn) {
         const auto lead = [&](const char * kind, const char * suf) {
             if (!starts(s, n, kind) || !ends(s, n, suf) || n < 4 + kn + 1 + strlen(suf) + 1) {

@@ -381,30 +381,25 @@ def test_a_delta_with_a_draft_decodes_the_stored_rows_like_the_bytes_path(tmp_pa
     assert stored == bytes_tokens, f"the stored rows changed the greedy tokens: {stored} != {bytes_tokens}"
 
 
-def test_rows_are_evicted_with_the_stub_that_names_them(tmp_path):
-    """the store is capped: a further image's rows push the first's out, and the stub that named them goes with them"""
+def test_the_embd_cap_keeps_the_rows_a_live_record_names(tmp_path):
+    """[media-embd] the store is capped below the rows of eight images, and every one of their records is on the tier:
+    no row goes, and no record goes with a row. A record never outlives its own rows, so the cap cannot take them"""
     cache = str(tmp_path / "cache")
     os.makedirs(cache)
-    # 1 MiB holds a handful of these images' rows (135 KiB an entry): eight of them fill it and the oldest goes
+    # 1 MiB holds a handful of these images' rows (135 KiB an entry): eight of them fill it past its size
     s = _server(cache, embd_mib=1)
+    s.log_path = str(tmp_path / "server.log")
     s.start(timeout_seconds=300)
     try:
-        first = None
         for seed in range(3, 11):
             b, _ = _delta_body(image_history(seed))
             r = _post(s, b, SESSION)
             assert r.status_code == 200, r.text
-            if first is None:
-                first = stubs(cache)
-            m = metrics(s)
-            if m["media_embd_evicted_total"] >= 1:
-                break
-        assert first, f"no stub on the disk: {os.listdir(cache)}"
+            assert r.json()["delta_state"]["response_id"], r.text
         m = metrics(s)
-        assert m["media_embd_evicted_total"] >= 1, f"the cap took nothing: {m}"
-        assert m["media_embd_evicted_records_total"] >= 1, f"no record was evicted with the rows it named: {m}"
-        now = stubs(cache)
-        assert set(now) != set(first), f"the stub that named the evicted rows is still there: {now}"
+        assert m["media_embd_entries"] == 8, f"the cap took a row a live record names: {m}"
+        assert m["media_embd_evicted_total"] == 0, f"a row was evicted under a live record: {m}"
+        assert len(stubs(cache)) >= 8, f"a record went with the rows it named: {stubs(cache)}"
     finally:
         s.stop()
 
@@ -544,29 +539,25 @@ def test_a_delta_on_a_turn_ending_with_an_image_matches_a_full_resend(tmp_path):
         s.stop()
 
 
-def test_rows_of_the_last_turns_image_are_evicted_with_its_stub(tmp_path):
-    """rows the record names go with the stub that named them when the cap evicts them, the turn's image last"""
+def test_a_record_that_goes_takes_its_rows_with_it(tmp_path):
+    """[media-embd] the session is released and its records go: the rows the record named are nobody's then, and they
+    go with it instead of sitting under the cap as dead weight"""
     cache = str(tmp_path / "cache")
     os.makedirs(cache)
     s = _server(cache, embd_mib=1)
     s.start(timeout_seconds=300)
     try:
-        first = None
-        for seed in range(41, 49):
-            b, _ = _delta_body(ending_image_history(seed))
-            r = _post(s, b, SESSION)
-            assert r.status_code == 200, r.text
-            assert r.json()["delta_state"]["response_id"], r.text
-            if first is None:
-                first = stubs(cache)
-            m = metrics(s)
-            if m["media_embd_evicted_total"] >= 1:
-                break
-        assert first, f"no stub on the disk: {os.listdir(cache)}"
+        b, _ = _delta_body(ending_image_history(41))
+        r = _post(s, b, SESSION)
+        assert r.status_code == 200, r.text
+        assert r.json()["delta_state"]["response_id"], r.text
+        assert metrics(s)["media_embd_entries"] == 1, metrics(s)
+        assert glob.glob(os.path.join(cache, "me-*.emb")), f"no rows on the disk: {os.listdir(cache)}"
+
+        rl = requests.delete(s.make_url(f"/v1/sessions/{SESSION}"), timeout=120)
+        assert rl.status_code == 200, rl.text
         m = metrics(s)
-        assert m["media_embd_evicted_total"] >= 1, f"the cap took nothing: {m}"
-        assert m["media_embd_evicted_records_total"] >= 1, f"no record was evicted with the rows it named: {m}"
-        now = stubs(cache)
-        assert set(now) != set(first), f"the stub that named the evicted rows is still there: {now}"
+        assert m["media_embd_entries"] == 0, f"the rows of a record that went are still there: {m}"
+        assert not glob.glob(os.path.join(cache, "me-*.emb")), f"the rows outlived their record: {os.listdir(cache)}"
     finally:
         s.stop()

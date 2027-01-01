@@ -3167,6 +3167,65 @@ struct eta_jb {
     }
 };
 
+// [media-embd] the chunk keys the records on this box's tier still name: a row a record names is not evicted while
+// it is there, and a row no record names is nobody's. Each record file is read once, and again only when its size
+// or its mtime changes, so a pass over the tier costs the files that appeared or changed
+static std::shared_ptr<const std::set<std::string>> live_row_keys(server_prompt_cache * pc) {
+    struct cached {
+        uint64_t size = 0;
+        std::filesystem::file_time_type t{};
+        std::vector<std::string> keys;
+    };
+    static std::mutex m;
+    static std::map<std::string, cached> seen;
+    auto live = std::make_shared<std::set<std::string>>();
+    std::set<std::string> on_disk;
+    for (const auto & dir : pc->own_dirs()) {
+        std::error_code ec;
+        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fn = e.path().filename().string();
+            const auto ends = [&](const char * suf) {
+                const size_t n = strlen(suf);
+                return fn.size() > n && fn.compare(fn.size() - n, n, suf) == 0;
+            };
+            const bool stub = fn.rfind("dls-", 0) == 0 && ends(".bin");
+            const bool rec  = fn.rfind("l2p-", 0) == 0 && ends(".spill");
+            if (!stub && !rec) {
+                continue;
+            }
+            std::error_code ec2;
+            const uint64_t size = e.file_size(ec2);
+            const auto t = e.last_write_time(ec2);
+            if (ec2) {
+                continue;
+            }
+            const std::string path = e.path().string();
+            on_disk.insert(path);
+            std::lock_guard<std::mutex> lk(m);
+            auto it = seen.find(path);
+            if (it == seen.end() || it->second.size != size || it->second.t != t) {
+                std::vector<std::string> keys;
+                if (stub) {
+                    std::ifstream f(path, std::ios::binary);
+                    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    server_delta_stub_row_keys(bytes, keys);
+                } else {
+                    pc->record_row_keys(path, keys);
+                }
+                it = seen.insert_or_assign(path, cached{ size, t, std::move(keys) }).first;
+            }
+            live->insert(it->second.keys.begin(), it->second.keys.end());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(m);
+        for (auto it = seen.begin(); it != seen.end();) {
+            it = on_disk.count(it->first) == 0 ? seen.erase(it) : std::next(it);
+        }
+    }
+    return live;
+}
+
 static double eta_num(double x) {
     return std::isfinite(x) ? x : -1.0;
 }
@@ -4393,6 +4452,10 @@ private:
                     return true;
                 }
             }
+            // [media-embd] the tower rows of an image, named by the projector's identity rather than the model key
+            if (name.rfind("me-", 0) == 0 && ends(".emb")) {
+                return true;
+            }
             return false;
         };
 
@@ -4451,7 +4514,16 @@ private:
             return json_value(out, "state", std::string()) == "none" ? 404 : 200;
         };
 
-        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest, release, flush);
+        // [media-embd] the tower's rows this box holds, for a peer that has none of its own: the box that encoded the
+        // image serves them by the chunk's key, and the peer stores them under its own projector identity
+        cache_vfs_server::embd_fn embd = [](const std::string & chunk_key_hex, std::vector<uint8_t> & out) {
+            server_embd_key chunk_key = {};
+            if (server_embd_key_from_hex(chunk_key_hex, chunk_key)) {
+                server_embd_export(chunk_key, out);
+            }
+        };
+
+        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest, release, flush, embd);
 
         for (const auto & addr : params_base.cache_serve) {
             std::string err;
@@ -5306,20 +5378,29 @@ private:
             // and the projector that made them: an image is encoded once, and a later prompt that needs it without
             // its bytes (a parked prefill resumed below it, a delta record's placeholder) decodes these instead
             if (mctx != nullptr && params_base.media_embd_mib > 0 && !prompt_cache->disk_dir.empty()) {
-                // the projector's identity: its file, its size and its stamp, and the width the target reads them at
-                std::string id = "mmproj|" + params_base.mmproj.path;
+                // [media-embd] the projector's identity: the target model it feeds and the width it feeds it at, and
+                // the projector's own bytes. Not the build: a rebuild that changes the tower's floats is a KL
+                // question gated on its own, and keying by the build orphaned every stored row on every deploy
+                std::string id = "model|";
                 {
-                    std::error_code ec;
-                    const auto sz = std::filesystem::file_size(params_base.mmproj.path, ec);
-                    id += "|" + std::to_string((long long) (ec ? 0 : sz));
-                    const auto mt = ec ? std::filesystem::file_time_type() : std::filesystem::last_write_time(params_base.mmproj.path, ec);
-                    id += "|" + std::to_string((long long) (ec ? 0 : mt.time_since_epoch().count()));
+                    char buf[256] = {0};
+                    llama_model_desc(model_tgt, buf, sizeof(buf));
+                    id += buf;
                 }
                 const int32_t n_embd_inp = llama_model_n_embd_inp(model_tgt);
                 id += "|n_embd_inp=" + std::to_string(n_embd_inp);
-                // another build's tower kernels may make other floats of the same pixels: they are another key when
-                // the fleet keys by build at all (LLAMA_CACHE_KEY_BUILD)
-                id += "|build=" + prompt_cache_build_identity();
+                const auto stamp = [](const std::string & path) {
+                    std::error_code ec;
+                    const auto sz = std::filesystem::file_size(path, ec);
+                    const auto mt = ec ? std::filesystem::file_time_type()
+                                       : std::filesystem::last_write_time(path, ec);
+                    return std::to_string((long long) (ec ? 0 : sz)) + ":" +
+                           std::to_string((long long) (ec ? 0 : mt.time_since_epoch().count()));
+                };
+                const std::string model_id  = model_content_id(params_base.model.path);
+                const std::string mmproj_id = model_content_id(params_base.mmproj.path);
+                id += "|model_content=" + (model_id.empty() ? stamp(params_base.model.path) : model_id);
+                id += "|mmproj_content=" + (mmproj_id.empty() ? stamp(params_base.mmproj.path) : mmproj_id);
                 uint64_t h = 0xcbf29ce484222325ull;
                 for (char c : id) {
                     h = (h ^ (uint8_t) c) * 0x100000001b3ull;
@@ -5327,13 +5408,12 @@ private:
                 char nsbuf[17];
                 snprintf(nsbuf, sizeof(nsbuf), "%016llx", (unsigned long long) h);
                 const std::string embd_dir = prompt_cache->disk_dir;
-                const std::string embd_key = prompt_cache->model_key;
                 server_embd_init(embd_dir, nsbuf,
                                  (size_t) params_base.media_embd_mib << 20,
                                  (size_t) params_base.media_embd_hot_mib << 20);
-                server_embd_set_evict_cb([embd_dir, embd_key](const server_embd_key &, const std::string & image_id) {
-                    server_embd_note_evicted_records((uint64_t) server_delta_stub_evict_image(embd_dir, embd_key, image_id));
-                });
+                // [media-embd] the records keep their rows alive: the store evicts only what no record on this tier
+                // names any more, and the tier's own record cap is what ends a record and then its rows
+                server_embd_set_live_cb([pc = prompt_cache.get()]() { return live_row_keys(pc); });
                 SRV_INF("[media-embd] %.1f MiB on disk in %s for the vision tower's rows (%d floats a row), %.1f MiB hot "
                         "in RAM, projector %s\n", (double) params_base.media_embd_mib,
                         prompt_cache->disk_dir.c_str(), n_embd_inp, (double) params_base.media_embd_hot_mib, nsbuf);
@@ -11782,7 +11862,8 @@ private:
     bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
                                int64_t * wait_started_ms, size_t * stall_passes = nullptr,
                                size_t * stall_need = nullptr, uint64_t * stall_pass0 = nullptr,
-                               bool * priced_out = nullptr, bool * overdue = nullptr) {
+                               bool * priced_out = nullptr, bool * overdue = nullptr,
+                               bool must_restore = false) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -11820,18 +11901,28 @@ private:
                 const double prefill_ms = n_tokens / tps * 1000.0;
 
                 if (read_ms > 0.0 && read_ms >= prefill_ms) {
-                    SRV_WRN("[pool] restore not chosen: reading %.3f MiB %s takes ~%.1f s at the measured device read "
-                            "rate, no shorter than the prefill of %zu tokens at %.1f t/s (~%.1f s); prefilling now\n",
-                            read_now() / (1024.0 * 1024.0), read_src(), read_ms / 1000.0, n_tokens, tps,
-                            prefill_ms / 1000.0);
-                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_READ_TOO_SLOW__\n");
-                    if (wait_deadline_ms != nullptr) {
-                        *wait_deadline_ms = 0;
+                    if (must_restore) {
+                        // [delta-media] the prefill this price switches to cannot run: the prompt holds a media chunk
+                        // with no supply, so the restore is the only way to serve the turn and the wait goes on
+                        SRV_WRN("[pool] restore not priced: reading %.3f MiB %s takes ~%.1f s at the measured device read "
+                                "rate, no shorter than the prefill of %zu tokens at %.1f t/s (~%.1f s), but the prompt "
+                                "holds media with no supply and cannot be prefilled: the restore is waited for\n",
+                                read_now() / (1024.0 * 1024.0), read_src(), read_ms / 1000.0, n_tokens, tps,
+                                prefill_ms / 1000.0);
+                    } else {
+                        SRV_WRN("[pool] restore not chosen: reading %.3f MiB %s takes ~%.1f s at the measured device read "
+                                "rate, no shorter than the prefill of %zu tokens at %.1f t/s (~%.1f s); prefilling now\n",
+                                read_now() / (1024.0 * 1024.0), read_src(), read_ms / 1000.0, n_tokens, tps,
+                                prefill_ms / 1000.0);
+                        SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_READ_TOO_SLOW__\n");
+                        if (wait_deadline_ms != nullptr) {
+                            *wait_deadline_ms = 0;
+                        }
+                        if (wait_started_ms != nullptr) {
+                            *wait_started_ms = 0;
+                        }
+                        return false;
                     }
-                    if (wait_started_ms != nullptr) {
-                        *wait_started_ms = 0;
-                    }
-                    return false;
                 }
             }
         }
@@ -11950,7 +12041,8 @@ private:
                     // [ladder] a wait the pool cannot close is not a reason to prefill when the prefill has no room
                     // either: every rung needs the same cells (lu2 22:00:50, all cells claimed by installs in flight,
                     // the stall exit fired after 4.3 s of fast idle passes)
-                    stalled     = (int64_t) *stall_passes >= stall_limit && prefill_runs_now();
+                    // [delta-media] a restore-only prompt cannot be prefilled at all, so the stall is no exit either
+                    stalled     = !must_restore && (int64_t) *stall_passes >= stall_limit && prefill_runs_now();
                 }
                 if (*wait_deadline_ms == 0) {
                     // [pool-restore-wait] the budget belongs to the CONVERSATION, not the task: a resend is a
@@ -11969,7 +12061,9 @@ private:
                             : 0.0;
                         const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
                         int64_t       bound_ms = cap_ms;
-                        if (priced && tps > 0.0) {
+                        // [delta-media] a prompt that cannot be prefilled has no price to wait out: the wait is the
+                        // flat cap, and the head is overdue at once so the scheduler may pause a generation for it
+                        if (priced && tps > 0.0 && !must_restore) {
                             // [restore-price] the wait is what the prefill is worth less the read the record would
                             // take at the measured device rates: a wait of the whole price and then the read still
                             // outlasts the prefill this switch is for
@@ -12001,6 +12095,9 @@ private:
                             if (priced_out != nullptr) {
                                 *priced_out = stalled;
                             }
+                            if (must_restore && overdue != nullptr) {
+                                *overdue = true;
+                            }
                             // a fresh wait counts its stall from now
                             if (stall_pass0 != nullptr) {
                                 *stall_pass0 = std::max<uint64_t>(loop_pass, 1);
@@ -12009,7 +12106,13 @@ private:
                                     *stall_passes = 0;
                                 }
                             }
-                            if (priced && tps > 0.0 && bound_ms < cap_ms) {
+                            if (must_restore) {
+                                SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; the prompt "
+                                        "holds media with no supply and cannot be prefilled, so the wait is not priced "
+                                        "and a generation may be paused for it; up to %lld ms\n",
+                                        n_tokens, read_now() / (1024.0 * 1024.0), read_src(), (long long) bound_ms);
+                                SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_MUST_RESTORE__\n");
+                            } else if (priced && tps > 0.0 && bound_ms < cap_ms) {
                                 SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms - the priced bound, the prefill it replaces at %.1f t/s (~%.1f s) - instead of %lld ms\n",
                                         n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
                                         (long long) bound_ms, tps, n_tokens / tps, (long long) cap_ms);
@@ -13095,7 +13198,7 @@ private:
                 pp_recheck_ms            = 0;
                 load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms,
                         &task.restore_wait_stall_passes, &task.restore_wait_stall_need, &task.restore_wait_stall_pass0,
-                        &task.restore_wait_priced_out, &task.restore_wait_overdue);
+                        &task.restore_wait_priced_out, &task.restore_wait_overdue, task.must_restore);
                 restore_asker_overdue = false;
                 restore_asker_id  = -1;
                 // [priced-pause] a head told to wait its bound asks again when the bound falls due
@@ -13144,6 +13247,7 @@ private:
             const auto lora = get_task_lora_id(task);
 
             bool not_ready = false;
+            bool restore_failed = false;
 
             if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, cells_avail, slots.size(), &not_ready, fetch_key)) {
                 slot.prompt_clear();
@@ -13157,7 +13261,10 @@ private:
 
                     if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cells_avail, slots.size(), &not_ready, fetch_key)) {
                         slot.prompt_clear();
+                        restore_failed = true;
                     }
+                } else {
+                    restore_failed = true;
                 }
             }
 
@@ -13190,11 +13297,12 @@ private:
                         SRV_DBG("%s", "__TEST_TAG_RESTORE_PEER_DOWN_WAIT__\n");
                     }
                 }
+                const bool restore_only = task.must_restore;
                 bool                 read_too_slow = false;
-                if (restore_priced_exit() && task.arena_wait_started_ms != 0) {
+                if (restore_priced_exit() && task.arena_wait_started_ms != 0 && !restore_only) {
                     // priced once, when the wait was armed: a relaunch on a write or arena event looks nothing up
                     cap_ms = task.arena_wait_cap_ms;
-                } else if (restore_priced_exit()) {
+                } else if (restore_priced_exit() && !restore_only) {
                     const double tps = metrics.prompt.time > 0 && metrics.prompt.count >= restore_rate_min_tokens()
                         ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                         : 0.0;
@@ -13229,7 +13337,9 @@ private:
                         task.arena_wait_cap_ms     = cap_ms;
                         n_restore_arena_waits++;
                         SLT_INF(slot, "[restore-wait] no room in the state arena for the record: the task waits for it, up "
-                                "to %lld ms\n", (long long) cap_ms);
+                                "to %lld ms%s\n", (long long) cap_ms,
+                                restore_only ? " - its prompt holds media with no supply and cannot be prefilled, so the "
+                                               "wait is not priced" : "");
                     }
                     const int64_t deadline = task.arena_wait_started_ms + cap_ms;
                     if (now < deadline) {
@@ -13241,8 +13351,8 @@ private:
                         prompt_cache->update();
                         return false;
                     }
-                    n_restore_timeouts++;
                     task.restore_wait_deadline_ms = 0;
+                    n_restore_timeouts++;
                     SLT_WRN(slot, "[restore-wait] the state arena had no room for the record in %lld ms: prefilling now\n",
                             (long long) (now - task.arena_wait_started_ms));
                 } else {
@@ -21727,14 +21837,23 @@ private:
                                     const auto & cur = *ckpt;
 
                                     if (slot.task->delta_depth >= 0 && (int) cur.n_tokens < slot.task->delta_depth) {
-                                        SLT_WRN(slot, "[delta] checkpoint at n_tokens = %" PRId64 " is below the probed depth %d; falling back to prefill\n",
-                                                cur.n_tokens, slot.task->delta_depth);
-                                        if (slot.task->delta_pin_id != 0) {
-                                            delta_unpin(slot.task->delta_pin_id);
-                                            slot.task->delta_pin_id = 0;
+                                        if (slot.task->must_restore && (int) cur.n_tokens >= slot.task->restore_floor) {
+                                            // [delta-media] every chunk with no supply is below this checkpoint: the gap
+                                            // to the probed depth holds none, so the restore lands here and the gap is
+                                            // prefilled
+                                            SLT_INF(slot, "[delta] checkpoint at n_tokens = %" PRId64 " is below the probed "
+                                                    "depth %d; restoring it, the chunks with no supply end at %d\n",
+                                                    cur.n_tokens, slot.task->delta_depth, slot.task->restore_floor);
+                                        } else {
+                                            SLT_WRN(slot, "[delta] checkpoint at n_tokens = %" PRId64 " is below the probed depth %d; falling back to prefill\n",
+                                                    cur.n_tokens, slot.task->delta_depth);
+                                            if (slot.task->delta_pin_id != 0) {
+                                                delta_unpin(slot.task->delta_pin_id);
+                                                slot.task->delta_pin_id = 0;
+                                            }
+                                            reuse = {};
+                                            break;
                                         }
-                                        reuse = {};
-                                        break;
                                     }
 
                                     // restore the context checkpoint
@@ -21919,8 +22038,8 @@ private:
 
                         if (slot.task->delta_pin_id != 0) {
                             if (slot.task->delta_depth >= 0 && n_past < slot.task->delta_depth) {
-                                SLT_ERR(slot, "[delta] restore landed at %d tokens, below the probed depth %d\n",
-                                        n_past, slot.task->delta_depth);
+                                SLT_ERR(slot, "[delta] restore landed at %d tokens, below the depth the chunks with no supply end at (%d)\n",
+                                        n_past, slot.task->restore_floor);
                             } else if (slot.task->delta_depth >= 0) {
                                 SLT_INF(slot, "[delta] restore landed at %d tokens, at or above the probed depth %d\n",
                                         n_past, slot.task->delta_depth);
@@ -25237,6 +25356,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 task.delta_depth = delta->depth;
                 task.delta_gap   = delta->gap;
                 task.delta_pin_id = delta->pin_id;
+                task.must_restore = delta->must_restore;
+                task.restore_floor = delta->restore_floor;
             }
 
             tasks.push_back(std::move(task));
@@ -27781,6 +27902,7 @@ int server_routes::delta_stub_drop_session(const std::string & session) const {
     }
     if (dropped > 0) {
         SRV_INF("[delta-stub] session %s released: %d stubs dropped\n", session.c_str(), dropped);
+        server_embd_drop_unreferenced();
     }
     return dropped;
 }
@@ -27835,6 +27957,67 @@ std::shared_ptr<server_delta_record> server_routes::delta_from_stub(const std::s
     SRV_INF("[delta-stub] %s: no stub in %zu directories, %lld ms\n", id.c_str(), dirs.size(),
             (long long) (ggml_time_ms() - t0));
     return nullptr;
+}
+
+// [media-embd] the rows the tower made for an image live on the box that encoded it: a conversation whose record came
+// from a peer has no rows of its own, so the chunk's supply is asked for from the peers that serve the cache
+size_t server_routes::delta_media_rows_from_peers(const server_tokens & toks) const {
+    if (!server_embd_enabled() || params.cache_peer_url.empty()) {
+        return 0;
+    }
+    size_t got = 0;
+    cache_vfs_try_down try_down;
+    cache_vfs_deadline bound(params.delta_peer_wait_ms > 0 ? params.delta_peer_wait_ms : 5000);
+    for (const auto & [idx, ref] : toks.media_chunks()) {
+        if (ref.key_empty() || ref.has_data() || ref.file) {
+            continue;
+        }
+        if (server_embd_has(server_embd_key_of(ref.key))) {
+            continue;
+        }
+        const std::string hex = server_embd_key_hex(ref.key);
+        // [media-embd] the rows sit beside the records in the tier directory, named by the projector's identity, so a
+        // peer that serves the directory serves them on the path a record comes by; a peer whose projector identity
+        // differs names its file differently and is asked by the chunk's own key instead
+        const std::string entry_name = server_embd_entry_name(ref.key);
+        for (const auto & u : params.cache_peer_url) {
+            std::string base = u;
+            while (!base.empty() && base.back() == '/') {
+                base.pop_back();
+            }
+            std::vector<uint8_t> entry;
+            if (!entry_name.empty()) {
+                std::string err;
+                const int n = std::max(1, cache_vfs_dirs(base, err));
+                for (int d = 0; d < n && entry.empty(); ++d) {
+                    const std::string path = base + "/d" + std::to_string(d) + "/" + entry_name;
+                    uint64_t size = 0;
+                    if (!cache_vfs_stat(path, size) || size <= 16 || size > (512u << 20)) {
+                        continue;
+                    }
+                    entry.resize(size);
+                    if (!cache_vfs_pread(path, 0, size, entry.data(), err)) {
+                        entry.clear();
+                    }
+                }
+            }
+            int         status = 0;
+            std::string err;
+            if (entry.empty() &&
+                    (!cache_vfs_embd_get(base, hex, entry, status, err) || status != 200 || entry.empty())) {
+                continue;
+            }
+            if (server_embd_import(ref.key, entry.data(), entry.size())) {
+                SRV_INF("[media-embd] chunk %zu: the tower's rows came from %s (%zu bytes)\n", idx, base.c_str(),
+                        entry.size());
+                got++;
+                break;
+            }
+            SRV_WRN("[media-embd] chunk %zu: %s served %zu bytes that are not rows for this projector\n", idx,
+                    base.c_str(), entry.size());
+        }
+    }
+    return got;
 }
 
 // [delta-peer] an id made on a peer whose record is not here yet: every peer is asked to write what it holds, and the
@@ -28546,13 +28729,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         }
         // [delta-media] the record's media is metadata only: pin every chunk's supply from admission until the
         // prefill consumes it, rows first (no encode) then bytes. Every chunk is pinned because a restore may land
-        // shallower than the probe. An image never makes the client resend: a chunk with no supply is logged.
+        // shallower than the probe. A chunk with no supply is not a resend at admission: the record can still be
+        // restored, and the task is marked restore-only so no wait for it may time out into a prefill that cannot run
         if (dtoks.has_media()) {
             const server_media_ref * lost = nullptr;
-            if (!dtoks.pin_media(&lost)) {
+            bool all = dtoks.pin_media(&lost);
+            if (!all && server_embd_enabled() && !params.cache_peer_url.empty()) {
+                // [media-embd] the rows the tower made for this image are on the box that encoded it, not here: ask
+                // the peers for them before the turn is admitted, so the record's chunk has a supply on this box
+                if (delta_media_rows_from_peers(dtoks) > 0) {
+                    lost = nullptr;
+                    all = dtoks.pin_media(&lost);
+                }
+            }
+            if (!all) {
                 const char * id = lost != nullptr ? mtmd_input_chunk_get_id(lost->get()) : nullptr;
                 SRV_WRN("[delta] %s: chunk %s of the prompt has no supply at admission (no bytes, no tower rows, no file): "
-                        "the prefill fails only if the restore lands below it\n", prev_id.c_str(), id != nullptr ? id : "?");
+                        "the prompt cannot be prefilled, so the record must be restored above token %zu\n",
+                        prev_id.c_str(), id != nullptr ? id : "?", dtoks.media_restore_floor());
+                dreq.must_restore  = true;
+                dreq.restore_floor = (int32_t) dtoks.media_restore_floor();
             }
             static const bool test_evict_admit = getenv("LLAMA_SERVER_TEST_EMBD_EVICT_ADMIT") != nullptr;
             if (test_evict_admit) {
