@@ -1137,6 +1137,13 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // [TAG_ATTN39_DUMP] GGML_ATTN39_DUMP=<prefix>: dump the v_rot hadamard's output/input and the wo's output/input
     const char * a39 = getenv("GGML_ATTN39_DUMP");
     if (a39 != nullptr && dst->src[1] != nullptr) {
+        if (dst->name != nullptr && strstr(dst->name, "attn_output-39") != nullptr) {
+            const ggml_tensor * s1 = dst->src[1];
+            const ggml_tensor * s2 = s1->src[1];
+            GGML_LOG_WARN("attn39-names: dst %s src1 %s (%s) src1s1 %s (%s) fwht %d\n", dst->name,
+                    s1->name ? s1->name : "-", ggml_op_name(s1->op), (s2 != nullptr && s2->name != nullptr) ? s2->name : "-",
+                    s2 != nullptr ? ggml_op_name(s2->op) : "-", (int) ggml_cuda_op_mul_mat_use_fwht(dst));
+        }
         const bool had = dst->src[1]->name != nullptr && strstr(dst->src[1]->name, "kqv_out-39") != nullptr;
         const bool wo  = dst->src[1]->src[1] != nullptr && dst->src[1]->src[1]->name != nullptr &&
                          strstr(dst->src[1]->src[1]->name, "kqv_out-39") != nullptr;
