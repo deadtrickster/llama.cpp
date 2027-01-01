@@ -444,30 +444,6 @@ struct ggml_backend_cuda_context {
                 std::make_unique<ggml_cuda_pool_alloc<char>>(q8_1_pool(), nbytes)});
     }
 
-    // [TAG_Q8_1_MMQ] the same for the MMQ src1 layout (block_q8_1_mmq): the tail of a block holds d (D4) or
-    // (d, sum) (DS4) by the weight type of the matmul that reads it, so one table per layout; the MMQ path skips
-    // quantize_mmq_q8_1 when its producer wrote the rows.
-    std::vector<q8_1_cache_entry> q8_1_mmq_owned[2];
-    const char * q8_1_mmq_owned_get(const ggml_tensor * tensor, const void * data, int64_t ne10, int64_t nrows,
-                                    int stream_no, int ds_layout) const {
-        for (const auto & e : q8_1_mmq_owned[ds_layout]) {
-            if (e.tensor == tensor && e.data == data && e.ne10 == ne10 && e.nrows == nrows && e.stream_no == stream_no) {
-                return e.buf->get();
-            }
-        }
-        return nullptr;
-    }
-    void q8_1_mmq_owned_put(const ggml_tensor * tensor, const void * data, int64_t ne10, int64_t nrows,
-                            int stream_no, int ds_layout, size_t nbytes) {
-        for (auto & e : q8_1_mmq_owned[ds_layout]) {
-            if (e.tensor == tensor && e.data == data && e.ne10 == ne10 && e.nrows == nrows && e.stream_no == stream_no) {
-                return; // the buffer the capture baked in stays
-            }
-        }
-        q8_1_mmq_owned[ds_layout].push_back({tensor, data, ne10, nrows, stream_no,
-                std::make_unique<ggml_cuda_pool_alloc<char>>(q8_1_pool(), nbytes)});
-    }
-
     // the cache has its own pool: the device pool is a stack and a cached buffer must not sit under
     // a caller's temporaries (mul_mat_id sorts its rows around the mat-vec) when those are freed
     std::unique_ptr<ggml_cuda_pool> q8_1_pools[GGML_CUDA_MAX_STREAMS];

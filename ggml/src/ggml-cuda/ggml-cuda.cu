@@ -1241,8 +1241,6 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     // the q8_1 buffers hold allocations of q8_1_pools, which is a member destroyed before them
     q8_1_cache_clear();
     q8_1_owned.clear();
-    q8_1_mmq_owned[0].clear();
-    q8_1_mmq_owned[1].clear();
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
