@@ -1055,11 +1055,24 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // picks which one it reads. Independent of the convert scratch, which is sized for MMVQ_MAX_BATCH_SIZE rows
     // and does not fit the verify batch. The dispatch writes them only when the row takes the vec path, so the
     // shape and alignment checks here are the dispatch's own.
-    if (ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src) &&
+    const bool mmq_ok = ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src) &&
             ctx.curr_stream_no == 0 && ne02*ne03 == 1 && ne00 > 0 && ne00 % QK8_1_MMQ == 0 && ne00/4 <= 4096 &&
             mul_ncols == (int) ne00 && nrows > 0 && nrows <= INT32_MAX &&
             ggml_cuda_is_aligned(mul_src, 16) && ggml_cuda_is_aligned(rms_norm_src, 4*ts0) &&
-            ((uintptr_t) mul_tensor->data % (4*ts0)) == 0) {
+            ((uintptr_t) mul_tensor->data % (4*ts0)) == 0;
+    static const bool mmq_stats = getenv("GGML_CUDA_FUSE_Q8_1_MMQ_STATS") != nullptr;
+    if (mmq_stats) {
+        static long long n_calls = 0, n_ok = 0;
+        n_calls++;
+        n_ok += mmq_ok;
+        if (n_calls <= 8 || n_calls % 4096 == 0) {
+            fprintf(stderr, "q8_1-mmq-producer: %lld calls, %lld ok | mul %s ne %lldx%lldx%lldx%lld mul_ncols %d stream %d contig %d same %d\n",
+                    n_calls, n_ok, mul_tensor->name, (long long) ne00, (long long) ne01, (long long) ne02, (long long) ne03,
+                    mul_ncols, ctx.curr_stream_no, (int) ggml_is_contiguous(mul_tensor),
+                    (int) ggml_are_same_shape(mul_tensor, rms_norm_src));
+        }
+    }
+    if (mmq_ok) {
         // a full J tile past the last k block: the matmul's tile reads up to J - 1 columns past the last token
         const size_t mmq_nbytes = (size_t) nrows * (size_t) (ne00/QK8_1_MMQ) * sizeof(block_q8_1_mmq) +
                                   (size_t) 128 * sizeof(block_q8_1_mmq);

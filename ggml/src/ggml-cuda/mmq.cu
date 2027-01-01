@@ -378,6 +378,17 @@ void ggml_cuda_mul_mat_q(
                 src1_q8_1_d = ctx.q8_1_mmq_owned_get(src1_root, src1->data, ne10, ne11, ctx.curr_stream_no,
                                                      (int) mmq_get_q8_1_ds_layout(src0->type));
             }
+            if (getenv("GGML_CUDA_FUSE_Q8_1_MMQ_STATS")) {
+                static long long n_lk = 0, n_hit = 0;
+                n_lk++;
+                n_hit += src1_q8_1_d != nullptr;
+                if (n_lk <= 8 || n_lk % 4096 == 0) {
+                    fprintf(stderr, "q8_1-mmq-lookup: %lld calls, %lld hit | src1 %s ne %lldx%lldx%lldx%lld type %s contig %d root %s ds %d\n",
+                            n_lk, n_hit, src1->name, (long long) ne10, (long long) ne11, (long long) ne12, (long long) ne13,
+                            ggml_type_name(src1->type), (int) ggml_is_contiguous(src1), src1_root->name,
+                            (int) mmq_get_q8_1_ds_layout(src0->type));
+                }
+            }
         }
 
         {
