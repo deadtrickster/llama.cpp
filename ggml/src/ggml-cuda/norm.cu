@@ -1053,27 +1053,29 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         convert.stride_channel = convert.stride_row*ne01;
         convert.stride_sample  = convert.stride_channel*ne02;
 
-        // [TAG_Q8_1_MMQ] also emit the rows in the MMQ src1 layout into owned buffers so the MMQ matmuls that
-        // read them skip quantize_mmq_q8_1: both tails (D4 for a Q8_0/Q6_K weight, DS4 for Q4_K/Q5_K), the
-        // matmul's weight type picks which one it reads
-        if (ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src) &&
-                ne02*ne03 == 1 && ne00 > 0 && ne00 % QK8_1_MMQ == 0 && nrows > 0 && nrows <= INT32_MAX) {
-            // a full J tile past the last k block: the matmul's tile reads up to J - 1 columns past the last token
-            const size_t mmq_nbytes = (size_t) nrows * (size_t) (ne00/QK8_1_MMQ) * sizeof(block_q8_1_mmq) +
-                                      (size_t) 128 * sizeof(block_q8_1_mmq);
-            ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, ne00, nrows, ctx.curr_stream_no,
-                                   (int) MMQ_Q8_1_DS_LAYOUT_D4, mmq_nbytes);
-            ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, ne00, nrows, ctx.curr_stream_no,
-                                   (int) MMQ_Q8_1_DS_LAYOUT_DS4, mmq_nbytes);
-            convert.mmq_d4  = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, ne00, nrows,
-                                                                        ctx.curr_stream_no, (int) MMQ_Q8_1_DS_LAYOUT_D4);
-            convert.mmq_ds4 = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, ne00, nrows,
-                                                                        ctx.curr_stream_no, (int) MMQ_Q8_1_DS_LAYOUT_DS4);
-            convert.mmq_stride_token = nrows;
-        }
-
         if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
                 ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
+            // [TAG_Q8_1_MMQ] also emit the rows in the MMQ src1 layout into owned buffers so the MMQ matmuls
+            // that read them skip quantize_mmq_q8_1: both tails (D4 for a Q8_0/Q6_K weight, DS4 for Q4_K/Q5_K),
+            // the matmul's weight type picks which one it reads. The dispatch writes them only when the row
+            // takes the vec path, so the shape and alignment checks here are the dispatch's own.
+            if (ne02*ne03 == 1 && ne00 > 0 && ne00 % QK8_1_MMQ == 0 && ne00/4 <= 4096 &&
+                    mul_ncols == (int) ne00 && nrows > 0 && nrows <= INT32_MAX &&
+                    ggml_cuda_is_aligned(mul_src, 16) && ggml_cuda_is_aligned(rms_norm_src, 4*ts0) &&
+                    ((uintptr_t) mul_tensor->data % (4*ts0)) == 0) {
+                // a full J tile past the last k block: the matmul's tile reads up to J - 1 columns past the last token
+                const size_t mmq_nbytes = (size_t) nrows * (size_t) (ne00/QK8_1_MMQ) * sizeof(block_q8_1_mmq) +
+                                          (size_t) 128 * sizeof(block_q8_1_mmq);
+                ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, ne00, nrows, ctx.curr_stream_no,
+                                       (int) MMQ_Q8_1_DS_LAYOUT_D4, mmq_nbytes);
+                ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, ne00, nrows, ctx.curr_stream_no,
+                                       (int) MMQ_Q8_1_DS_LAYOUT_DS4, mmq_nbytes);
+                convert.mmq_d4  = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, ne00, nrows,
+                                                                            ctx.curr_stream_no, (int) MMQ_Q8_1_DS_LAYOUT_D4);
+                convert.mmq_ds4 = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, ne00, nrows,
+                                                                            ctx.curr_stream_no, (int) MMQ_Q8_1_DS_LAYOUT_DS4);
+                convert.mmq_stride_token = nrows;
+            }
             bool written = false;
             rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
                 written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
