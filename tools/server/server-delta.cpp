@@ -1047,6 +1047,330 @@ json server_delta_media_to_markers(const json & messages, const std::string & ma
     return out;
 }
 
+// [delta-media] the tokens of one text range: each media marker occurrence stands for its chunk group's tokens,
+// the text the media tokenizer adds around the chunks included
+static bool delta_text_media_tokens(const llama_vocab * vocab, const std::string & text, size_t from, size_t to,
+                                    bool parse_special, const std::string & marker,
+                                    const std::vector<size_t> & group_ntok, size_t & next, size_t & n_tokens) {
+    n_tokens = 0;
+    if (from > to || to > text.size()) {
+        return false;
+    }
+    size_t pos = from;
+    while (pos < to) {
+        const size_t hit = marker.empty() ? std::string::npos : text.find(marker, pos);
+        if (hit == std::string::npos || hit >= to || hit + marker.size() > to) {
+            break;
+        }
+        if (hit > pos) {
+            llama_tokens t = tokenize_part_cached(vocab, text.substr(pos, hit - pos), parse_special);
+            n_tokens += t.size();
+        }
+        if (next >= group_ntok.size()) {
+            return false;
+        }
+        n_tokens += group_ntok[next++];
+        pos = hit + marker.size();
+    }
+    if (pos < to) {
+        llama_tokens t = tokenize_part_cached(vocab, text.substr(pos, to - pos), parse_special);
+        n_tokens += t.size();
+    }
+    return true;
+}
+
+struct delta_media_layout_group {
+    size_t first = 0; // first chunk token index
+    size_t end   = 0; // one past the last chunk token
+    std::vector<server_media_ref> refs;
+};
+
+static std::vector<delta_media_layout_group> delta_layout_groups(
+        const std::vector<std::pair<size_t, server_media_ref>> & layout, size_t expected) {
+    std::vector<delta_media_layout_group> out;
+    if (expected == 0) {
+        return out;
+    }
+    if (layout.size() == expected) {
+        for (const auto & [idx, ref] : layout) {
+            delta_media_layout_group g;
+            g.first = idx;
+            g.end   = idx + mtmd_input_chunk_get_n_tokens(ref.get());
+            g.refs.push_back(ref);
+            out.push_back(std::move(g));
+        }
+        return out;
+    }
+    for (size_t i = 0; i < layout.size(); ) {
+        delta_media_layout_group g;
+        g.first = layout[i].first;
+        g.end   = layout[i].first + mtmd_input_chunk_get_n_tokens(layout[i].second.get());
+        g.refs.push_back(layout[i].second);
+        const char * id = mtmd_input_chunk_get_id(layout[i].second.get());
+        const std::string sid = id != nullptr ? id : "";
+        size_t j = i + 1;
+        if (!sid.empty()) {
+            while (j < layout.size()) {
+                const char * idj = mtmd_input_chunk_get_id(layout[j].second.get());
+                if (idj == nullptr || sid != idj) {
+                    break;
+                }
+                g.end = layout[j].first + mtmd_input_chunk_get_n_tokens(layout[j].second.get());
+                g.refs.push_back(layout[j].second);
+                j++;
+            }
+        }
+        out.push_back(std::move(g));
+        i = j;
+    }
+    return out;
+}
+
+// [delta-media] a tokenized prompt laid back over its text: each text segment's token span and each marker
+// occurrence's span, the text the media tokenizer adds around the chunks included
+struct delta_media_seg {
+    size_t      char_start = 0;
+    size_t      char_end   = 0;
+    size_t      tok_start  = 0;
+    size_t      tok_end    = 0;
+    bool        is_media   = false;
+    bool        is_input   = false;
+    std::string text;
+    llama_tokens toks;
+};
+
+static std::vector<delta_media_seg> delta_media_segments(
+        const llama_vocab * vocab, const server_tokens & tokens, const common_chat_prompt & prompt,
+        const std::string & marker) {
+    std::vector<delta_media_seg> segs;
+    size_t char_pos = 0;
+    for (const auto & part : prompt.parts) {
+        size_t start = 0;
+        if (!marker.empty()) {
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    delta_media_seg s;
+                    s.char_start = char_pos;
+                    s.text       = part.text.substr(start, pos - start);
+                    s.char_end   = char_pos + s.text.size();
+                    s.is_input   = part.is_input();
+                    s.toks       = tokenize_part_cached(vocab, s.text, !s.is_input);
+                    char_pos     = s.char_end;
+                    segs.push_back(std::move(s));
+                }
+                delta_media_seg m;
+                m.char_start = char_pos;
+                m.char_end   = char_pos + marker.size();
+                m.is_media   = true;
+                segs.push_back(std::move(m));
+                char_pos += marker.size();
+                start     = pos + marker.size();
+            }
+        }
+        if (start < part.text.size()) {
+            delta_media_seg s;
+            s.char_start = char_pos;
+            s.text       = part.text.substr(start);
+            s.char_end   = char_pos + s.text.size();
+            s.is_input   = part.is_input();
+            s.toks       = tokenize_part_cached(vocab, s.text, !s.is_input);
+            char_pos     = s.char_end;
+            segs.push_back(std::move(s));
+        }
+    }
+    size_t n_mark = 0;
+    for (const auto & s : segs) {
+        if (s.is_media) {
+            n_mark++;
+        }
+    }
+    const auto layout = tokens.media_chunks();
+    const auto groups = delta_layout_groups(layout, n_mark);
+    if (groups.size() != n_mark) {
+        return {};
+    }
+    size_t cursor = 0;
+    const auto skip_chunk = [&](size_t p) -> size_t {
+        auto it = std::upper_bound(layout.begin(), layout.end(), p,
+            [](size_t v, const std::pair<size_t, server_media_ref> & e) { return v < e.first; });
+        if (it != layout.begin()) {
+            auto prev = std::prev(it);
+            const size_t end = prev->first + mtmd_input_chunk_get_n_tokens(prev->second.get());
+            if (p < end) {
+                return end;
+            }
+        }
+        return p;
+    };
+    for (auto & s : segs) {
+        if (s.is_media) {
+            continue;
+        }
+        if (s.toks.empty()) {
+            s.tok_start = s.tok_end = cursor;
+            continue;
+        }
+        size_t p = cursor;
+        bool found = false;
+        while (p + s.toks.size() <= tokens.size()) {
+            p = skip_chunk(p);
+            if (p + s.toks.size() > tokens.size()) {
+                break;
+            }
+            bool eq = true;
+            for (size_t k = 0; k < s.toks.size(); k++) {
+                if (tokens[p + k] != s.toks[k]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                s.tok_start = p;
+                s.tok_end   = p + s.toks.size();
+                cursor      = s.tok_end;
+                found       = true;
+                break;
+            }
+            p++;
+        }
+        if (!found) {
+            return {};
+        }
+    }
+    size_t base_start = 0;
+    if (llama_vocab_get_add_bos(vocab) && tokens.size() > 0 && tokens[0] == llama_vocab_bos(vocab)) {
+        base_start = 1;
+    }
+    size_t base_end = tokens.size();
+    if (llama_vocab_get_add_eos(vocab) && tokens.size() > base_start && tokens[tokens.size() - 1] == llama_vocab_eos(vocab)) {
+        base_end--;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < segs.size(); ) {
+        if (!segs[i].is_media) {
+            i++;
+            continue;
+        }
+        size_t j = i;
+        while (j < segs.size() && segs[j].is_media) {
+            j++;
+        }
+        size_t start = base_start;
+        for (size_t p = i; p-- > 0; ) {
+            if (!segs[p].is_media) {
+                start = segs[p].tok_end;
+                break;
+            }
+        }
+        size_t end = base_end;
+        for (size_t p = j; p < segs.size(); p++) {
+            if (!segs[p].is_media && !segs[p].toks.empty()) {
+                end = segs[p].tok_start;
+                break;
+            }
+        }
+        for (size_t m = i; m < j; m++) {
+            segs[m].tok_start = start;
+            segs[m].tok_end   = (m + 1 < j) ? groups[k + 1].first : end;
+            start             = segs[m].tok_end;
+            k++;
+        }
+        i = j;
+    }
+    k = 0;
+    for (const auto & s : segs) {
+        if (!s.is_media) {
+            continue;
+        }
+        if (s.tok_start > s.tok_end || s.tok_end > tokens.size() || s.tok_end <= s.tok_start ||
+                groups[k].first < s.tok_start || groups[k].end > s.tok_end) {
+            return {};
+        }
+        k++;
+    }
+    return segs;
+}
+
+static std::vector<size_t> delta_media_ntok(const std::vector<delta_media_seg> & segs) {
+    std::vector<size_t> out;
+    for (const auto & s : segs) {
+        if (s.is_media) {
+            out.push_back(s.tok_end - s.tok_start);
+        }
+    }
+    return out;
+}
+
+static int32_t delta_media_token_at(const llama_vocab * vocab, const std::vector<delta_media_seg> & segs,
+                                    const server_tokens & tokens, size_t char_pos) {
+    for (const auto & s : segs) {
+        if (char_pos < s.char_start) {
+            return (int32_t) s.tok_start;
+        }
+        if (char_pos < s.char_end) {
+            if (s.is_media) {
+                return (int32_t) s.tok_start;
+            }
+            const size_t n = char_pos - s.char_start;
+            if (n == 0) {
+                return (int32_t) s.tok_start;
+            }
+            return (int32_t) (s.tok_start + tokenize_part_cached(vocab, s.text.substr(0, n), !s.is_input).size());
+        }
+        if (char_pos == s.char_end) {
+            return (int32_t) s.tok_end;
+        }
+    }
+    return (int32_t) tokens.size();
+}
+
+std::vector<size_t> server_delta_marker_ntok(const llama_vocab * vocab, const server_tokens & tokens,
+                                             const common_chat_prompt & prompt, const std::string & marker) {
+    const auto segs = delta_media_segments(vocab, tokens, prompt, marker);
+    if (segs.empty()) {
+        return {};
+    }
+    return delta_media_ntok(segs);
+}
+
+bool server_delta_media_tokens(const llama_vocab * vocab, const common_chat_prompt & prompt, size_t from, size_t to,
+                               const std::string & marker, const std::vector<size_t> & group_ntok, size_t & next,
+                               size_t & n_tokens) {
+    n_tokens = 0;
+    size_t at = 0;
+    for (const auto & part : prompt.parts) {
+        const size_t end = at + part.text.size();
+        const size_t a   = std::max(from, at);
+        const size_t b   = std::min(to, end);
+        if (a < b) {
+            size_t n = 0;
+            if (!delta_text_media_tokens(vocab, part.text, a - at, b - at, !part.is_input(), marker, group_ntok,
+                                         next, n)) {
+                return false;
+            }
+            n_tokens += n;
+        }
+        at = end;
+    }
+    return true;
+}
+
+bool server_delta_part_ntok(const llama_vocab * vocab, const common_chat_prompt & prompt, const std::string & marker,
+                            const std::vector<size_t> & marker_ntok, std::vector<size_t> & out) {
+    out.clear();
+    size_t next = 0;
+    for (const auto & part : prompt.parts) {
+        size_t n = 0;
+        if (!delta_text_media_tokens(vocab, part.text, 0, part.text.size(), !part.is_input(), marker, marker_ntok,
+                                     next, n)) {
+            return false;
+        }
+        out.push_back(n);
+    }
+    return next == marker_ntok.size();
+}
+
 static std::string delta_role(const json & m) {
     return m.is_object() ? m.value("role", std::string()) : std::string();
 }
@@ -1185,18 +1509,32 @@ static std::vector<size_t> delta_specials_before(const llama_vocab * vocab, std:
 // single: seam and cuts of a text tokenized as one string, whose tokens up to its end number n_through_end, and
 // whose history ends at hist_end. Without a special token the text start is the only cut, when it is a clean one
 static bool delta_single_cuts(const llama_vocab * vocab, const std::string & text, size_t hist_end, int32_t n_through_end,
-                              bool start_is_clean, server_delta_record & rec) {
+                              bool start_is_clean, server_delta_record & rec,
+                              const server_delta_media_view * media = nullptr) {
     (void) start_is_clean;
     std::vector<size_t> at = delta_specials_before(vocab, text, hist_end, 4);
     if (at.empty()) {
         return false; // a vocab without special tokens in the template: the seam is the whole text
     }
+    const bool has_media = media != nullptr && !media->marker.empty() && !media->marker_ntok.empty();
+    const auto count_range = [&](size_t from, size_t to) -> int32_t {
+        if (!has_media) {
+            return (int32_t) tokenize_part_cached(vocab, text.substr(from, to - from), true).size();
+        }
+        size_t next = 0;
+        for (size_t p = 0; (p = text.find(media->marker, p)) != std::string::npos && p < from; p += media->marker.size()) {
+            next++;
+        }
+        size_t n = 0;
+        delta_text_media_tokens(vocab, text, from, to, true, media->marker, media->marker_ntok, next, n);
+        return (int32_t) n;
+    };
     // tokens from each cut to the end, nearest cut first: a cut is clean, so the counts add up segment by segment
     std::vector<int32_t> after(at.size());
-    int32_t n = (int32_t) tokenize_part_cached(vocab, text.substr(at[0]), true).size();
+    int32_t n = count_range(at[0], text.size());
     after[0] = n;
     for (size_t i = 1; i < at.size(); i++) {
-        n += (int32_t) tokenize_part_cached(vocab, text.substr(at[i], at[i - 1] - at[i]), true).size();
+        n += count_range(at[i], at[i - 1]);
         after[i] = n;
     }
     const size_t far = at.back();
@@ -1222,7 +1560,8 @@ static bool delta_cut_seam(
         int32_t                                      base,    // tokens before parts[0] (with ntok), or after the last
         const std::string &                          suffix,  // part (without: the prompt's count without EOS)
         server_delta_record &                        rec,
-        bool                                         start_clean = false) {
+        bool                                         start_clean = false,
+        const server_delta_media_view *              media = nullptr) {
     size_t total = 0;
     for (const auto & p : parts) {
         total += p.text.size();
@@ -1276,7 +1615,7 @@ static bool delta_cut_seam(
     rec.seam_mark = parts[k].mark;
     rec.single    = single;
     if (single && parts.size() == 1 && parts[k].mark == 0 &&
-        delta_single_cuts(vocab, parts[k].text, cut - start_k, n_through_k, start_clean, rec)) {
+        delta_single_cuts(vocab, parts[k].text, cut - start_k, n_through_k, start_clean, rec, media)) {
         return true;
     }
     rec.cuts.clear();
@@ -1298,7 +1637,8 @@ server_delta_record_ptr server_delta_record_full(
         std::shared_ptr<const llama_tokens> tokens,
         const std::vector<size_t> *   part_ntok,
         const common_chat_msg_spans & spans,
-        std::string &                 why) {
+        std::string &                 why,
+        const server_delta_media_view * media) {
     if (!session.has_template() || session.templates() == nullptr) {
         why = "no_template";
         return nullptr;
@@ -1328,10 +1668,24 @@ server_delta_record_ptr server_delta_record_full(
     }
 
     auto rec = std::make_shared<server_delta_record>();
+    if (media != nullptr) {
+        // [delta-media] every marker in the prompt must stand for the chunk group it was counted as
+        const std::string text = prompt.str();
+        size_t n_mark = 0;
+        if (!media->marker.empty()) {
+            for (size_t p = 0; (p = text.find(media->marker, p)) != std::string::npos; p += media->marker.size()) {
+                n_mark++;
+            }
+        }
+        if (n_mark != media->marker_ntok.size() || part_ntok == nullptr || part_ntok->size() != prompt.parts.size()) {
+            why = "media_mismatch";
+            return nullptr;
+        }
+    }
     const int32_t n_bos = llama_vocab_get_add_bos(vocab) ? 1 : 0;
     const int32_t n_eos = llama_vocab_get_add_eos(vocab) ? 1 : 0;
     const int32_t base  = part_ntok ? n_bos : (int32_t) tokens->size() - n_eos;
-    if (!delta_cut_seam(vocab, single, prompt.parts, part_ntok, base, suffix, *rec)) {
+    if (!delta_cut_seam(vocab, single, prompt.parts, part_ntok, base, suffix, *rec, false, media)) {
         why = "generation_prompt_not_a_suffix";
         return nullptr;
     }
@@ -1415,11 +1769,131 @@ bool server_delta_window_from_body(std::string_view body, server_delta_window & 
     return !server_delta_has_media(win.msgs);
 }
 
+// [delta-media] the marker text a record's window carries: the marker its own request rendered
+static std::string delta_window_marker(const json & window) {
+    for (const auto & m : window) {
+        if (!m.is_object() || !m.contains("content") || !m.at("content").is_array()) {
+            continue;
+        }
+        for (const auto & p : m.at("content")) {
+            if (p.is_object() && p.value("type", std::string()) == "media_marker") {
+                return p.value("text", std::string());
+            }
+        }
+    }
+    return std::string();
+}
+
+static void delta_replace_all(std::string & s, const std::string & from, const std::string & to) {
+    if (from.empty() || from == to) {
+        return;
+    }
+    for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) {
+        s.replace(p, from.size(), to);
+    }
+}
+
+static bool delta_tokens_append_slice(server_tokens & out, const server_tokens & src, size_t from, size_t to) {
+    if (to < from || to > src.size()) {
+        return false;
+    }
+    size_t pos = from;
+    for (const auto & [idx, ref] : src.media_chunks()) {
+        const size_t n = mtmd_input_chunk_get_n_tokens(ref.get());
+        if (idx + n <= from) {
+            continue;
+        }
+        if (idx >= to) {
+            break;
+        }
+        if (idx < from || idx + n > to) {
+            return false;
+        }
+        for (size_t j = pos; j < idx; j++) {
+            out.push_back(src[j]);
+        }
+        out.push_back(ref);
+        pos = idx + n;
+    }
+    for (size_t j = pos; j < to; j++) {
+        out.push_back(src[j]);
+    }
+    return true;
+}
+
+static bool delta_tokens_slice(const server_tokens & src, size_t from, size_t to, server_tokens & out) {
+    out = server_tokens();
+    out.has_mtmd = src.has_mtmd;
+    return delta_tokens_append_slice(out, src, from, to);
+}
+
+// [delta-media] the token index after consuming `text` from `start_tok` in a tokenized prompt: the text pieces
+// around the markers are found in order, the tokens the media tokenizer adds around the chunks skipped with them
+static size_t delta_media_consume_text(const llama_vocab * vocab, const server_tokens & tokens, size_t start_tok,
+                                       const std::string & text, const std::string & marker, bool parse_special) {
+    size_t cursor = start_tok;
+    size_t pos    = 0;
+    while (pos < text.size()) {
+        const size_t hit = marker.empty() ? std::string::npos : text.find(marker, pos);
+        const size_t end = hit == std::string::npos ? text.size() : hit;
+        if (end > pos) {
+            const llama_tokens seq = tokenize_part_cached(vocab, text.substr(pos, end - pos), parse_special);
+            if (!seq.empty()) {
+                size_t p = cursor;
+                bool found = false;
+                while (p + seq.size() <= tokens.size()) {
+                    bool eq = true;
+                    for (size_t k = 0; k < seq.size(); k++) {
+                        if (tokens[p + k] != seq[k]) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if (eq) {
+                        cursor = p + seq.size();
+                        found  = true;
+                        break;
+                    }
+                    p++;
+                }
+                if (!found) {
+                    return std::string::npos;
+                }
+            }
+        }
+        if (hit == std::string::npos) {
+            break;
+        }
+        pos = hit + marker.size();
+    }
+    return cursor;
+}
+
+static common_chat_prompt delta_prompt_range(const std::vector<common_chat_prompt_part> & parts, size_t from, size_t to) {
+    common_chat_prompt out;
+    size_t at = 0;
+    for (const auto & p : parts) {
+        const size_t end = at + p.text.size();
+        if (end > from && at < to) {
+            const size_t a = from > at ? from - at : 0;
+            const size_t b = to < end ? to - at : p.text.size();
+            if (b > a) {
+                out.append(p.text.substr(a, b - a), p.mark);
+            }
+        }
+        at = end;
+    }
+    return out;
+}
+
 server_delta_compose server_delta_compose_prompt(
         const llama_vocab *         vocab,
         const server_delta_record & prev,
         const common_chat_session & session,
-        const json &                tail) {
+        const json &                tail,
+        mtmd_context *              mctx,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt) {
     server_delta_compose out;
     const int64_t t0 = ggml_time_us();
 
@@ -1442,7 +1916,16 @@ server_delta_compose server_delta_compose_prompt(
     bool               can_record = false;
     // where the new text starts in the window render, and what of the previous prompt goes before it
     size_t      tail_start = 0;
+    const std::string marker = session.media_marker();
     std::string seam_text  = prev.seam;
+    {
+        // the window's markers are the request's own marker; the seam was written with the previous request's
+        const std::string old_marker = delta_window_marker(prev.window);
+        if (!marker.empty() && old_marker.size() == marker.size()) {
+            delta_replace_all(seam_text, old_marker, marker);
+        }
+    }
+    const std::string seam_norm = seam_text;
     int32_t     seam_base  = prev.n_stable;
     int32_t     seam_ntok  = prev.n_seam;
     size_t      cut_off    = 0; // single: the chosen cut, as an offset into prev.seam
@@ -1458,8 +1941,8 @@ server_delta_compose server_delta_compose_prompt(
         }
         for (size_t i = prev.cuts.size(); i-- > 0; ) {
             // the window's render ends with the history text after this cut, and the new render keeps it up to the cut
-            const size_t n = prev.seam.size() - (size_t) prev.cuts[i].first;
-            if (hist.size() < n || hist.compare(hist.size() - n, n, prev.seam, prev.cuts[i].first, n) != 0) {
+            const size_t n = seam_norm.size() - (size_t) prev.cuts[i].first;
+            if (hist.size() < n || hist.compare(hist.size() - n, n, seam_norm, prev.cuts[i].first, n) != 0) {
                 return false;
             }
             if (hist.size() - n <= d) {
@@ -1572,47 +2055,164 @@ server_delta_compose server_delta_compose_prompt(
 
     // the prompt: the previous one up to the seam part, then the seam and the new parts as the full render splits them
     const auto & prev_toks = *prev.tokens;
-    llama_tokens toks;
-    toks.reserve(seam_base + 4096);
-    toks.assign(prev_toks.begin(), prev_toks.begin() + seam_base);
+    const bool media_mode = prev.media != nullptr || !files.empty();
+    size_t region_start = tail_start;
+    if (media_mode && !(prev.single && !prev.cuts.empty())) {
+        if (tail_start < seam_text.size() ||
+                full_s.compare(tail_start - seam_text.size(), seam_text.size(), seam_text) != 0) {
+            out.refuse = "prefix_changed";
+            out.detail = "the previous seam is not the end of the window's render";
+            return out;
+        }
+        region_start = tail_start - seam_text.size();
+    }
 
     std::vector<common_chat_prompt_part> q;
     std::vector<size_t>                  qn;
+    std::vector<size_t>                  q_ntok;
+    server_tokens                        qslice;
+    std::vector<delta_media_seg>         qsegs;
+    bool                                 have_qsegs = false;
     size_t first = 0;
     if (!tail_p.parts.empty() && tail_p.parts[0].mark == prev.seam_mark) {
-        common_chat_prompt_part merged { seam_text + tail_p.parts[0].text, prev.seam_mark };
-        auto t = tokenize_part_cached(vocab, merged.text, !merged.is_input());
-        toks.insert(toks.end(), t.begin(), t.end());
-        q.push_back(std::move(merged));
-        qn.push_back(t.size());
+        q.push_back({ seam_text + tail_p.parts[0].text, prev.seam_mark });
         first = 1;
-        out.n_prefix = seam_base;
     } else {
-        common_chat_prompt_part seam { seam_text, prev.seam_mark };
-        if (seam_ntok >= 0) {
-            toks.insert(toks.end(), prev_toks.begin() + seam_base, prev_toks.begin() + seam_base + seam_ntok);
-            qn.push_back(seam_ntok);
-            out.n_prefix = seam_base + seam_ntok;
-        } else {
-            auto t = tokenize_part_cached(vocab, seam.text, !seam.is_input());
+        q.push_back({ seam_text, prev.seam_mark });
+    }
+    for (size_t j = first; j < tail_p.parts.size(); j++) {
+        q.push_back(tail_p.parts[j]);
+    }
+
+    if (!media_mode) {
+        llama_tokens toks;
+        toks.reserve(seam_base + 4096);
+        toks.assign(prev_toks.begin(), prev_toks.begin() + seam_base);
+        if (!tail_p.parts.empty() && tail_p.parts[0].mark == prev.seam_mark) {
+            auto t = tokenize_part_cached(vocab, q[0].text, !q[0].is_input());
             toks.insert(toks.end(), t.begin(), t.end());
             qn.push_back(t.size());
             out.n_prefix = seam_base;
+        } else {
+            if (seam_ntok >= 0) {
+                toks.insert(toks.end(), prev_toks.begin() + seam_base, prev_toks.begin() + seam_base + seam_ntok);
+                qn.push_back(seam_ntok);
+                out.n_prefix = seam_base + seam_ntok;
+            } else {
+                auto t = tokenize_part_cached(vocab, q[0].text, !q[0].is_input());
+                toks.insert(toks.end(), t.begin(), t.end());
+                qn.push_back(t.size());
+                out.n_prefix = seam_base;
+            }
         }
-        q.push_back(std::move(seam));
+        for (size_t j = 1; j < q.size(); j++) {
+            auto t = tokenize_part_cached(vocab, q[j].text, !q[j].is_input());
+            toks.insert(toks.end(), t.begin(), t.end());
+            qn.push_back(t.size());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            toks.push_back(llama_vocab_eos(vocab));
+        }
+        // [token-share] the whole prompt as one immutable list: the record of this response and the seat's prompt share it
+        out.tokens = std::make_shared<const llama_tokens>(std::move(toks));
+    } else {
+        // [delta-media] the prefix keeps the previous prompt's chunks, the previous render's suffix is copied from its
+        // own tokens (the text the media tokenizer adds around its chunks comes with them), and the tail is tokenized
+        // with its own files, so the prompt is exactly the one a full request would tokenize
+        common_chat_prompt qp;
+        qp.parts = q;
+        const std::string qtext = qp.str();
+        if (region_start > full_s.size() || qtext.size() != full_s.size() - region_start ||
+                qtext.compare(0, std::string::npos, full_s, region_start, std::string::npos) != 0) {
+            out.refuse = "render_error";
+            out.detail = "the re-rendered tail is not the end of the prompt";
+            return out;
+        }
+        const size_t prev_part_len = seam_norm.size() - cut_off;
+        if (prev_part_len > qtext.size() || qtext.substr(prev_part_len) != full_s.substr(hist_s.size())) {
+            out.refuse = "render_error";
+            out.detail = "the previous seam is not the start of the window's render";
+            return out;
+        }
+        const std::string prev_part = qtext.substr(0, prev_part_len);
+        const bool seam_is_input = prev.seam_mark != 0;
+        size_t prev_end_tok = 0;
+        if (prev.media != nullptr) {
+            prev_end_tok = delta_media_consume_text(vocab, *prev.media, (size_t) seam_base, prev_part, marker, !seam_is_input);
+            if (prev_end_tok == std::string::npos) {
+                out.refuse = "render_error";
+                out.detail = "the previous seam does not match the record's tokens";
+                return out;
+            }
+        } else {
+            prev_end_tok = (size_t) seam_base + tokenize_part_cached(vocab, prev_part, !seam_is_input).size();
+        }
+        const common_chat_prompt tail_qp = delta_prompt_range(q, prev_part_len, qtext.size());
+        server_tokens tail_toks;
+        try {
+            tail_toks = server_media_tokenize_prompt(vocab, mctx, tail_qp, files, marker, init_opt);
+        } catch (const std::exception & e) {
+            out.refuse = "media_mismatch";
+            out.detail = e.what();
+            return out;
+        }
+        server_tokens dtoks;
+        if (prev.media != nullptr) {
+            dtoks = prev.media->clone();
+            dtoks.keep_first((size_t) seam_base);
+            if (!delta_tokens_append_slice(dtoks, *prev.media, (size_t) seam_base, prev_end_tok)) {
+                out.refuse = "render_error";
+                out.detail = "the previous seam cuts a media chunk";
+                return out;
+            }
+        } else {
+            dtoks.has_mtmd = true;
+            if ((size_t) seam_base > prev_toks.size()) {
+                out.refuse = "render_error";
+                out.detail = "the previous seam is past the record's tokens";
+                return out;
+            }
+            dtoks.insert(prev_toks.data(), (size_t) seam_base);
+            const llama_tokens pt = tokenize_part_cached(vocab, prev_part, !seam_is_input);
+            if (prev_end_tok != (size_t) seam_base + pt.size()) {
+                out.refuse = "render_error";
+                out.detail = "the previous seam does not match the record's tokens";
+                return out;
+            }
+            dtoks.insert(pt.data(), pt.size());
+        }
+        if (!delta_tokens_append_slice(dtoks, tail_toks, 0, tail_toks.size())) {
+            out.refuse = "render_error";
+            out.detail = "the tail cuts a media chunk";
+            return out;
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            dtoks.push_back(llama_vocab_eos(vocab));
+        }
+        const size_t region_end_tok = dtoks.size() - (llama_vocab_get_add_eos(vocab) ? 1 : 0);
+        if (!delta_tokens_slice(dtoks, (size_t) seam_base, region_end_tok, qslice)) {
+            out.refuse = "render_error";
+            out.detail = "the seam cuts a media chunk";
+            return out;
+        }
+        qsegs = delta_media_segments(vocab, qslice, qp, marker);
+        if (qsegs.empty()) {
+            out.refuse = "media_mismatch";
+            out.detail = "the prompt's media markers do not match its chunks";
+            return out;
+        }
+        have_qsegs = true;
+        q_ntok = delta_media_ntok(qsegs);
+        if (!server_delta_part_ntok(vocab, qp, marker, q_ntok, qn)) {
+            out.refuse = "media_mismatch";
+            out.detail = "the prompt's media markers do not match its chunks";
+            return out;
+        }
+        out.tokens = dtoks.freeze();
+        out.media  = std::make_shared<const server_tokens>(dtoks.clone());
+        out.prompt_media = std::make_shared<const server_tokens>(dtoks.clone(/* with_data */ true));
+        out.n_prefix = seam_base;
     }
-    for (size_t j = first; j < tail_p.parts.size(); j++) {
-        const auto & p = tail_p.parts[j];
-        auto t = tokenize_part_cached(vocab, p.text, !p.is_input());
-        toks.insert(toks.end(), t.begin(), t.end());
-        q.push_back(p);
-        qn.push_back(t.size());
-    }
-    if (llama_vocab_get_add_eos(vocab)) {
-        toks.push_back(llama_vocab_eos(vocab));
-    }
-    // [token-share] the whole prompt as one immutable list: the record of this response and the seat's prompt share it
-    out.tokens = std::make_shared<const llama_tokens>(std::move(toks));
     const int64_t t2 = ggml_time_us();
 
     // user-turn starts of the whole conversation: the history's from the previous record, the newest from the tail
@@ -1634,18 +2234,23 @@ server_delta_compose server_delta_compose_prompt(
                 u_in.add_generation_prompt  = false;
                 u_in.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
                 const std::string before = delta_apply(tmpls, u_in).str();
-                if (before.size() >= tail_start) {
+                if (before.size() >= (media_mode ? region_start : tail_start)) {
                     // chars into q: the seam, then the tail
-                    size_t  c   = seam_text.size() + (before.size() - tail_start);
                     int32_t pos = seam_base;
-                    for (size_t j = 0; j < q.size(); j++) {
-                        if (c <= q[j].text.size()) {
-                            pos += c == q[j].text.size() ? (int32_t) qn[j]
-                                 : (int32_t) tokenize_part_cached(vocab, q[j].text.substr(0, c), !q[j].is_input()).size();
-                            break;
+                    if (media_mode) {
+                        const size_t c = before.size() - region_start;
+                        pos += have_qsegs ? delta_media_token_at(vocab, qsegs, qslice, c) : 0;
+                    } else {
+                        size_t  c   = seam_text.size() + (before.size() - tail_start);
+                        for (size_t j = 0; j < q.size(); j++) {
+                            if (c <= q[j].text.size()) {
+                                pos += c == q[j].text.size() ? (int32_t) qn[j]
+                                     : (int32_t) tokenize_part_cached(vocab, q[j].text.substr(0, c), !q[j].is_input()).size();
+                                break;
+                            }
+                            c   -= q[j].text.size();
+                            pos += (int32_t) qn[j];
                         }
-                        c   -= q[j].text.size();
-                        pos += (int32_t) qn[j];
                     }
                     last_user = pos;
                     if (first_user < 0) {
@@ -1676,17 +2281,22 @@ server_delta_compose server_delta_compose_prompt(
     auto rec = std::make_shared<server_delta_record>();
     if (cont_rec) {
         // the seam is the last message rendered whole, so the tokens before it are the record's stable part
-        size_t  c        = seam_text.size() + (close_at > tail_start ? close_at - tail_start : 0);
         int32_t n_before = seam_base;
-        for (size_t j = 0; j < q.size(); j++) {
-            if (c <= q[j].text.size()) {
-                n_before += c == q[j].text.size() ? (int32_t) qn[j]
-                                                  : (int32_t) tokenize_part_cached(vocab, q[j].text.substr(0, c),
-                                                                                   !q[j].is_input()).size();
-                break;
+        if (media_mode) {
+            const size_t c = close_at > region_start ? close_at - region_start : 0;
+            n_before += have_qsegs ? delta_media_token_at(vocab, qsegs, qslice, c) : 0;
+        } else {
+            size_t  c        = seam_text.size() + (close_at > tail_start ? close_at - tail_start : 0);
+            for (size_t j = 0; j < q.size(); j++) {
+                if (c <= q[j].text.size()) {
+                    n_before += c == q[j].text.size() ? (int32_t) qn[j]
+                                                      : (int32_t) tokenize_part_cached(vocab, q[j].text.substr(0, c),
+                                                                                       !q[j].is_input()).size();
+                    break;
+                }
+                c        -= q[j].text.size();
+                n_before += (int32_t) qn[j];
             }
-            c        -= q[j].text.size();
-            n_before += (int32_t) qn[j];
         }
         rec->seam      = close_text;
         rec->seam_mark = 0;
@@ -1695,16 +2305,27 @@ server_delta_compose server_delta_compose_prompt(
         rec->cuts.clear();
         rec->cuts.emplace_back(0, n_before);
         rec->n_stable  = n_before;
-    } else if (!delta_cut_seam(vocab, prev.single, q, &qn, seam_base, gen_suffix, *rec, /* start_clean */ prev.single)) {
-        return out;
+    } else {
+        server_delta_media_view media_view;
+        const server_delta_media_view * mv = nullptr;
+        if (media_mode) {
+            media_view.marker     = marker;
+            media_view.marker_ntok = q_ntok;
+            mv = &media_view;
+        }
+        if (!delta_cut_seam(vocab, prev.single, q, &qn, seam_base, gen_suffix, *rec, /* start_clean */ prev.single, mv)) {
+            return out;
+        }
     }
     json hist = prev.window;
-    for (const auto & m : tail) {
+    const json marked_tail = server_delta_media_to_markers(tail, marker);
+    for (const auto & m : marked_tail) {
         hist.push_back(m);
     }
     auto win = server_delta_select_window(hist);
     rec->params_key = prev.params_key;
     rec->tokens     = out.tokens;
+    rec->media      = out.media;
     rec->window     = std::move(win.msgs);
     rec->n_keep     = win.n_keep;
     rec->n_drop     = win.n_drop;

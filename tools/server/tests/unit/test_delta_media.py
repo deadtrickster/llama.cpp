@@ -80,6 +80,17 @@ def image_history(seed: int) -> list:
     ]
 
 
+def ending_image_history(seed: int, with_text: bool = False) -> list:
+    """the last message carries the image: the prompt ends in its media chunk (a visual session's screenshot)"""
+    content = [{"type": "image_url", "image_url": {"url": image_of(seed)}}]
+    if with_text:
+        content.insert(0, {"type": "text", "text": "What colour is this?"})
+    return text_history() + [
+        {"role": "assistant", "content": "Nile, Amazon, Danube."},
+        {"role": "user", "content": content},
+    ]
+
+
 TAIL = [{"role": "assistant", "content": "Red."}, {"role": "user", "content": "And the sea?"}]
 
 
@@ -183,6 +194,169 @@ def test_rows_are_evicted_with_the_stub_that_names_them(tmp_path):
             b, _ = _delta_body(image_history(seed))
             r = _post(s, b, SESSION)
             assert r.status_code == 200, r.text
+            if first is None:
+                first = stubs(cache)
+            m = metrics(s)
+            if m["media_embd_evicted_total"] >= 1:
+                break
+        assert first, f"no stub on the disk: {os.listdir(cache)}"
+        m = metrics(s)
+        assert m["media_embd_evicted_total"] >= 1, f"the cap took nothing: {m}"
+        assert m["media_embd_evicted_records_total"] >= 1, f"no record was evicted with the rows it named: {m}"
+        now = stubs(cache)
+        assert set(now) != set(first), f"the stub that named the evicted rows is still there: {now}"
+    finally:
+        s.stop()
+
+
+def test_a_turn_ending_with_an_image_is_recorded_and_the_next_delta_hits(tmp_path):
+    """a turn whose last message is the screenshot is recorded; a text delta and a delta ending in another image hit"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _server(cache)
+    s.start(timeout_seconds=300)
+    try:
+        b1, h1 = _delta_body(ending_image_history(11))
+        r1 = _post(s, b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        st1 = r1.json()["delta_state"]
+        assert st1["response_id"], f"no record for a turn ending with an image: {st1}"
+        m1 = metrics(s)
+        assert m1["media_tower_runs_total"] == 1 and m1["media_embd_puts_total"] == 1, m1
+        assert stubs(cache), f"no stub for the image turn: {os.listdir(cache)}"
+
+        b2, h2 = _delta_body(TAIL, previous_response_id=st1["response_id"], conversation_hash=h1)
+        r2 = _post(s, b2, SESSION)
+        assert r2.status_code == 200, r2.text
+        assert r2.headers["x-llama-delta-hit"] in ("seat", "ram"), r2.headers
+        st2 = r2.json()["delta_state"]
+        assert st2["response_id"], st2
+        m2 = metrics(s)
+        assert m2["media_tower_runs_total"] == 1, f"the tower ran again for an image it had: {m2}"
+
+        tail = [{"role": "assistant", "content": "Red."},
+                {"role": "user", "content": [{"type": "text", "text": "And this one?"},
+                                              {"type": "image_url", "image_url": {"url": image_of(12)}}]}]
+        b3, h3 = _delta_body(tail, previous_response_id=st2["response_id"], conversation_hash=h2)
+        r3 = _post(s, b3, SESSION)
+        assert r3.status_code == 200, r3.text
+        assert r3.headers["x-llama-delta-hit"] in ("seat", "ram"), r3.headers
+        st3 = r3.json()["delta_state"]
+        assert st3["response_id"], st3
+        m3 = metrics(s)
+        assert m3["media_tower_runs_total"] == 2, f"the new image's tower run is missing: {m3}"
+
+        # the chain goes on from a record that itself ends in an image
+        b4, _ = _delta_body(TAIL, previous_response_id=st3["response_id"], conversation_hash=h3)
+        r4 = _post(s, b4, SESSION)
+        assert r4.status_code == 200, r4.text
+        assert r4.headers["x-llama-delta-hit"] in ("seat", "ram"), r4.headers
+        assert metrics(s)["media_tower_runs_total"] == 2, metrics(s)
+    finally:
+        s.stop()
+
+
+def test_a_cut_below_the_last_image_rebuilds_from_stored_rows(tmp_path):
+    """the box restarts, the delta resolves from the stub, and the state the disk holds stops before the image: the
+    gap is prefilled from the rows the tower stored, not by running it again"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _server(cache, reply_end="off", groups=True)
+    s.start(timeout_seconds=300)
+    try:
+        # turn 1 is text only: its write-through record on the disk stops at a group boundary, before the image
+        b1, _ = _delta_body(text_history())
+        r1 = _post(s, b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        # turn 2 ends with the image: the tower runs, the rows are stored. A media record is cut at its tip only and
+        # the reply-end write is off, so this state never reaches the disk
+        b2, h2 = _delta_body(ending_image_history(21))
+        r2 = _post(s, b2, SESSION)
+        assert r2.status_code == 200, r2.text
+        st2 = r2.json()["delta_state"]
+        assert st2["response_id"], st2
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 1 and m["media_embd_puts_total"] == 1, m
+        assert stubs(cache), f"no stub for the image turn: {os.listdir(cache)}"
+        assert m["media_embd_entries"] == 1, m
+    finally:
+        kill(s)
+
+    s = _server(cache, reply_end="off", groups=True)
+    s.start(timeout_seconds=300)
+    try:
+        b3, _ = _delta_body(TAIL, previous_response_id=st2["response_id"], conversation_hash=h2)
+        r3 = _post(s, b3, SESSION)
+        assert r3.status_code == 200, r3.text[:400]
+        m = metrics(s)
+        assert m["media_tower_runs_total"] == 0, f"the tower ran for an image whose rows were on the disk: {m}"
+        assert m["media_embd_hits_total"] >= 1, f"the stored rows were not decoded: {m}"
+    finally:
+        s.stop()
+
+
+def test_a_delta_on_a_turn_ending_with_an_image_matches_a_full_resend(tmp_path):
+    """the composed prompt is the full render token for token: greedy output of a text tail and of an image tail
+    equals the full body of the same conversation"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _server(cache)
+    s.n_predict = 4
+    s.start(timeout_seconds=300)
+    try:
+        history = ending_image_history(31, with_text=True)
+        b1, h1 = _delta_body(history)
+        r1 = _post(s, b1, SESSION)
+        assert r1.status_code == 200, r1.text
+        st1 = r1.json()["delta_state"]
+        assert st1["response_id"], st1
+
+        b2, h2 = _delta_body(TAIL, previous_response_id=st1["response_id"], conversation_hash=h1)
+        r2 = _post(s, b2, SESSION)
+        assert r2.status_code == 200, r2.text
+        assert r2.headers["x-llama-delta-hit"] in ("seat", "ram"), r2.headers
+        got_text = r2.json()["choices"][0]["message"]["content"]
+        st2 = r2.json()["delta_state"]
+        assert st2["response_id"], st2
+
+        b3, _ = _delta_body(history + TAIL)
+        r3 = _post(s, b3, SESSION)
+        assert r3.status_code == 200, r3.text
+        want_text = r3.json()["choices"][0]["message"]["content"]
+        assert got_text == want_text, f"delta {got_text!r} != full {want_text!r}"
+
+        tail = [{"role": "assistant", "content": "Red."},
+                {"role": "user", "content": [{"type": "text", "text": "And this one?"},
+                                              {"type": "image_url", "image_url": {"url": image_of(32)}}]}]
+        b4, h4 = _delta_body(tail, previous_response_id=st2["response_id"], conversation_hash=h2)
+        r4 = _post(s, b4, SESSION)
+        assert r4.status_code == 200, r4.text
+        assert r4.headers["x-llama-delta-hit"] in ("seat", "ram"), r4.headers
+        got_image = r4.json()["choices"][0]["message"]["content"]
+
+        b5, _ = _delta_body(history + TAIL + tail)
+        r5 = _post(s, b5, SESSION)
+        assert r5.status_code == 200, r5.text
+        want_image = r5.json()["choices"][0]["message"]["content"]
+        assert got_image == want_image, f"delta {got_image!r} != full {want_image!r}"
+        assert metrics(s)["media_tower_runs_total"] == 2, metrics(s)
+    finally:
+        s.stop()
+
+
+def test_rows_of_the_last_turns_image_are_evicted_with_its_stub(tmp_path):
+    """rows the record names go with the stub that named them when the cap evicts them, the turn's image last"""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    s = _server(cache, embd_mib=1)
+    s.start(timeout_seconds=300)
+    try:
+        first = None
+        for seed in range(41, 49):
+            b, _ = _delta_body(ending_image_history(seed))
+            r = _post(s, b, SESSION)
+            assert r.status_code == 200, r.text
+            assert r.json()["delta_state"]["response_id"], r.text
             if first is None:
                 first = stubs(cache)
             m = metrics(s)

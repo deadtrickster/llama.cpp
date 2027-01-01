@@ -337,6 +337,9 @@ public:
 
     size_t n_media() const { return map_idx_to_media.size(); }
 
+    // [delta-media] the media chunks in token order: their start index and a copy of their reference
+    std::vector<std::pair<size_t, server_media_ref>> media_chunks() const;
+
     // find next media chunk after idx
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
     std::pair<const server_media_ref *, size_t> find_next_media_chunk(size_t idx) const;
@@ -500,6 +503,12 @@ llama_tokens tokenize_part_cached(const llama_vocab * vocab, const std::string &
 
 // [delta] the text-only chat tokenization: each part on its own, BOS/EOS around the whole; part_ntok gets each part's count
 llama_tokens tokenize_chat_parts(const llama_vocab * vocab, const common_chat_prompt & prompt, std::vector<size_t> * part_ntok = nullptr);
+
+// [delta-media] tokenize one rendered prompt (parts and their marks) with its media files, no BOS/EOS around it:
+// the chunks and the text the media tokenizer adds around them, bound to the media store
+server_tokens server_media_tokenize_prompt(
+        const llama_vocab * vocab, mtmd_context * mctx, const common_chat_prompt & prompt,
+        const std::vector<raw_buffer> & files, const std::string & marker, const mtmd_helper_init_opt & init_opt);
 
 // [delta] whether tokenize_chat_prompt() takes the text-only path for this session, the one the delta path reproduces
 bool tokenize_chat_text_only(const mtmd_context * mctx, const common_chat_session & session, const std::vector<raw_buffer> & files, bool chat_input_special);

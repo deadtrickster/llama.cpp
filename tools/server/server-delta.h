@@ -158,12 +158,35 @@ std::string server_delta_body_hash(std::string_view body);
 // legacy: the key as builds before that computed it, which records already on disk carry
 std::string server_delta_params_key(const common_chat_templates_inputs & in, bool legacy = false);
 
-// whether any message carries content other than text (media goes through mtmd, which the delta path does not)
+// whether any message carries content other than text
 bool server_delta_has_media(const json & messages);
 
 // the messages with every media part replaced by the marker part the server renders for it: a window kept in a
 // record renders as text, and its media are the chunks the record's tokens already hold
 json server_delta_media_to_markers(const json & messages, const std::string & marker);
+
+// [delta-media] a prompt whose media markers stand for chunks: the marker text and each marker occurrence's token
+// count in prompt order (a file that makes several chunks is one marker occurrence)
+struct server_delta_media_view {
+    std::string         marker;
+    std::vector<size_t> marker_ntok;
+};
+
+// [delta-media] the marker occurrences a tokenized prompt's chunks stand for, in prompt order: the tokens each
+// stands for in the tokenized prompt, the text the media tokenizer adds around the chunks included
+std::vector<size_t> server_delta_marker_ntok(const llama_vocab * vocab, const server_tokens & tokens,
+                                             const common_chat_prompt & prompt, const std::string & marker);
+
+// [delta-media] each part's token count, a marker occurrence standing for its chunk group's tokens
+bool server_delta_part_ntok(const llama_vocab * vocab, const common_chat_prompt & prompt, const std::string & marker,
+                            const std::vector<size_t> & marker_ntok, std::vector<size_t> & out);
+
+// [delta-media] tokens of the prompt text over chars [from, to): a marker occurrence stands for its chunk group's
+// tokens, the text the media tokenizer adds around the chunks included; `next` is the first group used and advances.
+// false when a marker has no group
+bool server_delta_media_tokens(const llama_vocab * vocab, const common_chat_prompt & prompt, size_t from, size_t to,
+                               const std::string & marker, const std::vector<size_t> & group_ntok, size_t & next,
+                               size_t & n_tokens);
 
 struct server_delta_window {
     json   msgs   = json::array();
@@ -191,7 +214,8 @@ server_delta_record_ptr server_delta_record_full(
         std::shared_ptr<const llama_tokens> tokens,
         const std::vector<size_t> *   part_ntok,
         const common_chat_msg_spans & spans,
-        std::string &                 why);
+        std::string &                 why,
+        const server_delta_media_view * media = nullptr);
 
 // the same from the parsed messages
 server_delta_record_ptr server_delta_record_full(
@@ -213,6 +237,10 @@ struct server_delta_compose {
     // [token-share] the whole prompt as one immutable list: the record of this response and the seat's prompt are
     // the same list, not two copies
     std::shared_ptr<const llama_tokens> tokens;
+    // [delta-media] the same prompt with its media chunks when it has any (metadata only, for the record)
+    std::shared_ptr<const server_tokens> media;
+    // [delta-media] the prompt's media chunks with their data or file, for the task that prefills it
+    std::shared_ptr<const server_tokens> prompt_media;
     int32_t      n_prefix = 0; // tokens taken from the previous prompt
     server_delta_record_ptr next; // the record for this request's response (null when it cannot have one)
     common_chat_msg_spans spans;  // user-turn starts of the whole conversation, in prompt tokens
@@ -220,12 +248,16 @@ struct server_delta_compose {
     double       t_tokenize_ms = 0.0;
 };
 
-// the prompt of a delta request. session was rendered from prev.window followed by tail
+// the prompt of a delta request. session was rendered from prev.window followed by tail; files are the tail's own
+// media files, tokenized against the tail's render with the media tokenizer's own marker text
 server_delta_compose server_delta_compose_prompt(
         const llama_vocab *         vocab,
         const server_delta_record & prev,
         const common_chat_session & session,
-        const json &                tail);
+        const json &                tail,
+        mtmd_context *              mctx,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt);
 
 // what a chat request hands handle_completions_impl when the delta path made its prompt
 struct server_delta_req {

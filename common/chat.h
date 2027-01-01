@@ -582,6 +582,9 @@ class common_chat_session {
     bool                           message_spans_pending() const { return spans_pending; }
     const common_chat_span_chars & message_span_chars() const { return span_chars; }
     void finish_message_spans(const std::function<int32_t(size_t chars)> & count);
+    // [delta-media] count the spans again against another tokenization of the same prompt text: the default counts
+    // a media marker as text, a tokenized prompt counts the chunk it stands for
+    void recount_message_spans(const std::function<int32_t(size_t chars)> & count);
 
     void apply_sampling(common_params_sampling & sampling) const;
 

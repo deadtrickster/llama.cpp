@@ -120,9 +120,9 @@ what it sent.
 - `template_unsafe` - the template renders the new messages differently with a shorter history,
   or the server does not tokenize chat prompts part by part (a projector loaded without
   `LLAMA_SERVER_TOKEN_CACHE_MIB`, or `--chat-input-special`).
-- `media` - the tail holds images or audio; media go through the full path.
-  A record's media is metadata only - the chunk, not its pixels - and the vision tower's rows for each image are
-  kept on disk beside the cache tier, keyed by the image's bytes under the projector that made them
+- `media` - the tail holds images or audio and the server has no projector loaded; a delta tail's media needs
+  `--mmproj`. A record's media is metadata only - the chunk, not its pixels - and the vision tower's rows for each
+  image are kept on disk beside the cache tier, keyed by the image's bytes under the projector that made them
   (`--media-embd-mib`, `--media-embd-hot-mib`). An image is encoded once: a delta whose gap reaches an image decodes
   the rows the tower already made instead of asking the client for the bytes again. A record whose rows are
   evicted by that cap is evicted with them, so the id is gone as any evicted id is.

@@ -152,7 +152,11 @@ def test_delta_turns_with_projector_loaded(token_cache):
         tail = [{"role": "assistant", "content": "Rhine."}, turns[2][-1]]
         b, _ = _delta_body(tail, previous_response_id=prev[0], conversation_hash=prev[1])
         r = _post(s, b, "mtmd-delta")
-        assert r.status_code == 409 and r.json()["error"]["reason"] == "media", r.text
+        if token_cache:
+            assert r.status_code == 200, r.text
+            assert r.headers["x-llama-delta-hit"] in ("seat", "ram"), r.headers
+        else:
+            assert r.status_code == 409 and r.json()["error"]["reason"] == "template_unsafe", r.text
 
         # the full body with the image still works on the same conversation
         b, _ = _delta_body(turns[2])
