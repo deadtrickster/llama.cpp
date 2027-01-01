@@ -170,6 +170,8 @@ def test_pool_gauges_state_arena_cap():
     assert metric(metrics, "state_arena_peak_bytes")[1] <= cap
     assert metric(metrics, "l2_read_ring_cap_bytes")[1] == 16 << 20
     assert metric(metrics, "l2_read_ring_size_bytes")[1] > 0
+
+
 def _labeled(text: str, name: str, context: str = "target") -> int:
     m = re.search(rf'llamacpp:{name}\{{context="{context}"\}} (\d+)', text)
     assert m, f"missing llamacpp:{name} for {context}"

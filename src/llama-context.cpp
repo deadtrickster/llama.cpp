@@ -3075,7 +3075,9 @@ void llama_context::graph_width_drop_pending() {
             continue;
         }
         llama_graph_kept & kept = it->second;
-        ggml_backend_sched_synchronize(kept.sched.get());
+        if (kept.sched) {
+            ggml_backend_sched_synchronize(kept.sched.get());
+        }
         if (sampling_res == kept.res.get()) {
             sampling_res = nullptr;
         }
@@ -3153,8 +3155,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (it == gf_res_width.end()) {
             // the entry's own bytes before it builds: the meta arena, the result object and a fresh child scheduler
             size_t need = graph_kept_meta_bytes();
-            ggml_backend_sched_ptr cand_sched;
             bool over = gf_res_width_bytes_max > 0 && need > gf_res_width_bytes_max;
+            if (!over) {
+                // evict before allocating the meta arena: the entry cap and room for the new entry's bytes
+                while (!gf_res_width.empty() &&
+                        ((gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap) ||
+                         (gf_res_width_bytes_max > 0 && gf_res_width_bytes + need > gf_res_width_bytes_max))) {
+                    const size_t before = gf_res_width.size();
+                    graph_width_evict_lru(key);
+                    if (gf_res_width.size() == before) {
+                        break;
+                    }
+                }
+            }
+            ggml_backend_sched_ptr cand_sched;
             if (!over) {
                 // a small hash set to start: the scheduler grows it to the graphs this key holds
                 cand_sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(),
@@ -3169,10 +3183,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 keep = false;
                 gf_res_width_dropped++;
             } else {
-                // evict before inserting: the entry cap, and room for the new entry's bytes
-                while (!gf_res_width.empty() &&
-                        ((gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap) ||
-                         (gf_res_width_bytes_max > 0 && gf_res_width_bytes + need > gf_res_width_bytes_max))) {
+                // the scheduler bytes may need a little more room before the result is inserted
+                while (!gf_res_width.empty() && gf_res_width_bytes_max > 0 &&
+                        gf_res_width_bytes + need > gf_res_width_bytes_max) {
                     const size_t before = gf_res_width.size();
                     graph_width_evict_lru(key);
                     if (gf_res_width.size() == before) {

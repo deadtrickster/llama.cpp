@@ -138,13 +138,16 @@ static int run_arm(const char * model_path, bool keep_graphs, int cap_mib, bool 
 
         const llama_graph_keep_info ki = llama_get_graph_keep_info(ctx);
         if (keep_graphs) {
-            // the byte cap plus the one graph in use bounds the kept bytes, at every step
+            // the kept graphs stay at or under the byte cap and the entry cap at every admission, peak included
             CHECK(ki.n_kept > 0, "conversation %d: no graph kept", conv);
-            CHECK(ki.kept_bytes <= ki.bytes_cap + 4*ki.meta_bytes,
-                    "conversation %d: kept bytes %zu over cap %zu + 4 meta %zu",
-                    conv, ki.kept_bytes, ki.bytes_cap, ki.meta_bytes);
+            CHECK(ki.kept_bytes <= ki.bytes_cap,
+                    "conversation %d: kept bytes %zu over cap %zu", conv, ki.kept_bytes, ki.bytes_cap);
+            CHECK(ki.kept_bytes_peak <= ki.bytes_cap,
+                    "conversation %d: kept bytes peaked at %zu over cap %zu", conv, ki.kept_bytes_peak, ki.bytes_cap);
             CHECK(ki.n_kept <= ki.n_keep_max,
                     "conversation %d: %u kept graphs over n_keep_max %u", conv, ki.n_kept, ki.n_keep_max);
+            CHECK(ki.n_kept_peak <= ki.n_keep_max,
+                    "conversation %d: kept graphs peaked at %u over n_keep_max %u", conv, ki.n_kept_peak, ki.n_keep_max);
         }
 
         if (!check_flat || conv + 1 <= n_warm) {
