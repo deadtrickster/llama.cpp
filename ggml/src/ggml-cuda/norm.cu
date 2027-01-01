@@ -6,6 +6,7 @@
 #include "hip-aql-chain.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "quantize-types.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -121,6 +122,13 @@ struct rms_norm_convert_dst {
     int64_t     stride_row     = 0;
     int64_t     stride_channel = 0;
     int64_t     stride_sample  = 0;
+    // [TAG_Q8_1_MMQ] the same rows in the MMQ src1 layout (block_q8_1_mmq): one 128-value block at
+    // [k_block][token], d4 with the D4 tail (d only) and ds4 with the DS4 tail (d and the partial sum)
+    block_q8_1_mmq * mmq_d4              = nullptr;
+    block_q8_1_mmq * mmq_ds4             = nullptr;
+    int64_t          mmq_stride_token    = 0;
+    int64_t          mmq_stride_channel  = 0;
+    int64_t          mmq_stride_sample   = 0;
 };
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
@@ -276,6 +284,40 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                             ((char4 *) b->qs)[i % 8] = qv;
                             if (i % 8 == 0) {
                                 b->ds = make_half2(d, d * sum);
+                            }
+                        }
+
+                        // [TAG_Q8_1_MMQ] the same values in the MMQ block layout, quantized as quantize_mmq_q8_1
+                        // does (d_inv = 127/amax, d = 1/d_inv, sum = d * sum_q): 128 values a block, one a warp
+                        if (convert.mmq_d4 != nullptr || convert.mmq_ds4 != nullptr) {
+                            const float  d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+                            const float  dm    = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+                            const int8_t m0    = amax == 0.0f ? 0 : (int8_t) roundf(v.x * d_inv);
+                            const int8_t m1    = amax == 0.0f ? 0 : (int8_t) roundf(v.y * d_inv);
+                            const int8_t m2    = amax == 0.0f ? 0 : (int8_t) roundf(v.z * d_inv);
+                            const int8_t m3    = amax == 0.0f ? 0 : (int8_t) roundf(v.w * d_inv);
+                            const int    msum  = warp_reduce_sum<8>((int) m0 + m1 + m2 + m3);
+                            if (valid) {
+                                const int     kb  = i / (QK8_1_MMQ / 4);   // 128-value block within the row
+                                const int     sub = (i / 8) % 4;            // 32-value sub-block within it
+                                const int64_t ib  = kb*convert.mmq_stride_token + row +
+                                                    channel*convert.mmq_stride_channel + sample*convert.mmq_stride_sample;
+                                char4 mv;
+                                mv.x = m0; mv.y = m1; mv.z = m2; mv.w = m3;
+                                if (convert.mmq_ds4 != nullptr) {
+                                    block_q8_1_mmq * b = convert.mmq_ds4 + ib;
+                                    ((char4 *) (b->qs + sub*QK8_1 + (i % 8)*4))[0] = mv;
+                                    if (i % 8 == 0) {
+                                        b->ds4[sub] = make_half2(dm, dm * msum);
+                                    }
+                                }
+                                if (convert.mmq_d4 != nullptr) {
+                                    block_q8_1_mmq * b = convert.mmq_d4 + ib;
+                                    ((char4 *) (b->qs + sub*QK8_1 + (i % 8)*4))[0] = mv;
+                                    if (i % 8 == 0) {
+                                        b->d4[sub] = dm;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1010,6 +1052,25 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
         convert.stride_channel = convert.stride_row*ne01;
         convert.stride_sample  = convert.stride_channel*ne02;
+
+        // [TAG_Q8_1_MMQ] also emit the rows in the MMQ src1 layout into owned buffers so the MMQ matmuls that
+        // read them skip quantize_mmq_q8_1: both tails (D4 for a Q8_0/Q6_K weight, DS4 for Q4_K/Q5_K), the
+        // matmul's weight type picks which one it reads
+        if (ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src) &&
+                ne02*ne03 == 1 && ne00 > 0 && ne00 % QK8_1_MMQ == 0 && nrows > 0 && nrows <= INT32_MAX) {
+            // a full J tile past the last k block: the matmul's tile reads up to J - 1 columns past the last token
+            const size_t mmq_nbytes = (size_t) nrows * (size_t) (ne00/QK8_1_MMQ) * sizeof(block_q8_1_mmq) +
+                                      (size_t) 128 * sizeof(block_q8_1_mmq);
+            ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, ne00, nrows, ctx.curr_stream_no,
+                                   (int) MMQ_Q8_1_DS_LAYOUT_D4, mmq_nbytes);
+            ctx.q8_1_mmq_owned_put(mul_tensor, mul_tensor->data, ne00, nrows, ctx.curr_stream_no,
+                                   (int) MMQ_Q8_1_DS_LAYOUT_DS4, mmq_nbytes);
+            convert.mmq_d4  = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, ne00, nrows,
+                                                                        ctx.curr_stream_no, (int) MMQ_Q8_1_DS_LAYOUT_D4);
+            convert.mmq_ds4 = (block_q8_1_mmq *) ctx.q8_1_mmq_owned_get(mul_tensor, mul_tensor->data, ne00, nrows,
+                                                                        ctx.curr_stream_no, (int) MMQ_Q8_1_DS_LAYOUT_DS4);
+            convert.mmq_stride_token = nrows;
+        }
 
         if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
                 ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {

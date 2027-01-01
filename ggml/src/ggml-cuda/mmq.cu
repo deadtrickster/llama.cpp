@@ -362,6 +362,24 @@ void ggml_cuda_mul_mat_q(
             src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
 
+        // [TAG_Q8_1_MMQ] the src1 rows its producer kernel wrote in the MMQ layout: skip quantize_mmq_q8_1
+        const void * src1_q8_1_d = nullptr;
+        {
+            static const bool fuse_q8_1_mmq = [] {
+                const char * e = getenv("GGML_CUDA_FUSE_Q8_1_MMQ");
+                return e == nullptr || atoi(e) != 0;
+            }();
+            const ggml_tensor * src1_root = src1;
+            while (src1_root->op == GGML_OP_RESHAPE && src1_root->view_src && src1_root->view_offs == 0) {
+                src1_root = src1_root->view_src;
+            }
+            if (fuse_q8_1_mmq && !use_native_fp4 && src1->type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1 &&
+                    ggml_is_contiguous(src1)) {
+                src1_q8_1_d = ctx.q8_1_mmq_owned_get(src1_root, src1->data, ne10, ne11, ctx.curr_stream_no,
+                                                     (int) mmq_get_q8_1_ds_layout(src0->type));
+            }
+        }
+
         {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
@@ -373,6 +391,28 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
+            } else if (src1_q8_1_d != nullptr) {
+                // [TAG_Q8_1_MMQ_CHK] diff the producer's rows against the standalone quantise, byte for byte
+                static const bool chk = getenv("GGML_CUDA_FUSE_Q8_1_MMQ_CHECK") != nullptr;
+                static int chk_n = 0;
+                if (chk && chk_n < 6) {
+                    chk_n++;
+                    ggml_cuda_pool_alloc<char> ref(ctx.pool(), nbytes_src1_q8_1);
+                    quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, ref.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                                           ne11, ne12, ne13, stream);
+                    const size_t nb = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block;
+                    std::vector<char> a(nb), b(nb);
+                    CUDA_CHECK(cudaMemcpyAsync(a.data(), src1_q8_1_d, nb, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(b.data(), ref.get(),    nb, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    size_t bad = 0;
+                    for (size_t i = 0; i < nb; i++) {
+                        bad += a[i] != b[i];
+                    }
+                    fprintf(stderr, "q8_1-mmq-check: %zu of %zu bytes differ (src0 %s, ne10 %lld, ne11 %lld, ds %d)\n",
+                            bad, nb, ggml_type_name(src0->type), (long long) ne10, (long long) ne11,
+                            (int) mmq_get_q8_1_ds_layout(src0->type));
+                }
             } else {
                 quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
@@ -387,7 +427,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d, dst->type,
+            src0_d, src0->type, (const int *) (src1_q8_1_d != nullptr ? src1_q8_1_d : src1_q8_1.ptr), nullptr, nullptr, dst_d, dst->type,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
