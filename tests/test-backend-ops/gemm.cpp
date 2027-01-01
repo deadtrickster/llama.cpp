@@ -2325,6 +2325,8 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             for (const auto & mk : dense) {
                 test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], n_tok, mk[1], {1, 1}, {1, 1}));
             }
+            // the lm-head at the verify batch: Q6_K, one K iteration over 8 blocks, 4 rows a block (small_k)
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, n_tok, 2048, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512,  n_tok, 2048));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 512,  n_tok, 2048));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, n_tok, 512));
