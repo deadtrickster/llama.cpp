@@ -1984,8 +1984,8 @@ static void mul_mat_vec_q_moe_launch(
     const dim3 block_dims(warp_size, pad_block ? 4 : ncols_dst);
     static const bool moe_launch_stats = getenv("GGML_CUDA_MMVQ_MOE_STATS") != nullptr;
     if (moe_launch_stats) {
-        static std::atomic<int> n_shown{0};
-        if (n_shown.fetch_add(1) < 24) {
+        static int n_shown = 0;
+        if (n_shown++ < 24) {
             fprintf(stderr, "[moe-launch] type %s ncols_dst %u ncols_x %u nrows_x %u nch %d pad %d\n",
                     ggml_type_name(type), ncols_dst, ncols_x, nrows_x, nchannels_dst, (int) pad_block);
         }
