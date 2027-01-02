@@ -13,6 +13,8 @@ add_library(${TARGET} STATIC
     server-queue.h
     server-req-metrics.cpp
     server-req-metrics.h
+    server-latency.cpp
+    server-latency.h
     server-alloc.cpp
     server-common.cpp
     server-media.cpp

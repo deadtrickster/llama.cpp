@@ -425,6 +425,7 @@ struct server_task {
     // (empty: none)
     int64_t     t_arrive_us = 0;
     int64_t     t_gate_us   = 0;   // [admit] of the wait from t_arrive_us to the seat, the part spent at the gate
+    int64_t     t_restoring_us = 0; // [latency] first restoring mark of this task, 0 when it has none yet
 
     // [queue-pos] set for a streaming request: the loop marks restore progress and the seat here
     std::shared_ptr<server_task_watch> watch;

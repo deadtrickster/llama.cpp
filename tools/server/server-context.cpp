@@ -15,6 +15,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-req-metrics.h"
+#include "server-latency.h"
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
@@ -3935,6 +3936,7 @@ public:
             gauge_mover_live_peak.load(std::memory_order_relaxed));
         row("restore_concurrency_peak", "High-water mark of simultaneous restores plus their reads in flight (staged, group, row prefetch)", "gauge",
             gauge_restore_concurrency_peak.load(std::memory_order_relaxed));
+        server_latency_metrics(out);
         return out;
     }
 
@@ -3978,6 +3980,8 @@ private:
     bool    rt_tr_admit    = true;
     int     rt_tr_holder   = -1;
     int64_t rt_tr_ub_depth = 0;
+    // [latency] generated rows the pass decoded: its tick wall time is one decode-step sample
+    int32_t pass_gen_rows  = 0;
 
     // [sched] S0 observation: EXPLAIN ring, statistics, shadow plan (see sched_init)
     sched_observer sched_obs;
@@ -13140,6 +13144,9 @@ private:
         // it would on a restore that completed in one go, so the seat ends in one state either way
         if (resuming) {
             server_req_task_restoring(task);
+            if (task.t_restoring_us == 0) {
+                task.t_restoring_us = ggml_time_us();
+            }
             bool not_ready = false;
             bool relaunch  = false;
 
@@ -13207,6 +13214,9 @@ private:
 
         if (do_save || do_load) {
             server_req_task_restoring(task);
+            if (task.t_restoring_us == 0) {
+                task.t_restoring_us = ggml_time_us();
+            }
             SRV_TRC("%s", "updating prompt cache\n");
 
             const int64_t t_start = ggml_time_us();
@@ -13896,6 +13906,10 @@ private:
         if (slot.task->watch) {
             slot.task->watch->phase.store(SERVER_TASK_PHASE_SEATED, std::memory_order_release);
         }
+        if (slot.task->t_restoring_us > 0 && slot.tr_restored > 0) {
+            server_latency_add(SL_RESTORE, (double) (ggml_time_us() - slot.task->t_restoring_us) / 1000.0);
+        }
+        slot.task->t_restoring_us = 0;
         server_req_task_processing(*slot.task);
 
         // reset server kill-switch counter
@@ -19225,7 +19239,12 @@ private:
                 if (self->rt_tr_on) {
                     self->rt_trace_end(ggml_time_us() - t0);
                 }
-                self->rt_sched.observe(self->rt_actual, self->rt_plan.split, ggml_time_us() - t0);
+                const int64_t dt_us = ggml_time_us() - t0;
+                if (self->pass_gen_rows > 0) {
+                    server_latency_add(SL_DECODE_STEP, (double) dt_us / 1000.0);
+                    self->pass_gen_rows = 0;
+                }
+                self->rt_sched.observe(self->rt_actual, self->rt_plan.split, dt_us);
                 self->rt_actual = RT_ALL;
             }
         } rt_guard{this, ggml_time_us()};
@@ -20474,6 +20493,7 @@ private:
                         }
 
                         metrics.add_decode(n_prompt, n_gen, (uint64_t) dt_us);
+                        pass_gen_rows += (int32_t) n_gen;
                         // [spill-cost] a prompt pass is a prefill rate sample: what the worth gate prices a re-prefill with
                         if (prompt_cache && n_prompt > 0) {
                             prompt_cache->spill_cost_saw_prefill((int) n_prompt, dt_us / 1000.0);
@@ -23797,6 +23817,10 @@ private:
                 slot.n_gen_last = 0;
                 if (rt_trace) {
                     rt_trace_req(slot, "ft");
+                }
+                if (slot.task->t_arrive_us > 0 && (slot.task->type == SERVER_TASK_TYPE_COMPLETION ||
+                                                   slot.task->type == SERVER_TASK_TYPE_INFILL)) {
+                    server_latency_add(SL_TTFT, (double) (slot.stats.t_prompt_last - slot.task->t_arrive_us) / 1000.0);
                 }
                 eta_first_token(slot);
             }
