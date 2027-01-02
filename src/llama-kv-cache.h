@@ -530,7 +530,7 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
     };
 
-    std::vector<uint32_t> span_stream_order(llama_seq_id seq_id) const;
+    uint32_t span_stream_order(llama_seq_id seq_id, uint32_t * order) const;
     void span_rows(uint32_t s, llama_seq_id seq_id, llama_pos p0, llama_pos p1, std::vector<std::pair<llama_pos, uint32_t>> & rows) const;
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
