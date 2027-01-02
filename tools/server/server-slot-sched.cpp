@@ -8632,6 +8632,47 @@ void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
     }
 }
 
+bool server_prompt_cache::write_progress(uint64_t uid, std::string & path, size_t & bytes) const {
+    path.clear();
+    bytes = 0;
+    if (uid == 0) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        const auto match = [uid](const std::shared_ptr<l2_write_job> & j) { return j && j->uid == uid; };
+        if (match(l2_current)) {
+            path = l2_current->path;
+        } else {
+            for (const auto & j : l2_queue) {
+                if (match(j)) {
+                    path = j->path;
+                    break;
+                }
+            }
+        }
+        if (path.empty()) {
+            for (const auto & j : l2_done) {
+                if (match(j)) {
+                    path = j->path;
+                    break;
+                }
+            }
+        }
+    }
+    if (path.empty()) {
+        return false;
+    }
+    struct stat st;
+    const std::string tmp = path + ".tmp";
+    if (::stat(tmp.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        bytes = (size_t) st.st_size;
+    } else if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        bytes = (size_t) st.st_size;
+    }
+    return true;
+}
+
 void server_prompt_cache::poll_writes() {
     poll_ingest();
     poll_release();

@@ -220,9 +220,11 @@ private:
                                                       bool refresh = false, delta_lora_info * lora = nullptr,
                                                       const std::vector<std::string> & from = {},
                                                       std::string * refused = nullptr) const;
-    // [delta-peer] an id no tier here holds: the peers are asked to write it, and its record is waited for
+    // [delta-peer] an id no tier here holds: the peers are asked to write it, and its record is waited for. `held`
+    // says a peer still carries the id though it did not write the record (stalled, refused, unreadable): not unknown
     std::shared_ptr<server_delta_record> delta_from_peers(const server_http_req & req, const std::string & id,
-                                                          json & extra, delta_lora_info * lora = nullptr) const;
+                                                          json & extra, delta_lora_info * lora = nullptr,
+                                                          bool * held = nullptr) const;
     // [media-embd] the tower's rows for the chunks a delta prompt holds and this box has none of: the box that encoded
     // the image serves them by the chunk's key. How many chunks got their rows
     size_t delta_media_rows_from_peers(const server_tokens & toks) const;

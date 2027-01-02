@@ -1,15 +1,17 @@
 import glob
+import json
 import os
 import re
 import subprocess
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import requests
 from utils import *
 
-from test_delta_turns import Conversation, error_of, make_server, state_of
+from test_delta_turns import Conversation, body_bytes, error_of, make_server, state_of
 
 # [delta-peer] a delta id is resolvable across the pool. The router moves a conversation about a second after its
 # answer ends, before its state reaches the box it moved to (A), or sends the next turn back to a box that holds an
@@ -183,6 +185,141 @@ def test_back_to_the_old_box_after_a_move_hits(pool2):
     st = state_of(a.turn())
     assert st["hit"] in ("peer", "disk", "seat", "ram"), st
     assert st["reused"] > st["prefilled"], st
+
+
+def test_a_flush_of_a_live_seat_writes_its_record_while_the_seat_keeps_serving(pool2):
+    """the conversation's previous response is on x's seat, and x is already decoding the next turn of it when
+    y gets a delta on that id. x must write the record of the id at the depth it names while its seat keeps
+    decoding, and y must restore from it: not wait for the long turn to end, and not answer 409"""
+    def long_decode(tmp, env):
+        sp = make_server(tmp, disk=True, disk_mib=8192, extra_env=env)
+        sp.server_slots = True
+        sp.n_predict = -1
+        return sp
+
+    # production writes no record during the turn (--cache-tier-wt-tokens 0): the id's only record is the flush's
+    pool = pool2(extra={"x": HOLD_TIP + ["--cache-tier-wt-tokens", "0"],
+                        "y": HOLD_TIP + ["--delta-peer-wait-ms", "4000"]},
+                 env={"LLAMA_ARG_DELTA_DURABLE_MS": "0"}, factory=long_decode)
+    x, y = pool.srv("x"), pool.srv("y")
+    a = Conversation(x, "Live")
+    st1 = state_of(a.turn())
+    assert st1["response_id"], st1
+
+    a.add_user("Tell me a long story about a boat.")
+    b, _ = body_bytes(a.history[a.sent:], None, previous_response_id=a.prev_id, conversation_hash=a.prev_hash,
+                      max_tokens=7000)
+
+    def long_turn():
+        requests.post(x.make_url("/v1/chat/completions"), data=b,
+                      headers={"Content-Type": "application/json"}, timeout=600)
+
+    t = threading.Thread(target=long_turn, daemon=True)
+    t.start()
+    deadline = time.time() + 60
+    generating = False
+    while time.time() < deadline and t.is_alive():
+        try:
+            body = requests.get(x.make_url("/slots"), timeout=5).json()
+            slots = body.get("slots", []) if isinstance(body, dict) else body
+            for s in slots:
+                if s.get("is_processing") and s.get("next_token", [{}])[0].get("n_decoded", 0) >= 1:
+                    generating = True
+                    break
+        except Exception:
+            pass
+        if generating:
+            break
+        time.sleep(0.05)
+    assert generating, f"precondition: x is not decoding the long turn: {pool.log('x')[-3000:]}"
+
+    a.server = y
+    t0 = time.time()
+    res = a.turn()
+    took = time.time() - t0
+    st = state_of(res)
+    assert st["hit"] in ("peer", "disk"), st
+    assert st["reused"] > st["prefilled"], st
+    assert took < 30, f"y's delta waited {took:.1f} s on a live seat's record"
+    assert t.is_alive(), f"x's long turn ended before y's delta returned: not a live seat ({took:.1f} s)"
+
+
+class FlushPeer:
+    """a peer whose flush answers `state` and never writes a record"""
+
+    def __init__(self, state: str):
+        self.state = state
+        self.flushed = threading.Event()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, body):
+                data = body.encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == "/cache/v1/dirs":
+                    self._send(200, "1\n")
+                elif self.path.startswith("/cache/v1/list/"):
+                    self._send(200, "")
+                else:
+                    self._send(404, "{}")
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                if self.path == "/cache/v1/flush":
+                    outer.flushed.set()
+                    self._send(200, json.dumps({"state": outer.state, "n_tokens": 0}))
+                else:
+                    self._send(404, "{}")
+
+        self.port = claim_port()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        release_port(self.port)
+
+
+@pytest.mark.parametrize("state", ["writing", "refused"])
+def test_a_peer_that_will_not_write_the_record_ends_the_wait_early(tmp_path, state):
+    """a peer that says it is writing without making byte progress, or that says it will not write the record,
+    must end the wait early and answer 503: the conversation exists on a replica, so it is not 409 unknown_id"""
+    wait_ms = 3000
+    peer = FlushPeer(state)
+    sp = make_server(tmp_path, disk=True, extra_env={"LLAMA_ARG_DELTA_DURABLE_MS": "0",
+                                                     "LLAMA_SERVER_DELTA_PEER_STALL_MS": "1000"})
+    sp.extra_args += ["--cache-tier-peer-url", peer.base, "--delta-peer-wait-ms", str(wait_ms)]
+    sp.log_path = str(tmp_path / "server.log")
+    sp.start()
+    try:
+        c = Conversation(sp, "F")
+        c.prev_id = "chatcmpl-" + "Q" * 32
+        c.prev_hash = "0" * 64
+        c.add_user("Continue the story.")
+        t0 = time.time()
+        res = c.turn()
+        took = time.time() - t0
+        assert peer.flushed.is_set(), "the delta turn never asked the peer"
+        assert res.status_code == 503, f"{res.status_code}: {res.text[:300]}"
+        assert took < wait_ms / 1000.0 - 0.2, f"the wait did not end early: {took:.2f} s against {wait_ms} ms"
+    finally:
+        sp.stop()
+        peer.stop()
 
 
 def test_an_id_that_exists_nowhere_is_a_clean_409(pool2):

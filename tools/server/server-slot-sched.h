@@ -754,6 +754,9 @@ struct server_prompt_cache {
     std::atomic<size_t>                         l2_ckpt_inflight_bytes{0};
     std::atomic<size_t>                         l2_ckpt_inflight_peak{0};
     size_t pending_ckpt_bytes() const { return l2_ckpt_inflight_bytes.load(); }
+    // [delta-peer] how many bytes of a write job's record are on disk so far: a stalled "writing" answer is told
+    // apart from one making progress. path is the job's target, bytes its .tmp (or landed) file size
+    bool write_progress(uint64_t uid, std::string & path, size_t & bytes) const;
     // may a job carry `bytes` of inline checkpoint state now: bounded by the pending-release cap, one job of any
     // size while nothing else holds a copy so a single big snapshot still goes
     bool   l2_ckpt_copy_ok(size_t bytes) const;
