@@ -1600,9 +1600,10 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
-    // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
-    // (pread mode is the exception: it serves the lazy rows from the file directly, so no mapping is made)
-    if (use_mmap || (lazy.any() && !lazy.pread_mode)) {
+    // note: read_lazy and the mapped CPU weights also require mmap; this condition make sure they are usable even
+    // when --load-mode is not set to mmap
+    // (pread mode is the exception: it serves the lazy rows from the file directly, so no mapping is made for them)
+    if (use_mmap || (lazy.any() && !lazy.pread_mode) || map_cpu) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
@@ -1911,7 +1912,7 @@ bool llama_model_loader::load_all_data(
             continue;
         }
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
+        const bool from_mapping = use_mmap || lazy.has(cur) || (map_cpu && cur->data == nullptr);
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
@@ -2074,7 +2075,7 @@ bool llama_model_loader::load_all_data(
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
         // unmap offloaded tensors and metadata
-        if (use_mmap) {
+        if (use_mmap || map_cpu) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);

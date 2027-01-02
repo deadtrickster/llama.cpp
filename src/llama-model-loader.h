@@ -78,6 +78,8 @@ struct llama_model_loader {
     size_t   n_bytes    = 0;
 
     bool use_mmap = false;
+    // the CPU-placed weights are read from the mapped file, not loaded into a buffer: the pages are page cache
+    bool map_cpu = false;
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;

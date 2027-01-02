@@ -1959,7 +1959,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host || params.cpu_weights_file);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -2078,7 +2078,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.lazy.pread_mode = !ml.use_mmap && !ml.no_alloc && ml.lazy.any()
         && llama_pread_rows::SUPPORTED && arch == LLM_ARCH_QWEN4EXP;
     if (ml.lazy.pread_mode) {
-        LLAMA_LOG_INFO("%s: lazy tensors will be served by pread, the model file will not be mapped\n", __func__);
+        LLAMA_LOG_INFO("%s: lazy tensors will be served by pread\n", __func__);
+    }
+    if (ml.map_cpu) {
+        LLAMA_LOG_INFO("%s: the CPU-placed weights are read from the mapped model file\n", __func__);
     }
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && !ml.lazy.pread_mode) {
@@ -2155,8 +2158,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing,
         // and in pread mode the lazy tensors hold no bytes until a batch gathers them
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc && !ml.lazy.pread_mode;
+        // the CPU-placed weights stay in the mapped model file: page cache instead of a host buffer
+        const bool is_cpu_mapped = ml.map_cpu && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if ((ml.use_mmap || is_lazy_mapped || is_cpu_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -3571,6 +3576,7 @@ llama_model_params llama_model_default_params() {
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
+        /*.cpu_weights_file            =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
     };
