@@ -12253,8 +12253,9 @@ static void ggml_compute_forward_top_k_rows_grouped(
     const int64_t n_extra = extra ? extra->ne[0] : 0;
     const bool    is_list = dst->type == GGML_TYPE_I32;
 
-    // bit j: the pick is live in row j of the group
-    std::vector<uint32_t> rows_of(n_pick);
+    // bit j: the pick is live in row j of the group. kept across calls, assign() reuses the capacity
+    static thread_local std::vector<uint32_t> rows_of;
+    rows_of.assign(n_pick, 0);
 
     auto store = [&](int64_t i1, int64_t i2, int64_t i3, int64_t e, int32_t c, bool keep) {
         char * dst_row = (char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
@@ -12358,7 +12359,9 @@ static void ggml_compute_forward_top_k_rows(
     const int nth = params->nth;
 
     // the picks are listed in pick order, as in the grouped path: the order of top_k is unspecified
-    std::vector<int32_t> picks(n_top);
+    // kept across calls, resize() reuses the capacity
+    static thread_local std::vector<int32_t> picks;
+    picks.resize(n_top);
 
     for (int64_t ir = ith; ir < n_rows; ir += nth) {
         const int64_t i1 = ir % ne1;
