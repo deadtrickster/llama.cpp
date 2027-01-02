@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <unordered_map>
@@ -2751,6 +2753,16 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
                      const char ** trigger_patterns,
                             size_t num_trigger_patterns);
 
+static std::shared_ptr<llama_grammar> llama_grammar_template(
+        const llama_vocab * vocab,
+        const std::string & grammar_str,
+        const std::string & grammar_root,
+        bool lazy,
+        const llama_token * trigger_tokens,
+        size_t num_trigger_tokens,
+        const char ** trigger_patterns,
+        size_t num_trigger_patterns);
+
 static void llama_sampler_grammar_reset(struct llama_sampler * smpl) {
     auto * ctx = (llama_sampler_grammar *) smpl->ctx;
     if (!ctx->grammar) {
@@ -2763,12 +2775,106 @@ static void llama_sampler_grammar_reset(struct llama_sampler * smpl) {
         trigger_patterns_c.push_back(trigger_pattern.pattern.c_str());
     }
 
-    auto * grammar_new = llama_grammar_init_impl(ctx->grammar->vocab, ctx->grammar_str.c_str(), ctx->grammar_root.c_str(),
-                                                 ctx->grammar->lazy, trigger_patterns_c.data(), trigger_patterns_c.size(),
-                                                 ctx->grammar->trigger_tokens.data(), ctx->grammar->trigger_tokens.size());
+    const auto tmpl = llama_grammar_template(ctx->grammar->vocab, ctx->grammar_str, ctx->grammar_root,
+                                             ctx->grammar->lazy, ctx->grammar->trigger_tokens.data(),
+                                             ctx->grammar->trigger_tokens.size(), trigger_patterns_c.data(),
+                                             trigger_patterns_c.size());
+    auto * grammar_new = tmpl ? llama_grammar_clone_impl(*tmpl) : nullptr;
 
     llama_grammar_free_impl(ctx->grammar);
     ctx->grammar = grammar_new;
+}
+
+// [alloc-count] every turn of a conversation carries the same tools and so the same grammar string: the parse
+// is cached per (vocab, grammar string, root, lazy, triggers) and a sampler clones the parsed grammar instead
+// of reading the GBNF again
+static std::shared_ptr<llama_grammar> llama_grammar_template(
+        const llama_vocab * vocab,
+        const std::string & grammar_str,
+        const std::string & grammar_root,
+        bool lazy,
+        const llama_token * trigger_tokens,
+        size_t num_trigger_tokens,
+        const char ** trigger_patterns,
+        size_t num_trigger_patterns) {
+    struct entry {
+        uint64_t hash = 0;
+        const llama_vocab * vocab = nullptr;
+        std::string str;
+        std::string root;
+        bool lazy = false;
+        std::vector<llama_token> tt;
+        std::vector<std::string> tp;
+        std::shared_ptr<llama_grammar> grammar;
+    };
+
+    static std::mutex mu;
+    static std::vector<entry> cache; // the last few grammars seen, least recently used dropped
+
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](const void * p, size_t n) {
+        const uint8_t * b = (const uint8_t *) p;
+        for (size_t i = 0; i < n; i++) {
+            h ^= b[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    mix(&vocab, sizeof(vocab));
+    mix(&lazy, sizeof(lazy));
+    mix(grammar_str.data(), grammar_str.size());
+    mix(grammar_root.data(), grammar_root.size());
+    for (size_t i = 0; i < num_trigger_tokens; i++) {
+        mix(&trigger_tokens[i], sizeof(trigger_tokens[i]));
+    }
+    for (size_t i = 0; i < num_trigger_patterns; i++) {
+        mix(trigger_patterns[i], strlen(trigger_patterns[i]) + 1);
+    }
+
+    std::lock_guard<std::mutex> lk(mu);
+    for (size_t i = 0; i < cache.size(); i++) {
+        const auto & e = cache[i];
+        if (e.hash != h || e.vocab != vocab || e.lazy != lazy || e.str != grammar_str || e.root != grammar_root ||
+                e.tt.size() != num_trigger_tokens || e.tp.size() != num_trigger_patterns) {
+            continue;
+        }
+        bool same = num_trigger_tokens == 0 || memcmp(e.tt.data(), trigger_tokens, num_trigger_tokens * sizeof(llama_token)) == 0;
+        for (size_t k = 0; same && k < num_trigger_patterns; k++) {
+            same = e.tp[k] == trigger_patterns[k];
+        }
+        if (!same) {
+            continue;
+        }
+        auto res = e.grammar;
+        if (i + 1 != cache.size()) {
+            entry moved = std::move(cache[i]);
+            cache.erase(cache.begin() + (ptrdiff_t) i);
+            cache.push_back(std::move(moved));
+        }
+        return res;
+    }
+
+    llama_grammar * g = llama_grammar_init_impl(vocab, grammar_str.c_str(), grammar_root.c_str(), lazy,
+            trigger_patterns, num_trigger_patterns, trigger_tokens, num_trigger_tokens);
+    if (g == nullptr) {
+        return nullptr;
+    }
+
+    entry e;
+    e.hash  = h;
+    e.vocab = vocab;
+    e.str   = grammar_str;
+    e.root  = grammar_root;
+    e.lazy  = lazy;
+    e.tt.assign(trigger_tokens, trigger_tokens + num_trigger_tokens);
+    for (size_t k = 0; k < num_trigger_patterns; k++) {
+        e.tp.emplace_back(trigger_patterns[k]);
+    }
+    e.grammar.reset(g, llama_grammar_free_impl);
+    if (cache.size() >= 8) {
+        cache.erase(cache.begin());
+    }
+    cache.push_back(std::move(e));
+    return cache.back().grammar;
 }
 
 static struct llama_sampler * llama_sampler_grammar_clone(const struct llama_sampler * smpl) {
@@ -2860,7 +2966,9 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
     auto * ctx = new llama_sampler_grammar;
 
     if (grammar_str != nullptr && grammar_str[0] != '\0') {
-        llama_grammar * grammar = llama_grammar_init_impl(vocab, grammar_str, grammar_root, lazy, trigger_patterns, num_trigger_patterns, trigger_tokens, num_trigger_tokens);
+        const auto tmpl = llama_grammar_template(vocab, grammar_str, grammar_root ? grammar_root : "", lazy,
+                                                 trigger_tokens, num_trigger_tokens, trigger_patterns, num_trigger_patterns);
+        llama_grammar * grammar = tmpl ? llama_grammar_clone_impl(*tmpl) : nullptr;
         *ctx = {
             /* .vocab        = */ vocab,
             /* .grammar_str  = */ grammar_str,
