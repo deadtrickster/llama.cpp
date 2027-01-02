@@ -35,7 +35,8 @@ static const char * k_name[K_N] = { "malloc_small", "malloc_big", "free_big", "m
 #define NF   48
 #define SKIP 2
 #define NCLS 41
-#define CAP  (1u << 16)
+// a long run of the small model makes over 65k distinct stacks: a smaller table drops calls (dropped in TOTAL)
+#define CAP  (1u << 18)
 
 typedef struct {
     uint64_t h;
