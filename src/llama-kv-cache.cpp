@@ -3974,20 +3974,20 @@ bool llama_kv_cache::state_partial_has_rows() const {
 // one the blob names (state_read_span_sinfo). So the section index says which seat held the rows, and nothing else -
 // and the disk tier hashes these bytes, so a conversation restored onto another seat rehashed every window of itself
 // as new. Emitting the rows in the first section makes the bytes say what they hold.
-std::vector<uint32_t> llama_kv_cache::span_stream_order(llama_seq_id seq_id) const {
-    std::vector<uint32_t> order;
-    order.reserve(n_stream);
+// order[0..n) is the stream order, in the caller's array: a write-through pass walks every stream of every span
+uint32_t llama_kv_cache::span_stream_order(llama_seq_id seq_id, uint32_t * order) const {
+    uint32_t n = 0;
 
     const uint32_t strm_self = seq_to_stream[seq_id];
-    order.push_back(strm_self);
+    order[n++] = strm_self;
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         if (s != strm_self) {
-            order.push_back(s);
+            order[n++] = s;
         }
     }
 
-    return order;
+    return n;
 }
 
 // the rows of seq_id in stream s with position in [p0, p1), in span order: ascending position, ties in ascending
@@ -4050,9 +4050,16 @@ void llama_kv_cache::state_write_span_rows(llama_io_write_i * const * ios, const
         ios[i]->write(&n_stream, sizeof(n_stream));
     }
 
-    std::vector<std::pair<llama_pos, uint32_t>> rows;
+    // the span's rows and one run's ranges are walked once per write-through pass, so they keep their capacity on
+    // the thread that walks them
+    thread_local std::vector<std::pair<llama_pos, uint32_t>> rows;
+    thread_local cell_ranges_t cr;
 
-    for (const uint32_t s : span_stream_order(seq_id)) {
+    uint32_t order[LLAMA_MAX_SEQ];
+    const uint32_t n_order = span_stream_order(seq_id, order);
+
+    for (uint32_t oi = 0; oi < n_order; ++oi) {
+        const uint32_t s = order[oi];
         // one walk for every run: the rows of [lo, hi) once, each run a slice of them
         span_rows(s, seq_id, lo, hi, rows);
 
@@ -4075,7 +4082,8 @@ void llama_kv_cache::state_write_span_rows(llama_io_write_i * const * ios, const
             }
 
             // ranges coalesce only pool-contiguous runs, so a scattered sequence becomes several ranges of the right rows
-            cell_ranges_t cr { s, {} };
+            cr.strm = s;
+            cr.data.clear();
 
             const auto r_beg = w0 + (std::ptrdiff_t) i0;
             const auto r_end = w0 + (std::ptrdiff_t) i1;
@@ -4315,20 +4323,24 @@ void llama_kv_cache::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
     const auto & cells = v_cells[cr.strm];
 
+    // a write-through walks one cell per row: the cell's seq ids go into a stack array, never a vector per cell
+    llama_seq_id seq_ids[LLAMA_MAX_SEQ];
+
     for (const auto & range : cr.data) {
         for (uint32_t i = range.first; i < range.second; ++i) {
-            std::vector<llama_seq_id> seq_ids;
+            const auto & cell_seqs = cells.seq_get_all(i);
+            uint32_t n_seq_id = 0;
 
             for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+                if (!cell_seqs.test(cur)) {
+                    continue;
+                }
                 if (cur == seq_id || seq_id == -1) {
-                    if (cells.seq_has(i, cur)) {
-                        seq_ids.push_back(cur);
-                    }
+                    seq_ids[n_seq_id++] = cur;
                 }
             }
 
-            const llama_pos pos     = cells.pos_get(i);
-            const uint32_t n_seq_id = seq_ids.size();
+            const llama_pos pos = cells.pos_get(i);
 
             io.write(&pos,      sizeof(pos));
             io.write(&n_seq_id, sizeof(n_seq_id));
@@ -4338,7 +4350,8 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
                 io.write(&ext, sizeof(ext));
             }
 
-            for (const auto & seq_id_cur : seq_ids) {
+            for (uint32_t k = 0; k < n_seq_id; ++k) {
+                const llama_seq_id seq_id_cur = seq_ids[k];
                 // a single sequence's blob is read back by state_read_meta's single-sequence branch, which reads
                 // this field and discards it: the rows join dest_seq_id, whatever id wrote them. So the seat's id
                 // here is not information, it is a stamp - and the disk tier hashes these bytes. The server hands
