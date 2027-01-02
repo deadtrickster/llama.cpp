@@ -283,8 +283,9 @@ void llama_kv_cache_set_input_kpool(
     const bool   mask_f16 = sel_mask->type == GGML_TYPE_F16;
     const size_t mask_ts  = ggml_type_size(sel_mask->type);
 
-    std::vector<int64_t> run_off(n_ps);
-    std::vector<int64_t> run_len(n_ps);
+    int64_t run_off[LLAMA_MAX_SEQ];
+    int64_t run_len[LLAMA_MAX_SEQ];
+    GGML_ASSERT(n_ps <= LLAMA_MAX_SEQ);
 
     auto seq_of = [&](int64_t s, int64_t ps) {
         return n_ps == 1 ? ubatch->seq_id[s*n_tps][0] : ubatch->seq_id_unq[ps];
@@ -397,8 +398,9 @@ void llama_kv_cache_set_input_kpool(
                     }
                 }
 
-                // touched[] is over the run, so the cost is O(tokens), not O(n_kv)
-                std::vector<uint8_t> touched(n_run, 0);
+                // touched[] is over the run, so the cost is O(tokens), not O(n_kv); it is scratch of the ubatch
+                thread_local std::vector<uint8_t> touched;
+                touched.assign(n_run, 0);
 
                 for (int64_t ii = 0; ii < n_tps; ++ii) {
                     const int64_t i = s*n_tps + ii;
@@ -576,12 +578,14 @@ void llm_graph_input_kpool::set_input(const llama_ubatch * ubatch) {
         return;
     }
 
-    std::vector<uint32_t> strm_of;
+    // one call per ubatch: the stream table is an array here, not a vector per step
+    uint32_t strm_of[LLAMA_MAX_SEQ];
 
     if (pool_reps) {
-        strm_of.resize(mctx_idx->get_n_stream());
+        const uint32_t n_stream = mctx_idx->get_n_stream();
+        GGML_ASSERT(n_stream <= LLAMA_MAX_SEQ);
 
-        for (uint32_t s = 0; s < strm_of.size(); ++s) {
+        for (uint32_t s = 0; s < n_stream; ++s) {
             strm_of[s] = mctx_idx->get_strm(s);
         }
     }
@@ -591,7 +595,7 @@ void llm_graph_input_kpool::set_input(const llama_ubatch * ubatch) {
             /* cell_pool */ nullptr, pool_cells, /* bias */ nullptr, pool_bias,
             sel_mask, cand_mask,
             pool_reps, new_pool_cells, new_pool_reps,
-            strm_of.empty() ? nullptr : strm_of.data(),
+            pool_reps ? strm_of : nullptr,
             pool_reps ? (int64_t) mctx_idx->get_kv()->get_size() : 0,
             rebuild,
             ubatch, kpool);
