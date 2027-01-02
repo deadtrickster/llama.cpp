@@ -1,4 +1,5 @@
 #include "parsers.h"
+#include "chat-grammar-cache.h"
 
 namespace {
 
@@ -87,6 +88,18 @@ common_chat_params qwen3_coder_dialect::init(
         }
 
         data.prompt.append(data.generation_prompt);
+    }
+
+    // every turn of a conversation carries the same tools and schema: keep the parser and its grammar
+    const auto cache_key = common_chat_grammar_cache::key_for(tmpl, inputs);
+    if (const auto cached = common_chat_grammar_cache::find(cache_key)) {
+        data.parser = cached->parser;
+        if (include_grammar) {
+            data.grammar_lazy     = cached->grammar_lazy;
+            data.grammar          = cached->grammar;
+            data.grammar_triggers = cached->triggers;
+        }
+        return data;
     }
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
@@ -232,6 +245,15 @@ common_chat_params qwen3_coder_dialect::init(
                 });
             }
         }
+    }
+
+    {
+        auto cached = std::make_shared<common_chat_grammar_cache::entry>();
+        cached->parser       = data.parser;
+        cached->grammar      = data.grammar;
+        cached->grammar_lazy = data.grammar_lazy;
+        cached->triggers     = data.grammar_triggers;
+        common_chat_grammar_cache::store(cache_key, std::move(cached));
     }
 
     return data;

@@ -3059,6 +3059,16 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// LLAMA_GRAPH_WIDTH_RECYCLE=1: off by default. The rebuilt graph's nodes sit at the evicted graph's addresses,
+// and the CUDA graph key is made of node addresses: other layouts collide, reset warmup and update captures
+static bool width_cache_recycle() {
+    static const bool recycle = [] {
+        const char * e = getenv("LLAMA_GRAPH_WIDTH_RECYCLE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return recycle;
+}
+
 void llama_context::graph_width_evict_lru(uint64_t keep_key) {
     auto victim = gf_res_width.end();
     for (auto it = gf_res_width.begin(); it != gf_res_width.end(); ++it) {
@@ -3082,6 +3092,9 @@ void llama_context::graph_width_evict_lru(uint64_t keep_key) {
         sched_active = nullptr;
     }
     gf_res_width_bytes -= kept.bytes;
+    if (width_cache_recycle()) {
+        gf_res_width_spare = std::move(kept);
+    }
     gf_res_width.erase(victim);
     graph_width_note_peak();
 }
@@ -3207,14 +3220,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     }
                 }
             }
+            // an eviction above left its pair as the spare: the new key rebuilds into it instead of allocating
+            const bool recycled = width_cache_recycle() && gf_res_width_spare.res;
             ggml_backend_sched_ptr cand_sched;
             if (!over) {
-                // a small hash set to start: the scheduler grows it to the graphs this key holds
-                cand_sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(),
-                        backend_ptrs.size(), 256, false, cparams.op_offload));
-                ggml_backend_sched_set_copy_callback(cand_sched.get(), sched_copy_experts, this);
-                ggml_backend_sched_set_realloc_callback(cand_sched.get(), sched_graph_realloc, this);
-                need += ggml_backend_sched_bytes(cand_sched.get());
+                if (recycled) {
+                    if (gf_res_width_spare.sched) {
+                        need += ggml_backend_sched_bytes(gf_res_width_spare.sched.get());
+                    }
+                } else {
+                    // a small hash set to start: the scheduler grows it to the graphs this key holds
+                    cand_sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(),
+                            backend_ptrs.size(), 256, false, cparams.op_offload));
+                    ggml_backend_sched_set_copy_callback(cand_sched.get(), sched_copy_experts, this);
+                    ggml_backend_sched_set_realloc_callback(cand_sched.get(), sched_graph_realloc, this);
+                    need += ggml_backend_sched_bytes(cand_sched.get());
+                }
                 over = gf_res_width_bytes_max > 0 && need > gf_res_width_bytes_max;
             }
             if (over) {
@@ -3232,8 +3253,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     }
                 }
                 llama_graph_kept & kept = gf_res_width[key];
-                kept.res = std::make_unique<llm_graph_result>(graph_max_nodes());
-                kept.sched = std::move(cand_sched);
+                if (width_cache_recycle() && gf_res_width_spare.res) {
+                    // the evicted key's result rebuilds for this one: can_reuse() compares the parameters, not the key
+                    kept.res   = std::move(gf_res_width_spare.res);
+                    kept.sched = std::move(gf_res_width_spare.sched);
+                    need = graph_kept_bytes(kept);
+                } else {
+                    kept.res = std::make_unique<llm_graph_result>(graph_max_nodes());
+                    kept.sched = std::move(cand_sched);
+                }
                 kept.last_used = ++gf_res_width_tick;
                 // counted from the start, so a build that throws out of process_ubatch leaves no uncounted entry
                 kept.bytes = need;

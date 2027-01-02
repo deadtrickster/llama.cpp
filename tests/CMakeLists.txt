@@ -535,6 +535,30 @@ set_tests_properties(test-graph-memory-llama-dense PROPERTIES
     FIXTURES_REQUIRED generate-models
 )
 
+# warm decode steps of several sequences over a deep cache make no large heap allocation
+llama_build(test-decode-allocs.cpp)
+llama_test(
+    test-decode-allocs
+    NAME test-decode-allocs-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-decode-allocs-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+
+# evictions under the graph width cap rebuild into the evicted key's buffers: no large allocation once warm
+llama_build(test-graph-width-recycle.cpp)
+llama_test(
+    test-graph-width-recycle
+    NAME test-graph-width-recycle-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-graph-width-recycle-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+
 # the KV cell count of a live context: grown, shrunk with live cells packed, refused without a throw
 foreach(n_ctx_model llama-dense qwen35-dense glm5next-moe)
     llama_test(

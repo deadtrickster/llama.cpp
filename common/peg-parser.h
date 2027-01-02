@@ -394,25 +394,50 @@ using common_peg_parser_variant = std::variant<
 >;
 
 class common_peg_arena {
-    std::vector<common_peg_parser_variant> parsers_;
-    std::unordered_map<std::string, common_peg_parser_id> rules_;
-    common_peg_parser_id root_ = COMMON_PEG_INVALID_PARSER_ID;
-    common_peg_tokens tokens_;
+    // shared, so a kept parser (the grammar cache) is handed out without copying its tree: a mutation takes
+    // its own copy first
+    struct impl {
+        std::vector<common_peg_parser_variant> parsers;
+        std::unordered_map<std::string, common_peg_parser_id> rules;
+        common_peg_parser_id root = COMMON_PEG_INVALID_PARSER_ID;
+        common_peg_tokens tokens;
+    };
+    std::shared_ptr<impl> d_;
+
+    static const impl & empty_impl() {
+        static const impl empty;
+        return empty;
+    }
+    const impl & ro() const { return d_ ? *d_ : empty_impl(); }
+    impl & mut() {
+        if (!d_) {
+            d_ = std::make_shared<impl>();
+        } else if (d_.use_count() > 1) {
+            d_ = std::make_shared<impl>(*d_);
+        }
+        return *d_;
+    }
 
   public:
-    const common_peg_parser_variant & get(common_peg_parser_id id) const { return parsers_.at(id); }
-    common_peg_parser_variant & get(common_peg_parser_id id) { return parsers_.at(id); }
+    common_peg_arena() = default;
+    common_peg_arena(const common_peg_arena &) = default;
+    common_peg_arena(common_peg_arena &&) noexcept = default;
+    common_peg_arena & operator=(const common_peg_arena &) = default;
+    common_peg_arena & operator=(common_peg_arena &&) noexcept = default;
 
-    size_t size() const { return parsers_.size(); }
-    bool empty() const { return parsers_.empty(); }
+    const common_peg_parser_variant & get(common_peg_parser_id id) const { return ro().parsers.at(id); }
+    common_peg_parser_variant & get(common_peg_parser_id id) { return mut().parsers.at(id); }
+
+    size_t size() const { return ro().parsers.size(); }
+    bool empty() const { return ro().parsers.empty(); }
 
     common_peg_parser_id get_rule(const std::string & name) const;
-    bool has_rule(const std::string & name) const { return rules_.find(name) != rules_.end(); }
+    bool has_rule(const std::string & name) const { return ro().rules.find(name) != ro().rules.end(); }
 
-    common_peg_parser_id root() const { return root_; }
-    void set_root(common_peg_parser_id id) { root_ = id; }
+    common_peg_parser_id root() const { return ro().root; }
+    void set_root(common_peg_parser_id id) { mut().root = id; }
 
-    const common_peg_tokens & tokens() const { return tokens_; }
+    const common_peg_tokens & tokens() const { return ro().tokens; }
 
     common_peg_parse_result parse(common_peg_parse_context & ctx, size_t start = 0) const;
     common_peg_parse_result parse(common_peg_parser_id id, common_peg_parse_context & ctx, size_t start) const;

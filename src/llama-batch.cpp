@@ -78,12 +78,7 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");
     debug = LLAMA_BATCH_DEBUG ? atoi(LLAMA_BATCH_DEBUG) : 0;
 
-    seq_cpl.resize(LLAMA_MAX_SEQ);
-    for (auto & cur : seq_cpl) {
-        cur.resize(LLAMA_MAX_SEQ);
-    }
-
-    seq_idx.resize(LLAMA_MAX_SEQ, -1);
+    std::fill(seq_idx.begin(), seq_idx.end(), -1);
 }
 
 bool llama_batch_allocr::init(
@@ -400,7 +395,7 @@ bool llama_batch_allocr::init(
 
             if (s > 0) {
                 // mark that sequence s1 is coupled to s0
-                seq_cpl[s1][s0] = true;
+                seq_cpl[s1].set(s0);
 
                 // note: tracking the other way around is not necessary for now
                 //seq_cpl[s0][s1] = true;
@@ -483,8 +478,8 @@ bool llama_batch_allocr::init(
             }
 
             std::stringstream ss;
-            for (int s1 = 0; s1 < (int) seq_cpl[s0].size(); ++s1) {
-                if (seq_cpl[s0][s1]) {
+            for (int s1 = 0; s1 < LLAMA_MAX_SEQ; ++s1) {
+                if (seq_cpl[s0].test(s1)) {
                     ss << s1 << " ";
                 }
             }
@@ -615,7 +610,7 @@ bool llama_batch_allocr::init(
     if (mem) {
         for (uint32_t s0 = 0; s0 < n_seq_max; ++s0) {
             for (uint32_t s1 = 0; s1 < n_seq_max; ++s1) {
-                if (seq_cpl[s0][s1]) {
+                if (seq_cpl[s0].test(s1)) {
                     if (mem->seq_pos_min(s0) != mem->seq_pos_min(s1) ||
                         mem->seq_pos_max(s0) != mem->seq_pos_max(s1)) {
                         LLAMA_LOG_ERROR("%s: sequence %d is coupled to %d in the input batch, but have divereged\n", __func__, s0, s1);
@@ -690,17 +685,31 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
 
     const int64_t n_pos_all = (int64_t) n_tokens*n_pos_per_embd;
 
-    auto udata = std::make_shared<llama_ubatch::data_t>();
+    // a held ubatch keeps its data: only an unshared one is refilled, its vectors keep their capacity
+    if (!udata_reserve || udata_reserve.use_count() > 1) {
+        udata_reserve = std::make_shared<llama_ubatch::data_t>();
+    }
+    auto udata = udata_reserve;
 
-    udata->token     .resize(n_tokens);
+    // assign, not resize: a refilled vector reads as a fresh one, zeros and all
+    udata->embd_tensor = nullptr;
+    udata->token     .assign(n_tokens, 0);
     udata->embd      .clear();
     udata->embd_state.clear();
-    udata->pos       .resize(n_pos_all);
-    udata->n_seq_id  .resize(n_tokens);
-    udata->seq_id    .resize(n_tokens);
-    udata->seq_id_unq.resize(0);
-    udata->seq_idx   .resize(LLAMA_MAX_SEQ, -1);
-    udata->output    .resize(n_tokens);
+    udata->embd_row  .clear();
+    udata->embd_state_row.clear();
+    udata->pos       .assign(n_pos_all, 0);
+    udata->n_seq_id  .assign(n_tokens, 0);
+    udata->seq_id    .assign(n_tokens, nullptr);
+    udata->seq_id_unq.clear();
+    udata->seq_idx   .assign(LLAMA_MAX_SEQ, -1);
+    udata->output    .assign(n_tokens, 0);
+    udata->type      .clear();
+    udata->batch_idxs.clear();
+    udata->span      .clear();
+    udata->span_type .clear();
+    udata->attn_scope.clear();
+    udata->seq_id_data.clear();
 
     for (uint32_t s = 0; s < n_seqs; ++s) {
         udata->seq_idx[s] = s;
@@ -1213,7 +1222,7 @@ void llama_batch_allocr::clear() {
     seq_pos.fill({});
 
     for (auto & cur : seq_cpl) {
-        std::fill(cur.begin(), cur.end(), false);
+        cur.reset();
     }
 
     seq_set.clear();

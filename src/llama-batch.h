@@ -331,6 +331,9 @@ public:
 private:
     void clear();
 
+    // the data of the last ubatch_reserve(), reused by the next one once its ubatch is dropped
+    std::shared_ptr<llama_ubatch::data_t> udata_reserve;
+
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
     llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
@@ -367,14 +370,14 @@ private:
     std::vector<int32_t>        n_seq_id;
     std::vector<llama_seq_id *> seq_id;
     std::vector<llama_seq_id>   seq_id_unq;
-    std::vector<int32_t>        seq_idx;
+    std::array<int32_t, LLAMA_MAX_SEQ> seq_idx{};
     std::vector<int8_t>         output;
     std::vector<int32_t>        span;       // empty if no entry has one
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
 
-    using seq_cpl_t = std::vector<bool>;
+    using seq_cpl_t = std::bitset<LLAMA_MAX_SEQ>;
 
     // helper flag to quickly determine if there are any coupled sequences in the batch
     bool has_cpl = false;
@@ -387,7 +390,9 @@ private:
     };
 
     std::array<seq_pos_info, LLAMA_MAX_SEQ> seq_pos;
-    std::vector<seq_cpl_t> seq_cpl; // seq_cpl[s0][s1]: if sequence s0 is coupled to sequence s1
+    // seq_cpl[s0][s1]: if sequence s0 is coupled to sequence s1. A fixed table: the allocator is built per
+    // decode step and per restore span, and resizing this one was a heap call for every sequence
+    std::array<seq_cpl_t, LLAMA_MAX_SEQ> seq_cpl{};
 
     using idx_vec_t = std::vector<int32_t>;
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;

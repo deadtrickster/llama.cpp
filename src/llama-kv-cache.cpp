@@ -3533,107 +3533,128 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
     // one pool per kpool consecutive tokens of each sequence of the ubatch, in sequence order
     // the order is the position, then the cell: the tokens of an image share their position with M-RoPE
     // sequences that share a prefix share its pools, a lone sequence has nothing to share
-    std::vector<int32_t> idxs;
-    std::vector<int32_t> first;
-    std::map<std::vector<int32_t>, int32_t> pool_of;
+    auto & sc = kpool_in;
+    sc.idxs.clear();
+    sc.first.clear();
+    sc.pool_next.clear();
+    sc.seq_pools.clear();
+    sc.order.clear();
+    sc.seq_pools_off.assign(ubatch->n_seqs_unq + 1, 0);
+    sc.order_off.assign(ubatch->n_seqs_unq + 1, 0);
+    sc.rank.assign((size_t) ubatch->n_seqs_unq * n_kv, -1);
+    if (sc.pool_by_first.size() < n_kv) {
+        sc.pool_by_first.resize(n_kv, -1);
+    }
     const bool dedup = ubatch->n_seqs_unq > 1;
 
-    // the pool of each group of each sequence
-    std::vector<std::vector<int32_t>> seq_pools(ubatch->n_seqs_unq);
-
-    // the cells of each sequence in order, and the rank of each cell in its sequence
-    std::vector<std::vector<int32_t>> order(ubatch->n_seqs_unq);
-    std::vector<std::vector<int32_t>> rank (ubatch->n_seqs_unq);
-
-    std::vector<std::pair<llama_pos, int32_t>> seq_cells;
-    std::vector<int32_t> members(kpool);
     for (uint32_t s = 0; s < ubatch->n_seqs_unq; ++s) {
         const llama_seq_id seq_id = ubatch->seq_id_unq[s];
 
-        seq_cells.clear();
+        sc.seq_cells.clear();
         for (uint32_t j = 0; j < n_kv; ++j) {
             if (!cells.is_empty(j) && cells.seq_has(j, seq_id)) {
-                seq_cells.emplace_back(cells.pos_get(j), (int32_t) j);
+                sc.seq_cells.emplace_back(cells.pos_get(j), (int32_t) j);
             }
         }
-        if (!std::is_sorted(seq_cells.begin(), seq_cells.end())) {
-            std::sort(seq_cells.begin(), seq_cells.end());
+        if (!std::is_sorted(sc.seq_cells.begin(), sc.seq_cells.end())) {
+            std::sort(sc.seq_cells.begin(), sc.seq_cells.end());
         }
 
-        auto & ord = order[s];
-        auto & rnk = rank[s];
-        ord.resize(seq_cells.size());
-        rnk.assign(n_kv, -1);
-        for (size_t r = 0; r < seq_cells.size(); ++r) {
-            ord[r] = seq_cells[r].second;
-            rnk[ord[r]] = (int32_t) r;
+        const size_t o0 = sc.order.size();
+        int32_t * rnk = sc.rank.data() + (size_t) s * n_kv;
+        for (size_t r = 0; r < sc.seq_cells.size(); ++r) {
+            sc.order.push_back(sc.seq_cells[r].second);
+            rnk[sc.seq_cells[r].second] = (int32_t) r;
         }
+        sc.order_off[s + 1] = (int32_t) sc.order.size();
+        const size_t n_ord = sc.order.size() - o0;
 
-        for (int32_t g = 0; (size_t) (g + 1)*kpool <= ord.size(); ++g) {
-            const auto beg = ord.begin() + g*kpool;
-            const auto end = beg + kpool;
-            int32_t k = (int32_t) first.size();
+        for (int32_t g = 0; (size_t) (g + 1)*kpool <= n_ord; ++g) {
+            const int32_t * beg = sc.order.data() + o0 + (size_t) g*kpool;
+            int32_t k = (int32_t) sc.first.size();
             if (dedup) {
-                members.assign(beg, end);
-                k = pool_of.try_emplace(members, k).first->second;
+                // the first pool with these members: pools are chained by their first cell
+                for (int32_t c = sc.pool_by_first[beg[0]]; c >= 0; c = sc.pool_next[c]) {
+                    if (std::equal(beg, beg + kpool, sc.idxs.data() + (size_t) c*kpool)) {
+                        k = c;
+                        break;
+                    }
+                }
             }
-            if (k == (int32_t) first.size()) {
-                idxs.insert(idxs.end(), beg, end);
-                first.push_back(*beg);
+            if (k == (int32_t) sc.first.size()) {
+                sc.idxs.insert(sc.idxs.end(), beg, beg + kpool);
+                sc.first.push_back(beg[0]);
+                // appended at the chain's tail, so the walk above meets the earliest pool first
+                sc.pool_next.push_back(-1);
+                if (sc.pool_by_first[beg[0]] < 0) {
+                    sc.pool_by_first[beg[0]] = k;
+                } else {
+                    int32_t c = sc.pool_by_first[beg[0]];
+                    while (sc.pool_next[c] >= 0) {
+                        c = sc.pool_next[c];
+                    }
+                    sc.pool_next[c] = k;
+                }
             }
-            seq_pools[s].push_back(k);
+            sc.seq_pools.push_back(k);
         }
+        sc.seq_pools_off[s + 1] = (int32_t) sc.seq_pools.size();
+    }
+    for (const int32_t c : sc.first) {
+        sc.pool_by_first[c] = -1;
     }
 
-    if ((int64_t) first.size() > n_pool) {
-        GGML_ABORT("the ubatch has %zu pools, the graph has room for %lld", first.size(), (long long) n_pool);
+    if ((int64_t) sc.first.size() > n_pool) {
+        GGML_ABORT("the ubatch has %zu pools, the graph has room for %lld", sc.first.size(), (long long) n_pool);
     }
 
     // an unused pool is never picked, its score is -inf, but its members are still gathered: any cell does
-    std::vector<int32_t> pool_idxs_data(kpool*n_pool, 0);
-    std::copy(idxs.begin(), idxs.end(), pool_idxs_data.begin());
+    sc.pool_idxs.assign((size_t) kpool*n_pool, 0);
+    std::copy(sc.idxs.begin(), sc.idxs.end(), sc.pool_idxs.begin());
 
     // the pooled key is rotated at the position of its first member, the M-RoPE planes are t, y, x, t
-    std::vector<int32_t> pool_pos_data(n_pool*n_planes, 0);
-    for (size_t k = 0; k < first.size(); ++k) {
-        const llama_pos t = cells.pos_get(first[k]);
-        pool_pos_data[k] = t;
+    sc.pool_pos.assign((size_t) n_pool*n_planes, 0);
+    for (size_t k = 0; k < sc.first.size(); ++k) {
+        const llama_pos t = cells.pos_get(sc.first[k]);
+        sc.pool_pos[k] = t;
         if (n_planes == 4) {
-            const auto & e = cells.ext_get(first[k]);
-            pool_pos_data[1*n_pool + k] = e.y;
-            pool_pos_data[2*n_pool + k] = e.x;
-            pool_pos_data[3*n_pool + k] = t;
+            const auto & e = cells.ext_get(sc.first[k]);
+            sc.pool_pos[1*n_pool + k] = e.y;
+            sc.pool_pos[2*n_pool + k] = e.x;
+            sc.pool_pos[3*n_pool + k] = t;
         }
     }
 
-    std::vector<ggml_fp16_t> pool_mask_data(n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
-    std::vector<int32_t>     tail_idxs_data(kpool*n_tokens, 0);
+    sc.pool_mask.assign((size_t) n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
+    sc.tail_idxs.assign((size_t) kpool*n_tokens, 0);
 
     const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
     for (int64_t i = 0; i < n_tokens; ++i) {
         // a token shared by several sequences has the same history in each, so its first one stands for all
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
         const uint32_t     s      = ubatch->seq_idx[seq_id];
-        const int32_t      r      = rank[s][sinfo.idxs[0][i]];
+        const int32_t      r      = sc.rank[(size_t) s * n_kv + sinfo.idxs[0][i]];
         GGML_ASSERT(r >= 0);
         const int32_t      group  = r/kpool;
+        const int32_t *    pools  = sc.seq_pools.data() + sc.seq_pools_off[s];
+        const int32_t *    ord    = sc.order.data() + sc.order_off[s];
 
         // the token sees the full pools of its sequence before its own
         for (int32_t g = 0; g < group; ++g) {
-            pool_mask_data[i*n_pool + seq_pools[s][g]] = zero;
+            sc.pool_mask[i*n_pool + pools[g]] = zero;
         }
 
         // the token's own pool, up to the token itself, the token's cell again for the members it does not have yet
         for (int32_t m = 0; m < (int32_t) kpool; ++m) {
             const int32_t rm = group*(int32_t) kpool + m;
-            tail_idxs_data[i*kpool + m] = rm <= r ? order[s][rm] : (int32_t) sinfo.idxs[0][i];
+            sc.tail_idxs[i*kpool + m] = rm <= r ? ord[rm] : (int32_t) sinfo.idxs[0][i];
         }
     }
 
-    ggml_backend_tensor_set(pool_idxs, pool_idxs_data.data(), 0, ggml_nbytes(pool_idxs));
-    ggml_backend_tensor_set(pool_pos,  pool_pos_data.data(),  0, ggml_nbytes(pool_pos));
-    ggml_backend_tensor_set(pool_mask, pool_mask_data.data(), 0, ggml_nbytes(pool_mask));
-    ggml_backend_tensor_set(tail_idxs, tail_idxs_data.data(), 0, ggml_nbytes(tail_idxs));
+    ggml_backend_tensor_set(pool_idxs, sc.pool_idxs.data(), 0, ggml_nbytes(pool_idxs));
+    ggml_backend_tensor_set(pool_pos,  sc.pool_pos.data(),  0, ggml_nbytes(pool_pos));
+    ggml_backend_tensor_set(pool_mask, sc.pool_mask.data(), 0, ggml_nbytes(pool_mask));
+    ggml_backend_tensor_set(tail_idxs, sc.tail_idxs.data(), 0, ggml_nbytes(tail_idxs));
 }
 
 bool llama_kv_cache::has_cell_ext() const {
@@ -3981,20 +4002,20 @@ bool llama_kv_cache::state_partial_has_rows() const {
 // one the blob names (state_read_span_sinfo). So the section index says which seat held the rows, and nothing else -
 // and the disk tier hashes these bytes, so a conversation restored onto another seat rehashed every window of itself
 // as new. Emitting the rows in the first section makes the bytes say what they hold.
-std::vector<uint32_t> llama_kv_cache::span_stream_order(llama_seq_id seq_id) const {
-    std::vector<uint32_t> order;
-    order.reserve(n_stream);
+// order[0..n) is the stream order, in the caller's array: a write-through pass walks every stream of every span
+uint32_t llama_kv_cache::span_stream_order(llama_seq_id seq_id, uint32_t * order) const {
+    uint32_t n = 0;
 
     const uint32_t strm_self = seq_to_stream[seq_id];
-    order.push_back(strm_self);
+    order[n++] = strm_self;
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         if (s != strm_self) {
-            order.push_back(s);
+            order[n++] = s;
         }
     }
 
-    return order;
+    return n;
 }
 
 // the rows of seq_id in stream s with position in [p0, p1), in span order: ascending position, ties in ascending
@@ -4057,9 +4078,16 @@ void llama_kv_cache::state_write_span_rows(llama_io_write_i * const * ios, const
         ios[i]->write(&n_stream, sizeof(n_stream));
     }
 
-    std::vector<std::pair<llama_pos, uint32_t>> rows;
+    // the span's rows and one run's ranges are walked once per write-through pass, so they keep their capacity on
+    // the thread that walks them
+    thread_local std::vector<std::pair<llama_pos, uint32_t>> rows;
+    thread_local cell_ranges_t cr;
 
-    for (const uint32_t s : span_stream_order(seq_id)) {
+    uint32_t order[LLAMA_MAX_SEQ];
+    const uint32_t n_order = span_stream_order(seq_id, order);
+
+    for (uint32_t oi = 0; oi < n_order; ++oi) {
+        const uint32_t s = order[oi];
         // one walk for every run: the rows of [lo, hi) once, each run a slice of them
         span_rows(s, seq_id, lo, hi, rows);
 
@@ -4082,7 +4110,8 @@ void llama_kv_cache::state_write_span_rows(llama_io_write_i * const * ios, const
             }
 
             // ranges coalesce only pool-contiguous runs, so a scattered sequence becomes several ranges of the right rows
-            cell_ranges_t cr { s, {} };
+            cr.strm = s;
+            cr.data.clear();
 
             const auto r_beg = w0 + (std::ptrdiff_t) i0;
             const auto r_end = w0 + (std::ptrdiff_t) i1;
@@ -4322,20 +4351,24 @@ void llama_kv_cache::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
     const auto & cells = v_cells[cr.strm];
 
+    // a write-through walks one cell per row: the cell's seq ids go into a stack array, never a vector per cell
+    llama_seq_id seq_ids[LLAMA_MAX_SEQ];
+
     for (const auto & range : cr.data) {
         for (uint32_t i = range.first; i < range.second; ++i) {
-            std::vector<llama_seq_id> seq_ids;
+            const auto & cell_seqs = cells.seq_get_all(i);
+            uint32_t n_seq_id = 0;
 
             for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+                if (!cell_seqs.test(cur)) {
+                    continue;
+                }
                 if (cur == seq_id || seq_id == -1) {
-                    if (cells.seq_has(i, cur)) {
-                        seq_ids.push_back(cur);
-                    }
+                    seq_ids[n_seq_id++] = cur;
                 }
             }
 
-            const llama_pos pos     = cells.pos_get(i);
-            const uint32_t n_seq_id = seq_ids.size();
+            const llama_pos pos = cells.pos_get(i);
 
             io.write(&pos,      sizeof(pos));
             io.write(&n_seq_id, sizeof(n_seq_id));
@@ -4345,7 +4378,8 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
                 io.write(&ext, sizeof(ext));
             }
 
-            for (const auto & seq_id_cur : seq_ids) {
+            for (uint32_t k = 0; k < n_seq_id; ++k) {
+                const llama_seq_id seq_id_cur = seq_ids[k];
                 // a single sequence's blob is read back by state_read_meta's single-sequence branch, which reads
                 // this field and discards it: the rows join dest_seq_id, whatever id wrote them. So the seat's id
                 // here is not information, it is a stamp - and the disk tier hashes these bytes. The server hands
@@ -4480,14 +4514,19 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             seq_rm(dest_seq_id, -1, -1);
         }
 
-        llama_batch_allocr balloc(hparams.n_pos_per_embd());
+        // made once per cache and refilled: a restore reads its cells without a batch allocator of its own
+        if (!balloc_read) {
+            balloc_read = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd());
+        }
+        llama_batch_allocr & balloc = *balloc_read;
 
         llama_ubatch ubatch = balloc.ubatch_reserve(cell_count, 1);
 
         ubatch.seq_id_unq[0] = dest_seq_id;
 
         // the ext as it was saved, to put back after apply_ubatch()
-        std::vector<llama_kv_cell_ext> exts;
+        auto & exts = exts_read;
+        exts.clear();
         if (has_cell_ext()) {
             exts.resize(cell_count);
         }

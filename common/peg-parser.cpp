@@ -294,18 +294,20 @@ static common_trie build_until_matcher(const common_peg_arena &                 
 struct parser_executor;
 
 common_peg_parser_id common_peg_arena::add_parser(common_peg_parser_variant parser) {
-    common_peg_parser_id id = parsers_.size();
-    parsers_.push_back(std::move(parser));
+    impl & a = mut();
+    common_peg_parser_id id = a.parsers.size();
+    a.parsers.push_back(std::move(parser));
     return id;
 }
 
 void common_peg_arena::add_rule(const std::string & name, common_peg_parser_id id) {
-    rules_[name] = id;
+    mut().rules[name] = id;
 }
 
 common_peg_parser_id common_peg_arena::get_rule(const std::string & name) const {
-    auto it = rules_.find(name);
-    if (it == rules_.end()) {
+    const auto & rules = ro().rules;
+    auto it = rules.find(name);
+    if (it == rules.end()) {
         throw std::runtime_error("Rule not found: " + name);
     }
     return it->second;
@@ -1001,25 +1003,26 @@ struct parser_executor {
 };
 
 common_peg_parse_result common_peg_arena::parse(common_peg_parse_context & ctx, size_t start) const {
-    if (root_ == COMMON_PEG_INVALID_PARSER_ID) {
+    const impl & a = ro();
+    if (a.root == COMMON_PEG_INVALID_PARSER_ID) {
         throw std::runtime_error("No root parser set");
     }
 
     // Initialize rule depth for all parsers
-    ctx.rule_depth.assign(parsers_.size(), 0);
+    ctx.rule_depth.assign(a.parsers.size(), 0);
 
-    return parse(root_, ctx, start);
+    return parse(a.root, ctx, start);
 }
 
 common_peg_parse_result common_peg_arena::parse(common_peg_parser_id id, common_peg_parse_context & ctx, size_t start) const {
     // Execute parser
-    const auto & parser = parsers_.at(id);
+    const auto & parser = ro().parsers.at(id);
     parser_executor exec(*this, ctx, start);
     return std::visit(exec, parser);
 }
 
 common_peg_parser_id common_peg_arena::resolve_ref(common_peg_parser_id id) {
-    const auto & parser = parsers_.at(id);
+    const auto & parser = ro().parsers.at(id);
     if (auto ref = std::get_if<common_peg_ref_parser>(&parser)) {
         return get_rule(ref->name);
     }
@@ -1053,7 +1056,8 @@ std::string common_peg_ast_arena::dump() {
 
 void common_peg_arena::resolve_refs() {
     // Walk through all parsers and replace refs with their corresponding rule IDs
-    for (auto & parser : parsers_) {
+    impl & a = mut();
+    for (auto & parser : a.parsers) {
         std::visit([this](auto & p) {
             using T = std::decay_t<decltype(p)>;
 
@@ -1109,8 +1113,8 @@ void common_peg_arena::resolve_refs() {
     }
 
     // Also flatten root if it's a ref
-    if (root_ != COMMON_PEG_INVALID_PARSER_ID) {
-        root_ = resolve_ref(root_);
+    if (a.root != COMMON_PEG_INVALID_PARSER_ID) {
+        a.root = resolve_ref(a.root);
     }
 }
 
@@ -1127,7 +1131,7 @@ std::string common_peg_arena::dump_impl(common_peg_parser_id                    
     }
     visited.insert(id);
 
-    const auto & parser = parsers_.at(id);
+    const auto & parser = ro().parsers.at(id);
 
     return std::visit([this, &visited](const auto & p) -> std::string {
         using T = std::decay_t<decltype(p)>;
@@ -1292,7 +1296,7 @@ common_peg_parser operator|(const std::string & str, const common_peg_parser & p
 common_peg_parser_builder::common_peg_parser_builder() {}
 
 common_peg_parser_builder::common_peg_parser_builder(common_peg_tokens tokens) {
-    arena_.tokens_ = std::move(tokens);
+    arena_.mut().tokens = std::move(tokens);
 }
 
 common_peg_parser common_peg_parser_builder::until_one_of(const std::vector<std::string> & delimiters) {
@@ -1325,7 +1329,7 @@ common_peg_parser common_peg_parser_builder::through(const common_peg_parser & c
 }
 
 common_peg_parser common_peg_parser_builder::token(const std::string & piece) {
-    auto token = arena_.tokens_.token_id(piece);
+    auto token = arena_.ro().tokens.token_id(piece);
     if (token == LLAMA_TOKEN_NULL) {
         return literal(piece);
     }
@@ -1343,7 +1347,7 @@ common_peg_parser common_peg_parser_builder::token(const std::vector<std::string
 
     common_peg_token_not_parser p;
     for (const auto & piece : pieces) {
-        auto token = arena_.tokens_.token_id(piece);
+        auto token = arena_.ro().tokens.token_id(piece);
         if (token == LLAMA_TOKEN_NULL) {
             throw std::invalid_argument("token is not registered with the builder: " + piece);
         }
@@ -1453,7 +1457,7 @@ common_peg_parser common_peg_parser_builder::rule(const std::string & name, cons
 
     // Replace placeholder with actual rule
     auto rule_id = arena_.add_parser(common_peg_rule_parser{clean_name, parser.id(), trigger});
-    arena_.rules_[clean_name] = rule_id;
+    arena_.mut().rules[clean_name] = rule_id;
 
     return ref(clean_name);
 }
@@ -2012,6 +2016,7 @@ static void collect_reachable(
 
 // GBNF generation implementation
 void common_peg_arena::build_grammar(const common_grammar_builder & builder, bool lazy) const {
+    const impl & a = ro();
     common_peg_reachable reachable;
 
     // A raw string value is parsed by the child rather than constrained by the schema
@@ -2022,7 +2027,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
     // Unwrap the parser so we can properly check if it's a sequence or choice
     auto effective_parser = [&](common_peg_parser_id id) -> const common_peg_parser_variant & {
         while (true) {
-            const auto & p = parsers_.at(id);
+            const auto & p = a.parsers.at(id);
             if (const auto * tag = std::get_if<common_peg_tag_parser>(&p)) {
                 id = tag->child;
             } else if (const auto * atomic = std::get_if<common_peg_atomic_parser>(&p)) {
@@ -2041,7 +2046,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
 
     // Generate GBNF for a parser
     std::function<std::string(common_peg_parser_id)> to_gbnf = [&](common_peg_parser_id id) -> std::string {
-        const auto & parser = parsers_.at(id);
+        const auto & parser = a.parsers.at(id);
 
         return std::visit([&](const auto & p) -> std::string {
             using T = std::decay_t<decltype(p)>;
@@ -2184,8 +2189,8 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
 
     // Trigger rules, sorted for a predictable order
     std::vector<const common_peg_rule_parser *> trigger_rules;
-    for (const auto & [name, id] : rules_) {
-        if (auto rule = std::get_if<common_peg_rule_parser>(&parsers_.at(id))) {
+    for (const auto & [name, id] : a.rules) {
+        if (auto rule = std::get_if<common_peg_rule_parser>(&a.parsers.at(id))) {
             if (rule->trigger) {
                 trigger_rules.push_back(rule);
             }
@@ -2213,19 +2218,19 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
         }
     } else if (lazy) {
         for (const auto * rule : trigger_rules) {
-            collect_reachable(*this, rules_.at(rule->name), reachable);
+            collect_reachable(*this, a.rules.at(rule->name), reachable);
         }
     } else {
-        collect_reachable(*this, root_, reachable);
+        collect_reachable(*this, a.root, reachable);
     }
 
     // Create GBNF rules for all reachable rules
-    for (const auto & [name, rule_id] : rules_) {
+    for (const auto & [name, rule_id] : a.rules) {
         if (reachable.rules.find(name) == reachable.rules.end()) {
             continue;
         }
 
-        const auto & parser = parsers_.at(rule_id);
+        const auto & parser = a.parsers.at(rule_id);
         if (auto rule = std::get_if<common_peg_rule_parser>(&parser)) {
             builder.add_rule(rule->name, to_gbnf(rule->child));
         }
@@ -2253,8 +2258,8 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
             trigger_names.push_back(rule->name);
         }
         builder.add_rule("root", string_join(trigger_names, " | "));
-    } else if (root_ != COMMON_PEG_INVALID_PARSER_ID) {
-        builder.add_rule("root", to_gbnf(root_));
+    } else if (a.root != COMMON_PEG_INVALID_PARSER_ID) {
+        builder.add_rule("root", to_gbnf(a.root));
     }
 }
 

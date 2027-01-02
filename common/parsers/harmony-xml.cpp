@@ -1,4 +1,5 @@
 #include "parsers.h"
+#include "alloc-arena.h"
 
 // Harmony with XML tool calls: <|start|>assistant to=NAME<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="KEY">\nVALUE\n</rfl:parameter>
 namespace {
@@ -32,9 +33,11 @@ common_chat_params harmony_xml_dialect::init(
     data.thinking_end_tags  = {"<|end|>"};
 
     // EOG text must reach the parser: an XML call has no closing tag of its own
-    static const std::vector<std::string> EOG = {
-        "<|call|>", "<|return|>", "<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
-    };
+    const auto & EOG = common_arena::heap_static([] {
+        return std::vector<std::string>{
+            "<|call|>", "<|return|>", "<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
+        };
+    });
 
     data.preserved_tokens = {
         "<|channel|>", "<|constrain|>", "<|message|>", "<|start|>", "<|end|>",
@@ -57,8 +60,8 @@ common_chat_params harmony_xml_dialect::init(
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    static const std::string PARAM_OPEN  = "<rfl:parameter name=\"";
-    static const std::string PARAM_CLOSE = "\n</rfl:parameter>";
+    const auto & PARAM_OPEN  = common_arena::heap_static([] { return std::string("<rfl:parameter name=\""); });
+    const auto & PARAM_CLOSE = common_arena::heap_static([] { return std::string("\n</rfl:parameter>"); });
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.literal("<|start|>assistant"));

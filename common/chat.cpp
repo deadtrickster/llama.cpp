@@ -1,3 +1,4 @@
+#include "alloc-arena.h"
 #include "chat.h"
 
 #include "chat-auto-parser-helpers.h"
@@ -902,14 +903,16 @@ bool common_chat_templates_was_explicit(const struct common_chat_templates * tmp
 // renders a task template (e.g. "tts") with the given variables
 static std::string common_chat_template_render(const common_chat_template & tmpl, const json & vars, const std::shared_ptr<common_tts_dicts> & tts_dicts,
                                                const common_tts_g2p & g2p = nullptr) {
-    jinja::context ctx(tmpl.source());
-    // text normalization helpers: tts_norm_scan(), tts_norm_sub(), tts_dict() and tts_g2p(), see docs/tts-norm-patterns.md
-    common_chat_tts_norm_add_builtins(ctx, tts_dicts, g2p);
-    jinja::global_from_json(ctx, vars, false);
-    ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
-    ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(tmpl.eos_token()));
-    jinja::runtime runtime(ctx);
-    return jinja::runtime::gather_string_parts(runtime.execute(tmpl.prog))->as_string().str();
+    return common_arena::render([&]() -> std::string {
+        jinja::context ctx(tmpl.source());
+        // text normalization helpers: tts_norm_scan(), tts_norm_sub(), tts_dict() and tts_g2p(), see docs/tts-norm-patterns.md
+        common_chat_tts_norm_add_builtins(ctx, tts_dicts, g2p);
+        jinja::global_from_json(ctx, vars, false);
+        ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
+        ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(tmpl.eos_token()));
+        jinja::runtime runtime(ctx);
+        return jinja::runtime::gather_string_parts(runtime.execute(tmpl.prog))->as_string().str();
+    });
 }
 
 // LFM3 format detection: template renders deferred tools inside <additional_tools>...</additional_tools>
@@ -939,6 +942,7 @@ static bool is_cohere_asr_template(const std::string & src) {
 
 // Qwen3-ASR: language code or name -> name of a supported language, empty if not supported
 static std::string qwen3_asr_language_name(const std::string & language) {
+    common_arena::heap_scope heap;
     static const std::map<std::string, std::string> names = {
         { "ar", "Arabic" }, { "cs", "Czech" }, { "da", "Danish" }, { "de", "German" }, { "el", "Greek" },
         { "en", "English" }, { "es", "Spanish" }, { "fa", "Persian" }, { "fi", "Finnish" }, { "fil", "Filipino" },
@@ -964,6 +968,7 @@ static std::string qwen3_asr_language_name(const std::string & language) {
 
 // LFM3-Audio: language code -> name
 static std::string lfm3_language_name(const std::string & language) {
+    common_arena::heap_scope heap;
     static const std::map<std::string, std::string> names = {
         { "ar", "Arabic" }, { "da", "Danish" }, { "de", "German" }, { "el", "Greek" }, { "en", "English" },
         { "es", "Spanish" }, { "fi", "Finnish" }, { "fr", "French" }, { "he", "Hebrew" }, { "it", "Italian" },
@@ -1317,62 +1322,70 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     const std::optional<json> & messages_override,
     const std::optional<json> & tools_override,
     const std::optional<json> & additional_context) {
-    jinja::context ctx(tmpl.source());
+    // the render's values and the input json live in the thread's arena, reset when the render ends
+    const auto rendered = common_arena::render([&]() {
+        jinja::context ctx(tmpl.source());
 
-    // messages_override is already built for this template, do not touch its content parts
-    json inp = json{
-        {"messages", messages_override.has_value()
-            ? *messages_override
-            : messages_inp_normalizer(tmpl.original_caps()).normalize(inputs.messages)},
-        {"bos_token", tmpl.bos_token()},
-        {"eos_token", tmpl.eos_token()},
-        {"enable_thinking", inputs.enable_thinking},
-    };
-    if (tools_override.has_value() || !inputs.tools.empty()) {
-        inp["tools"] = tools_override.has_value() ? *tools_override : inputs.tools;
-    }
-    if (inputs.extra_context.is_object()) {
-        // TODO: do we need to merge, or replacing is fine?
-        for (const auto & [k, v] : inputs.extra_context.items()) {
-            inp[k] = v;
+        // messages_override is already built for this template, do not touch its content parts
+        json inp = json{
+            {"messages", messages_override.has_value()
+                ? *messages_override
+                : messages_inp_normalizer(tmpl.original_caps()).normalize(inputs.messages)},
+            {"bos_token", tmpl.bos_token()},
+            {"eos_token", tmpl.eos_token()},
+            {"enable_thinking", inputs.enable_thinking},
+        };
+        if (tools_override.has_value() || !inputs.tools.empty()) {
+            inp["tools"] = tools_override.has_value() ? *tools_override : inputs.tools;
         }
-    }
-    if (additional_context.has_value()) {
-        // TODO: merge properly instead of overwriting (matching old behavior)
-        for (const auto & [k, v] : additional_context->items()) {
-            inp[k] = v;
+        if (inputs.extra_context.is_object()) {
+            // TODO: do we need to merge, or replacing is fine?
+            for (const auto & [k, v] : inputs.extra_context.items()) {
+                inp[k] = v;
+            }
         }
-    }
-    if (inputs.add_generation_prompt) {
-        inp["add_generation_prompt"] = true;
-    }
-    if (inp.contains("preserve_reasoning") && inp["preserve_reasoning"].is_boolean()) {
-        bool enabled = inp["preserve_reasoning"].get<bool>();
-        jinja::caps_apply_preserve_reasoning(ctx, enabled);
-    }
-    if (inp.contains("reasoning_effort") && inp["reasoning_effort"].is_string() && !inp["reasoning_effort"].empty()) {
-        std::string reasoning_effort = inp["reasoning_effort"].get<std::string>();
-        jinja::caps_apply_reasoning_effort(ctx, reasoning_effort);
-    }
+        if (additional_context.has_value()) {
+            // TODO: merge properly instead of overwriting (matching old behavior)
+            for (const auto & [k, v] : additional_context->items()) {
+                inp[k] = v;
+            }
+        }
+        if (inputs.add_generation_prompt) {
+            inp["add_generation_prompt"] = true;
+        }
+        if (inp.contains("preserve_reasoning") && inp["preserve_reasoning"].is_boolean()) {
+            bool enabled = inp["preserve_reasoning"].get<bool>();
+            jinja::caps_apply_preserve_reasoning(ctx, enabled);
+        }
+        if (inp.contains("reasoning_effort") && inp["reasoning_effort"].is_string() && !inp["reasoning_effort"].empty()) {
+            std::string reasoning_effort = inp["reasoning_effort"].get<std::string>();
+            jinja::caps_apply_reasoning_effort(ctx, reasoning_effort);
+        }
 
-    jinja::global_from_json(ctx, inp, inputs.mark_input);
-    if (!inputs.media_markers.empty()) {
-        chat_mark_media(ctx.get_val("messages"), inputs.media_markers);
-    }
+        jinja::global_from_json(ctx, inp, inputs.mark_input);
+        if (!inputs.media_markers.empty()) {
+            chat_mark_media(ctx.get_val("messages"), inputs.media_markers);
+        }
 
-    // bos/eos come from the model, not from the user
-    ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
-    ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(tmpl.eos_token()));
+        // bos/eos come from the model, not from the user
+        ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
+        ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(tmpl.eos_token()));
 
-    // render
-    jinja::runtime runtime(ctx);
-    const jinja::value results = runtime.execute(tmpl.prog);
-    auto parts = jinja::runtime::gather_string_parts(results);
+        // render
+        jinja::runtime runtime(ctx);
+        const jinja::value results = runtime.execute(tmpl.prog);
+        auto parts = jinja::runtime::gather_string_parts(results);
+
+        std::vector<common_chat_prompt_part> out;
+        out.reserve(parts->val_str.parts.size());
+        for (auto & part : parts->val_str.parts) {
+            out.push_back({ std::move(part.val), part.mark });
+        }
+        return out;
+    });
 
     common_chat_prompt result;
-    for (auto & part : parts->val_str.parts) {
-        result.parts.push_back({std::move(part.val), part.mark});
-    }
+    result.parts = std::move(rendered);
 
     // TODO: improve this later
     if (inputs.add_bos && !result.parts.empty()) {
@@ -2000,6 +2013,7 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
 }
 
 static const common_peg_arena & chat_content_only_parser() {
+    common_arena::heap_scope heap;
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
     return content_only;
@@ -2114,6 +2128,7 @@ size_t common_chat_session::message_start_chars(size_t k) const {
 // The stub render is compared with the full render where each input part that is a whole long string reads as its
 // stub; an offset that falls inside an input part is not trusted and is found by the real render instead
 static const std::string & span_stub_tag() {
+    common_arena::heap_scope heap;
     static const std::string tag = [] {
         std::random_device rd;
         char buf[40];

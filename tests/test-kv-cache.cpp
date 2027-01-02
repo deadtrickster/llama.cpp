@@ -1,4 +1,6 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-kpool.h"
+#include "llama-io.h"
 #include "llama-model.h"
 
 #include <algorithm>
@@ -8,6 +10,30 @@
 #include <numeric>
 #include <string>
 #include <vector>
+
+// [alloc-count] heap calls of a state write: the counting shim's rule, in-process
+static long g_n_alloc  = 0;
+static bool g_counting = false;
+
+static void * counted_alloc(size_t n) {
+    if (g_counting) {
+        ++g_n_alloc;
+    }
+    void * p = std::malloc(n ? n : 1);
+    if (!p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+void * operator new(size_t n) { return counted_alloc(n); }
+void * operator new[](size_t n) { return counted_alloc(n); }
+void * operator new(size_t n, const std::nothrow_t &) noexcept { try { return counted_alloc(n); } catch (...) { return nullptr; } }
+void * operator new[](size_t n, const std::nothrow_t &) noexcept { try { return counted_alloc(n); } catch (...) { return nullptr; } }
+void operator delete(void * p) noexcept { std::free(p); }
+void operator delete[](void * p) noexcept { std::free(p); }
+void operator delete(void * p, size_t) noexcept { std::free(p); }
+void operator delete[](void * p, size_t) noexcept { std::free(p); }
 
 static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams = {};
@@ -42,6 +68,75 @@ static void kv_add_tokens(llama_kv_cache & kv, llama_seq_id seq_id, llama_pos p0
     const auto sinfo = kv.find_slot(ubatch, false);
     GGML_ASSERT(!sinfo.empty());
     kv.apply_ubatch(sinfo, ubatch);
+}
+
+// a state write walks one cell per row of the span: it must not allocate per cell, nor per write-through pass
+struct counting_io : public llama_io_write_i {
+    size_t bytes = 0;
+
+    void write(const void *, size_t size) override { bytes += size; }
+    void write_tensor(ggml_tensor *, size_t, size_t size) override { bytes += size; }
+    void write_tensor_as(ggml_tensor *, size_t, size_t size, ggml_type) override { bytes += size; }
+    size_t n_bytes() override { return bytes; }
+};
+
+static int test_state_write_span_allocs() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 2);
+
+    // unified: one stream, cells shared by two sequences through seq_cp
+    llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            false, false, true, 2048, 4, 0, LLAMA_SWA_TYPE_NONE,
+            nullptr, nullptr, nullptr, nullptr);
+
+    kv_add_tokens(kv, 0, 0, 1024);
+    kv.seq_cp(0, 1, -1, -1);   // every cell is visible to both sequences
+    kv_add_tokens(kv, 2, 0, 512);
+
+    counting_io io;
+    llama_io_write_i * ios[1] = { &io };
+    const llama_state_span_rows spans[1] = { { 0, 1536, 0, UINT32_MAX } };
+
+    // the first pass takes the thread's scratch and is not counted
+    kv.state_write_span_rows(ios, spans, 1, 0);
+    if (io.bytes == 0) {
+        fprintf(stderr, "state write of a shared span wrote nothing\n");
+        return 1;
+    }
+
+    g_n_alloc  = 0;
+    g_counting = true;
+    for (int i = 0; i < 8; ++i) {
+        io.bytes = 0;
+        kv.state_write_span_rows(ios, spans, 1, 0);
+    }
+    g_counting = false;
+
+    printf("state_write_span_rows: %ld allocations over 8 passes of 1536 shared cells\n", g_n_alloc);
+    if (g_n_alloc != 0) {
+        return 1;
+    }
+
+    // a cache with a stream per sequence: the order walks the streams without a vector per pass
+    llama_kv_cache kv2(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            false, false, false, 512, 4, 0, LLAMA_SWA_TYPE_NONE,
+            nullptr, nullptr, nullptr, nullptr);
+    kv_add_tokens(kv2, 0, 0, 256);
+    kv_add_tokens(kv2, 1, 0, 256);
+    const llama_state_span_rows spans2[1] = { { 0, 256, 0, UINT32_MAX } };
+    kv2.state_write_span_rows(ios, spans2, 1, 0);
+    g_n_alloc  = 0;
+    g_counting = true;
+    for (int i = 0; i < 8; ++i) {
+        io.bytes = 0;
+        kv2.state_write_span_rows(ios, spans2, 1, 0);
+    }
+    g_counting = false;
+    printf("state_write_span_rows: %ld allocations over 8 passes of 256 cells in a 4-stream cache\n", g_n_alloc);
+    if (g_n_alloc != 0) {
+        return 1;
+    }
+    return 0;
 }
 
 // [kv-file] a pool resize rebuilds the layout at the new cell count; the layers the constructor mapped in the
@@ -200,6 +295,72 @@ static int test_kpool_scans_bounded() {
     }
 
     printf("kpool-scan: a memo lives no longer than its sequence and its cells\n");
+    return 0;
+}
+
+// the k-pool input's scratch is the ubatch's: a prefill chunk or a decode step must not allocate for it
+static int test_kpool_set_input_allocs() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 2);
+
+    const int64_t n_kv    = 256;
+    const int64_t r       = 8;
+    const int64_t n_pools = n_kv/r;
+
+    llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            false, false, true, 256, 8, 0, LLAMA_SWA_TYPE_NONE,
+            nullptr, nullptr, nullptr, nullptr);
+
+    kv_add_tokens(kv, 0, 0, 16);
+
+    ggml_context_ptr ctx(ggml_init({ 1 << 20, nullptr, true }));
+    ggml_tensor * pool_cells = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_pools*r, 1);
+    ggml_tensor * pool_bias  = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_pools, 1, 1);
+    ggml_tensor * sel_mask   = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, n_kv, 1, 1, 1);
+    ggml_tensor * cand_mask  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, n_kv, 1, 1, 1);
+
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    ggml_backend_free(backend);
+
+    llama_seq_id seq0 = 0;
+    std::vector<llama_token>    token(1, 1);
+    std::vector<llama_pos>      pos(1, 0);
+    std::vector<int32_t>        n_seq_id(1, 1);
+    std::vector<llama_seq_id *> seq_ids(1, &seq0);
+
+    llama_ubatch ubatch = {};
+    ubatch.n_tokens     = 1;
+    ubatch.n_seq_tokens = 1;
+    ubatch.n_seqs       = 1;
+    ubatch.n_seqs_unq   = 1;
+    ubatch.n_pos        = 1;
+    ubatch.token        = token.data();
+    ubatch.pos          = pos.data();
+    ubatch.n_seq_id     = n_seq_id.data();
+    ubatch.seq_id       = seq_ids.data();
+    ubatch.seq_id_unq   = &seq0;
+
+    auto run = [&]() {
+        llama_kv_cache_set_input_kpool(&kv, nullptr, pool_cells, nullptr, pool_bias, sel_mask, cand_mask,
+                nullptr, nullptr, nullptr, nullptr, 0, false, &ubatch, (uint32_t) r);
+    };
+
+    // the first call fills the sequence's memo, the next ones read it
+    run();
+
+    g_n_alloc  = 0;
+    g_counting = true;
+    for (int i = 0; i < 8; ++i) {
+        run();
+    }
+    g_counting = false;
+
+    printf("kpool set_input: %ld allocations over 8 ubatches\n", g_n_alloc);
+    if (g_n_alloc != 0) {
+        fprintf(stderr, "kpool set_input allocated %ld times over 8 ubatches\n", g_n_alloc);
+        return 1;
+    }
     return 0;
 }
 
@@ -458,8 +619,10 @@ int main() {
     }
 
     int fails = 0;
+    fails += test_state_write_span_allocs();
     fails += test_kv_file_resize();
     fails += test_kpool_scans_bounded();
+    fails += test_kpool_set_input_allocs();
 
     llama_backend_free();
     if (fails) {

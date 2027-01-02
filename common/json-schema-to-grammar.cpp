@@ -1,4 +1,5 @@
 #include "json-schema-to-grammar.h"
+#include "alloc-arena.h"
 #include "common.h"
 #include "trie.h"
 #include "unicode.h"
@@ -261,6 +262,7 @@ static std::unordered_map<std::string, BuiltinRule> STRING_FORMAT_RULES = {
 };
 
 static bool is_reserved_name(const std::string & name) {
+    common_arena::heap_scope heap;
     static const std::unordered_set<std::string> RESERVED_NAMES = [] {
         std::unordered_set<std::string> s;
         s.insert("root");

@@ -407,6 +407,22 @@ private:
     void kpool_scan_prune() const;
     void kpool_scan_clear() const;
 
+    // set_input_kpool's per-step arrays, kept with their capacity: a decode step sets its inputs without allocating
+    struct kpool_input_scratch {
+        std::vector<int32_t>     idxs, first, pool_next, pool_by_first;
+        std::vector<int32_t>     seq_pools, seq_pools_off;  // pools of sequence s: seq_pools[off[s], off[s + 1])
+        std::vector<int32_t>     order, order_off;          // cells of sequence s in order: order[off[s], off[s + 1])
+        std::vector<int32_t>     rank;                      // n_seqs_unq x n_kv
+        std::vector<std::pair<llama_pos, int32_t>> seq_cells;
+        std::vector<int32_t>     pool_idxs, pool_pos, tail_idxs;
+        std::vector<ggml_fp16_t> pool_mask;
+    };
+    mutable kpool_input_scratch kpool_in;
+
+    // state_read_meta's batch allocator and saved cell exts, kept between restores
+    mutable std::unique_ptr<llama_batch_allocr> balloc_read;
+    mutable std::vector<llama_kv_cell_ext>      exts_read;
+
     uint32_t n_seq_max = 1; // [seq-max] mutable under a unified cache, see seq_max_resize()
 
     // [pool] a dry-run cap on the n_kv the full-memory context reports; 0 = none. see set_n_kv_limit()
@@ -530,7 +546,7 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
     };
 
-    std::vector<uint32_t> span_stream_order(llama_seq_id seq_id) const;
+    uint32_t span_stream_order(llama_seq_id seq_id, uint32_t * order) const;
     void span_rows(uint32_t s, llama_seq_id seq_id, llama_pos p0, llama_pos p1, std::vector<std::pair<llama_pos, uint32_t>> & rows) const;
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;

@@ -57,6 +57,8 @@ include(parsers/sources.cmake)
 
 add_library(${TARGET}
     ${LLAMA_CHAT_PARSERS_SOURCES}
+    alloc-arena.cpp
+    alloc-arena.h
     arg.cpp
     arg.h
     base64.hpp
@@ -64,6 +66,8 @@ add_library(${TARGET}
     chat-auto-parser-helpers.cpp
     chat-auto-parser.h
     chat-diff-analyzer.cpp
+    chat-grammar-cache.cpp
+    chat-grammar-cache.h
     chat-peg-parser.cpp
     chat-peg-parser.h
     chat-tts-norm.cpp

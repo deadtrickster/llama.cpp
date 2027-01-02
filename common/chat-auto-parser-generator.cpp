@@ -1,5 +1,6 @@
 #include "chat-auto-parser-helpers.h"
 #include "chat-auto-parser.h"
+#include "chat-grammar-cache.h"
 #include "chat-peg-parser.h"
 #include "chat.h"
 #include "common.h"
@@ -61,6 +62,16 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
         data.prompt.append(data.generation_prompt);
     }
 
+    // every turn of a conversation carries the same tools and schema: keep the parser and its grammar
+    const auto cache_key = common_chat_grammar_cache::key_for(tmpl, inputs, parser_generation_prompt);
+    if (const auto cached = common_chat_grammar_cache::find(cache_key)) {
+        data.parser           = cached->parser;
+        data.grammar_lazy     = cached->grammar_lazy;
+        data.grammar          = cached->grammar;
+        data.grammar_triggers = cached->triggers;
+        return data;
+    }
+
     data.parser = autoparser.build_parser(inputs, parser_generation_prompt);
 
     // Build grammar if tools are present
@@ -104,6 +115,15 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
                 data.grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "{\"type\": \"function\"," });
             }
         }
+    }
+
+    {
+        auto cached = std::make_shared<common_chat_grammar_cache::entry>();
+        cached->parser       = data.parser;
+        cached->grammar      = data.grammar;
+        cached->grammar_lazy = data.grammar_lazy;
+        cached->triggers     = data.grammar_triggers;
+        common_chat_grammar_cache::store(cache_key, std::move(cached));
     }
 
     return data;
