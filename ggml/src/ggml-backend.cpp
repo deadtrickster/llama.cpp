@@ -2447,7 +2447,17 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
-        // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+        // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is
+        // done: on the split backend's stream the copy is ordered after its earlier work, and the caller synchronizes
+        // the backend once after the copy loop (host_read_pending) before the host may overwrite the source
+        ggml_backend_buffer_t in_buf  = input->view_src ? input->view_src->buffer : input->buffer;
+        ggml_backend_buffer_t cpy_buf = input_cpy->view_src ? input_cpy->view_src->buffer : input_cpy->buffer;
+        if (in_buf != NULL && cpy_buf != NULL && ggml_backend_buffer_is_host(in_buf) && !ggml_backend_buffer_is_host(cpy_buf) &&
+                split_backend->iface.set_tensor_async != NULL) {
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            return true;
+        }
+        // a host copy: nothing on the split backend's stream reads or writes it
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
