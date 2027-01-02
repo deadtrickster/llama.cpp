@@ -66,6 +66,8 @@ add_library(${TARGET}
     chat-auto-parser-helpers.cpp
     chat-auto-parser.h
     chat-diff-analyzer.cpp
+    chat-grammar-cache.cpp
+    chat-grammar-cache.h
     chat-peg-parser.cpp
     chat-peg-parser.h
     chat-tts-norm.cpp
