@@ -3059,6 +3059,16 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// LLAMA_GRAPH_WIDTH_RECYCLE=1: off by default. The rebuilt graph's nodes sit at the evicted graph's addresses,
+// and the CUDA graph key is made of node addresses: other layouts collide, reset warmup and update captures
+static bool width_cache_recycle() {
+    static const bool recycle = [] {
+        const char * e = getenv("LLAMA_GRAPH_WIDTH_RECYCLE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return recycle;
+}
+
 void llama_context::graph_width_evict_lru(uint64_t keep_key) {
     auto victim = gf_res_width.end();
     for (auto it = gf_res_width.begin(); it != gf_res_width.end(); ++it) {
@@ -3082,7 +3092,9 @@ void llama_context::graph_width_evict_lru(uint64_t keep_key) {
         sched_active = nullptr;
     }
     gf_res_width_bytes -= kept.bytes;
-    gf_res_width_spare = std::move(kept);
+    if (width_cache_recycle()) {
+        gf_res_width_spare = std::move(kept);
+    }
     gf_res_width.erase(victim);
     graph_width_note_peak();
 }
@@ -3209,7 +3221,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 }
             }
             // an eviction above left its pair as the spare: the new key rebuilds into it instead of allocating
-            const bool recycled = gf_res_width_spare.res;
+            const bool recycled = width_cache_recycle() && gf_res_width_spare.res;
             ggml_backend_sched_ptr cand_sched;
             if (!over) {
                 if (recycled) {
@@ -3241,7 +3253,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     }
                 }
                 llama_graph_kept & kept = gf_res_width[key];
-                if (gf_res_width_spare.res) {
+                if (width_cache_recycle() && gf_res_width_spare.res) {
                     // the evicted key's result rebuilds for this one: can_reuse() compares the parameters, not the key
                     kept.res   = std::move(gf_res_width_spare.res);
                     kept.sched = std::move(gf_res_width_spare.sched);

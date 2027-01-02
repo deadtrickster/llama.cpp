@@ -133,6 +133,7 @@ static int run(llama_model * model, const char * cap, std::vector<float> & out, 
 int main(int argc, char ** argv) {
     CHECK(argc == 2, "usage: %s <model.gguf>", argv[0]);
     setenv("LLAMA_GRAPH_WIDTH_CACHE", "16", 0);
+    setenv("LLAMA_GRAPH_WIDTH_RECYCLE", "1", 0);
     setenv("LLAMA_GRAPH_WIDTH_KEY_SEQS", "1", 0);
 
     llama_backend_init();
