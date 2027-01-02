@@ -9,11 +9,10 @@ import requests
 
 from utils import *
 
-# [ingest-ring] the receive rings are sized from a measured default (a 2 MiB ring, not n_ctx * 8) and fault
-# their pages only as a body is written: an idle server holds none of them, and a body's pages go back to
-# the kernel when its slot is released. A body the ring cannot hold waits at the admission gate before it
-# is read: an ingest that does not fit is "not now" (503 + Retry-After), never a whole-body buffer held
-# while it waits.
+# [ingest-ring] the receive rings are sized from a measured default (a 2 MiB ring, not n_ctx * 8), populated at
+# init and resident: no page faults under a body, and the whole cost is n_rings x ring. A body the ring cannot
+# hold waits at the admission gate before it is read: an ingest that does not fit is "not now" (503 +
+# Retry-After), never a whole-body buffer held while it waits.
 
 FILLER = "the caravan crossed the desert counting wells and arguing about maps; water was rationed\n" * 30
 
@@ -67,19 +66,20 @@ def _wait_for(pred, timeout):
     return pred()
 
 
-def test_the_ring_is_sized_from_a_measured_default_and_holds_no_pages_when_idle():
-    """The default is a 2 MiB ring (production's largest body was 0.67 MiB) and the rings are not populated
-    at init: before a chat request the process holds none of their pages, and after the slot is released the
-    pages the body wrote are punched back out of the memfd."""
+def test_the_ring_is_sized_from_a_measured_default_and_holds_its_pages_steady():
+    """The default is a 2 MiB ring (production's largest body was 0.67 MiB), populated at init: the process
+    starts with exactly n_rings x ring resident, and a chat body leaves that figure where it was. The ring is
+    scratch, so the pages are not punched back out - that would be a page-fault storm on the next body."""
     s = _server()
     s.start()
     try:
-        assert _ring_rss_kib(s.process.pid) == 0, "the rings are populated at startup, before any body"
+        assert _ring_rss_kib(s.process.pid) == 5 * 2048, (
+            f"the rings hold {_ring_rss_kib(s.process.pid)} KiB at startup, not 5 x 2 MiB populated")
         r = requests.post(s.make_url("/v1/chat/completions/input_tokens"), data=_body("hello " + FILLER),
                           headers={"Content-Type": "application/json"}, timeout=120)
         assert r.status_code == 200, r.text
-        assert _wait_for(lambda: _ring_rss_kib(s.process.pid) == 0, 5), (
-            f"a released ring holds {_ring_rss_kib(s.process.pid)} KiB of resident pages")
+        assert _ring_rss_kib(s.process.pid) == 5 * 2048, (
+            f"a body moved the ring's resident pages: {_ring_rss_kib(s.process.pid)} KiB")
         log = open(s.log_path).read()
     finally:
         s.stop()

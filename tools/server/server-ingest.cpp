@@ -30,8 +30,8 @@ ingest_ring::~ingest_ring() {
 }
 
 bool ingest_ring::init(size_t bytes) {
-    const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
-    bytes = (bytes + pg - 1) / pg * pg;
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    bytes = (bytes + page - 1) / page * page;
     const int fd = memfd_create("llama-ingest-ring", MFD_CLOEXEC);
     if (fd < 0) {
         return false;
@@ -46,9 +46,9 @@ bool ingest_ring::init(size_t bytes) {
         return false;
     }
     char * a = (char *) area;
-    // neither half is populated at init: a ring faults only the pages of the bodies it carries, so an idle
-    // server holds none of it (the low half used to MAP_POPULATE, n_rings x ring_bytes resident for life)
-    void * lo = mmap(a,         bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    // populated at init and resident for life: the ring is scratch, and a body that faulted its pages in would
+    // make the kernel allocate under the request (the size is small enough that the reservation is the bound)
+    void * lo = mmap(a,         bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED | MAP_POPULATE, fd, 0);
     void * hi = mmap(a + bytes, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
     close(fd);
     if (lo == MAP_FAILED || hi == MAP_FAILED) {
@@ -57,8 +57,6 @@ bool ingest_ring::init(size_t bytes) {
     }
     base = a;
     cap  = bytes;
-    page = pg;
-    touched = 0;
     head = tail = 0;
     return true;
 }
@@ -67,25 +65,6 @@ void ingest_ring::write(const char * data, size_t n) {
     // the second mapping makes a wrapping write contiguous
     memcpy(at(head), data, n);
     head += n;
-    if ((size_t) head > touched) {
-        touched = (size_t) head;
-    }
-}
-
-void ingest_ring::release_pages() {
-    if (base == nullptr || touched == 0) {
-        return;
-    }
-    // every body starts at 0 (ingest_request::begin), so the pages up to `touched` are the body's alone: punch
-    // them out of the memfd, so an idle slot holds no shmem and the next body faults zero pages
-    const size_t len = std::min(cap, (touched + page - 1) / page * page);
-#if defined(MADV_REMOVE)
-    if (madvise(base, len, MADV_REMOVE) != 0)
-#endif
-    {
-        madvise(base, len, MADV_DONTNEED);
-    }
-    touched = 0;
 }
 
 //
@@ -742,7 +721,7 @@ int32_t ingest_prefix_tokens(const llama_vocab * vocab, const ingest_tokenized &
 static constexpr uint32_t CHUNK = 4096;
 
 void ingest_request::begin(ingest_ring * r, uint64_t content_length, ingest_conv * c) {
-    // the slot's ring holds one body at a time: starting at 0 keeps its resident pages to the largest body seen
+    // the slot's ring holds one body at a time: starting at 0 keeps a wrapping body contiguous from the start
     r->head = r->tail = 0;
     ring    = r;
     base    = r->head;
@@ -975,8 +954,8 @@ void ingest_init(const common_params & params) {
 
     // measured, not n_ctx * 8: the largest body the admission gate saw in production is 0.67 MiB
     // (http_body_max_bytes) and a 262k-token conversation with its tool schema is about 1.2 MiB; 2 MiB is
-    // three times that. The rings fault their pages only as bodies arrive and give them back when the
-    // body is done, so n_rings x ring is the cap, not the resident
+    // three times that. The rings are populated at init and resident, so n_rings x ring is what they cost:
+    // 5 x 2 = 10 MiB, against the 5 x 32 MiB the halos' LLAMA_SERVER_INGEST_RING_MIB asked for
     size_t ring = (size_t) 2 << 20;
     ring = env_size("LLAMA_SERVER_INGEST_RING_MIB", 0) > 0 ? env_size("LLAMA_SERVER_INGEST_RING_MIB", 0) << 20 : ring;
     g.cfg.ring_bytes = ring;
@@ -1056,7 +1035,6 @@ void ingest_release_slot_if(ingest_slot * s, uint64_t lease) {
     }
     s->lease++;
     s->req.release();
-    s->ring.release_pages();
     g.free_slots.push_back(s);
     g.ring_cv.notify_one();
 }
