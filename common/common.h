@@ -837,6 +837,9 @@ struct common_params {
     int32_t cache_peer_index_mib  = 32;
     // [index-view] the same cap for the views of our own disk-only records
     int32_t cache_own_index_mib   = 64;
+    // [index-view] the count cap on the views in the disk index: -1 sizes it at startup from the byte budget and
+    // the worst-case entry, 0 = no count cap, N = that many views
+    int32_t cache_index_entries   = -1;
     // a record names the whole window list, and the part of it a pass rewrites is the state a span cannot carry:
     // writing that with every pass is the remaining amplification. N defers the record until the rows past the
     // newest one reach N tokens; 0 = a record with every pass
@@ -887,6 +890,9 @@ struct common_params {
     bool    mem_plan             = false;
     int32_t mem_plan_pools_mib   = -1; // [mem-plan] device pools grown by the first ubatches; -1 = 1280 with a GPU, else 0
     int64_t mem_plan_host_fixed  = 0;  // [mem-plan] bytes the server makes after the context, set by the server
+    int64_t mem_plan_index_bytes = 0;  // [mem-plan] the disk index at its count cap x fixed entry size
+    int64_t mem_plan_index_entries = 0;
+    int64_t mem_plan_index_entry_bytes = 0;
     int64_t mem_plan_dev_fixed   = 0;  // [mem-plan] device bytes the server makes after the context (mmproj)
     int32_t mem_plan_kept_graph_mib = -1; // [mem-plan] host per kept graph; -1 = the meta buffer + 512 B per node
     int32_t mem_plan_graph_map_mib  = -1; // [mem-plan] per captured target graph in the device graph map; -1 = 11

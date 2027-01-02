@@ -1225,17 +1225,17 @@ static uint64_t l2_view_block_hash(const server_tokens & t, size_t from, size_t 
 }
 
 // [peer-index] the blocks of a whole prompt: one hash per block of tokens, and the tail's over what is left
-static void l2_view_hash(const server_tokens & t, std::vector<uint64_t> & blocks, uint64_t & tail, size_t & block) {
+static size_t l2_view_hash(const server_tokens & t, std::array<uint64_t, 512> & blocks, uint64_t & tail, size_t & block) {
     const size_t n  = t.size();
     block = l2_view_block_for(n);
     const size_t nb = n / block;
 
-    blocks.resize(nb);
     for (size_t b = 0; b < nb; ++b) {
         blocks[b] = l2_view_block_hash(t, b * block, block);
     }
 
     tail = n % block != 0 ? l2_view_block_hash(t, nb * block, n % block) : 0;
+    return nb;
 }
 
 // [index-view] the hashes of the given list: what a prefix match needs and the length, and the entry's own token
@@ -1247,7 +1247,10 @@ static void l2_state_view_of(server_prompt_cache_state & st, const server_tokens
     st.view_tokens   = (int) tokens.size();
     st.view_media    = tokens.has_media();
     st.view_has_mtmd = tokens.has_mtmd;
-    l2_view_hash(tokens, st.view_blocks, st.view_tail, st.view_block);
+    if (!st.view_blocks) {
+        st.view_blocks = std::make_shared<std::array<uint64_t, 512>>();
+    }
+    st.view_n_blocks = l2_view_hash(tokens, *st.view_blocks, st.view_tail, st.view_block);
     st.prompt.tokens = server_tokens();
 }
 
@@ -1266,13 +1269,29 @@ static void l2_state_view(server_prompt_cache_state & st) {
 }
 
 // [delta-lazy] a link whose records keep what a lookup compares and no seam or window, the way the index holds a
-// record read from a file. A live link's records (with tokens) are kept: they are the state's own
-static std::shared_ptr<server_delta_link> l2_lazy_link(const std::shared_ptr<server_delta_link> & link) {
+// record read from a file. A live record is written to the record's shape first, against the record's tokens
+static bool l2_read_header(std::istream & f, const std::string & path, bool has_mtmd, l2_spill_index_entry * out,
+        uint32_t * version_out, bool * corrupt, bool lazy_delta);
+
+static std::shared_ptr<server_delta_link> l2_lazy_link(const std::shared_ptr<server_delta_link> & link,
+        const server_tokens * tokens) {
     if (!link) {
         return nullptr;
     }
-    const auto lazy = [](const server_delta_record_ptr & r) -> server_delta_record_ptr {
-        if (!r || r->tokens || r->window_lazy) {
+    const auto lazy = [&](const server_delta_record_ptr & r) -> server_delta_record_ptr {
+        if (!r || r->window_lazy) {
+            return r;
+        }
+        if (r->tokens) {
+            if (tokens == nullptr || tokens->empty()) {
+                return r;
+            }
+            const std::string blob = server_delta_serialize(*r, *tokens);
+            if (!blob.empty()) {
+                if (auto l = server_delta_deserialize_lazy(blob.data(), blob.size())) {
+                    return l;
+                }
+            }
             return r;
         }
         auto c = std::make_shared<server_delta_record>(*r);
@@ -1303,12 +1322,42 @@ static std::shared_ptr<server_delta_link> l2_lazy_link(const std::shared_ptr<ser
 }
 
 // [index-view] a disk-only entry a restore or a lookup materialized goes back to what the index holds: the token
-// list goes, and a record's seam and window with it
-static void l2_settle_view(server_prompt_cache_state & st) {
-    l2_state_view(st);
-    if (st.prompt.delta) {
-        st.prompt.delta = l2_lazy_link(st.prompt.delta);
+// list goes, and a record's seam and window with it. A mirrored entry is on disk too, so the record holds them
+static void l2_settle_view(server_prompt_cache_state & st, bool has_mtmd) {
+    if (st.prompt.delta && !st.prompt.delta->get()) {
+        return;   // the response still runs: the link's record is the state's, not the index's
     }
+    if (st.prompt.delta) {
+        st.prompt.delta = l2_lazy_link(st.prompt.delta, &st.prompt.tokens);
+        const auto r = st.prompt.delta ? st.prompt.delta->get() : nullptr;
+        const auto p = st.prompt.delta ? st.prompt.delta->parent() : nullptr;
+        if ((r && (r->tokens || !r->window_lazy)) || (p && (p->tokens || !p->window_lazy))) {
+            // the live shape could not be written as a record: the header carries what the record kept
+            if (st.spilled()) {
+                const auto     fp = cache_vfs_istream(st.spill_path);
+                std::istream & f  = *fp;
+                l2_spill_index_entry idx;
+                uint32_t             version = 0;
+                if (f && l2_read_header(f, st.spill_path, has_mtmd, &idx, &version, nullptr, true) && idx.delta) {
+                    if (auto nr = idx.delta->get()) {
+                        auto out = std::make_shared<server_delta_link>();
+                        out->set_record(nr);
+                        out->set_final();
+                        if (auto np = idx.delta->parent()) {
+                            out->set_parent(np);
+                        }
+                        st.prompt.delta = out;
+                    }
+                }
+            }
+            const auto r2 = st.prompt.delta ? st.prompt.delta->get() : nullptr;
+            const auto p2 = st.prompt.delta ? st.prompt.delta->parent() : nullptr;
+            if ((r2 && (r2->tokens || !r2->window_lazy)) || (p2 && (p2->tokens || !p2->window_lazy))) {
+                st.prompt.delta = nullptr;   // not in the record either: no lookup can use it
+            }
+        }
+    }
+    l2_state_view(st);
 }
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
 static uint64_t l2_hash(const void * data, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
@@ -3481,7 +3530,7 @@ void server_prompt_cache::hold_row_trail(server_prompt_cache_state & state, cons
 }
 
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it,
-                                                                          bool defer_unlink) {
+                                                                          bool defer_unlink, bool keep_file) {
     if (it->loading) {
         // a caller is inside this entry, waiting for its write or installing it. Dropping it here frees what that
         // caller holds - the restore that picked a write-through entry whose own write had not landed yet. Marked
@@ -3496,10 +3545,11 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
         return states.erase(it);
     }
 
+    bool shared = false;
+
     if (it->spilled()) {
         // another entry naming this path keeps it alive: the write-through entry of a conversation and the one a
         // shutdown spill makes for the same tokens share it
-        bool      shared = false;
         const int it_n   = it->n_tokens_indexed();
         for (const auto & other : states) {
             if (&other != &*it && other.spill_path == it->spill_path) {
@@ -3516,59 +3566,71 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
             }
         }
 
-        SRV_INF(" - L2: dropping the file of %d tokens with the entry%s: %s\n",
-                it_n, shared ? " (kept: another entry names it)" : "",
-                it->spill_path.c_str());
+        if (keep_file && !shared) {
+            SRV_INF(" - L2: dropping the index entry of %d tokens, the record stays: %s\n", it_n, it->spill_path.c_str());
+            foreign_bytes += it->spill_bytes;
+        } else {
+            SRV_INF(" - L2: dropping the file of %d tokens with the entry%s: %s\n",
+                    it_n, shared ? " (kept: another entry names it)" : "",
+                    it->spill_path.c_str());
 
-        if (!shared && defer_unlink) {
-            // the writer thread removes it between its jobs, ahead of any write queued after this
-            bool queued = false;
-            {
-                std::lock_guard<std::mutex> lk(l2_mtx);
-                if (side_unlink.size() < side_unlink_max) {
-                    side_unlink.push_back(it->spill_path);
-                    queued = true;
-                } else {
-                    side_unlink_dropped++;
+            if (!shared && defer_unlink) {
+                // the writer thread removes it between its jobs, ahead of any write queued after this
+                bool queued = false;
+                {
+                    std::lock_guard<std::mutex> lk(l2_mtx);
+                    if (side_unlink.size() < side_unlink_max) {
+                        side_unlink.push_back(it->spill_path);
+                        queued = true;
+                    } else {
+                        side_unlink_dropped++;
+                    }
+                }
+                if (queued) {
+                    side_kick();
+                }
+            } else if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
+                // the bytes leave this replica's budget either way, so a file that would not go is a record nothing
+                // accounts for and nothing will ever read: say so, or the directory grows silently
+                std::error_code ec;
+                if (std::filesystem::exists(it->spill_path, ec)) {
+                    SRV_WRN(" - L2: the file of %d tokens could not be removed (%s): it stays until the next start "
+                            "indexes it\n", it_n, it->spill_path.c_str());
                 }
             }
-            if (queued) {
-                side_kick();
+            if (!shared) {
+                // [l2-wear] the file is going and no restore ever read it: the bytes the write bought nothing with.
+                // The share above is the one case where the figure would be counted twice, once per entry naming it
+                wear_record_erased(it->read_by_restore, it->spill_bytes);
             }
-        } else if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
-            // the bytes leave this replica's budget either way, so a file that would not go is a record nothing
-            // accounts for and nothing will ever read: say so, or the directory grows silently
-            std::error_code ec;
-            if (std::filesystem::exists(it->spill_path, ec)) {
-                SRV_WRN(" - L2: the file of %d tokens could not be removed (%s): it stays until the next start "
-                        "indexes it\n", it_n, it->spill_path.c_str());
-            }
-        }
-        if (!shared) {
-            // [l2-wear] the file is going and no restore ever read it: the bytes the write bought nothing with.
-            // The share above is the one case where the figure would be counted twice, once per entry naming it
-            wear_record_erased(it->read_by_restore, it->spill_bytes);
         }
     }
 
     // the record is gone, so the rows it named are nobody's. Nothing is punched here - the punch is
     // the disk budget's, in trim_disk() - but a group nobody names has to stop being counted as in use before
-    // that happens, or reclaim would never find anything
+    // that happens, or reclaim would never find anything. A record kept on disk still names its groups
+    const bool hold_refs = keep_file && !shared;
     if (packs && !it->groups.empty()) {
-        for (const auto & g : it->groups) {
-            packs->unref(g);
+        if (!hold_refs) {
+            for (const auto & g : it->groups) {
+                packs->unref(g);
+            }
         }
         it->groups.clear();
     }
     if (packs && !it->draft_groups.empty()) {
-        for (const auto & g : it->draft_groups) {
-            packs->unref(g);
+        if (!hold_refs) {
+            for (const auto & g : it->draft_groups) {
+                packs->unref(g);
+            }
         }
         it->draft_groups.clear();
     }
     if (packs_ckpt && !it->ckpt_groups.empty()) {
-        for (const auto & g : it->ckpt_groups) {
-            packs_ckpt->unref(g);
+        if (!hold_refs) {
+            for (const auto & g : it->ckpt_groups) {
+                packs_ckpt->unref(g);
+            }
         }
         it->ckpt_groups.clear();
     }
@@ -7067,7 +7129,7 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
         it->prompt.pinned_n_tokens     = prompt.pinned_n_tokens;
         it->prompt.turn_start_n_tokens = prompt.turn_start_n_tokens;
         it->prompt.deep_reuse          = prompt.deep_reuse;
-        it->prompt.delta               = prompt.delta;
+        it->prompt.delta               = l2_lazy_link(prompt.delta, &prompt.tokens);
         it->t_last_used                = ggml_time_us();
 
         SRV_INF(" - L2: adopted the write-through file of %d tokens (%.3f MiB), nothing to spill\n",
@@ -7804,6 +7866,7 @@ void server_prompt_cache::l2_worker() {
                 }
                 job = std::move(l2_queue.front());
                 l2_queue.pop_front();
+                l2_cur_path = job->path;
             }
         }
 
@@ -7929,6 +7992,7 @@ void server_prompt_cache::l2_worker() {
         {
             std::lock_guard<std::mutex> lk(l2_mtx);
             l2_done.push_back(std::move(job));
+            l2_cur_path.clear();
             l2_in_flight--;
         }
         l2_cv.notify_all();
@@ -9016,18 +9080,20 @@ void server_prompt_cache::poll_writes() {
     }
 
     // [index-view] the records that landed in this pass are settled - release_superseded compared their tokens - so
-    // a disk-only entry of ours keeps the hashes a match needs and not the token list
+    // an entry on disk, mirrored or not, keeps the hashes a match needs and not the token list
     bool to_view = false;
     for (auto & st : states) {
-        if (!st.from_peer && !st.resident && st.spilled() && !st.writing && !st.dropped && !st.loading &&
-                !st.prompt.tokens.empty() && st.prompt.delta_pins.empty()) {
-            l2_settle_view(st);
+        if (!st.from_peer && st.spilled() && !st.writing && !st.dropped && !st.loading && !st.preamble &&
+                !st.prompt.tokens.empty() && st.prompt.delta_pins.empty() &&
+                (!st.prompt.delta || st.prompt.delta->get())) {
+            l2_settle_view(st, has_mtmd);
             to_view = true;
         }
     }
     if (to_view) {
         trim_own_index();
     }
+    trim_index_entries();
 
     for (const auto & r : releasing) {
         const auto res = release_session(r.first, r.second);
@@ -11394,7 +11460,7 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         // [delta-durable] the file carries the record's id: a seat that takes the state for another conversation must
         // not take the id away from the index of the file that holds it. [delta-lazy] the index's record keeps the
         // lookup and not the seam or window the seat carries
-        stub.delta        = l2_lazy_link(prompt.delta);
+        stub.delta        = l2_lazy_link(prompt.delta, &prompt.tokens);
         stub.sessions.clear();
 
         it->data        = {};
@@ -12935,7 +13001,7 @@ size_t server_prompt_cache::n_tokens_resident() const {
 
     for (const auto & state : states) {
         if (state.resident && !state.writing) {
-            res += state.prompt.n_tokens();
+            res += state.n_tokens_indexed();
         }
     }
 
@@ -12947,7 +13013,7 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
 
     for (const auto & state : states) {
         if (state.resident && !state.writing && !state.broken) {
-            res = std::max(res, state.prompt.tokens.size());
+            res = std::max(res, (size_t) state.n_tokens_indexed());
         }
     }
 
@@ -13052,6 +13118,29 @@ void server_prompt_cache::trim_disk() {
             // have to do; a store that cannot punch returns 0 and the loop ends, so no spin
             if (reclaim_packs() > 0) {
                 continue;
+            }
+            // [index-view] a record whose view left the index is still on disk and still charged to the budget:
+            // the oldest goes, its group references given back from the header the record kept
+            {
+                const auto un = l2_unindexed_records();
+                bool removed = false;
+                for (const auto & [mtime, path] : un) {
+                    if (disk_size() <= limit_disk) {
+                        break;
+                    }
+                    struct stat sb;
+                    const size_t bytes = ::stat(path.c_str(), &sb) == 0 ? (size_t) sb.st_blocks * 512 : 0;
+                    SRV_INF(" - L2: evicting the unindexed record %s (%.3f MiB) for the disk budget\n",
+                            path.c_str(), bytes / (1024.0 * 1024.0));
+                    l2_unref_record(path);
+                    if (unlink_own(path, "disk budget eviction of an unindexed record")) {
+                        foreign_bytes = foreign_bytes > bytes ? foreign_bytes - bytes : 0;
+                        removed = true;
+                    }
+                }
+                if (removed) {
+                    continue;
+                }
             }
             const int64_t now = ggml_time_us();
             if (now - t_trim_stuck_log > 60ll * 1000000) {
@@ -13805,7 +13894,8 @@ void server_prompt_cache::index_disk() {
         state.view_tokens   = (int) c.idx->tokens.size();
         state.view_media    = c.idx->tokens.has_media();
         state.view_has_mtmd = c.idx->tokens.has_mtmd;
-        l2_view_hash(c.idx->tokens, state.view_blocks, state.view_tail, state.view_block);
+        state.view_blocks   = std::make_shared<std::array<uint64_t, 512>>();
+        state.view_n_blocks = l2_view_hash(c.idx->tokens, *state.view_blocks, state.view_tail, state.view_block);
 
         state.prompt.deep_reuse = c.idx->deep_reuse;
         state.prompt.delta      = c.idx->delta;
@@ -13873,6 +13963,7 @@ void server_prompt_cache::index_disk() {
     // many of those records this replica keeps in RAM
     trim_own_index();
     trim_peer_index();
+    trim_index_entries();
 
     if (found.empty()) {
         return;
@@ -13932,10 +14023,11 @@ static int l2_entry_lcp(const server_prompt_cache_state & st, const server_token
 
     const size_t        block = st.view_block != 0 ? st.view_block : l2_view_block_for(st.view_tokens);
     const auto &        pb    = probe.blocks(block);
-    const size_t        nb    = st.view_blocks.size();
+    const size_t        nb    = st.view_n_blocks;
+    const auto &        vb    = *st.view_blocks;
     size_t              k     = 0;
 
-    while (k < nb && k < pb.size() && st.view_blocks[k] == pb[k]) {
+    while (k < nb && k < pb.size() && vb[k] == pb[k]) {
         k++;
     }
 
@@ -13988,7 +14080,7 @@ bool server_prompt_cache::entry_shares_prefix(const server_prompt_cache_state & 
 static size_t l2_view_state_bytes(const server_prompt_cache_state & st) {
     size_t b = sizeof(server_prompt_cache_state);
 
-    b += st.view_blocks.capacity() * sizeof(uint64_t);
+    b += st.view_blocks ? sizeof(*st.view_blocks) : 0;
     b += st.prompt.tokens.capacity() * sizeof(llama_token);
     b += (st.groups.capacity() + st.draft_groups.capacity()) * sizeof(cache_group_id);
     b += st.spilled_ckpt_named.capacity() * sizeof(cache_group_id);
@@ -14060,7 +14152,8 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
     state.view_tokens       = (int) idx.tokens.size();
     state.view_media        = idx.tokens.has_media();
     state.view_has_mtmd     = idx.tokens.has_mtmd;
-    l2_view_hash(idx.tokens, state.view_blocks, state.view_tail, state.view_block);
+    state.view_blocks       = std::make_shared<std::array<uint64_t, 512>>();
+    state.view_n_blocks     = l2_view_hash(idx.tokens, *state.view_blocks, state.view_tail, state.view_block);
 
     state.prompt.deep_reuse = idx.deep_reuse;
     state.prompt.delta      = idx.delta;
@@ -14108,6 +14201,7 @@ bool server_prompt_cache::fetch_peer_record(const std::string & path, std::strin
     }
 
     trim_peer_index();
+    trim_index_entries();
 
     return true;
 }
@@ -14160,13 +14254,14 @@ bool server_prompt_cache::materialize_view(server_prompt_cache_state & st) {
     }
 
     {
-        std::vector<uint64_t> blocks;
-        uint64_t              tail  = 0;
-        size_t                block = 0;
+        std::array<uint64_t, 512> blocks = {};
+        uint64_t                  tail   = 0;
+        size_t                    block  = 0;
 
-        l2_view_hash(idx.tokens, blocks, tail, block);
+        const size_t nb = l2_view_hash(idx.tokens, blocks, tail, block);
 
-        if (block != st.view_block || tail != st.view_tail || blocks != st.view_blocks) {
+        if (block != st.view_block || tail != st.view_tail || nb != st.view_n_blocks || !st.view_blocks ||
+                !std::equal(blocks.begin(), blocks.begin() + nb, st.view_blocks->begin())) {
             return false;
         }
     }
@@ -14246,10 +14341,10 @@ bool server_prompt_cache::hydrate_delta(const std::string & path, const server_d
 
 // [index-view] a lookup that materialized a view leaves it as the index keeps it: a view and lazy records
 void server_prompt_cache::settle_view(server_prompt_cache_state & st) {
-    if (!st.view_indexed() || st.resident || st.loading || st.writing) {
+    if (!st.spilled() || st.loading || st.writing || st.preamble) {
         return;
     }
-    l2_settle_view(st);
+    l2_settle_view(st, has_mtmd);
 }
 
 // [index-view] what the peers' views hold, in bytes. Read by the [mem] line and by the cap that evicts them
@@ -14394,6 +14489,177 @@ void server_prompt_cache::trim_own_index() {
         erase(victim);
         total = own_index_bytes();
     }
+}
+
+// [index-view] how many fixed-size views the index holds, our own and the peers'
+size_t server_prompt_cache::index_entries() const {
+    size_t n = 0;
+
+    for (const auto & st : states) {
+        if (st.view_indexed()) {
+            n++;
+        }
+    }
+
+    return n;
+}
+
+// [index-view] hold the views under a count cap, least recently used out. The cap is sized at startup from the
+// byte budget and the worst-case entry, so the index never grows past count x entry size. A peer's view goes and
+// the record stays; an own view goes and the record stays on disk for a later scan to index again
+void server_prompt_cache::trim_index_entries() {
+    static const size_t count_override = [] {
+        const char * e = std::getenv("LLAMA_CACHE_INDEX_ENTRIES");
+        return e != nullptr ? (size_t) std::strtoull(e, nullptr, 10) : (size_t) 0;
+    }();
+
+    const size_t cap = count_override != 0 ? count_override : index_entries_cap;
+
+    if (cap == 0) {
+        return;
+    }
+
+    size_t total = index_entries();
+
+    while (total > cap) {
+        auto victim = states.end();
+
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (!it->view_indexed() || it->loading || it->writing || it->dropped || it->preamble ||
+                    entry_held_by_sequence(it->uid) || !it->prompt.tokens.empty() ||
+                    !it->prompt.delta_pins.empty()) {
+                continue;   // a materialized view is a restore in flight: not a view the cap may take
+            }
+
+            if (victim == states.end() || it->t_last_used < victim->t_last_used) {
+                victim = it;
+            }
+        }
+
+        if (victim == states.end()) {
+            break;   // every view is held by a restore in flight: the next pass takes one
+        }
+
+        const std::string path     = victim->spill_path;
+        const int         n_tokens = victim->view_tokens;
+
+        if (victim->from_peer) {
+            SRV_INF(" - L2: index over its count cap (%zu / %zu): dropping the view of %s (%d tokens)\n",
+                    total, cap, path.c_str(), n_tokens);
+            peer_evicted[path] = victim->spill_bytes;
+            erase(victim);
+        } else {
+            SRV_INF(" - L2: index over its count cap (%zu / %zu): dropping the view of %s (%d tokens), the record stays\n",
+                    total, cap, path.c_str(), n_tokens);
+            erase(victim, /*defer_unlink*/ false, /*keep_file*/ true);
+        }
+
+        total = index_entries();
+    }
+}
+
+// [index-view] the group and checkpoint references an own record's header names, for a record whose view left the
+// index and stayed on disk
+bool server_prompt_cache::l2_unref_record(const std::string & path) {
+    const auto     fp = cache_vfs_istream(path);
+    std::istream & f  = *fp;
+    l2_spill_index_entry idx;
+    uint32_t             version = 0;
+
+    if (!f || !l2_read_header(f, path, has_mtmd, &idx, &version, nullptr, true)) {
+        return false;
+    }
+
+    if (packs) {
+        for (const auto & g : idx.groups) {
+            packs->unref(g);
+        }
+        for (const auto & g : idx.draft_groups) {
+            packs->unref(g);
+        }
+    }
+
+    if (packs_ckpt) {
+        for (size_t i = 0; i < idx.checkpoints.size() && i < idx.ckpt_state_bytes.size() && i < idx.ckpt_named.size(); i++) {
+            if (idx.ckpt_state_bytes[i] == 0) {
+                continue;
+            }
+            const cache_group_id & g = idx.ckpt_named[i];
+            if (g.hash_hi != 0 || g.hash_lo != 0) {
+                packs_ckpt->unref(g);
+            }
+        }
+    }
+
+    return true;
+}
+
+// [index-view] the own record files on disk that no view indexes, oldest first
+std::vector<std::pair<int64_t, std::string>> server_prompt_cache::l2_unindexed_records() const {
+    std::set<std::string> indexed;
+
+    for (const auto & st : states) {
+        if (st.spilled() && !st.from_peer) {
+            indexed.insert(std::filesystem::path(st.spill_path).lexically_normal().string());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        const auto add = [&](const std::string & p) {
+            if (!p.empty()) {
+                indexed.insert(std::filesystem::path(p).lexically_normal().string());
+            }
+        };
+        for (const auto & j : l2_queue) {
+            add(j->path);
+        }
+        for (const auto & j : l2_done) {
+            add(j->path);
+        }
+        add(l2_cur_path);
+    }
+
+    std::vector<std::pair<int64_t, std::string>> out;
+    std::vector<std::string> prefixes = { std::string(L2_SPILL_PREFIX) + model_key + "-" };
+    if (alias_prefixes_.size() != model_key_aliases.size()) {
+        alias_prefixes_.clear();
+        for (const auto & a : model_key_aliases) {
+            alias_prefixes_.push_back(std::string(L2_SPILL_PREFIX) + a + "-");
+        }
+    }
+    prefixes.insert(prefixes.end(), alias_prefixes_.begin(), alias_prefixes_.end());
+
+    for (const auto & dir : own_dirs()) {
+        std::error_code ec;
+        for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string path = entry.path().string();
+            const std::string name = entry.path().filename().string();
+
+            bool keyed = false;
+            for (const auto & p : prefixes) {
+                if (name.rfind(p, 0) == 0) {
+                    keyed = true;
+                    break;
+                }
+            }
+            if (!keyed || name.size() <= 6 || name.compare(name.size() - 6, 6, ".spill") != 0) {
+                continue;
+            }
+            if (indexed.count(std::filesystem::path(path).lexically_normal().string()) != 0) {
+                continue;
+            }
+
+            struct stat sb;
+            if (::stat(path.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) {
+                continue;
+            }
+
+            out.emplace_back((int64_t) sb.st_mtime, path);
+        }
+    }
+
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 bool server_prompt_cache::refresh_peers(bool force) {
@@ -14591,6 +14857,7 @@ bool server_prompt_cache::refresh_peers(bool force) {
 
     // [peer-index] the views the cap allows: the rest go, least recently used first
     trim_peer_index();
+    trim_index_entries();
 
     // [serve-pending] a record indexed above was written after the packs were snapshotted: a box flushing on its way
     // down writes the rows and the checkpoint states first and the record last, and the read of the record waits for
@@ -14811,7 +15078,7 @@ void server_prompt_cache::absorb_sessions(const server_prompt & prompt) {
         if (state.dropped || !state.resident || state.writing) {
             continue;
         }
-        if (state.prompt.tokens.get_common_prefix(prompt.tokens) == (int) prompt.tokens.size() &&
+        if (entry_shares_prefix(state, prompt.tokens, prompt.tokens.size()) &&
                 are_lora_equal(state.prompt.lora, prompt.lora)) {
             entry_add_sessions(state, prompt.sessions);
         }
@@ -14826,9 +15093,7 @@ bool server_prompt_cache::contains(const server_prompt & prompt) const {
             continue;
         }
 
-        const int cur_lcp_len = state.prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(state.prompt.lora, prompt.lora)) {
+        if (entry_shares_prefix(state, prompt.tokens, prompt.tokens.size()) && are_lora_equal(state.prompt.lora, prompt.lora)) {
             return true;
         }
     }
@@ -15654,7 +15919,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             if (!l2_keep_candidate(n_entry, lcp_best, restorable, state_recurrent) || restorable < restore_min_tokens) {
                 SRV_INF(" - L2: %s of %d tokens shares %d with this request: not a match, it stays for one that shares more\n",
                         it_best->spill_path.c_str(), n_entry, lcp_best);
-                l2_settle_view(*it_best);
+                l2_settle_view(*it_best, has_mtmd);
                 return true;
             }
         }
@@ -17465,6 +17730,7 @@ void server_prompt_cache::poll_ingest() {
             // [index-view] the record is the state now: the entry keeps the hashes and not the token list
             l2_state_view(state);
             trim_own_index();
+            trim_index_entries();
         } else {
             SRV_WRN(" - L2: a forwarded record does not read back: %s\n", in.path.c_str());
         }

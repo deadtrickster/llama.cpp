@@ -6,6 +6,7 @@
 #include "cache-vfs.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -310,7 +311,9 @@ struct server_prompt_cache_state {
     int                   view_tokens   = 0;
     uint64_t              view_tail     = 0;
     size_t                view_block    = 0;
-    std::vector<uint64_t> view_blocks;
+    // [index-view] a fixed block of hashes per view: the entry's size does not grow with the record's length
+    std::shared_ptr<std::array<uint64_t, 512>> view_blocks;
+    size_t                view_n_blocks = 0;
     bool                  view_media    = false; // the recorded tokens carried media chunks
     bool                  view_has_mtmd = false; // ... and were tokenized by a server with a projector
 
@@ -738,6 +741,9 @@ struct server_prompt_cache {
     std::deque<std::shared_ptr<l2_write_job>>   l2_queue;
     std::vector<std::shared_ptr<l2_write_job>>  l2_done;
     size_t                                      l2_in_flight = 0;
+    // [index-view] the path the writer holds: a file renamed into place is not in the index until poll_writes
+    // lands its entry, so a trim that runs before that must leave it alone
+    std::string                                 l2_cur_path;
     // [pipeline-memory] the inline checkpoint bytes of jobs queued, in flight or waiting to be polled: a deep
     // copy of the entry's checkpoint states when the checkpoint store is absent. Counted with the RAM that
     // in-flight spills will release, so pending_release_cap() bounds them too
@@ -1404,6 +1410,17 @@ struct server_prompt_cache {
     size_t own_index_cap = 0;
     size_t own_index_bytes() const;
     void   trim_own_index();
+    // [index-view] the count cap: every view in states is one fixed-size entry, so the index cannot grow past
+    // count x entry size. 0 = no count cap; sized at startup from the byte budget and the worst-case entry
+    size_t index_entries_cap = 0;
+    size_t index_entry_bytes = 0; // worst-case bytes of one view, what the memory plan counts
+    size_t index_entries() const;
+    void   trim_index_entries();
+    // [index-view] the group and checkpoint references an own record's header names, for a record whose view left
+    // the index and stayed on disk
+    bool l2_unref_record(const std::string & path);
+    // the own record files on disk that no view indexes, oldest first
+    std::vector<std::pair<int64_t, std::string>> l2_unindexed_records() const;
     // [token-share] what the delta records the entries carry hold: each record's bytes, its window included
     size_t delta_records_bytes() const;
     // [index-view] read a view's record header back into it: the token list the index does not hold. False when
@@ -2169,9 +2186,10 @@ struct server_prompt_cache {
     // come back marked spilled(): tokens resident for prefix matching, bulk on disk until a hit pays
     void index_disk();
 
-    // erase an entry and its spill file, if any. defer_unlink: the writer thread removes the file (side_drain)
+    // erase an entry and its spill file, if any. defer_unlink: the writer thread removes the file (side_drain).
+    // keep_file: the record stays on disk and only the index entry goes; its group references stay held
     std::list<server_prompt_cache_state>::iterator erase(std::list<server_prompt_cache_state>::iterator it,
-                                                         bool defer_unlink = false);
+                                                         bool defer_unlink = false, bool keep_file = false);
 
     // [session-release] what DELETE /v1/sessions/<id> took from this tier. busy: an entry of the session is being
     // written or read, and is left for a later pass

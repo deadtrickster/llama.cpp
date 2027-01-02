@@ -2314,12 +2314,14 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     const int64_t ple = model != nullptr ? (int64_t) llama_model_ple_prefetch_bytes_max(model, params.n_batch + 16) : 0;
     // what the request path grows into after the load: the glibc arenas of the HTTP and worker threads (each keeps its
     // high-water mark), their stacks, and the per-request buffers no cap names. The audit line's (lowest - floor) is
-    // this figure measured; --mem-plan-heap-mib sets it
-    const int64_t heap = (int64_t) std::max(0, params.mem_plan_heap_mib) << 20;
+    // this figure measured; --mem-plan-heap-mib sets it. The disk index is a line of its own inside this figure
+    const int64_t heap_mib = (int64_t) std::max(0, params.mem_plan_heap_mib) << 20;
+    const int64_t index    = std::max<int64_t>(0, params.mem_plan_index_bytes);
+    const int64_t heap     = std::max<int64_t>(0, heap_mib - index);
 
     // the RAM: every host buffer, and on an integrated GPU every device buffer too
     double ram_pc = host_pc + std::max(0.0, struct_pc);
-    double ram_fx = host_fx + std::max(0.0, struct_fx) + srv_host + m1.dft_model + kept_host + map_host + ple + heap;
+    double ram_fx = host_fx + std::max(0.0, struct_fx) + srv_host + m1.dft_model + kept_host + map_host + ple + heap + index;
     for (size_t i = 0; i < nd; i++) {
         if (ggml_backend_dev_type(m1.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             ram_pc += dev_pc[i];
@@ -2399,6 +2401,11 @@ static bool common_mem_plan_apply(common_params & params, llama_context_params &
     if (ple > 0) {
         b += string_format("[mem-plan]  - PLE row prefetch                             %10.1f MiB (jobs and spares capped in bytes)\n",
             ple / MiB);
+    }
+    if (index > 0) {
+        b += string_format("[mem-plan]  - disk index (%lld views x %lld B)            %10.1f MiB (--cache-tier-index-entries; "
+            "count x fixed entry)\n", (long long) params.mem_plan_index_entries,
+            (long long) params.mem_plan_index_entry_bytes, index / MiB);
     }
     if (heap > 0) {
         b += string_format("[mem-plan]  - request path growth (arenas, stacks)      %10.1f MiB (--mem-plan-heap-mib; the audit's "
