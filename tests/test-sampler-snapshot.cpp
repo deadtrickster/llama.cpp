@@ -296,6 +296,44 @@ static void test_dry_vocab_cached(const llama_vocab * vocab) {
     llama_sampler_free(second);
 }
 
+// the same grammar string comes back on every turn of a conversation: the parse is kept and a sampler clones the
+// parsed grammar
+static void test_grammar_parse_cached(const llama_vocab * vocab) {
+    // a grammar no earlier case in this binary has parsed
+    const char * g = R"(root ::= "{" ws "\"id\": " num ws "," ws "\"name\": \"" [a-z_]{1,12} "\"" ws "," ws "\"ok\": " bool ws "}" ws root?
+ws ::= [ \n]*
+num ::= [0-9]{1,6}
+bool ::= "true" | "false")";
+
+    g_n_alloc  = 0;
+    g_counting = true;
+    llama_sampler * first = llama_sampler_init_grammar(vocab, g, "root");
+    g_counting = false;
+    const long n_first = g_n_alloc;
+    assert(first != nullptr);
+
+    g_n_alloc  = 0;
+    g_counting = true;
+    llama_sampler * second = llama_sampler_init_grammar(vocab, g, "root");
+    g_counting = false;
+    const long n_second = g_n_alloc;
+    assert(second != nullptr);
+
+    g_n_alloc  = 0;
+    g_counting = true;
+    llama_sampler_reset(second);
+    g_counting = false;
+    const long n_reset = g_n_alloc;
+
+    printf("grammar init allocations: first %ld, second %ld, reset %ld\n", n_first, n_second, n_reset);
+    // the parse walks the GBNF and allocates per rule and per symbol; a clone of the cached grammar does not
+    assert(n_second * 4 <= n_first);
+    assert(n_reset * 4 <= n_first);
+
+    llama_sampler_free(first);
+    llama_sampler_free(second);
+}
+
 // item 7: common_sampler_save/restore per speculative round does not copy the parameter block
 static void test_common_sampler_snapshot_round(const llama_model * model, const llama_vocab * vocab) {
     common_params_sampling sp = server_params();
@@ -409,6 +447,7 @@ int main(int argc, char ** argv) {
     // the server's common_sampler: RAII on a throw, the DRY vocabulary cache, no parameter copy per round
     test_common_sampler_init_frees_on_throw(model);
     test_dry_vocab_cached(vocab);
+    test_grammar_parse_cached(vocab);
     test_common_sampler_snapshot_round(model, vocab);
 
     llama_model_free(model);
