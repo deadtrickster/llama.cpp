@@ -897,20 +897,41 @@ static size_t kpool_state_bytes(const llama_memory_hybrid_idx_context::kpool_sta
     return st.is_new.capacity()  * sizeof(uint32_t) + st.rep_gen.capacity() * sizeof(uint32_t);
 }
 
-// the cell scratch set_input_kpool keeps between ubatches; the guard releases it past the cap at the end of
-// every call, and at thread exit
+// the cell scratch and the per-step input arrays set_input_kpool keeps between ubatches; the guard releases
+// them past the cap at the end of every call, and at thread exit
 static thread_local std::vector<uint8_t> g_kpool_cell_state;
+struct kpool_input_scratch {
+    std::vector<uint8_t>   seq_in_ub;
+    std::vector<int64_t>   rank;
+    std::vector<uint32_t>  seq_pool_start;
+    std::vector<llama_pos> pool_end;
+    std::vector<int32_t>   pcell_tmp, pidx_tmp;
+    std::vector<int64_t>   pad;
+};
+static thread_local kpool_input_scratch g_kpool_in;
+
+static size_t kpool_input_scratch_bytes(const kpool_input_scratch & s) {
+    return s.seq_in_ub.capacity()      * sizeof(uint8_t) + s.rank.capacity()      * sizeof(int64_t) +
+           s.seq_pool_start.capacity() * sizeof(uint32_t) + s.pool_end.capacity() * sizeof(llama_pos) +
+           s.pcell_tmp.capacity()      * sizeof(int32_t) + s.pidx_tmp.capacity()  * sizeof(int32_t) +
+           s.pad.capacity()            * sizeof(int64_t);
+}
+
 struct kpool_cell_state_guard {
     ~kpool_cell_state_guard() {
-        if (g_kpool_cell_state.capacity() > kpool_spare_cap_bytes()) {
+        const size_t cap = kpool_spare_cap_bytes();
+        if (g_kpool_cell_state.capacity() > cap) {
             std::vector<uint8_t>().swap(g_kpool_cell_state);
+        }
+        if (kpool_input_scratch_bytes(g_kpool_in) > cap) {
+            g_kpool_in = kpool_input_scratch{};
         }
     }
 };
 
-// observation for the cap test: bytes one thread still holds in the spare state and the cell scratch
+// observation for the cap test: bytes one thread still holds in the spare state and the scratch
 size_t llama_kpool_cell_state_bytes() {
-    return g_kpool_cell_state.capacity();
+    return g_kpool_cell_state.capacity() + kpool_input_scratch_bytes(g_kpool_in);
 }
 
 // a context lives for one decode: its k-pool state goes back here for the next one instead of being freed, so its
@@ -1283,7 +1304,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     };
 
     // Sequences present in this ubatch, only their pools are scored.
-    std::vector<uint8_t> seq_in_ub(LLAMA_MAX_SEQ, 0);
+    // the per-step arrays below are kept across steps like cell_state: assign() and clear() reuse their capacity
+    auto & seq_in_ub = g_kpool_in.seq_in_ub;
+    seq_in_ub.assign(LLAMA_MAX_SEQ, 0);
     for (uint32_t i = 0; i < n_tokens; ++i) {
         for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
             seq_in_ub[ubatch->seq_id[i][k]] = 1;
@@ -1301,7 +1324,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // in order mode a token sees the pools and the tail up to its own rank in the sequence, which its cell pins down
-    std::vector<int64_t> rank;
+    auto & rank = g_kpool_in.rank;
     if (by_order) {
         const auto &   sinfo = sinfos_kpool[i_cur];
         const uint32_t n_tps = (uint32_t) sinfo.size();
@@ -1331,11 +1354,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // pools are laid out per sequence
-    std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
-    std::vector<llama_pos> pool_end;
+    auto & seq_pool_start = g_kpool_in.seq_pool_start;
+    auto & pool_end       = g_kpool_in.pool_end;
+    seq_pool_start.assign(LLAMA_MAX_SEQ, 0);
+    pool_end.clear();
     pool_end.reserve(st.n_pool_ub);
 
-    std::vector<int32_t> pcell_tmp, pidx_tmp;
+    auto & pcell_tmp = g_kpool_in.pcell_tmp;
+    auto & pidx_tmp  = g_kpool_in.pidx_tmp;
     if (!sel_inputs) {
         pcell_tmp.resize(n_pool);
         pidx_tmp.resize((size_t) n_pool*kpool);
@@ -1440,7 +1466,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (n_new_g > n_new) {
         const size_t n_pad = n_new_g - n_new;
 
-        std::vector<int64_t> pad;
+        auto & pad = g_kpool_in.pad;
+        pad.clear();
         pad.reserve(n_pad);
 
         for (int stage = 0; stage < 2 && pad.size() < n_pad; ++stage) {
