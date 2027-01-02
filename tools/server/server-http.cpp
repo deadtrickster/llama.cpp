@@ -1627,8 +1627,21 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
         const std::string cl = req.get_header_value("Content-Length");
         const bool chunked = !req.get_header_value("Transfer-Encoding").empty();
         // a body larger than the ring (images, long base64) takes the old path instead of a 413
-        const bool oversize = !cl.empty() && (size_t) std::strtoull(cl.c_str(), nullptr, 10) > ingest_get_config().ring_bytes;
+        const size_t declared = cl.empty() ? 0 : (size_t) std::strtoull(cl.c_str(), nullptr, 10);
+        const bool oversize = declared > ingest_get_config().ring_bytes;
         if (req.is_multipart_form_data() || cl.empty() || chunked || oversize) {
+            // [ingest] a body the ring cannot hold waits at the admission gate before it is read: an ingest
+            // that does not fit is "not now" (503 + Retry-After) without a whole-body buffer held while it
+            // waits, and the request that is admitted is read only once its turn came
+            server_http_admit admit;
+            if (!wants_event_stream(req) && g_admit.on && declared >= g_admit.min_body) {
+                int status = 0;
+                admit = g_admit.acquire(request_class(req), declared, request_stop(req.is_connection_closed), status);
+                if (!admit) {
+                    set_admit_refusal(res, status);
+                    return;
+                }
+            }
             // the old way: the whole body in a string
             std::string body;
             std::map<std::string, uploaded_file> files;
@@ -1676,7 +1689,8 @@ void server_http_context::post_ingest(const std::string & path, const server_htt
                 });
             }
             const size_t n = body.size();
-            post_body(handler, req, res, std::move(body), std::move(files), {}, n, nullptr, &precheck, t_arrive_us);
+            post_body(handler, req, res, std::move(body), std::move(files), std::move(admit), n, nullptr, &precheck,
+                      t_arrive_us);
             return;
         }
 

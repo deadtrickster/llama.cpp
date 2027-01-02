@@ -21,6 +21,8 @@
 struct ingest_ring {
     char *   base = nullptr;
     size_t   cap  = 0;
+    size_t   page = 4096;
+    size_t   touched = 0; // bytes written to the ring since the last release_pages()
     uint64_t head = 0; // next write, monotonic
     uint64_t tail = 0; // oldest byte still held
 
@@ -36,6 +38,8 @@ struct ingest_ring {
     // the caller has checked free_bytes()
     void   write(const char * data, size_t n);
     void   release_to(uint64_t pos) { tail = pos; }
+    // give back the pages a body wrote: the ring is scratch, so an idle slot holds no shmem
+    void   release_pages();
 };
 
 // Resumable JSON structural scanner: carries the container stack, string/escape state and the current atom

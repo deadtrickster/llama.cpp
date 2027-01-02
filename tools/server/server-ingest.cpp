@@ -30,8 +30,8 @@ ingest_ring::~ingest_ring() {
 }
 
 bool ingest_ring::init(size_t bytes) {
-    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-    bytes = (bytes + page - 1) / page * page;
+    const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+    bytes = (bytes + pg - 1) / pg * pg;
     const int fd = memfd_create("llama-ingest-ring", MFD_CLOEXEC);
     if (fd < 0) {
         return false;
@@ -46,7 +46,9 @@ bool ingest_ring::init(size_t bytes) {
         return false;
     }
     char * a = (char *) area;
-    void * lo = mmap(a,         bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED | MAP_POPULATE, fd, 0);
+    // neither half is populated at init: a ring faults only the pages of the bodies it carries, so an idle
+    // server holds none of it (the low half used to MAP_POPULATE, n_rings x ring_bytes resident for life)
+    void * lo = mmap(a,         bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
     void * hi = mmap(a + bytes, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
     close(fd);
     if (lo == MAP_FAILED || hi == MAP_FAILED) {
@@ -55,6 +57,8 @@ bool ingest_ring::init(size_t bytes) {
     }
     base = a;
     cap  = bytes;
+    page = pg;
+    touched = 0;
     head = tail = 0;
     return true;
 }
@@ -63,6 +67,25 @@ void ingest_ring::write(const char * data, size_t n) {
     // the second mapping makes a wrapping write contiguous
     memcpy(at(head), data, n);
     head += n;
+    if ((size_t) head > touched) {
+        touched = (size_t) head;
+    }
+}
+
+void ingest_ring::release_pages() {
+    if (base == nullptr || touched == 0) {
+        return;
+    }
+    // every body starts at 0 (ingest_request::begin), so the pages up to `touched` are the body's alone: punch
+    // them out of the memfd, so an idle slot holds no shmem and the next body faults zero pages
+    const size_t len = std::min(cap, (touched + page - 1) / page * page);
+#if defined(MADV_REMOVE)
+    if (madvise(base, len, MADV_REMOVE) != 0)
+#endif
+    {
+        madvise(base, len, MADV_DONTNEED);
+    }
+    touched = 0;
 }
 
 //
@@ -950,11 +973,14 @@ void ingest_init(const common_params & params) {
     const char * v = getenv("LLAMA_SERVER_INGEST_VERIFY");
     g.cfg.verify = v != nullptr && atoi(v) > 0;
 
-    // a body holds about 4 bytes per prompt token; 8 leaves room for JSON escapes and tool schemas
-    const size_t n_ctx = params.n_ctx > 0 ? (size_t) params.n_ctx : 131072;
-    size_t ring = std::max<size_t>(n_ctx * 8, 4u << 20);
+    // measured, not n_ctx * 8: the largest body the admission gate saw in production is 0.67 MiB
+    // (http_body_max_bytes) and a 262k-token conversation with its tool schema is about 1.2 MiB; 2 MiB is
+    // three times that. The rings fault their pages only as bodies arrive and give them back when the
+    // body is done, so n_rings x ring is the cap, not the resident
+    size_t ring = (size_t) 2 << 20;
     ring = env_size("LLAMA_SERVER_INGEST_RING_MIB", 0) > 0 ? env_size("LLAMA_SERVER_INGEST_RING_MIB", 0) << 20 : ring;
     g.cfg.ring_bytes = ring;
+    // one ring per body in flight: n_parallel + 4, the count still comes from the flag
     g.cfg.n_rings = (int) env_size("LLAMA_SERVER_INGEST_RINGS", (size_t) std::max(params.n_parallel, 1) + 4);
     g.cfg.n_convs = (int) env_size("LLAMA_SERVER_INGEST_CONVS", 64);
     // [ingest-cap] what one conversation may keep for its next turn, in bytes: the kept state tracks the body
@@ -1030,6 +1056,7 @@ void ingest_release_slot_if(ingest_slot * s, uint64_t lease) {
     }
     s->lease++;
     s->req.release();
+    s->ring.release_pages();
     g.free_slots.push_back(s);
     g.ring_cv.notify_one();
 }
