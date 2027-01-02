@@ -2641,6 +2641,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TIER_OWN_INDEX_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-tier-index-entries"}, "N",
+        string_format("[cache-pack] the count cap on the views of disk records this replica indexes. The index is bounded "
+            "by construction: each view is one fixed-size entry and a full index evicts its least recently used view, "
+            "leaving the record on disk for a later scan. -1 = sized at startup from the byte budget and the "
+            "worst-case entry, 0 = no count cap (default: %d)", params.cache_index_entries),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("cache-index-entries must be -1 (auto), 0 (no cap) or a count");
+            }
+            params.cache_index_entries = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_TIER_INDEX_ENTRIES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tier-record-tokens"}, "N",
         string_format("[cache-pack] write a snapshot's record only once the rows past the newest one reach N "
             "tokens; between those points a pass stages its rows and names nothing, so the state a span cannot "

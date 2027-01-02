@@ -5630,6 +5630,32 @@ private:
             // [index-view] and the cap on the views of our own records
             prompt_cache->own_index_cap   = params_base.cache_own_index_mib > 0
                     ? (size_t) params_base.cache_own_index_mib << 20 : 0;
+            // [index-view] the count cap: one fixed-size entry per view, sized at startup from the byte budget and
+            // the worst-case entry (hashes, group lists, checkpoint metadata, a lazy delta)
+            {
+                const uint32_t n_ctx = ctx_tgt != nullptr ? (uint32_t) llama_n_ctx(ctx_tgt)
+                                        : params_base.n_ctx > 0 ? (uint32_t) params_base.n_ctx : 0;
+                const uint32_t gt    = params_base.cache_group_tokens > 0 ? (uint32_t) params_base.cache_group_tokens : 0;
+                size_t entry = sizeof(server_prompt_cache_state) + 512 * sizeof(uint64_t);
+                if (n_ctx > 0 && gt > 0) {
+                    entry += 2 * ((size_t) n_ctx + gt - 1) / gt * sizeof(cache_group_id);
+                }
+                entry += 16 * sizeof(common_prompt_checkpoint) + 4096;
+                const size_t budget = prompt_cache->own_index_cap + prompt_cache->peer_index_cap > 0
+                        ? prompt_cache->own_index_cap + prompt_cache->peer_index_cap : (size_t) 96 << 20;
+                prompt_cache->index_entry_bytes = entry;
+                prompt_cache->index_entries_cap = params_base.cache_index_entries >= 0
+                        ? (size_t) params_base.cache_index_entries : std::max<size_t>(1, budget / entry);
+                if (prompt_cache->index_entries_cap == 0) {
+                    SRV_INF(" - L2: index of disk records: no count cap, %zu B per view (--cache-tier-index-entries 0)\n",
+                            entry);
+                } else {
+                    SRV_INF(" - L2: index of disk records: at most %zu views x %zu B = %.1f MiB%s\n",
+                            prompt_cache->index_entries_cap, entry,
+                            prompt_cache->index_entries_cap * entry / (1024.0 * 1024.0),
+                            params_base.cache_index_entries >= 0 ? " (--cache-tier-index-entries)" : " (sized at startup)");
+                }
+            }
             // [eta-data] the estimate's training set beside the cache: off with LLAMA_SERVER_ETA_DATASET=0
             {
                 const char * e = std::getenv("LLAMA_SERVER_ETA_DATASET");
@@ -5987,6 +6013,37 @@ private:
         }
         params_base.mem_plan_host_fixed = prefetch + http + media + mm_host;
         params_base.mem_plan_dev_fixed  = mm_dev;
+        // [index-view] the disk index is a plan line of its own: count cap x one fixed-size entry
+        {
+            int64_t idx_bytes = 0, idx_entries = 0, idx_entry = 0;
+            if (cache && (!params_base.slot_save_path.empty() || !params_base.cache_dirs.empty())) {
+                const uint32_t n_ctx = params_base.n_ctx > 0 ? (uint32_t) params_base.n_ctx : 262144;
+                const uint32_t gt    = params_base.cache_group_tokens > 0 ? (uint32_t) params_base.cache_group_tokens : 0;
+                size_t entry = sizeof(server_prompt_cache_state) + 512 * sizeof(uint64_t);
+                if (gt > 0) {
+                    entry += 2 * ((size_t) n_ctx + gt - 1) / gt * sizeof(cache_group_id);
+                }
+                entry += 16 * sizeof(common_prompt_checkpoint) + 4096;
+                const size_t own   = params_base.cache_own_index_mib > 0 ? (size_t) params_base.cache_own_index_mib << 20 : 0;
+                const size_t peer  = params_base.cache_peer_index_mib > 0 ? (size_t) params_base.cache_peer_index_mib << 20 : 0;
+                const size_t budget = own + peer > 0 ? own + peer : (size_t) 96 << 20;
+                idx_entry   = (int64_t) entry;
+                if (params_base.cache_index_entries > 0) {
+                    idx_entries = params_base.cache_index_entries;
+                    idx_bytes   = idx_entries * idx_entry;
+                } else if (params_base.cache_index_entries == 0) {
+                    // no count cap: the byte budget is what holds the views
+                    idx_entries = (int64_t) std::max<size_t>(1, budget / entry);
+                    idx_bytes   = (int64_t) budget;
+                } else {
+                    idx_entries = (int64_t) std::max<size_t>(1, budget / entry);
+                    idx_bytes   = idx_entries * idx_entry;
+                }
+            }
+            params_base.mem_plan_index_bytes       = idx_bytes;
+            params_base.mem_plan_index_entries     = idx_entries;
+            params_base.mem_plan_index_entry_bytes = idx_entry;
+        }
         SRV_INF("[mem-plan] server buffers at their caps: row prefetch %.1f MiB, http bodies %.1f MiB (admitted %d + "
                 "waiting %d), media store %.1f MiB%s, mmproj %.1f MiB host + %.1f MiB device (vision compute %.1f MiB, "
                 "cap %lld patches)\n",
