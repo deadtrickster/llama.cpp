@@ -660,6 +660,9 @@ private:
     // the sequence-id set is only part of the key when the ubatch is split by equal sequences (the graph's
     // attention views are then bound to its streams); with cap 0 the shapes bound the map, not the conversations
     std::map<uint64_t, llama_graph_kept> gf_res_width;
+    // the graph result and scheduler of the last evicted key, taken by the next new key when recycling is on:
+    // an eviction rebuilds into buffers already made instead of allocating a graph result and a scheduler
+    llama_graph_kept gf_res_width_spare;
     uint32_t gf_res_width_max = 0;
     // LLAMA_GRAPH_WIDTH_CACHE_MAX: kept graphs per context, LRU, 0 = no entry cap. Each holds a scheduler sized
     // by its graphs and a graph result; the default covers every shape of one sequence set, as an evicted key
@@ -693,6 +696,7 @@ private:
     void graph_width_clear() {
         sched_active      = nullptr;
         gf_res_width.clear();
+        gf_res_width_spare = {};
         gf_res_width_bytes = 0;
     }
 
