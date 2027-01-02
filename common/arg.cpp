@@ -3288,6 +3288,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEM_STATIC"));
     add_opt(common_arg(
+        {"--cpu-weights-file"}, "on|off|auto",
+        "[mem-static] read the weights the CPU computes (the token embedding) from the mapped model file instead of "
+        "a pinned host buffer: the pages are page cache, which MemAvailable counts and the kernel can take back. "
+        "auto = on with --mem-static (default: auto)",
+        [](common_params & params, const std::string & value) {
+            /**/ if (value == "on")   { params.cpu_weights_file = 1;  }
+            else if (value == "off")  { params.cpu_weights_file = 0;  }
+            else if (value == "auto") { params.cpu_weights_file = -1; }
+            else { throw std::invalid_argument("invalid value"); }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CPU_WEIGHTS_FILE"));
+    add_opt(common_arg(
         {"--state-arena-mib"}, "N",
         "[mem-static] the state arena in MiB (checkpoints, cache entries, write staging, restore states). "
         "-1 = LLAMA_STATE_BUF_ARENA_MIB (default: -1)",

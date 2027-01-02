@@ -69,6 +69,11 @@
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif
 
+// the CPU-placed weights stay in the model file: page cache is reclaimable, a pinned host buffer is not
+static bool common_cpu_weights_file(const common_params & params) {
+    return params.cpu_weights_file >= 0 ? params.cpu_weights_file == 1 : params.mem_static;
+}
+
 common_time_meas::common_time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
 
 common_time_meas::~common_time_meas() {
@@ -1623,9 +1628,10 @@ void common_moe_cache_fit(common_params & params) {
     }
     const int64_t ram_avail = (int64_t) llama_get_memory_available();
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
+    const bool host_pinned = !params.no_host && !common_cpu_weights_file(params);
     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
     if (!keep.load_mode) {
-        if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
+        if (cuda && host_pinned && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
             // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
             params.load_mode = 2*ram_need + 4096*MiB <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
             line_load = string_format("%s (%" PRId64 " MiB of host weights in pinned memory, %" PRId64 " MiB of RAM available)",
@@ -1633,10 +1639,12 @@ void common_moe_cache_fit(common_params & params) {
         } else {
             line_load = string_format("%s (%s)", llama_load_mode_name(params.load_mode),
                 !cuda ? "pinned host experts only help the CUDA backend" :
-                params.no_host ? "--no-host" : "the host weights + 4096 MiB do not fit in the available RAM");
+                params.no_host ? "--no-host" :
+                !host_pinned ? "the CPU-placed weights are read from the model file" :
+                "the host weights + 4096 MiB do not fit in the available RAM");
         }
     }
-    const bool pinned = cuda && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
+    const bool pinned = cuda && host_pinned && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
         params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 
     // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
@@ -3003,6 +3011,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
+    mparams.cpu_weights_file = common_cpu_weights_file(params);
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
