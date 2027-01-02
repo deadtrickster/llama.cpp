@@ -257,11 +257,27 @@ static void test_build_steady_state() {
     assert(g_n_alloc == 0);
 }
 
+// llama_context::decode builds an allocator every step and state_read_meta one per restore span: building one
+// must not allocate
+static void test_allocr_construction() {
+    g_n_alloc  = 0;
+    g_counting = true;
+    for (int i = 0; i < 100; ++i) {
+        llama_batch_allocr ba(1);
+        (void) ba;
+    }
+    g_counting = false;
+
+    printf("%-28s allocations over 100 constructions: %ld\n", "allocr construction", g_n_alloc);
+    assert(g_n_alloc == 0);
+}
+
 int main() {
     // the differential test makes init() log every rejection
     llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
 
     test_seq_id_set();
+    test_allocr_construction();
     test_build_steady_state();
     test_positions_differential();
     test_steady_state("split_equal steady state", true);
