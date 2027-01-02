@@ -23,6 +23,7 @@
 #include "server-rt-trace.h"
 #include "server-loop-guard.h"
 #include "server-sched-observe.h"
+#include "alloc-arena.h"
 #include "cache-vfs.h"
 #include "gguf.h"
 #include "server-stream.h"
@@ -765,6 +766,20 @@ static std::string server_stall_metrics(server_queue & queue_tasks, server_respo
             { "media_store_dropped_total",  "Chunk data let go by a prompt once in the KV",                "counter", ms.dropped },
             { "media_tower_runs_total",     "Image chunks the vision tower encoded",                      "counter", ms.tower_runs },
             { "media_tower_reencodes_total","Of those, images this server had encoded before",           "counter", ms.tower_reencodes },
+        };
+        for (const auto & r : rows) {
+            out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\nllamacpp:%s %llu\n",
+                                 r.name, r.help, r.name, r.type, r.name, r.v);
+        }
+    }
+    {
+        // the render arena: what one render bumped through, and what it had to take from the heap past its buffer
+        const struct { const char * name; const char * help; const char * type; unsigned long long v; } rows[] = {
+            { "render_arena_cap_bytes",             "Byte cap of this thread's render arena (LLAMA_RENDER_ARENA_MIB)", "gauge",   (unsigned long long) common_arena::capacity() },
+            { "render_arena_used_bytes",            "Bytes the last render bumped through",                          "gauge",   (unsigned long long) common_arena::used() },
+            { "render_arena_renders_total",         "Renders that ran in the arena",                                 "counter", (unsigned long long) common_arena::renders() },
+            { "render_arena_overflow_allocs_total", "Allocations a render took from the heap past its arena",         "counter", (unsigned long long) common_arena::overflow_allocs() },
+            { "render_arena_overflow_bytes_total",  "Bytes those allocations asked for",                              "counter", (unsigned long long) common_arena::overflow_bytes() },
         };
         for (const auto & r : rows) {
             out += string_format("# HELP llamacpp:%s %s\n# TYPE llamacpp:%s %s\nllamacpp:%s %llu\n",

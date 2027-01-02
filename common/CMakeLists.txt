@@ -57,6 +57,8 @@ include(parsers/sources.cmake)
 
 add_library(${TARGET}
     ${LLAMA_CHAT_PARSERS_SOURCES}
+    alloc-arena.cpp
+    alloc-arena.h
     arg.cpp
     arg.h
     base64.hpp

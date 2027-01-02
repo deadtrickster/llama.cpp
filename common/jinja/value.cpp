@@ -1,6 +1,7 @@
 #include "runtime.h"
 #include "unicode.h"
 #include "value.h"
+#include "alloc-arena.h"
 
 // for converting from JSON to jinja values
 #include "json.h"
@@ -463,6 +464,7 @@ static value toobject(const func_args & args) {
 }
 
 const func_builtins & global_builtins() {
+    common_arena::heap_scope heap;
     static const func_builtins builtins = {
         {"raise_exception", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
@@ -720,6 +722,7 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
 
 
 const func_builtins & value_int_t::get_builtins() const {
+    common_arena::heap_scope heap;
     static const func_builtins builtins = {
         {"default", default_value},
         {"abs", [](const func_args & args) -> value {
@@ -749,6 +752,7 @@ string value_float_t::as_string() const {
 }
 
 const func_builtins & value_float_t::get_builtins() const {
+    common_arena::heap_scope heap;
     // Python's str() of a float, nan and inf stay as they are (tojson writes NaN and Infinity)
     static const func_handler tostring = [](const func_args & args) -> value {
         args.ensure_vals<value_float>();
@@ -810,6 +814,7 @@ static value string_strip_impl(const func_args & args, bool left, bool right) {
 }
 
 const func_builtins & value_string_t::get_builtins() const {
+    common_arena::heap_scope heap;
     static const func_builtins builtins = {
         {"default", default_value},
         {"upper", [](const func_args & args) -> value {
@@ -1188,6 +1193,7 @@ const func_builtins & value_string_t::get_builtins() const {
 
 
 const func_builtins & value_bool_t::get_builtins() const {
+    common_arena::heap_scope heap;
     static const func_handler tostring = [](const func_args & args) -> value {
         args.ensure_vals<value_bool>();
         bool val = args.get_pos(0)->as_bool();
@@ -1244,6 +1250,7 @@ static value normalize_case(const value & val, bool case_sensitive) {
 }
 
 const func_builtins & value_array_t::get_builtins() const {
+    common_arena::heap_scope heap;
     static const func_builtins builtins = {
         {"default", default_value},
         {"list", [](const func_args & args) -> value {
@@ -1525,6 +1532,7 @@ const func_builtins & value_array_t::get_builtins() const {
 }
 
 const func_builtins & value_object_t::get_builtins() const {
+    common_arena::heap_scope heap;
     if (!has_builtins) {
         static const func_builtins no_builtins = {};
         return no_builtins;
@@ -1635,6 +1643,7 @@ const func_builtins & value_object_t::get_builtins() const {
 }
 
 const func_builtins & value_none_t::get_builtins() const {
+    common_arena::heap_scope heap;
     static const func_handler tostring = [](const func_args &) -> value {
         return mk_val<value_string>("None");
     };
@@ -1656,6 +1665,7 @@ const func_builtins & value_none_t::get_builtins() const {
 
 
 const func_builtins & value_undefined_t::get_builtins() const {
+    common_arena::heap_scope heap;
     static const func_builtins builtins = {
         {"default", default_value},
         {"capitalize", empty_value_no_args_fn<value_string>},
@@ -1698,6 +1708,7 @@ const func_builtins & value_undefined_t::get_builtins() const {
 }
 
 const func_builtins & value_func_t::get_builtins() const {
+    common_arena::heap_scope heap;
     // no attributes, so func.foo and func['foo'] are undefined
     static const func_builtins no_builtins = {};
     return no_builtins;

@@ -1,4 +1,5 @@
 #include "parsers.h"
+#include "alloc-arena.h"
 
 // Normalize assistant history to content.blocks: the template rejects mixed string and block formats.
 static json apertus_1_5_adjust_messages(const json & messages) {
@@ -68,11 +69,11 @@ struct apertus_1_5_dialect final : common_chat_dialect {
 common_chat_params apertus_1_5_dialect::init(
         const common_chat_template & tmpl,
         const autoparser::generation_params & inputs) const {
-    static const std::string ASSISTANT_START = "<|assistant_start|>";
-    static const std::string INNER_START     = "<|inner_prefix|>";
-    static const std::string INNER_END       = "<|inner_suffix|>";
-    static const std::string TOOLS_START     = "<|tools_prefix|>";
-    static const std::string TOOLS_END       = "<|tools_suffix|>";
+    const auto & ASSISTANT_START = common_arena::heap_static([] { return std::string("<|assistant_start|>"); });
+    const auto & INNER_START     = common_arena::heap_static([] { return std::string("<|inner_prefix|>"); });
+    const auto & INNER_END       = common_arena::heap_static([] { return std::string("<|inner_suffix|>"); });
+    const auto & TOOLS_START     = common_arena::heap_static([] { return std::string("<|tools_prefix|>"); });
+    const auto & TOOLS_END       = common_arena::heap_static([] { return std::string("<|tools_suffix|>"); });
 
     common_chat_params data;
 
