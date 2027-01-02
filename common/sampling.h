@@ -49,6 +49,10 @@ void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
 void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
 
+// [sampler-seat] the candidate array the sampler fills on every pick is the caller's, sized once and reused across
+// requests (n_vocab entries); unset, each sampler allocates its own on the first pick
+void common_sampler_set_candidates(struct common_sampler * gsmpl, std::vector<llama_token_data> * buf);
+
 // a snapshot kept inside the sampler, for the speculative verify step: save copies the state into it (cloned on the
 // first save), restore copies it back. After the first save neither allocates, as long as every sampler in the
 // chain has a copy_state

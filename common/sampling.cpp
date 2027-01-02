@@ -127,6 +127,10 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
+    // [sampler-seat] the caller's candidate array, sized once and reused across requests: a request allocates no
+    // n_vocab array; unset, the sampler owns `cur`
+    std::vector<llama_token_data> * cur_ext = nullptr;
+
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
@@ -149,6 +153,8 @@ struct common_sampler {
         const llama_vocab * vocab = llama_model_get_vocab(model);
 
         const int n_vocab = llama_vocab_n_tokens(vocab);
+
+        std::vector<llama_token_data> & cur = cur_ext != nullptr ? *cur_ext : this->cur;
 
         if (sampled_probs) {
             const uint32_t sampled_probs_count = llama_get_sampled_probs_count_ith(ctx, idx);
@@ -465,6 +471,7 @@ struct common_sampler * common_sampler_init(
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
         /* .cur_p   = */ {},
+        /* .cur_ext = */ nullptr,
         /* .rng     = */ std::mt19937(seed),
     };
 
@@ -558,17 +565,28 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+    // the candidate array is refilled by set_logits before every pick: a clone (a parked sequence, a snapshot) starts
+    // with none instead of carrying an n_vocab array of its own
     return new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
+        /* .cur_ext = */ nullptr,
         /* .rng     = */ gsmpl->rng,
         /* .backend_masks_lazy = */ gsmpl->backend_masks_lazy,
     };
+}
+
+void common_sampler_set_candidates(struct common_sampler * gsmpl, std::vector<llama_token_data> * buf) {
+    if (gsmpl == nullptr) {
+        return;
+    }
+    gsmpl->cur_ext = buf;
+    gsmpl->cur_p   = { nullptr, 0, -1, false };
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -587,9 +605,12 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     // and the preserved-token set with it
     dst->params     = src->params;
     dst->prev       = src->prev;
-    dst->cur        = src->cur;
-    dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    // the candidate array is refilled by set_logits before every pick: a borrowed one stays where it is
+    if (dst->cur_ext == nullptr) {
+        dst->cur        = src->cur;
+        dst->cur_p      = src->cur_p;
+        dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    }
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
 

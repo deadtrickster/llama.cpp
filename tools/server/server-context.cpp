@@ -1855,6 +1855,10 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
+    // [sampler-seat] the seat's candidate array, sized at the seat and reused by every request it serves: a request
+    // allocates no n_vocab array
+    std::vector<llama_token_data> smpl_cur;
+
     llama_token sampled = LLAMA_TOKEN_NULL; // in speculative mode, this is the last accepted token
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
@@ -9554,6 +9558,8 @@ private:
         slot.spec_device_round = params_base.speculative.device_round;
         slot.spec_device_round_lazy = params_base.speculative.device_round_lazy;
 
+        slot.smpl_cur.reserve(llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)));
+
         slot.mctx                   = mctx;
         slot.prompt.tokens.has_mtmd = mctx != nullptr;
 
@@ -13771,6 +13777,7 @@ private:
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                common_sampler_set_candidates(slot.smpl.get(), &slot.smpl_cur);
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
