@@ -331,6 +331,9 @@ public:
 private:
     void clear();
 
+    // the data of the last ubatch_reserve(), reused by the next one once its ubatch is dropped
+    std::shared_ptr<llama_ubatch::data_t> udata_reserve;
+
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
     llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);

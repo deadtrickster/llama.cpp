@@ -4514,14 +4514,19 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             seq_rm(dest_seq_id, -1, -1);
         }
 
-        llama_batch_allocr balloc(hparams.n_pos_per_embd());
+        // made once per cache and refilled: a restore reads its cells without a batch allocator of its own
+        if (!balloc_read) {
+            balloc_read = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd());
+        }
+        llama_batch_allocr & balloc = *balloc_read;
 
         llama_ubatch ubatch = balloc.ubatch_reserve(cell_count, 1);
 
         ubatch.seq_id_unq[0] = dest_seq_id;
 
         // the ext as it was saved, to put back after apply_ubatch()
-        std::vector<llama_kv_cell_ext> exts;
+        auto & exts = exts_read;
+        exts.clear();
         if (has_cell_ext()) {
             exts.resize(cell_count);
         }

@@ -685,17 +685,31 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
 
     const int64_t n_pos_all = (int64_t) n_tokens*n_pos_per_embd;
 
-    auto udata = std::make_shared<llama_ubatch::data_t>();
+    // a held ubatch keeps its data: only an unshared one is refilled, its vectors keep their capacity
+    if (!udata_reserve || udata_reserve.use_count() > 1) {
+        udata_reserve = std::make_shared<llama_ubatch::data_t>();
+    }
+    auto udata = udata_reserve;
 
-    udata->token     .resize(n_tokens);
+    // assign, not resize: a refilled vector reads as a fresh one, zeros and all
+    udata->embd_tensor = nullptr;
+    udata->token     .assign(n_tokens, 0);
     udata->embd      .clear();
     udata->embd_state.clear();
-    udata->pos       .resize(n_pos_all);
-    udata->n_seq_id  .resize(n_tokens);
-    udata->seq_id    .resize(n_tokens);
-    udata->seq_id_unq.resize(0);
-    udata->seq_idx   .resize(LLAMA_MAX_SEQ, -1);
-    udata->output    .resize(n_tokens);
+    udata->embd_row  .clear();
+    udata->embd_state_row.clear();
+    udata->pos       .assign(n_pos_all, 0);
+    udata->n_seq_id  .assign(n_tokens, 0);
+    udata->seq_id    .assign(n_tokens, nullptr);
+    udata->seq_id_unq.clear();
+    udata->seq_idx   .assign(LLAMA_MAX_SEQ, -1);
+    udata->output    .assign(n_tokens, 0);
+    udata->type      .clear();
+    udata->batch_idxs.clear();
+    udata->span      .clear();
+    udata->span_type .clear();
+    udata->attn_scope.clear();
+    udata->seq_id_data.clear();
 
     for (uint32_t s = 0; s < n_seqs; ++s) {
         udata->seq_idx[s] = s;
