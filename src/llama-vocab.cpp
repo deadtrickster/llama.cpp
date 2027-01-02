@@ -1132,7 +1132,7 @@ struct llm_tokenizer_bpe_session {
             }
         }
 
-        symbols = symbols_final;
+        symbols.swap(symbols_final); // the final list becomes the walk's list: no second copy of every token
 
         if (!symbols.empty()) {
             for (int i = 0; i != -1; i = symbols[i].next) {
